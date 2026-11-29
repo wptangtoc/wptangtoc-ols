@@ -1,20 +1,46 @@
 #!/bin/bash
 . /etc/wptt/core-functions 2>/dev/null
-domain_all=( $(find /usr/local/lsws -type f -name 'wp-config.php') )
-for entry in "${domain_all[@]}"; do
-	path=$(echo "$entry" | sed 's/\/wp-config.php//g')
-	i=1
 
-	#bypass website gốc
-	thumuc=$(echo "$path" |cut -f7 -d '/')
-	if [[ -z "$thumuc" ]];then
+_parse_wp_config() {
+	local key="$1"
+	local cfg="$2"
+	grep -E "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]${key}['\"]" "$cfg" 2>/dev/null \
+		| head -n 1 \
+		| sed -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]${key}['\"][[:space:]]*,[[:space:]]*['\"]//;s/['\"][[:space:]]*\)[[:space:]]*;.*//"
+}
+
+mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+
+while IFS= read -r -d '' entry; do
+	path="${entry%/wp-config.php}"
+
+	# bypass website gốc (chỉ lấy subfolder nằm sâu bên trong /usr/local/lsws/<domain>/html/<subfolder>)
+	thumuc="$(echo "$path" | cut -f7 -d '/')"
+	domain="$(echo "$path" | cut -f5 -d '/')"
+	if [[ -z "$thumuc" || -z "$domain" ]]; then
 		continue
 	fi
 
-	if [[ -f "$path/wp-config.php" ]]; then
-		rm -f "${path:?}"/giatuan-wptangtoc.sql
-		mariadb-dump -u $(cat "$path"/wp-config.php | grep DB_USER | cut -d \' -f4) -p"$(cat "$path"/wp-config.php | grep DB_PASSWORD | cut -d \' -f4)" $(cat "$path"/wp-config.php | grep DB_NAME | cut -d \' -f4) --single-transaction --quick --lock-tables=false >"$path"/giatuan-wptangtoc.sql
-		echo "$thumuc" >> /usr/local/lsws/"$NAME"/html/subfolder-wptt.txt
+	if [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]]; then
+		db_user="$(_parse_wp_config "DB_USER" "$path/wp-config.php")"
+		db_pass="$(_parse_wp_config "DB_PASSWORD" "$path/wp-config.php")"
+		db_name="$(_parse_wp_config "DB_NAME" "$path/wp-config.php")"
+		db_host="$(_parse_wp_config "DB_HOST" "$path/wp-config.php")"
+		[[ -z "$db_host" ]] && db_host="localhost"
+		[[ -z "$db_user" || -z "$db_name" ]] && continue
+
+		tmp_cnf="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_subdb_XXXXXX.cnf)" || continue
+		cat >"$tmp_cnf" <<EOF
+[client]
+user="${db_user}"
+password="${db_pass}"
+host="${db_host}"
+EOF
+		/bin/rm -f -- "${path:?}/giatuan-wptangtoc.sql"
+		mariadb-dump --defaults-extra-file="$tmp_cnf" "$db_name" --single-transaction --quick --lock-tables=false >"$path/giatuan-wptangtoc.sql"
+		/bin/rm -f -- "${tmp_cnf:?}"
+		printf '%s\n' "$thumuc" >>"/usr/local/lsws/${domain}/html/subfolder-wptt.txt"
 	fi
-done
+done < <(find /usr/local/lsws -type f -name 'wp-config.php' -print0)
 

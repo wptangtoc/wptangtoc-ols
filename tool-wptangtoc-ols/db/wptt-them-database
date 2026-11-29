@@ -54,6 +54,7 @@ pathcheck="/etc/wptt/vhost/.$NAME.conf"
 . "$pathcheck"
 
 name_db=${NAME//[-._]/}
+name_db="${name_db:0:32}"
 ramdom_db=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 18)
 database="${name_db}_${ramdom_db}_dbname"
 username="${name_db}_${ramdom_db}_username"
@@ -68,12 +69,14 @@ db_is_orphan=true # Cờ xác định DB mới tạo sẽ là mồ côi (true) h
 
 if [[ -n "$DB_Name_web" ]]; then
   # Có lưu trong Vhost, bắt đầu kiểm tra thực tế
-password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
-[[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
+  password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
+  [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
 
-TEMP_CNF_CHK=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-chmod 600 "$TEMP_CNF_CHK"
-cat >"$TEMP_CNF_CHK" <<EOF
+  TEMP_CNF_CHK=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf) || {
+    _runloi "Không thể tạo file cấu hình tạm kết nối MariaDB"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  }
+  cat >"$TEMP_CNF_CHK" <<EOF
 [client]
 user="${database_admin_username}"
 password="${password_database_root}"
@@ -82,25 +85,26 @@ max_allowed_packet=1G
 default-character-set=utf8mb4
 EOF
 
-  # Truy vấn MariaDB xem DB còn tồn tại không
-  db_exists=$(mariadb --defaults-extra-file="$TEMP_CNF_CHK" -sse "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = '$DB_Name_web');")
-  rm -f "${TEMP_CNF_CHK:?}"
-
-  if [[ "$db_exists" == "1" ]]; then
-    # DB thực sự tồn tại
-    msg_warning="Website $NAME ĐÃ CÓ DB chính đang hoạt động ($DB_Name_web)."
-    msg_warning2="Cơ sở dữ liệu mới sẽ ở dạng MỒ CÔI (Dự phòng)."
-    db_is_orphan=true
+  # Truy vấn MariaDB xem DB còn tồn tại không (kiểm tra mã thoát để không xóa nhầm khi lỗi kết nối)
+  db_exists=""
+  if db_exists=$(mariadb --defaults-extra-file="$TEMP_CNF_CHK" -sse "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = '$DB_Name_web');" 2>/dev/null); then
+    rm -f -- "${TEMP_CNF_CHK:?}"
+    if [[ "$db_exists" == "1" ]]; then
+      # DB thực sự tồn tại
+      msg_warning="Website $NAME ĐÃ CÓ DB chính đang hoạt động ($DB_Name_web)."
+      msg_warning2="Cơ sở dữ liệu mới sẽ ở dạng MỒ CÔI (Dự phòng)."
+      db_is_orphan=true
+    else
+      # DB biên chế cũ đã bị xóa khỏi MariaDB -> chỉ cập nhật vhost SAU khi người dùng xác nhận và tạo DB mới thành công
+      msg_warning="Phát hiện DB biên chế cũ ($DB_Name_web) ĐÃ BỊ XÓA khỏi hệ thống."
+      msg_warning2="Cơ sở dữ liệu mới sẽ được cấp BIÊN CHẾ thay thế."
+      db_is_orphan=false
+    fi
   else
-    # Lỗi: DB bị xóa lén nhưng Vhost vẫn còn lưu
-    msg_warning="Phát hiện DB biên chế cũ ($DB_Name_web) ĐÃ BỊ XÓA khỏi hệ thống."
-    msg_warning2="Cơ sở dữ liệu mới sẽ được cấp BIÊN CHẾ thay thế."
-    db_is_orphan=false
-    
-    # Gạch tên DB chết khỏi vhost ngay và luôn
-    sed -i '/^DB_Name_web=/d' "$pathcheck"
-    sed -i '/^DB_User_web=/d' "$pathcheck"
-    sed -i '/^DB_Password_web=/d' "$pathcheck"
+    rm -f -- "${TEMP_CNF_CHK:?}"
+    msg_warning="Không thể xác minh trạng thái DB hiện tại ($DB_Name_web) trên MariaDB."
+    msg_warning2="Cơ sở dữ liệu mới sẽ ở dạng MỒ CÔI để bảo vệ cấu hình cũ."
+    db_is_orphan=true
   fi
 else
   # Vhost hoàn toàn trống DB
@@ -118,8 +122,10 @@ if wptt_xac_nhan "Bạn chắc chắn muốn thêm Database mới cho website: $
   password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
   [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
 
-  TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-  chmod 600 "$TEMP_CNF_ROOT"
+  TEMP_CNF_ROOT=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf) || {
+    _runloi "$UI_STRING"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  }
   cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
 user="${database_admin_username}"
@@ -128,15 +134,20 @@ host=localhost
 max_allowed_packet=1G
 default-character-set=utf8mb4
 EOF
-  trap "rm -f ${TEMP_CNF_ROOT}" EXIT
+  trap 'rm -f -- "${TEMP_CNF_ROOT:-}"' EXIT
 
-  # Thực thi SQL (Chỉ tạo mới, nếu User chưa có thì tạo)
-  mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "CREATE DATABASE IF NOT EXISTS \`${database}\`;"
-  mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "CREATE USER IF NOT EXISTS '${username}'@'localhost' IDENTIFIED BY '${password}';"
-  mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${username}'@'localhost';"
-  mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "FLUSH PRIVILEGES;"
+  # Thực thi SQL và kiểm tra kết quả từng bước
+  if ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "CREATE DATABASE IF NOT EXISTS \`${database}\`;" \
+    || ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "CREATE USER IF NOT EXISTS '${username}'@'localhost' IDENTIFIED BY '${password}';" \
+    || ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${username}'@'localhost';" \
+    || ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "FLUSH PRIVILEGES;"; then
+    rm -f -- "${TEMP_CNF_ROOT:?}"
+    _runloi "$UI_STRING"
+    wptt_logs "ERROR" "Khởi tạo Database/User MariaDB thất bại cho website $NAME"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
 
-  rm -f "${TEMP_CNF_ROOT:?}"
+  rm -f -- "${TEMP_CNF_ROOT:?}"
 
   # Cấp phát biên chế nếu cờ mồ côi là false
   trang_thai_bien_che="${C_RED}MỒ CÔI (Dự phòng)${C_RESET}"

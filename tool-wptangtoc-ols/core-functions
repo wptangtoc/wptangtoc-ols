@@ -80,8 +80,8 @@ function wptt_get_ram_mb() {
 # ------------------------------------------------------------------------------
 function wptt_kha_dung_de_xoa_xac_thuc() {
   local domain="$1"
-  # Kiểm tra rỗng, trùng root, hoặc có wildcard nguy hiểm
-  if [[ -z "$domain" || "$domain" == "." || "$domain" == "/" || "$domain" == *"*"* ]]; then
+  # Kiểm tra rỗng, trùng root, bắt đầu bằng '-', chứa '..', hoặc có wildcard nguy hiểm
+  if [[ -z "$domain" || "$domain" == "." || "$domain" == "/" || "$domain" == *"*"* || "$domain" == -* || "$domain" == *..* ]]; then
     return 1 # Trả về False (Lỗi)
   fi
   # Kiểm tra đúng chuẩn định dạng domain (có dấu chấm, không ký tự lạ)
@@ -560,23 +560,22 @@ wptt_smart_reload_lsws() {
 # Hàm Mã hóa
 wptt_ma_hoa() {
   # thời gian nữa xoá tuơng thích nguợc
-  WPTT_AES_DIR="/etc/wptt-aes"
-  WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
+  local WPTT_AES_DIR="/etc/wptt-aes"
+  local WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
 
   # 1. Xây boong-ke và khóa cửa (Chỉ Root được vào)
   if [[ ! -d "$WPTT_AES_DIR" ]]; then
-    mkdir -p "$WPTT_AES_DIR"
+    (umask 077 && mkdir -p "$WPTT_AES_DIR")
     chmod 700 "$WPTT_AES_DIR"
   fi
 
   # 2. Sinh chìa khóa ngẫu nhiên nếu chưa có
   if [[ ! -f "$WPTT_KEY_FILE" ]]; then
-    openssl rand -base64 48 >"$WPTT_KEY_FILE"
+    (umask 077 && openssl rand -base64 48 >"$WPTT_KEY_FILE")
     chmod 600 "$WPTT_KEY_FILE"
   fi
   # thời gian nữa xoá tuơng thích nguợc
 
-  local WPTT_KEY_FILE="/etc/wptt-aes/.wptt_salt.bin"
   local plaintext="$1"
 
   # Bơm cờ -A để ép OpenSSL xuất Base64 trên 1 dòng duy nhất, không rớt dòng
@@ -587,23 +586,22 @@ wptt_ma_hoa() {
 wptt_giai_ma() {
 
   # thời gian nữa xoá tuơng thích nguợc
-  WPTT_AES_DIR="/etc/wptt-aes"
-  WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
+  local WPTT_AES_DIR="/etc/wptt-aes"
+  local WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
 
   # 1. Xây boong-ke và khóa cửa (Chỉ Root được vào)
   if [[ ! -d "$WPTT_AES_DIR" ]]; then
-    mkdir -p "$WPTT_AES_DIR"
+    (umask 077 && mkdir -p "$WPTT_AES_DIR")
     chmod 700 "$WPTT_AES_DIR"
   fi
 
   # 2. Sinh chìa khóa ngẫu nhiên nếu chưa có
   if [[ ! -f "$WPTT_KEY_FILE" ]]; then
-    openssl rand -base64 48 >"$WPTT_KEY_FILE"
+    (umask 077 && openssl rand -base64 48 >"$WPTT_KEY_FILE")
     chmod 600 "$WPTT_KEY_FILE"
   fi
   # thời gian nữa xoá tuơng thích nguợc
 
-  local WPTT_KEY_FILE="/etc/wptt-aes/.wptt_salt.bin"
   local ciphertext="$1"
 
   # Kiểm tra xem có phải chuỗi đã mã hóa không (Chữ ký U2FsdGVkX1)
@@ -652,6 +650,9 @@ wptt_atomic_edit_config() {
   local key="${input_string%%=*}"
   local value=""
 
+  # Validate tên biến hợp lệ trước khi đưa vào sed để chống Regex/Delimiter Injection
+  [[ "$key" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+
   # Nếu có dấu '=' thì cắt lấy phần Value phía sau
   if [[ "$input_string" == *"="* ]]; then
     value="${input_string#*=}"
@@ -661,24 +662,39 @@ wptt_atomic_edit_config() {
   tmp_file=$(mktemp -p "/etc/wptt/tmp" atomic_edit.XXXXXX) || return 1
 
   # Dùng đường dẫn tuyệt đối /bin/cp để VÔ HIỆU HÓA HOÀN TOÀN mọi bí danh (Alias)
-  /bin/cp -fp "$target_file" "$tmp_file"
+  if ! /bin/cp -fp "$target_file" "$tmp_file"; then
+    /bin/rm -f -- "$tmp_file" 2>/dev/null
+    return 1
+  fi
 
   # Xóa dòng cấu hình cũ (nếu có)
-  sed -i "/^${key}=/d" "$tmp_file"
+  if ! sed -i "/^${key}=/d" "$tmp_file"; then
+    /bin/rm -f -- "$tmp_file" 2>/dev/null
+    return 1
+  fi
 
   # Xử lý chèn dữ liệu mới nếu không phải là lệnh delete
   if [[ "$mode" != "delete" ]]; then
     if [[ "$mode" == "secure" ]]; then
-      # Chế độ bảo mật: Bọc %q cho Value, chặn đứng Command Injection
-      printf "%s=%q\n" "$key" "$value" >>"$tmp_file"
+      # Chế độ bảo mật: loại bỏ xuống dòng và bọc nháy đơn nếu an toàn (tương thích 100% với wptt_load_*_conf lẫn source)
+      value="${value//$'\n'/}"
+      value="${value//$'\r'/}"
+      if [[ "$value" != *"'"* ]]; then
+        printf "%s='%s'\n" "$key" "$value" >>"$tmp_file"
+      else
+        printf "%s=%q\n" "$key" "$value" >>"$tmp_file"
+      fi
     else
       # Chế độ bình thường: Ráp lại nguyên bản
-      echo "${key}=${value}" >>"$tmp_file"
+      printf "%s=%s\n" "$key" "$value" >>"$tmp_file"
     fi
   fi
 
-  # Dùng đường dẫn tuyệt đối /bin/mv để ghi đè automic trong im lặng
-  /bin/mv -fT "$tmp_file" "$target_file"
+  # Dùng đường dẫn tuyệt đối /bin/mv để ghi đè atomic trong im lặng
+  if ! /bin/mv -fT "$tmp_file" "$target_file"; then
+    /bin/rm -f -- "$tmp_file" 2>/dev/null
+    return 1
+  fi
 }
 
 # 1. BẮT ĐẦU: Tạo file nháp tập trung
@@ -861,7 +877,8 @@ wptt_quay_ve_menu() {
       read -rp "$prompt_str" _ || true
     fi
 
-    # 5. Dọn dẹp trap trước khi exec để giải phóng tiến trình cũ sạch sẽ
+    # 5. Khôi phục terminal echo (tránh bị tắt echo khi không dùng nhánh "enter") và dọn trap trước khi exec
+    if [[ -t 0 ]]; then stty echo 2>/dev/null; fi
     trap - EXIT INT TERM HUP ERR
 
     exec "$target_menu" 1
@@ -934,7 +951,7 @@ wptt_check_mariadb() {
   command -v mariadb-admin >/dev/null 2>&1 || admin_bin="mysqladmin"
 
   # 1. FAST-PATH (0ms): Nếu dịch vụ đang chạy và phản hồi ping -> Thoát êm ngay lập tức
-  if systemctl is-active --quiet mariadb 2>/dev/null && "$admin_bin" --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1; then
+  if (systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null) && "$admin_bin" --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1; then
     return 0
   fi
 
@@ -951,7 +968,7 @@ wptt_check_mariadb() {
   local attempt=1
   local max_retries=5
   while ((attempt <= max_retries)); do
-    if systemctl is-active --quiet mariadb 2>/dev/null && "$admin_bin" --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1; then
+    if (systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null) && "$admin_bin" --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1; then
       if ((quiet_mode == 0)); then
         declare -F _rundone >/dev/null 2>&1 && _rundone "$task_heal"
         declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Auto-Healing: Đã tự động khởi động lại MariaDB thành công"
