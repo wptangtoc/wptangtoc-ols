@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.4.2.3
+
+## 🚀 WPTangToc OLS v8.4.2.3
+
+### 🐛 Sửa lỗi & Bảo mật
+- **Vá lỗi bảo mật trọng yếu:** Khắc phục triệt để các lỗ hổng liên quan đến Symlink và Config Injection, giúp bảo vệ máy chủ và website WordPress an toàn tuyệt đối trước các nguy cơ xâm nhập trái phép.
+- **Tối ưu vận hành lõi:** Sửa lỗi logic hệ thống và cải thiện cơ chế lưu trữ cấu hình nhiều dòng, đảm bảo tính ổn định cao và tương thích hoàn hảo trong mọi thao tác quản trị.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.2
 
 ## WPTangToc OLS v8.4.2.2
