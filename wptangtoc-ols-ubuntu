@@ -714,16 +714,28 @@ fi
 _step "Cấu hình Repository và cài đặt MariaDB $mariadb_version"
 
 setup_script="${WPTT_SECURE_TMP}/mariadb_repo_setup"
+setup_sha256="${WPTT_SECURE_TMP}/mariadb_repo_setup.sha256"
 
-# 1. Tải file an toàn: wptt_run + curl -f sẽ lập tức chặn kịch bản nếu tải lỗi (HTTP 404/500) hoặc rớt mạng
-wptt_run curl -sLfo "$setup_script" "https://downloads.mariadb.com/MariaDB/mariadb_repo_setup" #nạp repo mariadb
+# 1. Tải script và tệp checksum SHA256 chính thức từ MariaDB CDN (chặn HTTP lỗi và giới hạn thời gian)
+wptt_run curl --fail --silent --show-error --location --max-time 60 -o "$setup_script" "https://dlm.mariadb.com/MariaDB/mariadb_repo_setup"
+wptt_run curl --fail --silent --show-error --location --max-time 30 -o "$setup_sha256" "https://dlm.mariadb.com/MariaDB/mariadb_repo_setup.sha256"
 
-# 2. Cấp quyền và Thực thi nguyên vẹn (Đảm bảo script đã nằm 100% trên ổ cứng), như vậy bảo đảm an toàn hơn kiểu cũ curl rồi bash
-chmod +x "$setup_script"
+# 2. Xác thực định dạng và đối chiếu SHA256 trước khi cấp quyền thực thi
+if ! grep -Eq '^[0-9a-fA-F]{64}[[:space:]]+\*?mariadb_repo_setup$' "$setup_sha256"; then
+  rm -f -- "${setup_script:?}" "${setup_sha256:?}"
+  _error "Tệp checksum mariadb_repo_setup.sha256 không hợp lệ."
+fi
+if ! (cd "$WPTT_SECURE_TMP" && sha256sum -c --status mariadb_repo_setup.sha256); then
+  rm -f -- "${setup_script:?}" "${setup_sha256:?}"
+  _error "Xác thực SHA256 cho mariadb_repo_setup thất bại! Hủy cài đặt để bảo vệ hệ thống."
+fi
+
+# 3. Cấp quyền và thực thi sau khi đã xác thực toàn vẹn
+chmod 700 "$setup_script"
 wptt_run "$setup_script" --mariadb-server-version="mariadb-${mariadb_version}"
 
-# 3. Dọn dẹp chiến trường
-rm -f "${setup_script:?}"
+# 4. Dọn dẹp chiến trường
+rm -f -- "${setup_script:?}" "${setup_sha256:?}"
 
 wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server mariadb-client
 
@@ -743,15 +755,28 @@ DROP USER IF EXISTS 'root'@'localhost';
 FLUSH PRIVILEGES;
 EOF
 
-# Ẩn debian.cnf
-echo "[client]
+# Tạo /etc/mysql/debian.cnf an toàn với umask 077 ngay từ lúc khởi tạo và chmod 600
+mkdir -p /etc/mysql
+(
+  umask 077
+  tmp_debian_cnf=$(mktemp /etc/mysql/.debian.cnf.XXXXXX)
+  trap 'rm -f -- "${tmp_debian_cnf:-}"' EXIT
+  cat >"$tmp_debian_cnf" <<EOF
+[client]
 host     = localhost
 user     = wordpressadmin
 password = $db_root_password
 [mysql_upgrade]
 host     = localhost
 user     = wordpressadmin
-password = $db_root_password" >/etc/mysql/debian.cnf
+password = $db_root_password
+EOF
+  chmod 600 "$tmp_debian_cnf"
+  chown root:root "$tmp_debian_cnf"
+  mv -fT "$tmp_debian_cnf" /etc/mysql/debian.cnf
+  trap - EXIT
+)
+chmod 600 /etc/mysql/debian.cnf
 
 _success "MariaDB cài đặt và tối ưu bảo mật hoàn tất"
 
@@ -771,58 +796,71 @@ _step "Cài đặt Repository & Môi trường OpenLiteSpeed"
 mkdir -p /etc/wptt/ /etc/wptt/vhost /etc/wptt-user
 
 wptt_run bash -c '
-# 1. Trích xuất OS Info an toàn qua biến môi trường thay vì grep chuỗi thô
+set -Eeuo pipefail
+
+# 1. Trích xuất OS Info an toàn từ /etc/os-release
 if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
     . /etc/os-release
 else
-    echo "Lỗi: Không thể xác định hệ điều hành (thiếu /etc/os-release)."
+    echo "Lỗi: Không thể xác định hệ điều hành (thiếu /etc/os-release)." >&2
     exit 1
 fi
 
 # Chốt chặn: Chỉ thực thi nếu đúng là Ubuntu
-if [[ "$ID" != "ubuntu" ]]; then
+if [[ "${ID:-}" != "ubuntu" ]]; then
     exit 0
 fi
 
-# 2. Hàm tải script có Retry & Chống thực thi file rác (Thay cho lệnh pipe nguy hiểm)
-install_repo_script() {
-    local url="$1"
-    local tmp_script="$WPTT_SECURE_TMP/ols_repo_setup_$$.sh"
-    local retries=3
-    local attempt=1
-
-    while [[ $attempt -le $retries ]]; do
-        # Ép timeout 10s để hệ thống không bị treo cứng nếu đứt cáp quang
-        if wget -q --timeout=10 --tries=1 -O "$tmp_script" "$url"; then
-            # Cờ -s đảm bảo file tải về có dung lượng > 0 byte trước khi chạy
-            if [[ -s "$tmp_script" ]]; then
-                bash "$tmp_script"
-                local status=$?
-                rm -f "$tmp_script"
-                return $status
-            fi
-        fi
-        sleep 2
-        ((attempt++))
-    done
-    rm -f "$tmp_script"
-    echo "Lỗi: Không thể tải script từ $url sau $retries lần thử."
+# 2. Xác thực phiên bản & codename theo whitelist
+codename="${VERSION_CODENAME:-}"
+if [[ ! "$codename" =~ ^[a-z0-9-]+$ ]]; then
+    echo "Lỗi: VERSION_CODENAME không hợp lệ: ${codename}" >&2
     exit 1
-}
-
-# 3. Phân luồng cài đặt & Áp dụng tính Lũy đẳng (Idempotency)
-if [[ "$VERSION_ID" == "22.04" ]]; then
-    # Chỉ gọi script tải mạng nếu repo này chưa từng được cài đặt
-    if [[ ! -f /etc/apt/sources.list.d/lst_debian_repo.list ]]; then
-        install_repo_script "https://rpms.litespeedtech.com/debian/enable_lst_debian_repo.sh"
-    fi
-elif [[ "$VERSION_ID" == "24.04" ]]; then
-    if [[ ! -f /etc/apt/sources.list.d/litespeed.list ]]; then
-        install_repo_script "https://repo.litespeed.sh"
-    fi
-else
-    echo "Cảnh báo: Phiên bản Ubuntu $VERSION_ID có thể chưa được hỗ trợ chính thức."
 fi
+if [[ "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" ]]; then
+    echo "Cảnh báo: Phiên bản Ubuntu ${VERSION_ID:-unknown} (${codename}) có thể chưa được hỗ trợ chính thức." >&2
+fi
+
+# 3. Cấu hình trực tiếp LiteSpeed APT repository + ghim GPG fingerprint RSA-4096 (không thực thi script từ xa)
+readonly EXPECTED_LS_FPR="3E892522DB44E1B063D366C5011AA62DEDA1F085"
+readonly LS_KEY_URL="https://rpms.litespeedtech.com/debian/lst_repo.gpg"
+readonly LS_KEYRING="/etc/apt/keyrings/litespeed-archive-keyring.gpg"
+readonly LS_LIST="/etc/apt/sources.list.d/lst_debian_repo.list"
+
+tmp_key=$(mktemp -p "${WPTT_SECURE_TMP:?}" litespeed_gpg.XXXXXX)
+tmp_list=$(mktemp -p "${WPTT_SECURE_TMP:?}" litespeed_list.XXXXXX)
+cleanup_ls_repo() {
+    rm -f -- "${tmp_key:-}" "${tmp_list:-}"
+}
+trap cleanup_ls_repo EXIT
+
+curl --fail --silent --show-error --location --max-time 30 -o "$tmp_key" "$LS_KEY_URL"
+if [[ ! -s "$tmp_key" ]]; then
+    echo "Lỗi: Tệp khóa GPG LiteSpeed rỗng." >&2
+    exit 1
+fi
+
+# Chỉ chấp nhận đúng 1 khóa chính khớp fingerprint đã ghim
+primary_fprs=$(gpg --show-keys --with-colons "$tmp_key" 2>/dev/null | awk -F: '\''$1=="pub"{want=1; next} want && $1=="fpr"{print $10; want=0}'\'')
+if [[ "$primary_fprs" != "$EXPECTED_LS_FPR" ]]; then
+    echo "Lỗi bảo mật: GPG fingerprint của LiteSpeed không khớp! Kỳ vọng: ${EXPECTED_LS_FPR}, nhận được: ${primary_fprs:-<rỗng>}" >&2
+    exit 1
+fi
+
+install -d -m 0755 /etc/apt/keyrings
+install -m 0644 -o root -g root "$tmp_key" "$LS_KEYRING"
+
+# Ghi tệp .list nguyên tử với signed-by và HTTPS
+cat >"$tmp_list" <<EOF
+deb [signed-by=${LS_KEYRING}] https://rpms.litespeedtech.com/debian/ ${codename} main
+#deb [signed-by=${LS_KEYRING}] https://rpms.litespeedtech.com/edge/debian/ ${codename} main
+EOF
+chmod 644 "$tmp_list"
+chown root:root "$tmp_list"
+mv -fT "$tmp_list" "$LS_LIST"
+
+DEBIAN_FRONTEND=noninteractive apt-get update -qq
 '
 _success "Chuẩn bị Repositories hoàn tất"
 

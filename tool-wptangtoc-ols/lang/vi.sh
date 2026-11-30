@@ -209,6 +209,7 @@ ban_nhap_khong_dung_dinh_dang_ipv6="Bạn nhập không đúng định dạng ip
 #quản lý ssh/sftp menu main
 thay_doi_password_ssh="Thay đổi password"
 thay_doi_port_ssh="Thay đổi port SSH/SFTP"
+thoi_gian_timeout_ssh="Thời gian timeout SSH"
 thiet_lap_canh_bao_login_ssh_qua_telegram="Thiết lập cảnh báo login SSH qua telegram"
 nhap_nhap_lua_chon_user_ban_muon="Nhập lựa chọn user bạn muốn thay đổi Password"
 khong_dung_dinh_dang="Không đúng định dạng"
