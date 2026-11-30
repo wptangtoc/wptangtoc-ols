@@ -27,30 +27,47 @@ pkill -9 mariadbd 2>/dev/null # Bắn bỏ các tiến trình thây ma nếu sys
 # ==============================================================================
 echo -e "${C_CYAN}[Bước 2]${C_RESET} Quét và tiêu diệt cấu hình rác gây ngẽn RAM..."
 
-# Tìm và xóa toàn bộ các dòng chứa "innodb_force_recovery" ở mọi file cấu hình
-find /etc/my.cnf /etc/my.cnf.d/ -type f -exec sed -i -E '/innodb_force_recovery/Id' {} + 2>/dev/null
-
-# Xóa các giới hạn MAX ảo tưởng (Thủ phạm gây lỗi Cannot map 8TB lúc nãy)
-find /etc/my.cnf /etc/my.cnf.d/ -type f -exec sed -i -E '/innodb_buffer_pool_size_max/Id' {} + 2>/dev/null
-find /etc/my.cnf /etc/my.cnf.d/ -type f -exec sed -i -E '/innodb_buffer_pool_size/Id' {} + 2>/dev/null
+# Tìm và xóa toàn bộ các dòng chứa "innodb_force_recovery" và buffer pool cũ trên cả RHEL lẫn Ubuntu
+for cnf_target in /etc/my.cnf /etc/my.cnf.d /etc/mysql/mariadb.conf.d; do
+  [[ -e "$cnf_target" ]] || continue
+  find "$cnf_target" -type f -exec sed -i -E '/innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size/Id' {} + 2>/dev/null || true
+done
 
 
 # ==============================================================================
-# BƯỚC 3: KÊ ĐƠN THUỐC MỚI (Tự động tính toán RAM chuẩn cho VPS)
+# BƯỚC 3: KÊ ĐƠN THUỐC MỚI (Tự động tính toán RAM chuẩn cho VPS, an toàn từ 512MB RAM)
 # ==============================================================================
-# Đọc tổng số RAM vật lý của máy (Tính bằng Gigabyte)
-TOTAL_RAM=$(free -g | awk '/^Mem:/{print $2}')
+total_ram_kb=0
+while IFS=': ' read -r k v _; do
+  if [[ "$k" == "MemTotal" ]]; then
+    total_ram_kb="$v"
+    break
+  fi
+done </proc/meminfo
+total_ram_mb=$((total_ram_kb / 1024))
 
-# Thuật toán chia đôi RAM: Dành 50% RAM cho Database (Chuẩn tối ưu)
-POOL_SIZE=$((TOTAL_RAM / 2))
-[[ $POOL_SIZE -lt 1 ]] && POOL_SIZE=1 # Bọc lỗi: Đảm bảo tối thiểu luôn có 1GB
+if (( total_ram_mb < 1024 )); then
+  POOL_SIZE_VAL="128M"
+elif (( total_ram_mb < 2048 )); then
+  POOL_SIZE_VAL="256M"
+else
+  POOL_SIZE_VAL="$((total_ram_mb / 2))M"
+fi
 
-echo -e "   ${C_GREEN}➜ Phát hiện hệ thống có ${TOTAL_RAM}GB RAM. Thiết lập Buffer Pool: ${POOL_SIZE}GB${C_RESET}"
+echo -e "   ${C_GREEN}➜ Phát hiện hệ thống có ${total_ram_mb}MB RAM. Thiết lập Buffer Pool: ${POOL_SIZE_VAL}${C_RESET}"
+
+# Xác định thư mục cấu hình MariaDB theo OS (Ubuntu/Debian vs RHEL/AlmaLinux)
+if [[ -d /etc/mysql/mariadb.conf.d ]]; then
+  mariadb_conf_dir="/etc/mysql/mariadb.conf.d"
+else
+  mariadb_conf_dir="/etc/my.cnf.d"
+  mkdir -p "$mariadb_conf_dir"
+fi
 
 # Đóng gói cấu hình quyền lực cao nhất để ép MariaDB nghe lời
-cat > /etc/my.cnf.d/zz_wptt_ram_fix.cnf <<EOF
+cat > "${mariadb_conf_dir}/zz_wptt_ram_fix.cnf" <<EOF
 [mysqld]
-innodb_buffer_pool_size = ${POOL_SIZE}G
+innodb_buffer_pool_size = ${POOL_SIZE_VAL}
 EOF
 
 

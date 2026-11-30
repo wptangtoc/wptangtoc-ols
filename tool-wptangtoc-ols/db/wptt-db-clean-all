@@ -8,8 +8,10 @@ echo -e "KHỞI ĐỘNG CHIẾN DỊCH: CLEAN SẠCH TẬN GỐC VÀ TÁI TẠO 
 echo "[1/4] Đang dừng dịch vụ và dọn dẹp bộ lõi cũ..."
 systemctl stop mariadb 2>/dev/null
 
-# Xóa bỏ cờ ép buộc lỗi (nếu có)
-sed -i '/innodb_force_recovery/Id' /etc/my.cnf.d/zz_wptt_ram_fix.cnf 2>/dev/null
+# Xóa bỏ cờ ép buộc lỗi (nếu có) trên cả RHEL lẫn Ubuntu
+for ram_fix_cnf in /etc/my.cnf.d/zz_wptt_ram_fix.cnf /etc/mysql/mariadb.conf.d/zz_wptt_ram_fix.cnf; do
+  [[ -f "$ram_fix_cnf" ]] && sed -i '/innodb_force_recovery/Id' "$ram_fix_cnf" 2>/dev/null || true
+done
 systemctl daemon-reload
 
 # Cất thư mục hiện tại đi (Tạo ra thư mục trống hoàn toàn mới)
@@ -18,7 +20,11 @@ mkdir -p /var/lib/mysql
 chown -hR mysql:mysql /var/lib/mysql
 
 echo "➜ Đang cài đặt lại lõi MariaDB nguyên thủy..."
-mysql_install_db --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+if command -v mariadb-install-db >/dev/null 2>&1; then
+  mariadb-install-db --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+else
+  mysql_install_db --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+fi
 systemctl start mariadb
 
 # ==============================================================================
@@ -31,22 +37,47 @@ password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
 
 # Bơm quyền vào MariaDB (Mặc định khi mới cài chưa có pass root)
-mariadb -u root <<EOF
+if ! mariadb -u root <<EOF; then
 FLUSH PRIVILEGES;
 CREATE USER IF NOT EXISTS 'wordpressadmin'@'localhost' IDENTIFIED BY '${password_database_root}';
+ALTER USER 'wordpressadmin'@'localhost' IDENTIFIED BY '${password_database_root}';
 GRANT ALL PRIVILEGES ON *.* TO 'wordpressadmin'@'localhost' WITH GRANT OPTION;
 DROP USER IF EXISTS 'root'@'localhost';
 FLUSH PRIVILEGES;
 EOF
+  echo -e "❌ Lỗi: Không thể khởi tạo tài khoản wordpressadmin trong MariaDB!" >&2
+  exit 1
+fi
 
-TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_mariadb_auth.XXXXXX.cnf)
+mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+
+# Đồng bộ /etc/mysql/debian.cnf trên Ubuntu/Debian nếu có
+if [[ -f /etc/mysql/debian.cnf ]]; then
+  tmp_deb_cnf="$( (umask 077 && mktemp -p /etc/wptt/tmp debian_cnf.XXXXXX) )"
+  cat >"$tmp_deb_cnf" <<EOF
+[client]
+host     = localhost
+user     = wordpressadmin
+password = ${password_database_root}
+[mysql_upgrade]
+host     = localhost
+user     = wordpressadmin
+password = ${password_database_root}
+EOF
+  chmod 600 "$tmp_deb_cnf"
+  /bin/mv -fT -- "$tmp_deb_cnf" /etc/mysql/debian.cnf
+fi
+
+TEMP_CNF_ROOT="$( (umask 077 && mktemp -p "/etc/wptt/tmp" wptt_mariadb_auth.XXXXXX.cnf) )"
+chmod 600 "$TEMP_CNF_ROOT"
 cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
 user=wordpressadmin
 password="${password_database_root}"
 host=localhost
 EOF
-trap "rm -f ${TEMP_CNF_ROOT}" EXIT
+trap 'rm -f -- "${TEMP_CNF_ROOT:-}"' EXIT
 
 # ==============================================================================
 # BƯỚC 3: QUÉT CẤU HÌNH WPTANGTOC (FILE ẨN) ĐỂ TẠO DATABASE
