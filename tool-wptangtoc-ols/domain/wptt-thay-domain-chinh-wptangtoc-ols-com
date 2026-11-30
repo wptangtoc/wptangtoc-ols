@@ -199,34 +199,99 @@ wptt_atomic_commit "$tmp_ols" "$ols_conf"
 WPTT_AES_DIR="/etc/wptt-aes"
 WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
 
+# Giải mã mật khẩu MariaDB hiện tại TRƯỚC khi xoay khóa AES
+old_db_admin_user="${database_admin_username:-wordpressadmin}"
+old_db_admin_pass=""
+if [[ -n "${database_admin_password:-}" ]]; then
+  old_db_admin_pass="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+  [[ -z "$old_db_admin_pass" ]] && old_db_admin_pass="$database_admin_password"
+fi
+
+new_db_admin_password="$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 32)"
+sql_rotate="USE mysql;
+CREATE USER IF NOT EXISTS 'wordpressadmin'@'localhost' IDENTIFIED BY '${new_db_admin_password}';
+ALTER USER 'wordpressadmin'@'localhost' IDENTIFIED BY '${new_db_admin_password}';
+GRANT ALL PRIVILEGES ON *.* TO 'wordpressadmin'@'localhost' WITH GRANT OPTION;
+DROP USER IF EXISTS 'root'@'localhost';
+FLUSH PRIVILEGES;"
+
+mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+
+db_rotated=0
+# Ưu tiên 1: Đăng nhập bằng tài khoản wordpressadmin hiện có trong .wptt.conf
+if [[ -n "$old_db_admin_pass" ]]; then
+  tmp_db_cnf="$( (umask 077 && mktemp -p /etc/wptt/tmp wptt_firstrun_db_XXXXXX.cnf) )"
+  cat >"$tmp_db_cnf" <<EOF
+[client]
+user="${old_db_admin_user}"
+password="${old_db_admin_pass}"
+host=localhost
+EOF
+  if mariadb --defaults-extra-file="$tmp_db_cnf" --ssl-verify-server-cert=false <<<"$sql_rotate" 2>/dev/null; then
+    db_rotated=1
+  fi
+  /bin/rm -f -- "$tmp_db_cnf"
+fi
+
+# Ưu tiên 2: Fallback unix_socket root@localhost (tương thích template cũ chưa xóa root)
+if [[ "$db_rotated" -ne 1 ]]; then
+  if mariadb <<<"$sql_rotate" 2>/dev/null; then
+    db_rotated=1
+  fi
+fi
+
+# Ưu tiên 3: Fallback /etc/mysql/debian.cnf trên Ubuntu/Debian
+if [[ "$db_rotated" -ne 1 && -f /etc/mysql/debian.cnf ]]; then
+  if mariadb --defaults-file=/etc/mysql/debian.cnf <<<"$sql_rotate" 2>/dev/null; then
+    db_rotated=1
+  fi
+fi
+
+if [[ "$db_rotated" -ne 1 ]]; then
+  wptt_logs "ERROR" "Không thể xoay mật khẩu MariaDB (wordpressadmin) trong quá trình khởi tạo domain chính!"
+  echo -e "${C_RED}❌ Lỗi: Không thể kết nối MariaDB để cập nhật mật khẩu quản trị. Giữ nguyên cấu hình cũ để tránh lệch khóa.${C_RESET}" >&2
+  unset old_db_admin_pass new_db_admin_password database_admin_password sql_rotate
+  return 1 2>/dev/null || exit 1
+fi
+
+# Chỉ xoay khóa AES và ghi .wptt.conf SAU KHI MariaDB đã xác nhận đổi mật khẩu thành công
 mkdir -p "$WPTT_AES_DIR"
 chmod 700 "$WPTT_AES_DIR"
-rm -f "$WPTT_KEY_FILE"
-
-old_umask=$(umask)
-umask 077
-openssl rand -base64 48 >"$WPTT_KEY_FILE"
-umask "$old_umask"
+tmp_key_file="$( (umask 077 && mktemp -p "$WPTT_AES_DIR" .wptt_salt.tmp.XXXXXX) )"
+(umask 077 && openssl rand -base64 48 >"$tmp_key_file")
+chmod 600 "$tmp_key_file"
+/bin/mv -fT -- "$tmp_key_file" "$WPTT_KEY_FILE"
 
 wptt_ma_hoa_local() {
   local plaintext="$1"
-  echo -n "$plaintext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null || true
+  printf '%s' "$plaintext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null || true
 }
 
-database_admin_password=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 32)
-mariadb <<EOF
-use mysql;
-CREATE USER IF NOT EXISTS 'wordpressadmin'@'localhost' IDENTIFIED BY '$database_admin_password';
-ALTER USER 'wordpressadmin'@'localhost' IDENTIFIED BY '$database_admin_password';
-GRANT ALL PRIVILEGES ON *.* TO 'wordpressadmin'@'localhost' WITH GRANT OPTION;
-DROP USER IF EXISTS 'root'@'localhost';
-FLUSH PRIVILEGES;
-EOF
-
-password_database_root_ma_hoa=$(wptt_ma_hoa_local "$database_admin_password" | tr -d '\n\r')
+password_database_root_ma_hoa="$(wptt_ma_hoa_local "$new_db_admin_password" | tr -d '\n\r')"
 
 wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "Website_chinh=$NAME"
+wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "database_admin_username=wordpressadmin"
 wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "database_admin_password='${password_database_root_ma_hoa}'"
+
+# Đồng bộ /etc/mysql/debian.cnf trên Ubuntu/Debian để tránh lệch mật khẩu khi nâng cấp MariaDB
+if [[ -f /etc/mysql/debian.cnf ]]; then
+  tmp_deb_cnf="$( (umask 077 && mktemp -p /etc/wptt/tmp debian_cnf.XXXXXX) )"
+  cat >"$tmp_deb_cnf" <<EOF
+[client]
+host     = localhost
+user     = wordpressadmin
+password = ${new_db_admin_password}
+[mysql_upgrade]
+host     = localhost
+user     = wordpressadmin
+password = ${new_db_admin_password}
+EOF
+  chmod 600 "$tmp_deb_cnf"
+  /bin/mv -fT -- "$tmp_deb_cnf" /etc/mysql/debian.cnf
+fi
+
+unset old_db_admin_pass new_db_admin_password database_admin_password sql_rotate
 
 # ==============================================================================
 # 6. KHỞI TẠO WEBSITE MỚI VÀ DỌN DẸP TEMPLATE CŨ
