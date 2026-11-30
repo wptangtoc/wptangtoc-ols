@@ -34,6 +34,16 @@ if [[ -z "$ten_subfolder" ]]; then
   read -rp "Nhập tên subfolder bạn muốn khởi tạo: " ten_subfolder
 fi
 
+if [[ -z "$ten_subfolder" || ! "$ten_subfolder" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+  . /etc/wptt/echo-color 2>/dev/null
+  echoDo "Tên subfolder không hợp lệ! Chỉ cho phép chữ cái, số, gạch dưới (_) và gạch ngang (-)."
+  check_menu_wptangtoc_active=$1
+  if [[ $check_menu_wptangtoc_active = "98" ]]; then
+    exec /etc/wptt/wptt-domain-main 1
+  fi
+  exit 1
+fi
+
 . /etc/wptt/echo-color
 wptt_load_vhost_conf "$NAME"
 wptt_load_main_conf
@@ -77,8 +87,13 @@ database=$(echo "$database" | sed 's/-/_/g')
 password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
 
+mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+TEMP_CNF_ROOT=""
+trap 'rm -f "${TEMP_CNF_ROOT:-}" 2>/dev/null || true' EXIT INT TERM
+old_umask=$(umask)
+umask 077
 TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-chmod 600 "$TEMP_CNF_ROOT"
 cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
 user="${database_admin_username}"
@@ -92,13 +107,26 @@ quick
 quote-names
 max_allowed_packet=1G
 EOF
+umask "$old_umask"
 
-mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "DROP DATABASE IF EXISTS ${database}"
-mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "CREATE DATABASE IF NOT EXISTS ${database}"
-mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "GRANT ALL PRIVILEGES ON ${database}.* TO '${DB_User_web}'@'localhost' WITH GRANT OPTION"
-mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "FLUSH PRIVILEGES"
+if [[ -z "$TEMP_CNF_ROOT" || ! -f "$TEMP_CNF_ROOT" ]]; then
+  echoDo "Lỗi: Không thể tạo tệp cấu hình kết nối MariaDB tạm thời."
+  exit 1
+fi
 
-rm -rf "${TEMP_CNF_ROOT:?}"
+if ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "DROP DATABASE IF EXISTS \`${database}\`; CREATE DATABASE IF NOT EXISTS \`${database}\`; GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${DB_User_web}'@'localhost'; FLUSH PRIVILEGES;"; then
+  rm -f "${TEMP_CNF_ROOT:?}"
+  TEMP_CNF_ROOT=""
+  echoDo "Lỗi: Không thể khởi tạo cơ sở dữ liệu ${database} trên MariaDB!"
+  check_menu_wptangtoc_active=$1
+  if [[ $check_menu_wptangtoc_active = "98" ]]; then
+    exec /etc/wptt/wptt-domain-main 1
+  fi
+  exit 1
+fi
+
+rm -f "${TEMP_CNF_ROOT:?}"
+TEMP_CNF_ROOT=""
 
 if [[ ! -d /usr/local/lsws/$NAME/html/$ten_subfolder ]]; then
   mkdir -p /usr/local/lsws/"$NAME"/html/"$ten_subfolder"
@@ -141,7 +169,12 @@ echo "Đường dẫn thư mục website: /usr/local/lsws/""$NAME""/html/$ten_su
 echo "Đường dẫn url: https://$NAME/$ten_subfolder"
 echo "DB_Name: $database"
 echo "DB_USER: $DB_User_web"
-echo "DB_PASSWORD: $DB_Password_web"
+display_db_pass="$(wptt_giai_ma "$DB_Password_web" 2>/dev/null || true)"
+if [[ -z "$display_db_pass" || "$display_db_pass" == U2FsdGVk* ]]; then
+  echo "DB_PASSWORD: (Dùng chung mật khẩu Database của website chính $NAME)"
+else
+  echo "DB_PASSWORD: $display_db_pass"
+fi
 
 check_menu_wptangtoc_active=$1
 if [[ $check_menu_wptangtoc_active = "98" ]]; then

@@ -415,7 +415,17 @@ wptt_smart_reload_lsws() {
     # ====================================================
     # 4. VÒNG LẶP XỬ LÝ HÀNG ĐỢI (Coalescing Queue)
     # ====================================================
-    while [[ -f "$pending_file" ]]; do
+    while true; do
+      if [[ ! -f "$pending_file" ]]; then
+        # Gỡ worker_pid_file TRƯỚC khi kiểm tra lại pending_file dưới flock (double-check)
+        # để tránh race condition khiến caller mới bỏ qua fork và làm rơi yêu cầu reload
+        /bin/rm -f -- "$worker_pid_file" 2>/dev/null || true
+        if [[ ! -f "$pending_file" ]]; then
+          break
+        fi
+        printf '%s\n' "${BASHPID:-$$}" > "$worker_pid_file"
+      fi
+
       local effective_interval=$min_reload_interval
       local extra_backoff=0
       if [[ -r "$backoff_file" ]] && [[ "$(<"$backoff_file")" != "0" ]]; then
@@ -579,38 +589,25 @@ wptt_ma_hoa() {
   local plaintext="$1"
 
   # Bơm cờ -A để ép OpenSSL xuất Base64 trên 1 dòng duy nhất, không rớt dòng
-  echo -n "$plaintext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null
+  printf '%s' "$plaintext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null
 }
 
 # Hàm Giải mã Thông minh
 wptt_giai_ma() {
-
-  # thời gian nữa xoá tuơng thích nguợc
   local WPTT_AES_DIR="/etc/wptt-aes"
   local WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
-
-  # 1. Xây boong-ke và khóa cửa (Chỉ Root được vào)
-  if [[ ! -d "$WPTT_AES_DIR" ]]; then
-    (umask 077 && mkdir -p "$WPTT_AES_DIR")
-    chmod 700 "$WPTT_AES_DIR"
-  fi
-
-  # 2. Sinh chìa khóa ngẫu nhiên nếu chưa có
-  if [[ ! -f "$WPTT_KEY_FILE" ]]; then
-    (umask 077 && openssl rand -base64 48 >"$WPTT_KEY_FILE")
-    chmod 600 "$WPTT_KEY_FILE"
-  fi
-  # thời gian nữa xoá tuơng thích nguợc
-
   local ciphertext="$1"
 
   # Kiểm tra xem có phải chuỗi đã mã hóa không (Chữ ký U2FsdGVkX1)
   if [[ "$ciphertext" == U2FsdGVkX1* ]]; then
+    if [[ ! -f "$WPTT_KEY_FILE" ]]; then
+      return 1
+    fi
     # Bơm cờ -A để OpenSSL hiểu và đọc được Base64 một dòng
-    echo -n "$ciphertext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -d -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null
+    printf '%s' "$ciphertext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -d -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null
   else
     # Nếu là Pass cũ chưa mã hóa thì nhả ra y nguyên
-    echo -n "$ciphertext"
+    printf '%s' "$ciphertext"
   fi
 }
 
@@ -656,6 +653,10 @@ wptt_atomic_edit_config() {
   # Nếu có dấu '=' thì cắt lấy phần Value phía sau
   if [[ "$input_string" == *"="* ]]; then
     value="${input_string#*=}"
+  fi
+
+  if [[ ! -d /etc/wptt/tmp ]]; then
+    mkdir -p /etc/wptt/tmp && chmod 700 /etc/wptt/tmp || return 1
   fi
 
   local tmp_file

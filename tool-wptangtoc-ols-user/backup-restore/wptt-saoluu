@@ -4,6 +4,7 @@
 # @since: 2026
 
 export box_inner_width=78
+umask 077
 
 . /etc/wptt/.wptt.conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
@@ -54,7 +55,7 @@ wptt_abort_db_injection() {
     _runloi "$1"
     sleep 2
     [[ "$2" == "98" ]] && exec /etc/wptt-user/wptt-backup-restore-main 1
-    flock -u 200; exec 200>&-; rm -f "${LOCK_FILE:?}" 2>/dev/null
+    [[ -n "${LOCK_FILE:-}" ]] && rm -f -- "$LOCK_FILE" 2>/dev/null
     exit 1
 }
 
@@ -98,12 +99,13 @@ fi
 
 echo ""
 # THỰC THI BACKUP DATABASE
+db_dump_rc=0
 if [[ "$sql_gz" = '1' ]]; then
-  mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | gzip >"/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.gz"
+  ( set -o pipefail; mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | gzip >"/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.gz" ) || db_dump_rc=$?
 elif [[ "$sql_gz" = '2' ]]; then
-  mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | zstd >"/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.zst"
+  ( set -o pipefail; mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | zstd >"/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.zst" ) || db_dump_rc=$?
 else
-  mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" >"/usr/local/lsws/$NAME/backup-website/$NAME$times.sql"
+  ( set -o pipefail; mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" >"/usr/local/lsws/$NAME/backup-website/$NAME$times.sql" ) || db_dump_rc=$?
 fi
 
 echo -ne "\033[1A\r\033[K"
@@ -112,7 +114,11 @@ rm -rf "${TEMP_CNF:?}"
 
 # KIỂM TRA LỖI DATABASE
 unset check_file_error_database tuanxacnhandb
-if [[ "$sql_gz" = '1' ]]; then
+if [[ $db_dump_rc -ne 0 ]]; then
+  rm -f "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.sql" \
+        "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.sql.gz" \
+        "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.sql.zst" 2>/dev/null
+elif [[ "$sql_gz" = '1' ]]; then
   check_file_error_database=$(du -c "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.gz" 2>/dev/null | awk '{print $1}' | sed '1d')
   if ((${check_file_error_database:-0} < 3)); then rm -f "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.sql.gz"; fi
 elif [[ "$sql_gz" = '2' ]]; then
@@ -123,7 +129,7 @@ else
   if ((${check_file_error_database:-0} < 3)); then rm -f "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.sql"; fi
 fi
 
-if [[ -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.gz" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.zst" ]]; then
+if [[ $db_dump_rc -eq 0 ]] && [[ -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.gz" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql.zst" ]]; then
   chmod 600 "/usr/local/lsws/$NAME/backup-website/$NAME$times.sql"* 2>/dev/null
   _rundone "$sao_luu_database website $NAME"
   tuanxacnhandb="1"
@@ -138,9 +144,10 @@ fi
 _runing "$sao_luu_ma_nguon website $NAME"
 echo ''
 
+src_pack_rc=0
 if [[ "$dinh_dang_nen_ma_nguon" = '1' ]]; then 
   rm -f "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.tar.zst" 2>/dev/null
-  cd "/usr/local/lsws/$NAME/html" && tar -c \
+  ( set -o pipefail; cd "/usr/local/lsws/$NAME/html" && tar -c \
     --exclude="./wp-content/ai1wm-backups" \
     --exclude="./wp-content/cache" \
     --exclude="./wp-content/updraft" \
@@ -149,10 +156,10 @@ if [[ "$dinh_dang_nen_ma_nguon" = '1' ]]; then
     --exclude="./wp-content/uploads/backupbuddy_backups" \
     --exclude="./wp-content/backups-dup-pro" \
     --exclude="./wp-content/backups-dup-lite" \
-    . | zstd -3 -o "/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.zst"
+    . | zstd -3 -o "/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.zst" ) || src_pack_rc=$?
 elif [[ "$dinh_dang_nen_ma_nguon" = '2' ]]; then
   rm -f "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.tar.gz" 2>/dev/null
-  cd "/usr/local/lsws/$NAME/html" && tar -c \
+  ( set -o pipefail; cd "/usr/local/lsws/$NAME/html" && tar -c \
     --exclude="./wp-content/ai1wm-backups" \
     --exclude="./wp-content/cache" \
     --exclude="./wp-content/updraft" \
@@ -161,17 +168,20 @@ elif [[ "$dinh_dang_nen_ma_nguon" = '2' ]]; then
     --exclude="./wp-content/uploads/backupbuddy_backups" \
     --exclude="./wp-content/backups-dup-pro" \
     --exclude="./wp-content/backups-dup-lite" \
-    . | gzip >"/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.gz"
+    . | gzip >"/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.gz" ) || src_pack_rc=$?
 else
-  cd "/usr/local/lsws/$NAME/html" && zip -r "/usr/local/lsws/$NAME/backup-website/$NAME$times.zip" * -x "wp-content/ai1wm-backups/*" -x "wp-content/cache/*" -x "wp-content/updraft/*" -x "error_log" -x "wp-content/debug.log" -x "wp-content/uploads/backupbuddy_backups/*" -x "wp-content/backups-dup-pro/*" -x "wp-content/backups-dup-lite/*"
+  ( cd "/usr/local/lsws/$NAME/html" && zip -r "/usr/local/lsws/$NAME/backup-website/$NAME$times.zip" -- . -x "wp-content/ai1wm-backups/*" -x "wp-content/cache/*" -x "wp-content/updraft/*" -x "error_log" -x "wp-content/debug.log" -x "wp-content/uploads/backupbuddy_backups/*" -x "wp-content/backups-dup-pro/*" -x "wp-content/backups-dup-lite/*" ) || src_pack_rc=$?
 fi
 
 unset tuanxacnhan
-if [[ -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.zip" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.zst" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.gz" ]]; then
+if [[ $src_pack_rc -eq 0 ]] && [[ -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.zip" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.zst" || -f "/usr/local/lsws/$NAME/backup-website/$NAME$times.tar.gz" ]]; then
   _rundone "$sao_luu_ma_nguon website $NAME"
   chmod 600 "/usr/local/lsws/$NAME/backup-website/$NAME$times"* 2>/dev/null
   tuanxacnhan="1"
 else
+  rm -f "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.zip" \
+        "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.tar.zst" \
+        "/usr/local/lsws/${NAME:?}/backup-website/${NAME:?}${times:?}.tar.gz" 2>/dev/null
   _runloi "$sao_luu_ma_nguon website $NAME"
   tuanxacnhan="0"
 fi
@@ -286,7 +296,7 @@ if [[ -n "$checkdathietlap" ]]; then
       fi
     fi
 
-    if [[ "$clearfile" == "y" || "$ggdriver2" == "1998" ]]; then
+    if [[ -n "$kiem_tra_xem_file_da_uploads" && ( "$clearfile" == "y" || "$ggdriver2" == "1998" ) ]]; then
       _runing "Đang xóa file backup tại Local..."
       rm -f /usr/local/lsws/"${NAME:?}"/backup-website/"${NAME:?}""${times:?}".tar*
       rm -f /usr/local/lsws/"${NAME:?}"/backup-website/"${NAME:?}""${times:?}".zip

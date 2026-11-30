@@ -128,8 +128,9 @@ fi
 
 wptt_logs "INFO" "Import Litespeed By WPTANGTOC file cho website $NAME"
 
-redis_check=$(systemctl status redis.service 2>/dev/null | grep 'Active' | cut -f2 -d':' | xargs | cut -f1 -d' ' | xargs)
-if [[ $redis_check = 'active' ]]; then
+if systemctl is-active --quiet valkey-server 2>/dev/null || systemctl is-active --quiet valkey 2>/dev/null || \
+   systemctl is-active --quiet keydb-server 2>/dev/null || systemctl is-active --quiet keydb 2>/dev/null || \
+   systemctl is-active --quiet redis-server 2>/dev/null || systemctl is-active --quiet redis 2>/dev/null; then
   data_wptangtoc="wptangtoc-rs.data"
 else
   data_wptangtoc="wptangtoc.data"
@@ -241,7 +242,7 @@ if [[ -d "$pathcheckplugin" ]]; then
   ip=$(curl -skf --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)' || curl -skf --connect-timeout 5 --max-time 10 https://checkip.amazonaws.com | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)')
 
   if [[ ! -L /usr/local/lsws/"${NAME:?}"/html/wp-config.php ]]; then #tránh thực thi nếu wp config.php là symlink
-    [[ -f /usr/local/lsws/"${NAME:?}"/html/wp-config.php ]] || "${wp_cli[@]}" config delete WP_CACHE --path="/usr/local/lsws/${NAME:?}/html" --quiet
+    [[ -f /usr/local/lsws/"${NAME:?}"/html/wp-config.php ]] && "${wp_cli[@]}" config delete WP_CACHE --path="/usr/local/lsws/${NAME:?}/html" --quiet
   fi
 
   rm -rf /usr/local/lsws/"${NAME:?}"/html/wp-content/cache
@@ -288,25 +289,32 @@ if [[ -d "$pathcheckplugin" ]]; then
     SOCKET_PATH="/var/run/redis/redis.sock"
   fi
 
-  # SỬ DỤNG MẢNG (ARRAY) CHO LỆNH PING: Tránh lỗi rớt biến nếu mật khẩu có ký tự đặc biệt
-  if [[ -S "$SOCKET_PATH" ]]; then
-    if [[ -n "$raw_master_pass" ]]; then
-      PING_CMD=("$CLI_TOOL" "-s" "$SOCKET_PATH" "-a" "$raw_master_pass" "--no-auth-warning" "ping")
+  # SỬ DỤNG MẢNG (ARRAY) & REDISCLI_AUTH CHO LỆNH PING: Tránh lộ mật khẩu qua ps
+  PING_CMD=()
+  if [[ -n "${CLI_TOOL:-}" ]]; then
+    if [[ -S "${SOCKET_PATH:-}" ]]; then
+      if [[ -n "$raw_master_pass" ]]; then
+        PING_CMD=(env "REDISCLI_AUTH=${raw_master_pass}" "$CLI_TOOL" "-s" "$SOCKET_PATH" "--no-auth-warning" "ping")
+      else
+        PING_CMD=("$CLI_TOOL" "-s" "$SOCKET_PATH" "ping")
+      fi
     else
-      PING_CMD=("$CLI_TOOL" "-s" "$SOCKET_PATH" "ping")
-    fi
-  else
-    # Fallback nếu ai đó lỡ cấu hình TCP thủ công
-    if [[ -n "$raw_master_pass" ]]; then
-      PING_CMD=("$CLI_TOOL" "-a" "$raw_master_pass" "--no-auth-warning" "ping")
-    else
-      PING_CMD=("$CLI_TOOL" "ping")
+      # Fallback nếu ai đó lỡ cấu hình TCP thủ công
+      if [[ -n "$raw_master_pass" ]]; then
+        PING_CMD=(env "REDISCLI_AUTH=${raw_master_pass}" "$CLI_TOOL" "--no-auth-warning" "ping")
+      else
+        PING_CMD=("$CLI_TOOL" "ping")
+      fi
     fi
   fi
 
+  cache_ping_ok=0
+  if (( ${#PING_CMD[@]} > 0 )) && [[ "$("${PING_CMD[@]}" 2>/dev/null | tr -d '\r')" == "PONG" ]]; then
+    cache_ping_ok=1
+  fi
+
   # KÍCH HOẠT VÀ NẠP CẤU HÌNH LSCache
-  # Lưu ý: Bọc thêm tr -d '\r' để dọn dẹp ký tự xuống dòng rác (nếu có) từ kết quả PONG
-  if [ "$("${PING_CMD[@]}" 2>/dev/null | tr -d '\r')" = "PONG" ]; then
+  if (( cache_ping_ok == 1 )); then
     if [[ -f "$path"/wp-content/.litespeed_conf.dat ]]; then
       rm -f "$path"/wp-content/.litespeed_conf.dat #phải xóa cái này nếu có để tạo lại object cache, file cũ có thể userr nó khg chuẩn phải clear tái tạo chuẩn xác
     fi
@@ -333,16 +341,17 @@ if [[ -d "$pathcheckplugin" ]]; then
     fi
   fi
 
-  if [ "$("${PING_CMD[@]}" 2>/dev/null | tr -d '\r')" = "PONG" ] || [[ -f $duong_path_memcached_config ]]; then #kiểm tra xem thưc redis/valkey/keydb có hoạt động cái nào không
-    if [[ -f /usr/local/lsws/$NAME/html/wp-config.php ]]; then                                                  #file wp-config.php tồn tại, xác định
-      if [[ $(cat /usr/local/lsws/"$NAME"/html/wp-config.php | grep WP_CACHE_KEY_SALT) = '' ]]; then            #không có cấu hình WP_CACHE_KEY_SALT, xác định
+  if (( cache_ping_ok == 1 )) || [[ -f $duong_path_memcached_config ]]; then #kiểm tra xem thực redis/valkey/keydb có hoạt động cái nào không
+    if [[ -f /usr/local/lsws/$NAME/html/wp-config.php && ! -L /usr/local/lsws/$NAME/html/wp-config.php ]]; then
+      if ! grep -q "WP_CACHE_KEY_SALT" /usr/local/lsws/"$NAME"/html/wp-config.php; then
         sed -i "/define( 'WP_CACHE_KEY_SALT'/d" /usr/local/lsws/"$NAME"/html/wp-config.php && sed -i "/^define( 'NONCE_SALT'/a define( 'WP_CACHE_KEY_SALT', '$NAME' );" /usr/local/lsws/"$NAME"/html/wp-config.php
+        chown "${User_name_vhost}:${User_name_vhost}" "/usr/local/lsws/$NAME/html/wp-config.php" 2>/dev/null || true
         /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp config shuffle-salts WP_CACHE_KEY_SALT --force --path=/usr/local/lsws/"$NAME"/html --allow-root >/dev/null 2>&1
       fi
     fi
   fi
 
-  if [ ! "$("${PING_CMD[@]}" 2>/dev/null | tr -d '\r')" = "PONG" ] && [[ ! -f $duong_path_memcached_config ]]; then
+  if (( cache_ping_ok == 0 )) && [[ ! -f $duong_path_memcached_config ]]; then
     /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object false --allow-root --path="$path" >/dev/null 2>&1
     /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-host '' --allow-root --path="$path" >/dev/null 2>&1
   fi
@@ -358,6 +367,7 @@ if [[ -d "$pathcheckplugin" ]]; then
     sed -i "/<?php/a define('LITESPEED_NO_LAZY', true);" /usr/local/lsws/"$NAME"/html/wp-config.php
     sed -i "/LITESPEED_NO_OPTM/d" /usr/local/lsws/"$NAME"/html/wp-config.php
     sed -i "/<?php/a define('LITESPEED_NO_OPTM', true);" /usr/local/lsws/"$NAME"/html/wp-config.php
+    chown "${User_name_vhost}:${User_name_vhost}" "/usr/local/lsws/$NAME/html/wp-config.php" 2>/dev/null || true
     /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp option patch update litespeed.conf.media-iframe_lazy '' --path=/usr/local/lsws/"$NAME"/html --allow-root 2>/dev/null
   fi
 

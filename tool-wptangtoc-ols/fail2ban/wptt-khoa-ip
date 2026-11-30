@@ -131,6 +131,7 @@ wptt_validate_ip_pure_bash() {
 # 2. HÀM CHỐNG TỰ KHÓA MÌNH (SELF-LOCKOUT GUARD)
 # ==============================================================================
 wptt_is_protected_ip() {
+  local raw_target="$1"
   local check_target="${1%%/*}"
   local reason_var="$2"
   local msg=""
@@ -182,6 +183,54 @@ wptt_is_protected_ip() {
     msg="Địa chỉ IP này thuộc về card mạng của chính máy chủ VPS!"
     printf -v "$reason_var" '%s' "$msg"
     return 0
+  fi
+
+  # Kiểm tra bao trùm dải CIDR với các IP được bảo vệ (chống tự khóa bằng subnet)
+  if [[ "$raw_target" == *"/"* ]] && command -v python3 >/dev/null 2>&1; then
+    local cidr_hit=""
+    cidr_hit="$(python3 -c '
+import ipaddress, sys
+net = ipaddress.ip_network(sys.argv[1], strict=False)
+for label, raw in [x.split("=", 1) for x in sys.argv[2:] if "=" in x]:
+    for token in raw.split():
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            ip = ipaddress.ip_address(token)
+            if ip.version == net.version and ip in net:
+                print(label)
+                sys.exit(0)
+        except ValueError:
+            continue
+' "$raw_target" \
+      "loopback=127.0.0.1 ::1" \
+      "dns=8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 2001:4860:4860::8888 2606:4700:4700::1111" \
+      "ssh=${current_ssh_ip:-}" \
+      "server=${IP_SERVER:-}" \
+      "host=${host_ips:-}" 2>/dev/null || true)"
+    case "$cidr_hit" in
+      loopback)
+        printf -v "$reason_var" '%s' "Dải mạng $raw_target bao trùm địa chỉ Loopback / Nội bộ của hệ thống!"
+        return 0
+        ;;
+      dns)
+        printf -v "$reason_var" '%s' "Dải mạng $raw_target bao trùm máy chủ DNS quốc tế (Google/Cloudflare)!"
+        return 0
+        ;;
+      ssh)
+        printf -v "$reason_var" '%s' "Dải mạng $raw_target bao trùm địa chỉ IP SSH hiện tại của bạn ($current_ssh_ip)!"
+        return 0
+        ;;
+      server)
+        printf -v "$reason_var" '%s' "Dải mạng $raw_target bao trùm địa chỉ IP chính của máy chủ VPS ($IP_SERVER)!"
+        return 0
+        ;;
+      host)
+        printf -v "$reason_var" '%s' "Dải mạng $raw_target bao trùm địa chỉ IP thuộc card mạng của chính máy chủ VPS!"
+        return 0
+        ;;
+    esac
   fi
 
   return 1

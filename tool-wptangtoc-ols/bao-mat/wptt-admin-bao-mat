@@ -31,6 +31,7 @@ wptt_load_main_conf 2>/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
 export box_inner_width=78
+SCRIPT_ROUTE="${1:-}"
 
 clear
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -250,7 +251,7 @@ function process_bruteforce() {
 			echo -e "\n\033[1;31m[CẢNH BÁO] Phát hiện $target_domain dùng Cloudflare CDN nhưng chưa bật Real IP!\033[0m"
 			echo "Vui lòng bật tính năng Hiện thị IP Log Real bypass Cloudflare CDN trước khi dùng chức năng này để tránh chặn nhầm IP."
 			if ! wptt_xac_nhan "Bạn có muốn kích hoạt tính năng Cloudflare Real IP không?" "Tính năng này để xác định đúng địa chi ip client" "Khi dùng cloudflare cdn" "Đồng ý kích hoạt" "Hủy thao tác"; then
-				wptt_quay_ve_menu "${1:-}" 0
+				wptt_quay_ve_menu "${SCRIPT_ROUTE:-}" 0
 			else
 				_runing "Kích hoạt Cloudflare show real IP"
 				(/bin/bash /etc/wptt/cloudflare-cdn-ip-show-real >/dev/null 2>&1)
@@ -286,10 +287,12 @@ EOF
     chown -hR nobody:$tuong_thich_nhom_litespeed "/usr/local/lsws/$target_domain/logs"
     chmod 700 "/usr/local/lsws/$target_domain/logs"
 
-    # 2. Xử lý logic tên Rule
+    # 2. Xử lý logic tên Rule (chống đụng độ khi cắt 20 ký tự bằng short hash)
     local rule_fail2ban_name="wp-admin-$domain_fail2ban"
     if ((${#rule_fail2ban_name} > 20)); then
-      rule_fail2ban_name=$(echo "$rule_fail2ban_name" | cut -c 1-20)
+      local short_hash
+      short_hash="$(printf '%s' "$target_domain" | md5sum | cut -c 1-6)"
+      rule_fail2ban_name="${rule_fail2ban_name:0:13}-${short_hash}"
     fi
 
     # 3. Phân luồng Action Tường lửa
@@ -297,11 +300,14 @@ EOF
     if [[ -f /etc/csf/csf.conf ]]; then
       action_thuc_thi_block="iptables-multiport[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
           iptables-multiport[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
-    elif [[ $(systemctl status nftables.service 2>/dev/null | grep -i 'Active' | grep -o 'active') == "active" ]]; then
+    elif systemctl is-active --quiet nftables.service 2>/dev/null; then
       action_thuc_thi_block="nftables-allports[name=$rule_fail2ban_name]"
-    else
+    elif systemctl is-active --quiet firewalld.service 2>/dev/null; then
       action_thuc_thi_block="firewallcmd-ipset[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
           firewallcmd-ipset[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
+    else
+      action_thuc_thi_block="iptables-multiport[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
+          iptables-multiport[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
     fi
 
     # 4. Ghi cấu hình Fail2ban
@@ -344,7 +350,7 @@ failregex = ^<HOST> .* "POST \/+wp-login\.php HTTP\/.*" 200' >"$filter_path"
 
     if [[ ! -d "/usr/local/lsws/logs" ]]; then
       mkdir -p /usr/local/lsws/logs
-      chown root:nobody /usr/local/lsws/logs
+      chown "root:$tuong_thich_nhom_litespeed" /usr/local/lsws/logs
     fi
 
     # 2. Xóa cấu hình Fail2ban

@@ -134,13 +134,19 @@ if [[ -d "$JAIL_PATH/etc/wptt" ]]; then
 fi
 
 # 2. Xé toạc Namespace (nsfs) của OpenLiteSpeed
-OLS_NS_PATH="/var/lsns/*/$NAME"
-if ls "$OLS_NS_PATH" 1>/dev/null 2>&1; then
-  fuser -k -9 "$OLS_NS_PATH"/* "$OLS_NS_PATH"/*/mnt 2>/dev/null || true
-  umount -fl "$OLS_NS_PATH"/*/mnt 2>/dev/null || true
-  umount -fl "$OLS_NS_PATH"/* 2>/dev/null || true
-  rm -rf /var/lsns/*/"${NAME:?}" 2>/dev/null || true
-fi
+shopt -s nullglob
+ols_ns_dirs=(/var/lsns/*/"$NAME")
+shopt -u nullglob
+for ns_d in "${ols_ns_dirs[@]}"; do
+  [[ -d "$ns_d" ]] || continue
+  fuser -k -9 "$ns_d" "$ns_d/mnt" 2>/dev/null || true
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] && umount -fl "$mp" 2>/dev/null || true
+  done < <(awk -v p="$ns_d" 'index($2, p) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r)
+  case "$ns_d" in
+    /var/lsns/*/?*.?*) rm -rf -- "${ns_d:?}" 2>/dev/null || true ;;
+  esac
+done
 
 # 3. Dọn sạch rác Socket cũ để tránh lỗi 503 cho User mới
 NAMEPHP=${NAME//[-._]/}
@@ -153,7 +159,7 @@ ipcs -m | grep "$User_name_vhost" | awk '{print $2}' | xargs -r -n 1 ipcrm -m #H
 # 2. Xóa sạch lịch trình Cron cá nhân của User (nếu có)
 crontab -r -u "$User_name_vhost" >/dev/null 2>&1
 
-usermod -R wptangtoc-ols "$User_name_vhost" >/dev/null 2>&1
+gpasswd -d "$User_name_vhost" wptangtoc-ols >/dev/null 2>&1 || true
 userdel -f "$User_name_vhost" >/dev/null 2>&1
 
 # 3. Quét và diệt sạch / File rác trong thư mục tạm
@@ -221,7 +227,8 @@ fi
 _rundone "Thêm user mới $USER cho website $NAME"
 
 _runing "Thiết lập chuyển đổi từ User $User_name_vhost thành User $USER của website $NAME"
-sed -i -e '/^virtualhost '"${NAME:?}"'/,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
+NAME_ESC="${NAME//./\\.}"
+sed -i -E "/^[[:space:]]*virtualhost[[:space:]]+${NAME_ESC}[[:space:]]*\{/,/^[[:space:]]*\}[[:space:]]*$/d" /usr/local/lsws/conf/httpd_config.conf
 
 work_cpucore='1024'
 cpucore=$(grep -c ^processor /proc/cpuinfo)
@@ -251,21 +258,30 @@ if [[ -f /etc/wptt/vhost/.$NAME.conf ]]; then
 fi
 
 # =================================================================
-# [ĐỒNG BỘ WP-CRON] Đổi tên User trong lịch trình Cron lẻ
+# [ĐỒNG BỘ WP-CRON] Đổi tên User trong lịch trình Cron lẻ (hỗ trợ cả RHEL .cron & Ubuntu _cron)
 # =================================================================
-cron_file="/etc/cron.d/wp-cron-job-$NAME.cron"
-if [[ -f "$cron_file" ]]; then
-  _runing "Đồng bộ lại quyền User mới cho hệ thống WP-Cron ngầm"
+NAME_CRON_ubuntu="${NAME//./_}"
+cron_updated=0
+for cron_file in "/etc/cron.d/wp-cron-job-${NAME}.cron" "/etc/cron.d/wp-cron-job-${NAME_CRON_ubuntu}_cron"; do
+  if [[ -f "$cron_file" ]]; then
+    if ((cron_updated == 0)); then
+      _runing "Đồng bộ lại quyền User mới cho hệ thống WP-Cron ngầm"
+      if [[ -d "/usr/local/lsws/${NAME:?}/wptt_tmp" ]]; then
+        chown -hR "$USER":"$USER" "/usr/local/lsws/${NAME:?}/wptt_tmp" 2>/dev/null
+        chmod 700 "/usr/local/lsws/${NAME:?}/wptt_tmp"
+      fi
+    fi
+    # Dùng sed chọc thẳng vào User cũ (kẹp khoảng trắng 2 đầu để match chuẩn cột thứ 6)
+    sed -i -E "s/^([[:space:]]*([^[:space:]]+[[:space:]]+){5})$User_name_vhost([[:space:]]+)/\1$USER\3/" "$cron_file"
+    cron_updated=1
+  fi
+done
 
-  # Dùng sed chọc thẳng vào User cũ (kẹp khoảng trắng 2 đầu để match chuẩn cột thứ 6)
-  chown -hR "$USER":"$USER" "/usr/local/lsws/${NAME:?}/wptt_tmp" 2>/dev/null
-  chmod 700 /usr/local/lsws/${NAME:?}/wptt_tmp
-  sed -i -E "s/^([[:space:]]*([^[:space:]]+[[:space:]]+){5})$User_name_vhost([[:space:]]+)/\1$USER\3/" "$cron_file"
-
+if ((cron_updated == 1)); then
   if grep -qi "Ubuntu" /etc/*release 2>/dev/null; then
-    systemctl restart cron.service >/dev/null 2>&1
+    systemctl restart cron.service >/dev/null 2>&1 || true
   else
-    systemctl restart crond.service >/dev/null 2>&1
+    systemctl restart crond.service >/dev/null 2>&1 || true
   fi
   _rundone "Đồng bộ lại quyền User mới cho hệ thống WP-Cron ngầm"
 fi

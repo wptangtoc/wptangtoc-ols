@@ -48,27 +48,36 @@ echo "Install Wordpress Mới trắng hoàn toàn: $(date '+%d-%m-%Y %H:%M')" >>
 # BƯỚC 1: DỌN DẸP & TẢI MÃ NGUỒN
 # ==============================================================================
 echo ""
-_runing "Làm sạch toàn bộ dữ liệu mã nguồn cũ của $NAME..."
-cd /usr/local/lsws/"$NAME"/html/ || exit 1
-rm -rf -- /usr/local/lsws/"${NAME:?}"/html/*
-_rundone "Làm sạch mã nguồn hoàn tất"
+WP_DL_TMP=$(mktemp /tmp/wptt_wp_latest_XXXXXX.tar.gz) || exit 1
+trap 'rm -f -- "${WP_DL_TMP:-}" "${TEMP_CNF:-}"' EXIT
 
 _runing "Đang tải mã nguồn WordPress bản mới nhất..."
-# FIX LỖI TẢI XUỐNG: Bỏ qua kiểm tra CA Certificate vì môi trường Chroot không có chứng chỉ
-wget -q https://wordpress.org/latest.tar.gz || curl -sLOk https://wordpress.org/latest.tar.gz
-
-if [[ ! -f latest.tar.gz ]]; then
+if ! ( curl -fsSL --tlsv1.2 --connect-timeout 15 --max-time 120 -o "$WP_DL_TMP" https://wordpress.org/latest.tar.gz || wget -qO "$WP_DL_TMP" https://wordpress.org/latest.tar.gz ); then
+  rm -f -- "$WP_DL_TMP"
   _runloi "Download mã nguồn WordPress thất bại"
   echo -e "${C_RED}Mạng gặp sự cố. Chưa thể download mã nguồn WordPress, vui lòng thử lại sau!${C_RESET}"
   sleep 3
-  [[ "$1" == "99" ]] && exec wptangtoc-user 1
+  [[ "$1" == "99" ]] && exec /etc/wptt-user/wptangtoc-user 1
+  exit 1
+fi
+
+if [[ ! -s "$WP_DL_TMP" ]] || ! tar -tzf "$WP_DL_TMP" >/dev/null 2>&1; then
+  rm -f -- "$WP_DL_TMP"
+  _runloi "File mã nguồn WordPress tải về không hợp lệ hoặc bị hỏng"
+  sleep 3
+  [[ "$1" == "99" ]] && exec /etc/wptt-user/wptangtoc-user 1
   exit 1
 fi
 _rundone "Tải mã nguồn hoàn tất"
 
+_runing "Làm sạch toàn bộ dữ liệu mã nguồn cũ của $NAME..."
+cd /usr/local/lsws/"$NAME"/html/ || exit 1
+find /usr/local/lsws/"${NAME:?}"/html -mindepth 1 -delete 2>/dev/null
+_rundone "Làm sạch mã nguồn hoàn tất"
+
 _runing "Đang giải nén mã nguồn WordPress..."
-tar -zxf latest.tar.gz
-mv wordpress/* /usr/local/lsws/"${NAME:?}"/html && rm -rf wordpress && rm -f latest.tar.gz
+tar -zxf "$WP_DL_TMP" -C /usr/local/lsws/"${NAME:?}"/html --strip-components=1
+rm -f -- "$WP_DL_TMP"
 _rundone "Giải nén thành công"
 
 
@@ -102,10 +111,38 @@ password="${password_database_website_giai_ma}"
 host=localhost
 EOF
 
-  mariadb --defaults-extra-file="$TEMP_CNF" -e "DROP DATABASE IF EXISTS \`${DB_Name_web}\`;"
-  mariadb --defaults-extra-file="$TEMP_CNF" -e "CREATE DATABASE IF NOT EXISTS \`${DB_Name_web}\`;"
+  if [[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ || ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    _runloi "Thông tin tên Database hoặc User Database không hợp lệ!"
+    sleep 2
+    [[ "$1" == "99" ]] && exec /etc/wptt-user/wptangtoc-user 1
+    exit 1
+  fi
+
+  _wptt_wipe_db_tables() {
+    local cnf="$1"
+    local db="$2"
+    local drop_sql
+    drop_sql=$(mariadb --defaults-extra-file="$cnf" --ssl-verify-server-cert=false -N -B -e \
+      "SELECT CONCAT('DROP ', IF(table_type='VIEW','VIEW','TABLE'), ' IF EXISTS \`', REPLACE(table_name,'\`','\`\`'), '\`;') FROM information_schema.tables WHERE table_schema='${db}';") || return 1
+    if [[ -n "$drop_sql" ]]; then
+      {
+        echo "SET FOREIGN_KEY_CHECKS=0;"
+        printf '%s\n' "$drop_sql"
+        echo "SET FOREIGN_KEY_CHECKS=1;"
+      } | mariadb --defaults-extra-file="$cnf" --ssl-verify-server-cert=false "$db" || return 1
+    fi
+    return 0
+  }
+
+  if ! _wptt_wipe_db_tables "$TEMP_CNF" "$DB_Name_web"; then
+    rm -f "${TEMP_CNF:?}"
+    _runloi "Không thể dọn sạch các bảng/view trong Database ${DB_Name_web}!"
+    sleep 2
+    [[ "$1" == "99" ]] && exec /etc/wptt-user/wptangtoc-user 1
+    exit 1
+  fi
   rm -f "${TEMP_CNF:?}"
-  _rundone "Tái tạo Database thành công"
+  _rundone "Dọn dẹp Database thành công"
 
   # ==============================================================================
   # BƯỚC 3: THIẾT LẬP WP-CONFIG VÀ CÀI ĐẶT WP
@@ -231,4 +268,4 @@ if [[ "$setup_done" == "y" ]]; then
 fi
 echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-[[ "$1" == "99" ]] && wptangtoc-user 1
+[[ "$1" == "99" ]] && exec /etc/wptt-user/wptangtoc-user 1

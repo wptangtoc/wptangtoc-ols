@@ -464,6 +464,7 @@ LINE_START=0
 # --key-type ecdsa --elliptic-curve secp256r1 sử dùng thuật toán ecdsa
 # $list_ssl_domain_all đừng bọc "" vào biến này
 certbot certonly --non-interactive --key-type ecdsa --elliptic-curve secp256r1 --agree-tos --register-unsafely-without-email --expand --webroot -w "${duong_dan_docroot_web}" --cert-name "$NAME" "${domain_args[@]}" >/dev/null 2>&1
+certbot_rc=$?
 
 LINE_END=0
 [[ -f "$LOG_FILE" ]] && LINE_END=$(wc -l <"$LOG_FILE")
@@ -478,8 +479,13 @@ fi
 # $RECENT_LOG là chuẩn hoá log 100% của phiên chạy
 RECENT_LOG=$(tail -n "$LINES_NEW" "$LOG_FILE" 2>/dev/null)
 
-# Sửa file Vhost (Bóc tách SSL cũ tự ký và đè SSL thật)
-if [[ -f "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" ]]; then
+# Tránh tạo symlink lồng nhau nếu /etc/letsencrypt/live/$NAME đã tồn tại
+if [[ -d "/etc/letsencrypt/live/www.$NAME" && ! -e "/etc/letsencrypt/live/$NAME" ]]; then
+  ln -sfn "/etc/letsencrypt/live/www.$NAME" "/etc/letsencrypt/live/$NAME"
+fi
+
+# Chỉ cập nhật vhssl khi certbot thành công và cert.pem tồn tại hợp lệ
+if ((certbot_rc == 0)) && [[ -s "/etc/letsencrypt/live/$NAME/cert.pem" && -f "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" ]]; then
   sed -i -e '/^vhssl /,/^}$/d' "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
   echo "vhssl  {
   keyFile                 /etc/letsencrypt/live/$NAME/privkey.pem
@@ -493,24 +499,7 @@ if [[ -f "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" ]]; then
   enableSpdy              15
   enableQuic              1
 }" >>"/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-fi
-
-# Fix Web chính
-#if [[ "$NAME" == "$Website_chinh" && -f "/usr/local/lsws/conf/httpd_config.conf" ]]; then
-#sed -i "/keyFile/d" /usr/local/lsws/conf/httpd_config.conf
-#sed -i "/certFile/d" /usr/local/lsws/conf/httpd_config.conf
-#sed -i "/CACertFile/d" /usr/local/lsws/conf/httpd_config.conf
-
-#sed -i "/https/a   keyFile                 \/etc\/letsencrypt\/live\/${NAME}\/privkey.pem" /usr/local/lsws/conf/httpd_config.conf
-#sed -i "/https/a   certFile                \/etc\/letsencrypt\/live\/${NAME}\/cert.pem" /usr/local/lsws/conf/httpd_config.conf
-#sed -i "/https/a   CACertFile              \/etc\/letsencrypt\/live\/${NAME}\/chain.pem" /usr/local/lsws/conf/httpd_config.conf
-#fi
-
-wptt_smart_reload_lsws >/dev/null 2>&1
-
-# sleep 3.2 #đợi litespeed reload lại cho chắc chắn vì wptt_smart_reload_lsws là tiến trình không đồng, thuờng một lệnh reload tốn 3.02 giây đặt 3.2 giây cũng là hợp lý
-if [[ -d "/etc/letsencrypt/live/www.$NAME" ]]; then
-  ln -sf "/etc/letsencrypt/live/www.$NAME" "/etc/letsencrypt/live/$NAME"
+  wptt_smart_reload_lsws >/dev/null 2>&1
 fi
 
 # ==============================================================================
@@ -518,20 +507,22 @@ fi
 # ==============================================================================
 #--resolve "$NAME:443:127.0.0.1": Chiêu thức Ép hệ thống tự gọi chính nó, bỏ qua mọi rào cản về DNS. Cứ file chứng chỉ được gắn đúng vào Vhost là báo thành công ngay lập tức.
 # cho thử 3 lần để chắc chắn đã cài đuợc ssl chuẩn xác hay chưa
-_runing "Đang chờ máy chủ nạp cấu hình SSL (có thể mất 3-20s tùy tải)..."
 http_status="000"
-for i in {1..15}; do
-  http_status=$(curl -o /dev/null -s -w "%{http_code}" --resolve "$NAME:443:127.0.0.1" --connect-timeout 5 "https://$NAME" 2>/dev/null)
+if ((certbot_rc == 0)) && [[ -s "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
+  _runing "Đang chờ máy chủ nạp cấu hình SSL (có thể mất 3-20s tùy tải)..."
+  for i in {1..15}; do
+    http_status=$(curl -o /dev/null -s -w "%{http_code}" --resolve "$NAME:443:127.0.0.1" --connect-timeout 5 "https://$NAME" 2>/dev/null)
 
-  if [[ "$http_status" == "200" || "$http_status" == "301" || "$http_status" == "302" || "$http_status" == "404" || "$http_status" == "403" ]]; then
-    break # Đã thành công, thoát vòng lặp ngay
-  fi
-  sleep 2 # Nếu thất bại, đợi thêm 2s rồi thử lại
-done
-_rundone "Máy chủ nạp cấu hình SSL"
-echo -en "\033[1A\033[2K\r" # Tàng hình dòng _runing cho giao diện mượt mà
+    if [[ "$http_status" =~ ^(200|301|302|403|404)$ ]]; then
+      break # Đã thành công, thoát vòng lặp ngay
+    fi
+    sleep 2 # Nếu thất bại, đợi thêm 2s rồi thử lại
+  done
+  _rundone "Máy chủ nạp cấu hình SSL"
+  echo -en "\033[1A\033[2K\r" # Tàng hình dòng _runing cho giao diện mượt mà
+fi
 
-if [[ ! -f "/etc/letsencrypt/live/$NAME/cert.pem" || ("$http_status" -ne 200 && "$http_status" -ne 301 && "$http_status" -ne 404) ]]; then
+if ((certbot_rc != 0)) || [[ ! -s "/etc/letsencrypt/live/$NAME/cert.pem" || ! "$http_status" =~ ^(200|301|302|403|404)$ ]]; then
   _runloi "Cấp phát chứng chỉ thất bại"
   echo -e "${C_RED}Lỗi: Quá trình cài đặt SSL Let's Encrypt không thành công!${C_RESET}"
 

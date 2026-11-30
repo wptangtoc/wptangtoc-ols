@@ -138,9 +138,26 @@ max_allowed_packet=1G
 default-character-set=utf8mb4
 EOF
 
-mariadb --defaults-extra-file="$TEMP_CNF" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_Name_web}\`;"
-mariadb --defaults-extra-file="$TEMP_CNF" --ssl-verify-server-cert=false -e "CREATE DATABASE IF NOT EXISTS \`${DB_Name_web}\`;"
-_rundone "Dọn dẹp & Tái tạo Database hoàn tất"
+_wptt_wipe_db_tables() {
+  local cnf="$1"
+  local db="$2"
+  local drop_sql
+  drop_sql=$(mariadb --defaults-extra-file="$cnf" --ssl-verify-server-cert=false -N -B -e \
+    "SELECT CONCAT('DROP ', IF(table_type='VIEW','VIEW','TABLE'), ' IF EXISTS \`', REPLACE(table_name,'\`','\`\`'), '\`;') FROM information_schema.tables WHERE table_schema='${db}';") || return 1
+  if [[ -n "$drop_sql" ]]; then
+    {
+      echo "SET FOREIGN_KEY_CHECKS=0;"
+      printf '%s\n' "$drop_sql"
+      echo "SET FOREIGN_KEY_CHECKS=1;"
+    } | mariadb --defaults-extra-file="$cnf" --ssl-verify-server-cert=false "$db" || return 1
+  fi
+  return 0
+}
+
+if ! _wptt_wipe_db_tables "$TEMP_CNF" "$DB_Name_web"; then
+  wptt_abort_db_injection "Không thể dọn sạch các bảng/view trong Database ${DB_Name_web}!" "$1"
+fi
+_rundone "Dọn dẹp Database hoàn tất"
 
 # ==============================================================================
 # IMPORT DỮ LIỆU (TỐI ƯU HÓA SPEED VỚI ZSTD / GZ / PV)
@@ -150,32 +167,35 @@ _runing "Đang Import (Bơm dữ liệu) vào Database..."
 INIT_SQL="SET FOREIGN_KEY_CHECKS=0; SET UNIQUE_CHECKS=0; SET AUTOCOMMIT=0;"
 END_SQL="COMMIT; SET FOREIGN_KEY_CHECKS=1; SET UNIQUE_CHECKS=1; SET AUTOCOMMIT=1;"
 
+import_rc=0
 if command -v pv &>/dev/null; then
   if [[ "$duong_dan_thu_muc_sql" == *".sql.zst" ]]; then
-    ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zstd -d; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zstd -d; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   elif [[ "$duong_dan_thu_muc_sql" == *".sql.gz" ]]; then
-    ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zcat; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zcat; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   else
-    ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   fi
 else
   if [[ "$duong_dan_thu_muc_sql" == *".sql.zst" ]]; then
-    ( echo "$INIT_SQL"; zstd -d <"$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; zstd -d <"$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   elif [[ "$duong_dan_thu_muc_sql" == *".sql.gz" ]]; then
-    ( echo "$INIT_SQL"; zcat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; zcat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   else
-    ( echo "$INIT_SQL"; cat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; cat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   fi
 fi
 
-if [[ $? -eq 0 ]]; then
+rm -f "${TEMP_CNF:?}"
+if [[ $import_rc -eq 0 ]]; then
   echo ""
   _rundone "Nhập Database thành công"
 else
   echo ""
-  _runloi "Nhập Database thất bại (Corrupted SQL)"
+  _runloi "Nhập Database thất bại (Corrupted SQL hoặc lỗi MariaDB)"
+  sleep 3
+  exec $WPTT_MENU_BACK
 fi
-rm -f "${TEMP_CNF:?}"
 
 # ==============================================================================
 # KẾT NỐI WP-CONFIG (THAY VÌ DÙNG SED DỄ LỖI, SỬ DỤNG WP-CLI)
@@ -194,7 +214,7 @@ fi
 # HIỂN THỊ KẾT QUẢ BO CONG WPTANGTOC
 # ==============================================================================
 clear
-thong_bao_sql=$(echo "$duong_dan_thu_muc_sql" | sed "s/^$NAME//g" | cut -f1 -d '.')
+thong_bao_sql=$(basename "$duong_dan_thu_muc_sql" | sed "s/^$NAME//g" | cut -f1 -d '.')
 
 time_str="Đã khôi phục (Không rõ mốc thời gian)"
 if [[ -n "$thong_bao_sql" ]]; then

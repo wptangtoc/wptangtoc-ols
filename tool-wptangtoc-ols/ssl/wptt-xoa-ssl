@@ -182,43 +182,64 @@ if wptt_xac_nhan "Bạn có chắc chắn muốn XÓA chứng chỉ SSL của we
   echo ""
   _runing "Thu hồi chứng chỉ (Revoke) và xóa file ssl..."
 
+  # Đảm bảo luôn có chứng chỉ tự ký fallback cho $NAME (dùng cho vhost vhssl và listener https nếu là Website_chinh)
+  ssl_dir="/etc/wptt-ssl-tu-ky/$NAME"
+  key_file="$ssl_dir/$NAME.key"
+  crt_file="$ssl_dir/cert.crt"
+  if [[ ! -s "$key_file" || ! -s "$crt_file" ]]; then
+    mkdir -p "$ssl_dir"
+    if /usr/bin/openssl req -x509 -nodes -days 3650 \
+      -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+      -keyout "$key_file" \
+      -out "$crt_file" \
+      -addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
+      -subj "/C=VN/ST=Hanoi/L=Hanoi/O=WPTT/CN=$NAME" \
+      >/dev/null 2>&1; then
+
+      /bin/chmod 600 -- "$key_file"
+      /bin/chmod 644 -- "$crt_file"
+    else
+      _runloi "Khởi tạo SSL tự ký ECDSA cho $NAME"
+      echo "Không thể khởi tạo ssl tự ký để fallback port 443"
+      echo "Quá trình này phải tạm ngừng nếu không port 443 sẽ bị đóng vì không có fallback thay thế"
+      return 1 2>/dev/null || exit 1
+    fi
+  fi
+
   # Fix sập OLS nếu xoá SSL của Website Chính
   if [[ "$NAME" == "$Website_chinh" ]]; then
-
-    if [[ ! -s "/etc/wptt-ssl-tu-ky/$NAME/$NAME.key" || ! -s "/etc/wptt-ssl-tu-ky/$NAME/cert.crt" ]]; then #chắc cốp kiểm tra xem ssl tự ký nếu không tồn tại thì trả về true hỗ trợ người dùng tạo lại ssl tự ký
-      ssl_dir="/etc/wptt-ssl-tu-ky/$NAME"
-      key_file="$ssl_dir/$NAME.key"
-      crt_file="$ssl_dir/cert.crt"
-      mkdir -p "$ssl_dir"
-      if /usr/bin/openssl req -x509 -nodes -days 3650 \
-        -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-        -keyout "$key_file" \
-        -out "$crt_file" \
-				-addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
-        -subj "/C=VN/ST=Hanoi/L=Hanoi/O=WPTT/CN=$NAME" \
-        >/dev/null 2>&1; then
-
-        /bin/chmod 600 -- "$key_file"
-        /bin/chmod 644 -- "$crt_file"
-      else
-        _runloi "Khởi tạo SSL tự ký ECDSA cho $NAME"
-        echo "Không thể khởi tạo ssl tự ký để fallback port 443"
-        echo "Quà trình này phải tạm ngừng nếu không port 443 sẽ bị đóng vì không có fallback thay thế"
-        return 1 2>/dev/null || exit 1
-      fi
-    fi
-
     if [[ -f "/usr/local/lsws/conf/httpd_config.conf" ]]; then
-
       ols_conf="/usr/local/lsws/conf/httpd_config.conf"
       tmp_ols=$(wptt_atomic_begin "$ols_conf")
 
-      sed -i "/keyFile/d" "$tmp_ols"
-      sed -i "/certFile/d" "$tmp_ols"
-      sed -i "/CACertFile/d" "$tmp_ols"
-      sed -i "/https/a    keyFile                \/etc\/wptt-ssl-tu-ky\/$NAME\/$NAME.key" "$tmp_ols"
-      sed -i "/https/a    certFile               \/etc\/wptt-ssl-tu-ky\/$NAME\/cert.crt" "$tmp_ols"
+      sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/ {
+        /^[[:space:]]*(keyFile|certFile|CACertFile)[[:space:]]+/d
+      }' "$tmp_ols"
+      sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/a \  keyFile                 /etc/wptt-ssl-tu-ky/'"$NAME"'/'"$NAME"'.key\n  certFile                /etc/wptt-ssl-tu-ky/'"$NAME"'/cert.crt' "$tmp_ols"
       wptt_atomic_commit "$tmp_ols" "$ols_conf"
+    fi
+  fi
+
+  # Khôi phục chứng chỉ tự ký fallback trong block vhssl của vhost
+  vhost_conf="/usr/local/lsws/conf/vhosts/$CLEAN/$CLEAN.conf"
+  if [[ -f "$vhost_conf" ]]; then
+    tmp_vhost=$(wptt_atomic_begin "$vhost_conf")
+    if [[ -n "$tmp_vhost" && -f "$tmp_vhost" ]]; then
+      sed -i -e '/^[[:space:]]*vhssl[[:space:]]*{/,/^[[:space:]]*}[[:space:]]*$/d' "$tmp_vhost"
+      cat <<EOF >>"$tmp_vhost"
+vhssl  {
+  keyFile                 $key_file
+  certFile                $crt_file
+  certChain               0
+  sslProtocol             24
+  renegProtection         1
+  sslSessionCache         1
+  sslSessionTickets       1
+  enableSpdy              15
+  enableQuic              1
+}
+EOF
+      wptt_atomic_commit "$tmp_vhost" "$vhost_conf"
     fi
   fi
 
@@ -250,6 +271,12 @@ if wptt_xac_nhan "Bạn có chắc chắn muốn XÓA chứng chỉ SSL của we
     sed -i -e '/^#begin-chuyen-huong-http-to-https-wptangtoc-ols/,/^#end-chuyen-huong-http-to-https-wptangtoc-ols$/d' "$path2"
     sed -i -e '/^#begin-chuyen-huong-www-to-non-www-wptangtoc-ols/,/^#end-chuyen-huong-www-to-non-www-wptangtoc-ols$/d' "$path2"
     sed -i -e '/^#begin-chuyen-huong-non-www-to-www-wptangtoc-ols/,/^#end-chuyen-huong-non-www-to-www-wptangtoc-ols$/d' "$path2"
+    if [[ -f "/etc/wptt/cau-hinh/htaccess-cache-active" && -x "/etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost" ]]; then
+      /bin/bash "/etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost" "$CLEAN" --no-reload >/dev/null 2>&1 || true
+    fi
+    if [[ -x "/etc/wptt/wptt-htaccess-sync" ]]; then
+      /bin/bash "/etc/wptt/wptt-htaccess-sync" "$CLEAN" --no-reload >/dev/null 2>&1 || true
+    fi
   fi
   _rundone "Đang gỡ bỏ luật chuyển hướng HTTPS trong file .htaccess..."
 

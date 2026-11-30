@@ -49,7 +49,8 @@ fi
 
 # NHẬN DIỆN ĐƯỜNG DẪN CẤU HÌNH MARIADB CHUẨN XÁC THEO OS
 if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
+  duong_dan_cau_hinh_mariadb="/etc/mysql/mariadb.conf.d/50-server.cnf"
+  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
 else
   duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/server.cnf"
 fi
@@ -91,6 +92,10 @@ echo ""
 # 1.5. TRẠM KIỂM LÂM: PHÁT HIỆN DATABASE "MA" HOẶC CHƯA CÓ DATABASE
 # ==============================================================================
 if [[ -n "$DB_Name_web" || -n "$DB_User_web" ]]; then
+  # Kiểm tra tính hợp lệ đầu vào TRƯỚC khi chạy mọi truy vấn SQL (chống Local SQL Injection)
+  [[ -n "$DB_Name_web" && ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
+  [[ -n "$DB_User_web" && ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
+
   if [[ -n "$DB_Name_web" ]]; then
     db_exists=$(mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -sse "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = '$DB_Name_web');")
   else
@@ -102,11 +107,6 @@ if [[ -n "$DB_Name_web" || -n "$DB_User_web" ]]; then
   else
     user_exists='0'
   fi
-
-
-# 2. Thực thi kiểm tra 3 lớp bằng toán tử ngắn mạch (&&)
-[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
-[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
 
 
 
@@ -217,7 +217,7 @@ if [[ -n "$check_remote" ]]; then
       # Đóng tường lửa Nftables
       if [[ $(systemctl status nftables.service 2>/dev/null | grep 'Active' | awk '{print $2}') == 'active' ]]; then
 				_runing "Đang đóng cổng $port_mariadb_remote trên Nftables..."
-				if /bin/bash /etc/wptt/bao-mat/nftables/wptt-dong-port "${port_mariadb_remote-:3306}" tcp >/dev/null 2>&1;then
+				if /bin/bash /etc/wptt/bao-mat/nftables/wptt-dong-port "${port_mariadb_remote:-3306}" tcp >/dev/null 2>&1;then
 					_rundone "Đã đóng cổng Nftables remote Mariadb"
 				else
 					_runloi "Đã đóng cổng Nftables remote Mariadb"
@@ -226,8 +226,10 @@ if [[ -n "$check_remote" ]]; then
 
       _runing "khởi động lại dịch vụ MariaDB và Fail2ban..."
       systemctl restart mariadb.service >/dev/null 2>&1
-      [[ -n "$port_mariadb_remote" ]] && sed -i "s/$port_mariadb_remote/3306/g" /etc/fail2ban/jail.local
-      systemctl restart fail2ban.service >/dev/null 2>&1
+      if [[ -n "$port_mariadb_remote" && -f /etc/fail2ban/jail.local ]]; then
+        sed -i "/^\[mysqld-auth\]/,/^\[/ s/^\([[:space:]]*port[[:space:]]*=[[:space:]]*\)${port_mariadb_remote}\b/\13306/" /etc/fail2ban/jail.local
+        systemctl restart fail2ban.service >/dev/null 2>&1
+      fi
       _rundone "khởi động lại dịch vụ MariaDB và Fail2ban..."
 
     else
@@ -329,9 +331,9 @@ if wptt_xac_nhan "Bạn có muốn KÍCH HOẠT Remote Database cho website $NAM
 		fi
 
 
-		if [[ -f /etc/fail2ban/jail.local ]];then
+		if [[ -f /etc/fail2ban/jail.local ]]; then
 			_runing "khởi động lại dịch vụ MariaDB và Fail2ban..."
-			sed -i "s/3306/$port/g" /etc/fail2ban/jail.local
+			sed -i "/^\[mysqld-auth\]/,/^\[/ s/^\([[:space:]]*port[[:space:]]*=[[:space:]]*\)3306\b/\1${port}/" /etc/fail2ban/jail.local
 			systemctl restart fail2ban.service >/dev/null 2>&1
 			_rundone "khởi động lại dịch vụ MariaDB và Fail2ban..."
 		fi

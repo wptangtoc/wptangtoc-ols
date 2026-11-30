@@ -64,9 +64,10 @@ max_client_max=$((work_cpucore * cpucore * 3))
 max_client_php=$((work_cpucore * cpucore / 8))
 
 tong_ram_byte=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
-rong_ram_mb=$(echo "scale=0;${tong_ram_byte}/1024" | bc)
-[[ -z "$rong_ram_mb" ]] && rong_ram_mb="2048"
-tong_ram_mb_db=$(echo "scale=0;${rong_ram_mb}/4" | bc)
+[[ -z "$tong_ram_byte" || ! "$tong_ram_byte" =~ ^[0-9]+$ ]] && tong_ram_byte=2097152
+rong_ram_mb=$((tong_ram_byte / 1024))
+[[ -z "$rong_ram_mb" || "$rong_ram_mb" -le 0 ]] && rong_ram_mb=2048
+tong_ram_mb_db=$((rong_ram_mb / 4))
 
 gioi_han_tien_trinh_bao_loi_503=$((max_client / 8))
 core_tien_lsphp_child=$((cpucore * 2))
@@ -109,7 +110,10 @@ fi
 # ==============================================================================
 echo -e "${C_YELLOW}➤ [2/5] Đang khôi phục cấu hình lõi (httpd_config.conf)...${C_RESET}"
 
-rm -f /usr/local/lsws/conf/httpd_config.conf
+mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+tmp_httpd_conf=$(mktemp -p /etc/wptt/tmp httpd_config.XXXXXX)
+trap 'rm -f "${tmp_httpd_conf:-}" "${tmp_sshd_conf:-}" 2>/dev/null || true' EXIT INT TERM
 
 echo "#
 # PLAIN TEXT CONFIGURATION FILE
@@ -348,10 +352,10 @@ vhTemplate centralConfigLog {
 vhTemplate EasyRailsWithSuEXEC {
   templateFile            conf/templates/rails.conf
   listeners               http
-}" >/usr/local/lsws/conf/httpd_config.conf
+}" >"$tmp_httpd_conf"
 
-chmod 750 /usr/local/lsws/conf/httpd_config.conf
-chown lsadm:$tuong_thich_nhom_litespeed /usr/local/lsws/conf/httpd_config.conf
+chmod 750 "$tmp_httpd_conf"
+chown lsadm:"$tuong_thich_nhom_litespeed" "$tmp_httpd_conf"
 
 # if [[ -f /usr/local/lsws/${NAME}/ssl/cert.crt ]]; then
 #   sed -i "/keyFile/d" /usr/local/lsws/conf/httpd_config.conf
@@ -374,8 +378,8 @@ chown lsadm:$tuong_thich_nhom_litespeed /usr/local/lsws/conf/httpd_config.conf
 ipv6=$(ip -6 a | grep 'inet6 ' | awk '{print $2}' | sed '/fe80::/d' | sort -u | cut -f1 -d '/' | grep -Eio '([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|:(:[0-9a-fA-F]{1,4}){1,7}|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])' | sed '/^::1$/d')
 
 if [[ -z $ipv6 ]]; then
-  sed -i -e '/^listener http /,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
-  sed -i -e '/^listener https /,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
+  sed -i -e '/^listener http /,/^}$/d' "$tmp_httpd_conf"
+  sed -i -e '/^listener https /,/^}$/d' "$tmp_httpd_conf"
 
   echo "
 listener http {
@@ -397,7 +401,7 @@ listener https {
   enableSpdy              15
   enableQuic              1
   map                     $NAME $NAME
-}" >>/usr/local/lsws/conf/httpd_config.conf
+}" >>"$tmp_httpd_conf"
 
 fi
 
@@ -433,11 +437,18 @@ if [[ "$virt_type" =~ ^(lxc|lxd|openvz|docker|container|wsl)$ || -f /proc/user_b
 fi
 #anh em ảo hóa giá rẻ 1 phần không hỗ trợ namespace
 
-mkdir -p "/usr/local/lsws/conf/vhosts/$NAME"
-touch "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
+wptt_render_vhost_conf() {
+  local v_domain="$1"
+  local v_user="$2"
+  local v_php_run="$3"
+  local v_namephp="${v_domain//[-._]/}"
+  local v_conf_dir="/usr/local/lsws/conf/vhosts/$v_domain"
+  local v_conf_file="$v_conf_dir/$v_domain.conf"
 
-echo "docRoot                   /usr/local/lsws/$NAME/html
-vhDomain                  $NAME
+  mkdir -p "$v_conf_dir"
+  cat >"$v_conf_file" <<EOF
+docRoot                   /usr/local/lsws/$v_domain/html
+vhDomain                  $v_domain
 enableGzip                1
 cgroups                   0
 
@@ -448,7 +459,7 @@ index  {
 }
 
 scripthandler  {
-  add                     lsapi:$NAMEPHP php
+  add                     lsapi:$v_namephp php
 }
 
 accessControl  {
@@ -461,9 +472,9 @@ lsrecaptcha  {
 }
 namespace                 ${lsapi_namespace:-2}
 
-extprocessor $NAMEPHP {
+extprocessor $v_namephp {
   type                    lsapi
-  address                 uds://tmp/lshttpd/$NAMEPHP.sock
+  address                 uds://tmp/lshttpd/$v_namephp.sock
   maxConns                $core_tien_lsphp_child
   env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
   env                     LSAPI_ACCEPT_NOTIFY=1
@@ -474,11 +485,11 @@ extprocessor $NAMEPHP {
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
-  path                    /usr/local/lsws/lsphp83/bin/lsphp
+  path                    /usr/local/lsws/${v_php_run}/bin/lsphp
   backlog                 100
   instances               1
-  extUser                 $USER
-  extGroup                $USER
+  extUser                 $v_user
+  extGroup                $v_user
   runOnStartUp            2
   priority                0
   memSoftLimit            2048M
@@ -488,7 +499,7 @@ extprocessor $NAMEPHP {
 }
 
 context / {
-  location                /usr/local/lsws/$NAME/html
+  location                /usr/local/lsws/$v_domain/html
   allowBrowse             1
   extraHeaders            <<<END_extraHeaders
 X-XSS-Protection 1;mode=block
@@ -510,12 +521,12 @@ permissions-policy accelerometer=(), camera=(), geolocation=(), gyroscope=(), ma
 rewrite  {
   enable                  1
   autoLoadHtaccess        1
-/usr/local/lsws/$NAME/html/.htaccess
+/usr/local/lsws/$v_domain/html/.htaccess
 }
 
 vhssl  {
-  keyFile                 /etc/wptt-ssl-tu-ky/$NAME/$NAME.key
-  certFile                /etc/wptt-ssl-tu-ky/$NAME/cert.crt
+  keyFile                 /etc/wptt-ssl-tu-ky/$v_domain/$v_domain.key
+  certFile                /etc/wptt-ssl-tu-ky/$v_domain/cert.crt
   certChain               0
   sslProtocol             24
   renegProtection         1
@@ -535,23 +546,25 @@ module cache {
   respCookieCache     1
   ignoreReqCacheCtrl  1
   ignoreRespCacheCtrl 0
-  storagePath /usr/local/lsws/$NAME/luucache
+  storagePath /usr/local/lsws/$v_domain/luucache
   enableCache         0
   expireInSeconds     3600
   enablePrivateCache  0
   privateExpireInSeconds 3600
   ls_enabled          1
-}" >"/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
+}
+EOF
+  chown -hR lsadm:"$tuong_thich_nhom_litespeed" "$v_conf_dir"
+  chmod -R 750 "$v_conf_dir"
+}
 
-chown -hR lsadm:"$tuong_thich_nhom_litespeed" "/usr/local/lsws/conf/vhosts/$NAME"
-chmod -R 750 "/usr/local/lsws/conf/vhosts/$NAME"
+phpcheck=$(php -v 2>/dev/null | grep cli | grep -oP 'PHP \K[0-9]+\.[0-9]+' | sort -u | head -1)
+php_version_server_hien_tai=${phpcheck//[-._]/}
+[[ -z "$php_version_server_hien_tai" ]] && php_version_server_hien_tai="83"
 
-phpcheck2223=$(php -v | grep cli | grep -oP 'PHP \K[0-9]+\.[0-9]+' | head -1 | sed 's/ //g')
-php_ver_chon=${phpcheck2223//[-._]/}
-
-sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" /usr/local/lsws/conf/httpd_config.conf
-sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-sed -i "/$NAME $NAME/d" /usr/local/lsws/conf/httpd_config.conf
+sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_version_server_hien_tai}/bin/lsphp|g" "$tmp_httpd_conf"
+NAME_ESC="${NAME//./\\.}"
+sed -i -E "/^[[:space:]]*map[[:space:]]+${NAME_ESC}[[:space:]]+${NAME_ESC}([[:space:]]|$)/d" "$tmp_httpd_conf"
 
 if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/null | awk '!/:$/ && !/^\.\.?$/' | sed '/^$/d' | grep -vE '^\.\.?conf$' | sort -uV)" ]; then
   for filepath in /etc/wptt/vhost/.*.conf; do
@@ -567,55 +580,25 @@ if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/n
     path="/usr/local/lsws/$domain/html"
 
     if [[ -d "$path" ]]; then
-      sed -i -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/a \  map                     '"$domain $domain" "/usr/local/lsws/conf/httpd_config.conf"
-      mkdir -p "/usr/local/lsws/conf/vhosts/$domain"
-      \cp -f "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" "/usr/local/lsws/conf/vhosts/$domain/$domain.conf" 2>/dev/null
-      sed -i "s/$NAME/$domain/g" "/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
-      chown -hR lsadm:"$tuong_thich_nhom_litespeed" "/usr/local/lsws/conf/vhosts/$domain"
-      chmod -R 750 "/usr/local/lsws/conf/vhosts/$domain"
-    fi
-  done
-fi
+      unset User_name_vhost phien_ban_php_domain
+      [[ -f "/etc/wptt/vhost/.$domain.conf" ]] && wptt_load_vhost_conf "$domain"
+      [[ -f "/etc/wptt/vhost_bk/.$domain.conf" ]] && . "/etc/wptt/vhost_bk/.$domain.conf"
+      [[ -z "${User_name_vhost:-}" ]] && User_name_vhost="$USER"
 
-for filepath in /etc/wptt/vhost/.*.conf; do
-  [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+      if [[ -z "${phien_ban_php_domain:-}" ]]; then
+        php_version_install="$php_version_server_hien_tai"
+      else
+        php_version_install="${phien_ban_php_domain//[-._]/}"
+      fi
 
-  domain="${filepath##*/}" #cắt hết / ở phía truớc chỉ dữ giá trị / ở sau còn dữ lại như: .wptangtoc.com.conf
-  domain="${domain%.conf}" #cắt .conf ở phía sau => còn: .wptangtoc.com
-  domain="${domain#.}"     #cắt . ở phía truớc => còn wptangtoc.com
+      php_run="lsphp${php_version_install// /}"
+      php_run="${php_run/lsphplsphp/lsphp}"
 
-  if [[ "$domain" != ?*.?* ]]; then #yêu cầu phải có dấu . trong domain thì mới gọi là domain đúng, nếu không có . thì continue nhảy qua for
-    continue
-  fi
-  path="/usr/local/lsws/$domain/html"
+      sed -i -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/a \  map                     '"$domain $domain" "$tmp_httpd_conf"
+      wptt_render_vhost_conf "$domain" "$User_name_vhost" "$php_run"
 
-  if [[ -d "$path" ]]; then
-    [[ -f "/etc/wptt/vhost/.$domain.conf" ]] && wptt_load_vhost_conf $domain
-    [[ -f "/etc/wptt/vhost_bk/.$domain.conf" ]] && . "/etc/wptt/vhost_bk/.$domain.conf"
-
-    sed -i "s/$USERCLEAN/$User_name_vhost/g" "/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
-    NAMEPHP2=${domain//[-._]/}
-    sed -i "s/$NAMEPHP/$NAMEPHP2/g" "/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
-  fi
-done
-
-for filepath in /etc/wptt/vhost/.*.conf; do
-  [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
-
-  domain="${filepath##*/}" #cắt hết / ở phía truớc chỉ dữ giá trị / ở sau còn dữ lại như: .wptangtoc.com.conf
-  domain="${domain%.conf}" #cắt .conf ở phía sau => còn: .wptangtoc.com
-  domain="${domain#.}"     #cắt . ở phía truớc => còn wptangtoc.com
-
-  if [[ "$domain" != ?*.?* ]]; then #yêu cầu phải có dấu . trong domain thì mới gọi là domain đúng, nếu không có . thì continue nhảy qua for
-    continue
-  fi
-  path="/usr/local/lsws/$domain/html"
-
-  if [[ -d "$path" ]]; then
-    [[ -f "/etc/wptt/vhost/.$domain.conf" ]] && wptt_load_vhost_conf $domain
-    [[ -f "/etc/wptt/vhost_bk/.$domain.conf" ]] && . "/etc/wptt/vhost_bk/.$domain.conf"
-
-    echo "virtualhost $domain {
+      cat >>"$tmp_httpd_conf" <<EOF
+virtualhost $domain {
   vhRoot                  /usr/local/lsws/$domain/
   configFile              /usr/local/lsws/conf/vhosts/$domain/$domain.conf
   allowSymbolLink         1
@@ -625,46 +608,16 @@ for filepath in /etc/wptt/vhost/.*.conf; do
   setUIDMode              2
   user                    $User_name_vhost
   group                   $User_name_vhost
-}" >>/usr/local/lsws/conf/httpd_config.conf
-  fi
-done
-
-phpcheck=$(php -v | grep cli | grep -oP 'PHP \K[0-9]+\.[0-9]+' | sort -u | head -1)
-php_version_server_hien_tai=${phpcheck//[-._]/}
-
-if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/null | awk '!/:$/ && !/^\.\.?$/' | sed '/^$/d' | grep -vE '^\.\.?conf$' | sort -uV)" ]; then
-  for filepath in /etc/wptt/vhost/.*.conf; do
-    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
-
-    domain="${filepath##*/}" #cắt hết / ở phía truớc chỉ dữ giá trị / ở sau còn dữ lại như: .wptangtoc.com.conf
-    domain="${domain%.conf}" #cắt .conf ở phía sau => còn: .wptangtoc.com
-    domain="${domain#.}"     #cắt . ở phía truớc => còn wptangtoc.com
-
-    if [[ "$domain" != ?*.?* ]]; then #yêu cầu phải có dấu . trong domain thì mới gọi là domain đúng, nếu không có . thì continue nhảy qua for
-      continue
-    fi
-    path="/usr/local/lsws/$domain/html"
-
-    if [[ -d "$path" ]]; then
-      unset phien_ban_php_domain
-      [[ -f "/etc/wptt/vhost/.$domain.conf" ]] && wptt_load_vhost_conf $domain
-      [[ -f "/etc/wptt/vhost_bk/.$domain.conf" ]] && . "/etc/wptt/vhost_bk/.$domain.conf"
-
-      if [[ -z $phien_ban_php_domain ]]; then
-        php_version_install="$php_version_server_hien_tai"
-      else
-        php_version_install=${phien_ban_php_domain//[-._]/}
-      fi
-
-      php_run=$(echo lsphp"${php_version_install}" | sed 's/ //g')
-      if echo "$php_run" | grep -q 'lsphplsphp'; then
-        php_run=$(echo "$php_run" | sed 's/lsphplsphp/lsphp/g')
-      fi
-
-      sed -E -i "s/\/lsphp[0-9]+/\/$php_run/g" "/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
+}
+EOF
     fi
   done
 fi
+
+chmod 750 "$tmp_httpd_conf"
+chown lsadm:"$tuong_thich_nhom_litespeed" "$tmp_httpd_conf"
+mv -f "$tmp_httpd_conf" /usr/local/lsws/conf/httpd_config.conf
+tmp_httpd_conf=""
 
 # ==============================================================================
 # BƯỚC 4: THIẾT LẬP CHỨNG CHỈ BẢO MẬT (SSL)
@@ -729,14 +682,22 @@ if ((${#vhost_files[@]} > 0)); then
   done
 fi
 
-# if [[ -f /etc/letsencrypt/live/$Website_chinh/cert.pem ]]; then
-#   sed -i "/wptt-ssl-tu-ky/d" /usr/local/lsws/conf/httpd_config.conf
-#   sed -i "/letsencrypt/d" /usr/local/lsws/conf/httpd_config.conf
-#   sed -i "/https/a   keyFile              \/etc\/letsencrypt\/live\/${Website_chinh}\/privkey.pem" /usr/local/lsws/conf/httpd_config.conf
-#   sed -i "/https/a   certFile             \/etc\/letsencrypt\/live\/${Website_chinh}\/cert.pem" /usr/local/lsws/conf/httpd_config.conf
-#   sed -i "/https/a   CACertFile           \/etc\/letsencrypt\/live\/${Website_chinh}\/chain.pem" /usr/local/lsws/conf/httpd_config.conf
-# fi
+# Luôn đảm bảo có chứng chỉ tự ký fallback cho $NAME (Website_chinh) dù đã chuyển sang vhost_bk
+if [[ -n "$NAME" && "$NAME" =~ ^[a-zA-Z0-9.-]+$ && ( ! -s "$ssl_base_dir/$NAME/$NAME.key" || ! -s "$ssl_base_dir/$NAME/cert.crt" ) ]]; then
+  /bin/mkdir -p -- "$ssl_base_dir/$NAME"
+  if /usr/bin/openssl req -x509 -nodes -days 3650 \
+    -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$ssl_base_dir/$NAME/$NAME.key" \
+    -out "$ssl_base_dir/$NAME/cert.crt" \
+    -addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
+    -subj "/C=VN/ST=Hanoi/L=Hanoi/O=wptangtoc ols/OU=IT Department/CN=$NAME/emailAddress=admin@example.com" \
+    >/dev/null 2>&1; then
+    /bin/chmod 600 -- "$ssl_base_dir/$NAME/$NAME.key"
+    /bin/chmod 644 -- "$ssl_base_dir/$NAME/cert.crt"
+  fi
+fi
 
+declare -A paid_ssl_domains=()
 if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/null | awk '!/:$/ && !/^\.\.?$/' | sed '/^$/d' | grep -vE '^\.\.?conf$' | sort -uV)" ]; then
   for filepath in /etc/wptt/vhost/.*.conf; do
     [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
@@ -751,7 +712,9 @@ if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/n
     path="/usr/local/lsws/$domain/ssl"
     cert="/usr/local/lsws/$domain/ssl/cert.crt"
     if [[ -s "$cert" ]] && openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then #kiểm tra tồn tại chứng chỉ và hạn sử dụng chứng chỉ ssl trả phí đó còn kohong
-      (/bin/bash /etc/wptt/ssl/wptt-caissl-traphi "$domain" 1 >/dev/null 2>&1)
+      if (/bin/bash /etc/wptt/ssl/wptt-caissl-traphi "$domain" 1 >/dev/null 2>&1); then
+        paid_ssl_domains["$domain"]=1
+      fi
     fi
   done
 fi
@@ -767,9 +730,12 @@ if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/n
     if [[ "$domain" != ?*.?* ]]; then #yêu cầu phải có dấu . trong domain thì mới gọi là domain đúng, nếu không có . thì continue nhảy qua for
       continue
     fi
+    # Bỏ qua Let's Encrypt nếu domain đã áp dụng SSL trả phí thành công
+    [[ -n "${paid_ssl_domains[$domain]:-}" ]] && continue
+
     path="/etc/letsencrypt/live/$domain/cert.pem"
 
-    if [[ -f "$path" ]]; then
+    if [[ -s "$path" ]] && openssl x509 -in "$path" -noout -checkend 0 >/dev/null 2>&1; then
       sed -i -e '/^vhssl /,/^}$/d' "/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
       echo "vhssl  {
   keyFile                 /etc/letsencrypt/live/$domain/privkey.pem
@@ -824,7 +790,9 @@ compressArchive         1
   done
 fi
 
-if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' -print -quit 2>/dev/null) ]]; then
+if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' -print -quit 2>/dev/null) ]] && [[ -f /etc/ssh/sshd_config ]]; then
+  tmp_sshd_conf=$(mktemp -p /etc/wptt/tmp sshd_config.XXXXXX)
+  cp -fp /etc/ssh/sshd_config "$tmp_sshd_conf"
   for filepath in /etc/wptt/vhost/.*.conf; do
     [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
 
@@ -836,11 +804,13 @@ if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf'
       continue
     fi
     if [[ -d "/usr/local/lsws/$domain" ]]; then
-      [[ -f "/etc/wptt/vhost/.$domain.conf" ]] && wptt_load_vhost_conf $domain
+      unset User_name_vhost
+      [[ -f "/etc/wptt/vhost/.$domain.conf" ]] && wptt_load_vhost_conf "$domain"
+      [[ -z "${User_name_vhost:-}" ]] && continue
 
-      sed -i -e "/^#begin-WPTT_JAIL_$User_name_vhost/,/^#end-WPTT_JAIL_$User_name_vhost$/d" /etc/ssh/sshd_config 2>/dev/null || true
-      if grep -q "$User_name_vhost" /etc/passwd | grep -q '/sbin/nologin'; then
-        cat <<EOF >>/etc/ssh/sshd_config
+      sed -i -e "/^#begin-WPTT_JAIL_$User_name_vhost/,/^#end-WPTT_JAIL_$User_name_vhost$/d" "$tmp_sshd_conf" 2>/dev/null || true
+      if awk -F: -v u="$User_name_vhost" '$1 == u && $7 ~ /nologin|false/ {f=1; exit} END {exit !f}' /etc/passwd; then
+        cat <<EOF >>"$tmp_sshd_conf"
 #begin-WPTT_JAIL_$User_name_vhost
 Match User $User_name_vhost
     ChrootDirectory /usr/local/lsws/$domain
@@ -850,7 +820,7 @@ Match User $User_name_vhost
 #end-WPTT_JAIL_$User_name_vhost
 EOF
       else
-        cat <<EOF >>/etc/ssh/sshd_config
+        cat <<EOF >>"$tmp_sshd_conf"
 #begin-WPTT_JAIL_$User_name_vhost
 Match User $User_name_vhost
     ChrootDirectory /usr/local/lsws/$domain
@@ -861,6 +831,15 @@ EOF
       fi
     fi
   done
+  if sshd -t -f "$tmp_sshd_conf" >/dev/null 2>&1; then
+    mv -f "$tmp_sshd_conf" /etc/ssh/sshd_config
+    chmod 600 /etc/ssh/sshd_config
+    tmp_sshd_conf=""
+    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+  else
+    rm -f "$tmp_sshd_conf"
+    tmp_sshd_conf=""
+  fi
 fi
 
 if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' -print -quit 2>/dev/null) ]]; then
@@ -893,7 +872,7 @@ wptt_load_main_conf 2>/dev/null
 
 #begin thuật toán tối ưu phân bổ tài nguyên OLS theo số luợng website
 # 1. Tính toán tài nguyên hiện tại
-tong_ram_mb=$(echo "scale=0; ${tong_ram_byte}/1024" | bc)
+tong_ram_mb=$((tong_ram_byte / 1024))
 so_luong_web=$(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' ! -name '.conf' 2>/dev/null | wc -l)
 cpucore=$(grep -c ^processor /proc/cpuinfo)
 core_tien_lsphp_child=$((cpucore * 2))

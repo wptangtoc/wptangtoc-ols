@@ -33,22 +33,37 @@ if [[ -n "$wptangtocols_version" && "$wptangtocols_version" != "$version_wptangt
 
   echo "$wptangtocols_version" >/etc/wptt/tmp/wptangtoc-ols-version 2>/dev/null || true
 
-  curl --tlsv1.3 -sO https://wptangtoc.com/share/update --connect-timeout 10 --max-time 30 2>/dev/null || true
-  curl --tlsv1.3 -sO https://hub.wptangtoc.com/update.sig --connect-timeout 10 --max-time 30 -A "checksum wptangtoc ols" 2>/dev/null || true
+  EXPECTED_FP="EE091EEB9A5189BC80837C059AA528D37B902267"
+  mkdir -p /etc/wptt/tmp
+  chmod 700 /etc/wptt/tmp
+  UPD_TMP_DIR=$(mktemp -d -p /etc/wptt/tmp wptt_firstrun_XXXXXX)
+  trap 'rm -rf "${UPD_TMP_DIR:-}" 2>/dev/null || true' EXIT TERM
 
-  if [[ ! -s update || ! -s update.sig ]]; then
-    curl --tlsv1.2 -sO https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/update --connect-timeout 10 --max-time 15 2>/dev/null || true
-    curl --tlsv1.2 -sO https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/update.sig --connect-timeout 10 --max-time 15 2>/dev/null || true
+  curl --tlsv1.3 -sfL https://wptangtoc.com/share/update -o "$UPD_TMP_DIR/update" --connect-timeout 10 --max-time 30 2>/dev/null || true
+  curl --tlsv1.3 -sfL https://hub.wptangtoc.com/update.sig -o "$UPD_TMP_DIR/update.sig" --connect-timeout 10 --max-time 30 -A "checksum wptangtoc ols" 2>/dev/null || true
+
+  if [[ ! -s "$UPD_TMP_DIR/update" || ! -s "$UPD_TMP_DIR/update.sig" ]]; then
+    curl --tlsv1.2 -sfL https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/update -o "$UPD_TMP_DIR/update" --connect-timeout 10 --max-time 15 2>/dev/null || true
+    curl --tlsv1.2 -sfL https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/update.sig -o "$UPD_TMP_DIR/update.sig" --connect-timeout 10 --max-time 15 2>/dev/null || true
   fi
 
-  if [[ -s update && -s update.sig ]] && gpg --verify update.sig update >/dev/null 2>&1; then
-    if grep -q 'UPDATE_DONE="YES"' update 2>/dev/null; then
-      bash update >/dev/null 2>&1 || true
+  gpg_status_out=""
+  if [[ -s "$UPD_TMP_DIR/update" && -s "$UPD_TMP_DIR/update.sig" ]]; then
+    gpg_status_out=$(gpg --status-fd 1 --batch --verify "$UPD_TMP_DIR/update.sig" "$UPD_TMP_DIR/update" 2>/dev/null || true)
+  fi
+
+  if [[ -n "$gpg_status_out" ]] &&
+     ! grep -qE '\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)' <<<"$gpg_status_out" &&
+     grep -q '\[GNUPG:\] GOODSIG' <<<"$gpg_status_out" &&
+     grep -qiE "^\[GNUPG:\] VALIDSIG .*\b${EXPECTED_FP}\b" <<<"$gpg_status_out"; then
+    if grep -q 'UPDATE_DONE="YES"' "$UPD_TMP_DIR/update" 2>/dev/null; then
+      bash "$UPD_TMP_DIR/update" >/dev/null 2>&1 || true
     fi
   else
-    wptt_logs "INFO" "Lỗi: Script 'update' sai chữ ký GPG hoặc rớt mạng - Bỏ qua thực thi"
+    wptt_logs "INFO" "Lỗi: Script 'update' sai chữ ký GPG (pinned VALIDSIG) hoặc rớt mạng - Bỏ qua thực thi"
   fi
-  rm -f update update.sig
+  rm -rf "${UPD_TMP_DIR:-}"
+  UPD_TMP_DIR=""
 fi
 
 # Tối ưu hóa Namespace tương thích ảo hóa 1 phần (LXC/OpenVZ)

@@ -70,21 +70,15 @@ xoa_backup_cu() {
   [[ -z "$all_files" ]] && return
   
   local source_files=()
+  local uploads_files=()
   local db_files=()
   local files_to_delete=()
   
-  # Tách thành 2 mảng bằng mapfile
-	mapfile -t source_files < <(printf "%s\n" "$all_files" | grep -E '\.(zip|tar\.gz|tar\.zst)[[:space:]]*$')
+  # Tách thành các mảng bằng mapfile (loại trừ file uploads lũy tiến khỏi vòng quay source_files)
+  mapfile -t source_files < <(printf "%s\n" "$all_files" | grep -E '\.(zip|tar\.gz|tar\.zst)[[:space:]]*$' | grep -v -- '-wptt-luy-tien-wp-uploads-dir\.zip[[:space:]]*$')
+  mapfile -t uploads_files < <(printf "%s\n" "$all_files" | grep -E -- '-wptt-luy-tien-wp-uploads-dir\.zip[[:space:]]*$')
   mapfile -t db_files < <(printf "%s\n" "$all_files" | grep -E '\.(sql|sql\.gz|sql\.zst)[[:space:]]*$')
 
-  # mapfile -t source_files < <(echo "$all_files" | grep -E '\.(zip|tar\.gz|tar\.zst)$')
-  # mapfile -t db_files < <(echo "$all_files" | grep -E '\.(sql|sql\.gz|sql\.zst)$')
-  
-  # Thoát sớm giải phóng I/O và API nếu chưa vượt mốc $so_ban
-  if [[ ${#source_files[@]} -le $so_ban && ${#db_files[@]} -le $so_ban ]]; then
-      return
-  fi
-  
   # Gom tất cả "tử tù" vào một danh sách chung
   if [[ ${#source_files[@]} -gt $so_ban ]]; then
     files_to_delete+=("${source_files[@]:$so_ban}")
@@ -93,6 +87,26 @@ xoa_backup_cu() {
   if [[ ${#db_files[@]} -gt $so_ban ]]; then
     files_to_delete+=("${db_files[@]:$so_ban}")
   fi
+
+  # Chỉ xóa file uploads lũy tiến theo tháng MM_YYYY khi không còn bản core.zip nào tham chiếu tháng đó
+  local kept_source_files=("${source_files[@]:0:$so_ban}")
+  local ufile ufile_clean mm_yyyy sfile sfile_clean still_referenced
+  for ufile in "${uploads_files[@]}"; do
+    ufile_clean="${ufile%"${ufile##*[![:space:]]}"}"
+    [[ "$ufile_clean" =~ ([0-9]{2}_[0-9]{4})-wptt-luy-tien-wp-uploads-dir\.zip$ ]] || continue
+    mm_yyyy="${BASH_REMATCH[1]}"
+    still_referenced=0
+    for sfile in "${kept_source_files[@]}"; do
+      sfile_clean="${sfile%"${sfile##*[![:space:]]}"}"
+      if [[ "$sfile_clean" == *"_${mm_yyyy}-wptt-luy-tien-tung-phan-core.zip" ]]; then
+        still_referenced=1
+        break
+      fi
+    done
+    if (( still_referenced == 0 )); then
+      files_to_delete+=("$ufile")
+    fi
+  done
   
   # THỰC THI BULK DELETE QUA 1 REQUEST DUY NHẤT
   if [[ ${#files_to_delete[@]} -gt 0 ]]; then

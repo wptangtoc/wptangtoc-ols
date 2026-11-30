@@ -123,22 +123,32 @@ fi
 UI_STRING="Setup Chuyển hướng website $NAME (HTTP TO HTTPS)"
 _runing "$UI_STRING"
 
-# Load cấu hình Vhost và PHP
-if ! . /etc/wptt/php/php-cli-domain-config "$NAME" >/dev/null 2>&1; then
-  _runloi "$UI_STRING"
-  wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME"
-  return 1 2>/dev/null || exit 1
-fi
-
-# shellcheck source=/dev/null
-. "$path_conf"
+# Load cấu hình Vhost và PHP (hỗ trợ cả domain chuyển hướng không có /etc/wptt/vhost/.$NAME.conf)
 docroot="/usr/local/lsws/$NAME/html"
 has_www_intent="0" # Mặc định là Non-WWW
+User_name_vhost=""
+Group_name_vhost=""
+phien_ban_php_domain_thuc_thi=""
+
+if [[ -f "$path_conf" ]]; then
+  if ! . /etc/wptt/php/php-cli-domain-config "$NAME" >/dev/null 2>&1; then
+    _runloi "$UI_STRING"
+    wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME"
+    return 1 2>/dev/null || exit 1
+  fi
+  # shellcheck source=/dev/null
+  . "$path_conf"
+else
+  if [[ -d "$docroot" ]]; then
+    User_name_vhost="$(stat -c '%U' "$docroot" 2>/dev/null || true)"
+    Group_name_vhost="$(stat -c '%G' "$docroot" 2>/dev/null || true)"
+  fi
+fi
 
 # ------------------------------------------------------------------------------
 # ĐỒNG BỘ URL VỚI DATABASE WORDPRESS (TỐI ƯU WP-CLI NON-BLOCKING)
 # ------------------------------------------------------------------------------
-if [[ -f "$docroot/wp-config.php" ]]; then
+if [[ -f "$docroot/wp-config.php" && -n "$User_name_vhost" && -n "$phien_ban_php_domain_thuc_thi" ]]; then
   WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp)
   
   # Chỉ dùng 1 lệnh get duy nhất để đọc trạng thái hiện tại
@@ -169,7 +179,9 @@ htaccess_file="$docroot/.htaccess"
 # Tạo file .htaccess gốc nếu chưa có để lấy mẫu quyền User
 if [[ ! -f "$htaccess_file" ]]; then
   /bin/touch -- "$htaccess_file"
-  /bin/chown -- "${User_name_vhost}:${Group_name_vhost:-$User_name_vhost}" "$htaccess_file"
+  if [[ -n "$User_name_vhost" ]]; then
+    /bin/chown -- "${User_name_vhost}:${Group_name_vhost:-$User_name_vhost}" "$htaccess_file"
+  fi
   /bin/chmod 644 -- "$htaccess_file"
 fi
 
@@ -177,15 +189,16 @@ fi
 # "LƯỚI AN TOÀN": Kiểm tra xem WWW có tồn tại và an toàn để ép Redirect không?
 # ==============================================================================
 is_www_safe=0
+NAME_ESC="${NAME//./\\.}"
 
 # Cách 1: Đọc chứng chỉ Let's Encrypt
 if [[ -f "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
-  if openssl x509 -in "/etc/letsencrypt/live/$NAME/cert.pem" -noout -text 2>/dev/null | grep -q "DNS:www.$NAME"; then
+  if openssl x509 -in "/etc/letsencrypt/live/$NAME/cert.pem" -noout -text 2>/dev/null | grep -qE "(^|,[[:space:]]*)DNS:www\.${NAME_ESC}(,|$)"; then
     is_www_safe=1
   fi
 # Cách 2: Đọc chứng chỉ Trả phí (Custom SSL)
 elif [[ -f "/usr/local/lsws/$NAME/ssl/cert.crt" ]]; then
-  if openssl x509 -in "/usr/local/lsws/$NAME/ssl/cert.crt" -noout -text 2>/dev/null | grep -q "DNS:www.$NAME"; then
+  if openssl x509 -in "/usr/local/lsws/$NAME/ssl/cert.crt" -noout -text 2>/dev/null | grep -qE "(^|,[[:space:]]*)DNS:www\.${NAME_ESC}(,|$)"; then
     is_www_safe=1
   fi
 fi

@@ -281,13 +281,31 @@ HISTTIMEFORMAT="%F %T $(whoami) "' >>/usr/local/lsws/"$NAME"/.bashrc
       done
     fi
 
-    copy_to_jail "/lib64/libtinfo.so.6"
-    copy_to_jail "/lib64/libncursesw.so.6"
-    ln -s bash "$JAIL_PATH"/usr/bin/sh 2>/dev/null || true
+    copy_lib_to_jail() {
+      local lib_name="$1"
+      local found=""
+      if command -v ldconfig >/dev/null 2>&1; then
+        found=$(ldconfig -p 2>/dev/null | awk -v l="$lib_name" '$1 == l {print $NF; exit}')
+      fi
+      if [[ -z "$found" || ! -e "$found" ]]; then
+        local d
+        for d in /lib64 /usr/lib64 /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu /lib /usr/lib; do
+          if [[ -e "$d/$lib_name" ]]; then
+            found="$d/$lib_name"
+            break
+          fi
+        done
+      fi
+      [[ -n "$found" && -e "$found" ]] && copy_to_jail "$found"
+    }
 
-    copy_to_jail "/lib64/libnss_files.so.2"
-    copy_to_jail "/lib64/libnss_dns.so.2"
-    copy_to_jail "/lib64/libresolv.so.2"
+    copy_lib_to_jail "libtinfo.so.6"
+    copy_lib_to_jail "libncursesw.so.6"
+    ln -sf bash "$JAIL_PATH"/usr/bin/sh 2>/dev/null || true
+
+    copy_lib_to_jail "libnss_files.so.2"
+    copy_lib_to_jail "libnss_dns.so.2"
+    copy_lib_to_jail "libresolv.so.2"
 
     cp -L /etc/resolv.conf "$JAIL_PATH"/etc/ >/dev/null 2>&1 || true
     cp -L /etc/nsswitch.conf "$JAIL_PATH"/etc/ >/dev/null 2>&1 || true
@@ -320,11 +338,17 @@ HISTTIMEFORMAT="%F %T $(whoami) "' >>/usr/local/lsws/"$NAME"/.bashrc
     cp -L /etc/localtime "$JAIL_PATH"/etc/ 2>/dev/null || true
 
     # Từ điển
-    mkdir -p "$JAIL_PATH"/usr/lib/locale "$JAIL_PATH"/usr/share/locale "$JAIL_PATH"/usr/lib64/gconv
-    chmod 755 "$JAIL_PATH"/usr/lib/locale "$JAIL_PATH"/usr/share/locale "$JAIL_PATH"/usr/lib64/gconv 2>/dev/null || true
+    mkdir -p "$JAIL_PATH"/usr/lib/locale "$JAIL_PATH"/usr/share/locale
+    chmod 755 "$JAIL_PATH"/usr/lib/locale "$JAIL_PATH"/usr/share/locale 2>/dev/null || true
     cp -a /usr/lib/locale/* "$JAIL_PATH"/usr/lib/locale/ 2>/dev/null || true
     cp -a /usr/share/locale/en_US* "$JAIL_PATH"/usr/share/locale/ 2>/dev/null || true
-    cp -a /usr/lib64/gconv/* "$JAIL_PATH"/usr/lib64/gconv/ 2>/dev/null || true
+    for gconv_dir in /usr/lib64/gconv /usr/lib/x86_64-linux-gnu/gconv /usr/lib/aarch64-linux-gnu/gconv /usr/lib/gconv; do
+      if [[ -d "$gconv_dir" ]]; then
+        mkdir -p "$JAIL_PATH$gconv_dir"
+        chmod 755 "$JAIL_PATH$gconv_dir" 2>/dev/null || true
+        cp -a "$gconv_dir"/* "$JAIL_PATH$gconv_dir"/ 2>/dev/null || true
+      fi
+    done
 
     # [BẢN VÁ TRỌNG TÂM: MỞ ĐƯỜNG MÁU CHO WP-CLI]
     find "$JAIL_PATH/usr" -type d -exec chmod 755 {} + 2>/dev/null || true
@@ -633,14 +657,14 @@ if [[ -z "$check" ]]; then
 
   usermod -L -s /sbin/nologin "$User_name_vhost" >/dev/null 2>&1
   pkill -9 -u "$User_name_vhost" >/dev/null 2>&1 || true
-  usermod -R wptangtoc-ols "$User_name_vhost" >/dev/null 2>&1
+  gpasswd -d "$User_name_vhost" wptangtoc-ols >/dev/null 2>&1 || true
 
   chmod 600 /etc/wptt/vhost/."$NAME".conf
   chown root:root /etc/wptt/vhost/."$NAME".conf
 
-  kiem_tra_ton_tai_nhom_con_thanh_vien_khac_khong=$(cat /etc/group | grep '^wptangtoc-ols:' | grep ',')
-  if [[ -z "$kiem_tra_ton_tai_nhom_con_thanh_vien_khac_khong" ]]; then
-    groupdel wptangtoc-ols >/dev/null 2>&1
+  remaining_members="$(awk -F: '/^wptangtoc-ols:/ {print $4}' /etc/group 2>/dev/null)"
+  if [[ -z "$remaining_members" ]]; then
+    groupdel wptangtoc-ols >/dev/null 2>&1 || true
     chown -hR root:root /etc/wptt-user
     chmod -R 700 /etc/wptt-user
     chown root:root /usr/bin/wptangtoc-user
@@ -657,13 +681,19 @@ if [[ -z "$check" ]]; then
   domain_safe="${NAME//./_}"
   rm -f "/etc/cron.d/wpttjail_${domain_safe:?}" "$JAIL_PATH/.cron_spool" 2>/dev/null || true
 
-  OLS_NS_PATH="/var/lsns/*/$NAME"
-  if ls "$OLS_NS_PATH" 1>/dev/null 2>&1; then
-    fuser -k -9 "$OLS_NS_PATH"/* "$OLS_NS_PATH"/*/mnt 2>/dev/null || true
-    umount -fl "$OLS_NS_PATH"/*/mnt 2>/dev/null || true
-    umount -fl "$OLS_NS_PATH"/* 2>/dev/null || true
-    rm -rf /var/lsns/*/"${NAME:?}" 2>/dev/null || true
-  fi
+  shopt -s nullglob
+  ols_ns_dirs=(/var/lsns/*/"$NAME")
+  shopt -u nullglob
+  for ns_d in "${ols_ns_dirs[@]}"; do
+    [[ -d "$ns_d" ]] || continue
+    fuser -k -9 "$ns_d" "$ns_d/mnt" 2>/dev/null || true
+    while IFS= read -r mp; do
+      [[ -n "$mp" ]] && umount -fl "$mp" 2>/dev/null || true
+    done < <(awk -v p="$ns_d" 'index($2, p) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r)
+    case "$ns_d" in
+      /var/lsns/*/?*.?*) rm -rf -- "${ns_d:?}" 2>/dev/null || true ;;
+    esac
+  done
 
   if [[ -d "$JAIL_PATH" ]]; then
     umount -fl "$JAIL_PATH/etc/.$NAME.conf" 2>/dev/null || true
@@ -681,9 +711,14 @@ if [[ -z "$check" ]]; then
     umount -fl "$JAIL_PATH$REAL_SOCK" 2>/dev/null || true
   fi
 
-  grep "$JAIL_PATH" /proc/mounts | awk '{print $2}' | sort -r | while read -r mp; do
-    umount -fl "$mp" 2>/dev/null || true
-  done
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] && umount -fl "$mp" 2>/dev/null || true
+  done < <(awk -v p="${JAIL_PATH}/" 'index($2, p) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r)
+
+  if awk -v p="${JAIL_PATH}/" 'index($2, p) == 1 {f=1; exit} END {exit !f}' /proc/mounts 2>/dev/null; then
+    _runloi "Vẫn còn điểm mount đang hoạt động trong ${JAIL_PATH}, đã dừng để bảo vệ dữ liệu hệ thống!"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
 
   rm -rf "${JAIL_PATH:?}"/{bin,lib,lib64,sbin,usr,dev,etc,tmp,var}
 

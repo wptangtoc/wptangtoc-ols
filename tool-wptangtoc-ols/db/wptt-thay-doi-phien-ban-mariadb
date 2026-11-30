@@ -151,23 +151,33 @@ mkdir -p /usr/local/backup-website/move-db-version
 
 backup_database_wptt() {
   local NAME=$1
+  unset DB_User_web DB_Password_web DB_Name_web
   wptt_load_vhost_conf "$NAME" 2>/dev/null
 
-  [[ -z "$NAME" || -z "$DB_Name_web" ]] && return 1
+  [[ -z "$NAME" ]] && return 1
+  [[ -z "$DB_Name_web" ]] && return 0
   mkdir -p "/usr/local/backup-website/move-db-version/$NAME"
 
   _runing "Sao lưu Database Website: $NAME"
+
+  if [[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    _runloi "Tên Database của $NAME chứa ký tự không hợp lệ!"
+    return 1
+  fi
 
   unset password_database_website_giai_ma
   password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
   [[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="$DB_Password_web" #không mã hoá trả tuơng thích nguợc
 
-  local TEMP_CNF=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
+  local TEMP_CNF
+  TEMP_CNF=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
   chmod 600 "$TEMP_CNF"
+  local password_cnf_escaped="${password_database_website_giai_ma//\\/\\\\}"
+  password_cnf_escaped="${password_cnf_escaped//\"/\\\"}"
   cat >"$TEMP_CNF" <<EOF
 [client]
 user=${DB_User_web}
-password=${password_database_website_giai_ma}
+password="${password_cnf_escaped}"
 host=localhost
 max_allowed_packet=1G
 default-character-set=utf8mb4
@@ -178,37 +188,35 @@ quote-names
 max_allowed_packet=1G
 single-transaction
 EOF
+  unset password_database_website_giai_ma password_cnf_escaped
 
-
-#begin local sql bảo mật
-# 1. Khai báo hàm xử lý lỗi dùng chung ngay tại chỗ
-wptt_abort_db_injection() {
-	_runloi "$1"
-	sleep 2
-	[[ "$2" == "98" ]] && exec /etc/wptt/wptt-db-main 1
-	return 2>/dev/null || exit 1
-}
-
-# 2. Thực thi kiểm tra 3 lớp bằng toán tử ngắn mạch (&&)
-[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
-#end local sql bảo mật
-
+  local dump_file="" dump_rc=1 integrity_ok=0
   if [[ "$sql_gz" == '1' ]]; then
-    mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | gzip >"/usr/local/backup-website/move-db-version/$NAME/$NAME.sql.gz"
+    dump_file="/usr/local/backup-website/move-db-version/$NAME/$NAME.sql.gz"
+    ( set -o pipefail; mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | gzip >"$dump_file" )
+    dump_rc=$?
+    if [[ $dump_rc -eq 0 && -s "$dump_file" ]] && gzip -t "$dump_file" >/dev/null 2>&1; then
+      integrity_ok=1
+    fi
   elif [[ "$sql_gz" == '2' ]]; then
-    mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | zstd >"/usr/local/backup-website/move-db-version/$NAME/$NAME.sql.zst"
+    dump_file="/usr/local/backup-website/move-db-version/$NAME/$NAME.sql.zst"
+    ( set -o pipefail; mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | zstd >"$dump_file" )
+    dump_rc=$?
+    if [[ $dump_rc -eq 0 && -s "$dump_file" ]] && zstd -t "$dump_file" >/dev/null 2>&1; then
+      integrity_ok=1
+    fi
   else
-    mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false >"/usr/local/backup-website/move-db-version/$NAME/$NAME.sql"
+    dump_file="/usr/local/backup-website/move-db-version/$NAME/$NAME.sql"
+    mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false >"$dump_file"
+    dump_rc=$?
+    if [[ $dump_rc -eq 0 && -s "$dump_file" ]]; then
+      integrity_ok=1
+    fi
   fi
   rm -f "${TEMP_CNF:?}"
 
-  local check_file_error=0
-  if [[ "$sql_gz" == '1' ]]; then check_file_error=$(du -k "/usr/local/backup-website/move-db-version/$NAME/$NAME.sql.gz" 2>/dev/null | awk '{print $1}'); fi
-  if [[ "$sql_gz" == '2' ]]; then check_file_error=$(du -k "/usr/local/backup-website/move-db-version/$NAME/$NAME.sql.zst" 2>/dev/null | awk '{print $1}'); fi
-  if [[ "$sql_gz" != '1' && "$sql_gz" != '2' ]]; then check_file_error=$(du -k "/usr/local/backup-website/move-db-version/$NAME/$NAME.sql" 2>/dev/null | awk '{print $1}'); fi
-
-  if ((check_file_error < 10)); then
-    _runloi "Sao lưu Database Website: $NAME (File rỗng hoặc lỗi)"
+  if [[ $integrity_ok -ne 1 ]]; then
+    _runloi "Sao lưu Database Website: $NAME thất bại (Mã lỗi: $dump_rc hoặc file hỏng/rỗng)"
     rm -rf "/usr/local/backup-website/move-db-version/${NAME:?}"
     return 1
   else
@@ -217,6 +225,8 @@ wptt_abort_db_injection() {
   fi
 }
 
+backup_failed=0
+failed_backup_domains=()
 if [ "$(ls -A /etc/wptt/vhost 2>/dev/null | grep -v '^\.\.conf$' | sort -uV)" ]; then
 	for filepath in /etc/wptt/vhost/.*.conf; do
 		[[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
@@ -229,9 +239,19 @@ if [ "$(ls -A /etc/wptt/vhost 2>/dev/null | grep -v '^\.\.conf$' | sort -uV)" ];
 			continue
 		fi
     if [[ "$domain" == ?*.?* && -d "/usr/local/lsws/$domain/html" ]]; then
-      backup_database_wptt "$domain"
+      if ! backup_database_wptt "$domain"; then
+        backup_failed=1
+        failed_backup_domains+=("$domain")
+      fi
     fi
   done
+fi
+
+if (( backup_failed != 0 )); then
+  echo -e "\n${C_RED}❌ LỖI NGHIÊM TRỌNG: Sao lưu Database thất bại cho các domain: ${failed_backup_domains[*]}${C_RESET}"
+  echo -e "${C_YELLOW}Hệ thống đã HỦY BỎ tiến trình nâng/hạ cấp MariaDB trước khi xóa dữ liệu cũ để bảo vệ toàn vẹn Database!${C_RESET}\n"
+  [[ -n "$ngung_monit_rebuild" ]] && systemctl start monit
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 # ==============================================================================
@@ -362,8 +382,9 @@ else
   query_cache_size='50M'
 fi
 
-if cat /etc/*release 2>/dev/null | grep -q "Ubuntu"; then
-  duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
+if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+  duong_dan_cau_hinh_mariadb="/etc/mysql/mariadb.conf.d/50-server.cnf"
+  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
 else
   duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/server.cnf"
 fi
@@ -482,12 +503,14 @@ password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 
 
 _runing "Đang cấu hình Root Password và bảo mật sơ bộ..."
+db_admin_user="${database_admin_username:-wordpressadmin}"
 mariadb <<EOF
 use mysql;
 FLUSH PRIVILEGES;
-CREATE USER 'wordpressadmin'@'localhost' IDENTIFIED BY '$password_database_root';
-GRANT ALL PRIVILEGES ON *.* TO 'wordpressadmin'@'localhost' WITH GRANT OPTION;
-DROP USER IF EXISTS 'root'@'localhost';
+CREATE USER IF NOT EXISTS '${db_admin_user}'@'localhost' IDENTIFIED BY '${password_database_root}';
+ALTER USER '${db_admin_user}'@'localhost' IDENTIFIED BY '${password_database_root}';
+GRANT ALL PRIVILEGES ON *.* TO '${db_admin_user}'@'localhost' WITH GRANT OPTION;
+$( [[ "$db_admin_user" != "root" ]] && echo "DROP USER IF EXISTS 'root'@'localhost';" )
 FLUSH PRIVILEGES;
 EOF
 _rundone "Cấu hình User System thành công"
@@ -516,16 +539,18 @@ quote-names
 max_allowed_packet=1G
 EOF
 
-	for filepath in /etc/wptt/vhost/.*.conf; do
-		[[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+restore_failed=0
+failed_restore_domains=()
+for filepath in /etc/wptt/vhost/.*.conf; do
+  [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
 
-		domain="${filepath##*/}" #cắt hết / ở phía truớc chỉ dữ giá trị / ở sau còn dữ lại như: .wptangtoc.com.conf
-		domain="${domain%.conf}" #cắt .conf ở phía sau => còn: .wptangtoc.com
-		domain="${domain#.}" #cắt . ở phía truớc => còn wptangtoc.com
+  domain="${filepath##*/}" #cắt hết / ở phía truớc chỉ dữ giá trị / ở sau còn dữ lại như: .wptangtoc.com.conf
+  domain="${domain%.conf}" #cắt .conf ở phía sau => còn: .wptangtoc.com
+  domain="${domain#.}" #cắt . ở phía truớc => còn wptangtoc.com
 
-		if [[ "$domain" != ?*.?* ]]; then #yêu cầu phải có dấu . trong domain thì mới gọi là domain đúng, nếu không có . thì continue nhảy qua for 
-			continue
-		fi
+  if [[ "$domain" != ?*.?* ]]; then #yêu cầu phải có dấu . trong domain thì mới gọi là domain đúng, nếu không có . thì continue nhảy qua for 
+    continue
+  fi
 
   if [[ "$domain" == ?*.?* && -d "/usr/local/backup-website/move-db-version/$domain" ]]; then
     unset DB_User_web DB_Password_web DB_Name_web password_database_website_giai_ma
@@ -534,24 +559,27 @@ EOF
     if [[ -n "$DB_Name_web" ]]; then
       _runing "Đang Rebuild Database: $domain"
 
-	  #begin local sql bảo mật
-	  # 1. Khai báo hàm xử lý lỗi dùng chung ngay tại chỗ
-	  wptt_abort_db_injection() {
-		  _runloi "$1"
-		  sleep 2
-		  continue
-	  }
+      if [[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        _runloi "Tên Database của $domain chứa ký tự không hợp lệ!"
+        restore_failed=1
+        failed_restore_domains+=("$domain")
+        continue
+      fi
+      if [[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        _runloi "Tên User Database của $domain chứa ký tự không hợp lệ!"
+        restore_failed=1
+        failed_restore_domains+=("$domain")
+        continue
+      fi
 
-# 2. Thực thi kiểm tra 3 lớp bằng toán tử ngắn mạch (&&)
-[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
-[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
-
-#end local sql bảo mật
-
-password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
-[[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="$DB_Password_web" #không mã hoá trả tuơng thích nguợc
-[[ "$password_database_website_giai_ma" =~ [[:space:]\'\"\`\\] ]] && wptt_abort_db_injection "Mật khẩu USer Database chứa ký tự cấm (khoảng trắng, dấu nháy, backtick...)!" "$1"
-
+      password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
+      [[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="$DB_Password_web" #không mã hoá trả tuơng thích nguợc
+      if [[ "$password_database_website_giai_ma" =~ [[:space:]\'\"\`\\] ]]; then
+        _runloi "Mật khẩu User Database của $domain chứa ký tự cấm!"
+        restore_failed=1
+        failed_restore_domains+=("$domain")
+        continue
+      fi
 
       mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS ${DB_Name_web};"
       mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "CREATE DATABASE IF NOT EXISTS ${DB_Name_web};"
@@ -562,20 +590,36 @@ password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
       _rundone "Đã khởi tạo vỏ Database: $domain"
 
       _runing "Đang Khôi phục dữ liệu (Import SQL): $domain"
+      restore_rc=1
       if [[ -f "/usr/local/backup-website/move-db-version/$domain/$domain.sql.zst" ]]; then
-        zstd -d <"/usr/local/backup-website/move-db-version/$domain/$domain.sql.zst" | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" --ssl-verify-server-cert=false
+        ( set -o pipefail; zstd -d <"/usr/local/backup-website/move-db-version/$domain/$domain.sql.zst" | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" --ssl-verify-server-cert=false )
+        restore_rc=$?
       elif [[ -f "/usr/local/backup-website/move-db-version/$domain/$domain.sql.gz" ]]; then
-        zcat "/usr/local/backup-website/move-db-version/$domain/$domain.sql.gz" | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" --ssl-verify-server-cert=false
+        ( set -o pipefail; zcat "/usr/local/backup-website/move-db-version/$domain/$domain.sql.gz" | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" --ssl-verify-server-cert=false )
+        restore_rc=$?
       elif [[ -f "/usr/local/backup-website/move-db-version/$domain/$domain.sql" ]]; then
         mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" --ssl-verify-server-cert=false <"/usr/local/backup-website/move-db-version/$domain/$domain.sql"
+        restore_rc=$?
       fi
-      _rundone "Import dữ liệu Database: $domain thành công"
+
+      if [[ $restore_rc -eq 0 ]]; then
+        _rundone "Import dữ liệu Database: $domain thành công"
+      else
+        _runloi "Import dữ liệu Database: $domain thất bại (Mã lỗi: $restore_rc)"
+        restore_failed=1
+        failed_restore_domains+=("$domain")
+      fi
     fi
   fi
 done
 
-# Dọn dẹp
-rm -rf /usr/local/backup-website/move-db-version
+# Chỉ xóa bản backup tạm khi TOÀN BỘ restore đều thành công
+if (( restore_failed == 0 )); then
+  rm -rf /usr/local/backup-website/move-db-version
+else
+  echo -e "\n${C_RED}⚠️ CẢNH BÁO: Khôi phục Database thất bại cho: ${failed_restore_domains[*]}${C_RESET}"
+  echo -e "${C_YELLOW}Bản sao lưu được giữ lại tại /usr/local/backup-website/move-db-version để bạn khôi phục thủ công.${C_RESET}\n"
+fi
 rm -f "${TEMP_CNF_ROOT:?}"
 
 # ==============================================================================

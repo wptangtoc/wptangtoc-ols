@@ -43,6 +43,7 @@ EOF
 chmod 700 /etc/wptt/tmp 2>/dev/null
 
 TMP_WORKSPACE=""
+SCRIPT_ROUTE="${1:-}"
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
@@ -54,6 +55,14 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+
+wptt_exit_menu() {
+  if [[ -n "${TMP_WORKSPACE:-}" && -d "$TMP_WORKSPACE" ]]; then
+    /bin/rm -rf -- "${TMP_WORKSPACE:?}"
+  fi
+  TMP_WORKSPACE=""
+  wptt_quay_ve_menu "${SCRIPT_ROUTE:-}" "$@"
+}
 
 TMP_WORKSPACE="$(mktemp -d -p "/etc/wptt/tmp" ssh_port.XXXXXX)" || {
   echo -e "${C_RED}❌ Lỗi: Không thể tạo thư mục tạm an toàn!${C_RESET}"
@@ -72,7 +81,7 @@ echo -e "${C_CYAN}╰───────────────────�
 # Kiểm tra quyền ghi file cấu hình
 if [[ ! -w /etc/ssh/sshd_config ]]; then
   echo -e "${C_RED}❌ Lỗi: File /etc/ssh/sshd_config không có quyền ghi!${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 
 # ==============================================================================
@@ -93,7 +102,7 @@ fi
 
 if ((ssh_dang_chay == 0)); then
   echo -e "\n${C_RED}❌ Lỗi: Dịch vụ SSH (sshd/ssh/ssh.socket) đang không hoạt động trên hệ thống!${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 
 # ==============================================================================
@@ -116,7 +125,7 @@ if [[ -z "$port" ]]; then
   read -r port
 
   if [[ "$port" == "0" || -z "$port" ]]; then
-    wptt_quay_ve_menu "${1:-}" 0
+    wptt_exit_menu 0
   fi
 fi
 
@@ -128,7 +137,7 @@ port="${port//[[:space:]]/}"
 if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
   echo -e "\n${C_RED}❌ Lỗi: Cổng (Port) không hợp lệ! Vui lòng nhập số nguyên từ 1 đến 65535.${C_RESET}"
   sleep 2
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 
 # Chuẩn hóa loại bỏ số 0 ở đầu (VD: 0222 -> 222)
@@ -138,13 +147,13 @@ port_checkssh="$((10#$port_checkssh))"
 if ((port == port_checkssh)); then
   echo -e "\n${C_YELLOW}⚠ Cổng $port chính là cổng SSH hiện tại. Không cần thay đổi!${C_RESET}"
   sleep 2
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 
 if ((port == 80 || port == 443)); then
   echo -e "\n${C_RED}❌ Lỗi: Cổng $port dành riêng cho máy chủ web HTTP/HTTPS!${C_RESET}"
   sleep 2
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 
 # Kiểm tra trùng OpenLiteSpeed WebGUI
@@ -153,7 +162,7 @@ if [[ ! -f /usr/local/lsws/conf/disablewebconsole ]] && [[ -f /usr/local/lsws/ad
   if [[ -n "$port_webgui_ols" && "$port" == "$port_webgui_ols" ]]; then
     echo -e "\n${C_RED}❌ Lỗi: Cổng $port đang được gán cho OpenLiteSpeed WebAdmin GUI!${C_RESET}"
     sleep 2
-    wptt_quay_ve_menu "${1:-}" 1
+    wptt_exit_menu 1
   fi
 fi
 
@@ -166,7 +175,7 @@ if [[ -f "$duong_dan_cau_hinh_mariadb" ]]; then
   if [[ -n "$port_mariadb_remote" && "$port" == "$port_mariadb_remote" ]]; then
     echo -e "\n${C_RED}❌ Lỗi: Cổng $port đang được MariaDB sử dụng!${C_RESET}"
     sleep 2
-    wptt_quay_ve_menu "${1:-}" 1
+    wptt_exit_menu 1
   fi
 fi
 
@@ -205,7 +214,7 @@ check_port_listen() {
 if check_port_listen "$port"; then
   echo -e "\n${C_RED}❌ Lỗi: Cổng $port hiện đang bị chiếm dụng bởi một tiến trình khác trên hệ thống!${C_RESET}"
   sleep 2
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 
 # ==============================================================================
@@ -283,9 +292,15 @@ thuc_hien_rollback_toan_dien() {
   echo -e "\n${C_RED}❌ PHÁT HIỆN SỰ CỐ: $ly_do${C_RESET}"
   echo -e "${C_CYAN}➜ Kích hoạt Rollback: Đang khôi phục cấu hình SSH về cổng $port_checkssh...${C_RESET}"
 
-  # 1. Khôi phục sshd_config nguyên bản & biến cấu hình WPTangToc
+  # 1. Khôi phục sshd_config nguyên bản, drop-in sshd_config.d & biến cấu hình WPTangToc
   if [[ -f "$TMP_WORKSPACE/sshd_config.bkwptt" ]]; then
     /bin/cp -fp -- "$TMP_WORKSPACE/sshd_config.bkwptt" /etc/ssh/sshd_config
+  fi
+  if [[ -d "$TMP_WORKSPACE/sshd_config.d_bak" ]]; then
+    for bak_dropin in "$TMP_WORKSPACE/sshd_config.d_bak"/*.conf; do
+      [[ -f "$bak_dropin" ]] || continue
+      /bin/cp -fp -- "$bak_dropin" "/etc/ssh/sshd_config.d/$(basename "$bak_dropin")"
+    done
   fi
   wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "port_ssh=$port_checkssh" 2>/dev/null || true
 
@@ -353,7 +368,7 @@ EOF
   echo -e "  - Tường lửa đã khôi phục. Phiên làm việc của bạn không bị gián đoạn."
   sleep 3
 
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 }
 
 # ==============================================================================
@@ -366,7 +381,7 @@ msg_info2="${C_BOLD_WHITE}Port mới:${C_RESET} ${C_GREEN}$port${C_RESET}"
 
 if ! wptt_xac_nhan "$msg_title" "$msg_info1" "$msg_info2" "Đồng ý (Lưu cấu hình ngay)" "Không đồng ý (Hủy thao tác)"; then
   echo -e "${C_YELLOW}Đã hủy thao tác đổi cổng SSH.${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 0
+  wptt_exit_menu 0
 fi
 
 echo ""
@@ -395,7 +410,7 @@ if ! /usr/sbin/sshd -t -f "$TMP_SSHD_CONF" >/dev/null 2>&1; then
   _runloi "$CURRENT_TASK"
   echo -e "${C_RED}Lỗi cú pháp SSHD phát hiện trên bản tạm! Đã hủy thao tác.${C_RESET}"
   sleep 3
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_exit_menu 1
 fi
 _rundone "$CURRENT_TASK"
 
@@ -472,9 +487,11 @@ _runing "$CURRENT_TASK"
 
 # Đồng bộ port_ssh vào cấu hình trên các file drop-in nếu cloud image tạo sẵn
 if [[ -d /etc/ssh/sshd_config.d ]]; then
+  /bin/mkdir -p "$TMP_WORKSPACE/sshd_config.d_bak"
   for dropin_file in /etc/ssh/sshd_config.d/*.conf; do
     [[ -f "$dropin_file" ]] || continue
     if grep -qE '^[[:space:]]*[Pp]ort[[:space:]]+[0-9]+' "$dropin_file" 2>/dev/null; then
+      /bin/cp -fp -- "$dropin_file" "$TMP_WORKSPACE/sshd_config.d_bak/$(basename "$dropin_file")"
       /bin/sed -i -E "s/^[[:space:]]*[Pp]ort[[:space:]]+[0-9]+/Port $port/g" "$dropin_file"
     fi
   done
@@ -587,4 +604,4 @@ left_text "Tường lửa đã mở cổng $port và đóng cổng cũ $port_che
 left_text "${C_YELLOW}Lưu ý:${C_RESET} Bạn cần kết nối lại với flag: ${C_GREEN}ssh -p $port user@server_ip${C_RESET}" 2
 echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 
-wptt_quay_ve_menu "${1:-}" 0 "enter"
+wptt_exit_menu 0 "enter"

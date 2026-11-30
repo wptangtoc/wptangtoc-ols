@@ -54,6 +54,22 @@ if ! wptt_xac_nhan "Bạn có chắc chắn muốn tiến hành Rebuild hệ th�
   wptt_quay_ve_menu "${1:-}" 0
 fi
 
+# Lưu giữ cấu hình Remote DB hiện tại (nếu có) trước khi gỡ/cài lại gói MariaDB
+if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+  duong_dan_cau_hinh_mariadb="/etc/mysql/mariadb.conf.d/50-server.cnf"
+  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
+else
+  duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/mariadb-server.cnf"
+  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/server.cnf"
+fi
+
+existing_remote_port=""
+existing_bind_address=""
+if [[ -f "$duong_dan_cau_hinh_mariadb" ]]; then
+  existing_remote_port=$(grep -iE '^[[:space:]]*port[[:space:]]*=' "$duong_dan_cau_hinh_mariadb" | tail -n 1 | grep -oE '[0-9]+' || true)
+  existing_bind_address=$(grep -iE '^[[:space:]]*bind-address[[:space:]]*=' "$duong_dan_cau_hinh_mariadb" | tail -n 1 | awk -F'=' '{gsub(/[[:space:]]/, "", $2); print $2}' || true)
+fi
+
 echo ""
 _runing "Đang dừng dịch vụ MariaDB Server..."
 systemctl stop mariadb.service >/dev/null 2>&1
@@ -105,7 +121,7 @@ else
 fi
 
 # Nhận diện đường dẫn file config chuẩn
-if cat /etc/*release 2>/dev/null | grep -q "Ubuntu"; then
+if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
   duong_dan_cau_hinh_mariadb="/etc/mysql/mariadb.conf.d/50-server.cnf"
   [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
 else
@@ -143,8 +159,18 @@ sed -i '/^interactive_timeout/d' "$duong_dan_cau_hinh_mariadb"
 sed -i '/^skip-log-bin/d' "$duong_dan_cau_hinh_mariadb"
 sed -i '/^skip-networking/d' "$duong_dan_cau_hinh_mariadb"
 
-# Đóng gói cấu hình tối ưu thành 1 khối (Sử dụng table_open_cache chuẩn)
-C_CONFIG="skip-log-bin\nskip-networking\ntable_open_cache = 2000\nkey_buffer_size = ${buffer_db}M\ninnodb_buffer_pool_size = ${tong_ram_mb_db}M\nmax_connections = $max_connections\ntmp_table_size = ${db_table_size}M\nmax_heap_table_size = ${db_table_size}M\nthread_cache_size = 81\nmax_allowed_packet = 64M\nwait_timeout = 60\ninteractive_timeout = 60"
+# Bảo toàn cấu hình Remote DB nếu đang mở cổng từ xa; ngược lại bật skip-networking
+if [[ -n "$existing_remote_port" || -n "$existing_bind_address" ]]; then
+  sed -i '/^port[[:space:]]*=/d' "$duong_dan_cau_hinh_mariadb"
+  sed -i '/^bind-address[[:space:]]*=/d' "$duong_dan_cau_hinh_mariadb"
+  net_config=""
+  [[ -n "$existing_remote_port" ]] && net_config+="port=${existing_remote_port}\n"
+  [[ -n "$existing_bind_address" ]] && net_config+="bind-address=${existing_bind_address}\n"
+  C_CONFIG="skip-log-bin\n${net_config}table_open_cache = 2000\nkey_buffer_size = ${buffer_db}M\ninnodb_buffer_pool_size = ${tong_ram_mb_db}M\nmax_connections = $max_connections\ntmp_table_size = ${db_table_size}M\nmax_heap_table_size = ${db_table_size}M\nthread_cache_size = 81\nmax_allowed_packet = 64M\nwait_timeout = 60\ninteractive_timeout = 60"
+else
+  # Đóng gói cấu hình tối ưu thành 1 khối (Sử dụng table_open_cache chuẩn)
+  C_CONFIG="skip-log-bin\nskip-networking\ntable_open_cache = 2000\nkey_buffer_size = ${buffer_db}M\ninnodb_buffer_pool_size = ${tong_ram_mb_db}M\nmax_connections = $max_connections\ntmp_table_size = ${db_table_size}M\nmax_heap_table_size = ${db_table_size}M\nthread_cache_size = 81\nmax_allowed_packet = 64M\nwait_timeout = 60\ninteractive_timeout = 60"
+fi
 
 # Chỉ chèn query cache nếu version nhỏ hơn 10.8
 lowest_version=$(printf '%s\n%s\n' "10.8" "$checkmaria" | sort -V | head -n1)

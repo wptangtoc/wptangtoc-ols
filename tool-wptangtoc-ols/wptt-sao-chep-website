@@ -195,10 +195,61 @@ task_init="Khởi tạo hệ thống và Virtual Host cho $NAME2"
 _runing "$task_init"
 
 wptt_heal_user_locks() {
-  local lock_files=("/etc/passwd.lock" "/etc/shadow.lock" "/etc/group.lock" "/etc/gshadow.lock" "/etc/subuid.lock" "/etc/subgid.lock")
+  local lock_files=(
+    "/etc/passwd.lock"
+    "/etc/shadow.lock"
+    "/etc/group.lock"
+    "/etc/gshadow.lock"
+    "/etc/subuid.lock"
+    "/etc/subgid.lock"
+  )
+
+  local has_any_lock=0
   for lock in "${lock_files[@]}"; do
-    [[ -f "$lock" ]] && /bin/rm -f -- "$lock" 2>/dev/null
+    if [[ -f "$lock" ]]; then
+      has_any_lock=1
+      break
+    fi
   done
+  ((has_any_lock == 0)) && return 0
+
+  local proc_regex="^(useradd|usermod|userdel|groupadd|groupdel|chage|passwd|vipw|pwck)$"
+  local btime=0
+  btime=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null || echo 0)
+
+  for lock in "${lock_files[@]}"; do
+    [[ -f "$lock" ]] || continue
+
+    local lock_mtime=0
+    lock_mtime=$(stat -c %Y "$lock" 2>/dev/null || echo 0)
+
+    if ((btime > 0 && lock_mtime < btime)); then
+      /bin/rm -f -- "$lock" 2>/dev/null || true
+      wptt_logs "WARN" "Đã dọn lock mồ côi do sập nguồn: $lock" 2>/dev/null || true
+      continue
+    fi
+
+    if pgrep -x "$proc_regex" >/dev/null 2>&1; then
+      local wait_count=0
+      while pgrep -x "$proc_regex" >/dev/null 2>&1 && [[ -f "$lock" ]] && ((wait_count < 15)); do
+        sleep 0.2
+        ((wait_count++))
+      done
+
+      if ! pgrep -x "$proc_regex" >/dev/null 2>&1 && [[ -f "$lock" ]]; then
+        /bin/rm -f -- "$lock" 2>/dev/null || true
+        wptt_logs "WARN" "Đã dọn lock mồ côi sau khi tiến trình terminal kia bị ngắt: $lock" 2>/dev/null || true
+      fi
+    else
+      sleep 0.3
+      if ! pgrep -x "$proc_regex" >/dev/null 2>&1 && [[ -f "$lock" ]]; then
+        /bin/rm -f -- "$lock" 2>/dev/null || true
+        wptt_logs "WARN" "Đã dọn lock mồ côi: $lock (Không có tiến trình chạy)" 2>/dev/null || true
+      fi
+    fi
+  done
+
+  return 0
 }
 
 random_suffix_USER="$(openssl rand -hex 2 2>/dev/null)"
@@ -455,7 +506,21 @@ php_ver_chon="${php_ver_chon//[-._]/}"
 sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/vhosts/$NAME2/$NAME2.conf"
 
 PHP_EXEC=("/usr/local/lsws/lsphp${php_ver_chon}/bin/php")
+if [[ ! -x "${PHP_EXEC[0]}" ]]; then
+  fallback_php="$(ls -1 /usr/local/lsws/lsphp*/bin/php 2>/dev/null | sort -V | tail -n 1)"
+  if [[ -n "$fallback_php" && -x "$fallback_php" ]]; then
+    PHP_EXEC=("$fallback_php")
+  elif command -v php >/dev/null 2>&1; then
+    PHP_EXEC=("$(command -v php)")
+  else
+    _runloi "Nhân bản dữ liệu và đồng bộ cấu hình"
+    echo -e "\n${C_RED}❌ Lỗi: Không tìm thấy binary PHP (lsphp${php_ver_chon}) khả dụng!${C_RESET}"
+    /bin/rm -f -- "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "$route_flag" 1 "enter"
+  fi
+fi
 WP_CLI_FLAGS=(--allow-root --quiet --skip-plugins --skip-themes --skip-packages)
+WP_CLI_USER_FLAGS=(--quiet --skip-plugins --skip-themes --skip-packages)
 
 IS_SQLITE_SOURCE=0
 if [[ -f "/usr/local/lsws/$NAME/html/wp-content/db.php" ]] && grep -qi "sqlite" "/usr/local/lsws/$NAME/html/wp-content/db.php" 2>/dev/null; then
@@ -466,9 +531,17 @@ fi
 if ((IS_SQLITE_SOURCE == 0)) && [[ -n "${DB_Name_web:-}" ]]; then
   (
     echo "SET AUTOCOMMIT=0; SET UNIQUE_CHECKS=0; SET FOREIGN_KEY_CHECKS=0;"
-    mariadb-dump --defaults-extra-file="$TEMP_CNF_ROOT" --single-transaction --quick --routines --triggers "$DB_Name_web" --ssl-verify-server-cert=false 2>/dev/null
+    mariadb-dump --defaults-extra-file="$TEMP_CNF_ROOT" --single-transaction --quick --routines --triggers "$DB_Name_web" --ssl-verify-server-cert=false 2>/dev/null || exit 1
     echo "SET FOREIGN_KEY_CHECKS=1; SET UNIQUE_CHECKS=1; SET AUTOCOMMIT=1; COMMIT;"
   ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$database" --ssl-verify-server-cert=false >/dev/null 2>&1
+  pipe_rc=("${PIPESTATUS[@]}")
+  if ((pipe_rc[0] != 0 || pipe_rc[1] != 0)); then
+    /bin/rm -f -- "${TEMP_CNF_ROOT:-}"
+    TEMP_CNF_ROOT=""
+    _runloi "Nhân bản dữ liệu và đồng bộ cấu hình"
+    echo -e "\n${C_RED}❌ Lỗi: Sao chép database thất bại (dump=${pipe_rc[0]}, import=${pipe_rc[1]})!${C_RESET}"
+    wptt_quay_ve_menu "$route_flag" 1 "enter"
+  fi
 fi
 /bin/rm -f -- "${TEMP_CNF_ROOT:?}"
 TEMP_CNF_ROOT=""
@@ -492,41 +565,47 @@ chown -Rh "$USER:$USER" "$duong_dan_nguon_moi"
 if [[ -f "$duong_dan_nguon_moi/wp-config.php" ]]; then
   sed -i "/WP_SITEURL/d" "$duong_dan_nguon_moi/wp-config.php"
   sed -i "/WP_HOME/d" "$duong_dan_nguon_moi/wp-config.php"
+
+  # Đổi config DB & Salt Key (Batch WP-CLI không tải WP core)
+  if ! timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_HOST 'localhost' --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 ||
+     ! timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_NAME "$database" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 ||
+     ! timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_USER "$username" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 ||
+     ! timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_PASSWORD --prompt --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" <<<"$password" >/dev/null 2>&1; then
+    _runloi "Nhân bản dữ liệu và đồng bộ cấu hình"
+    echo -e "\n${C_RED}❌ Lỗi: Không thể cập nhật thông tin kết nối Database trong wp-config.php!${C_RESET}"
+    wptt_quay_ve_menu "$route_flag" 1 "enter"
+  fi
+
+  clone_cache_salt="${NAME2}_$(openssl rand -hex 4)"
+  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set WP_CACHE_KEY_SALT "$clone_cache_salt" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 || true
+  # Nếu web nguồn có khai báo WP_REDIS_PREFIX (được redis-cache ưu tiên cao hơn WP_CACHE_KEY_SALT) -> đổi riêng cho web đích để chống đụng key cache
+  if grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_PREFIX['\"]" "$duong_dan_nguon_moi/wp-config.php"; then
+    timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set WP_REDIS_PREFIX "$clone_cache_salt" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 || true
+  fi
+
+  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config shuffle-salts --force --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 || true
+
+  # Xử lý hằng số SQLite TRƯỚC khi chạy wp search-replace (và giữ nguyên hằng số bắt buộc cho SQLite)
+  if ((IS_SQLITE_SOURCE == 1)); then
+    timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set WP_SQLITE_AST_DRIVER true --raw --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 || true
+    timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_ENGINE "'sqlite'" --raw --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 || true
+  fi
+
+  chown "$USER:$USER" "$duong_dan_nguon_moi/wp-config.php" 2>/dev/null || true
 fi
-
-# Đổi config DB & Salt Key (Batch WP-CLI không tải WP core)
-timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_HOST 'localhost' --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_NAME "$database" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_USER "$username" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_PASSWORD --prompt --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" <<<"$password" >/dev/null 2>&1
-
-clone_cache_salt="${NAME2}_$(openssl rand -hex 4)"
-timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set WP_CACHE_KEY_SALT "$clone_cache_salt" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-# Nếu web nguồn có khai báo WP_REDIS_PREFIX (được redis-cache ưu tiên cao hơn WP_CACHE_KEY_SALT) -> đổi riêng cho web đích để chống đụng key cache
-if [[ -f "$duong_dan_nguon_moi/wp-config.php" ]] && grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_PREFIX['\"]" "$duong_dan_nguon_moi/wp-config.php"; then
-  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set WP_REDIS_PREFIX "$clone_cache_salt" --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-fi
-
-timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config shuffle-salts --force --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
 
 cd "$duong_dan_nguon_moi" || exit 1
 
-# Tìm kiếm thay thế URL (Tốc độ cao nhờ bỏ qua plugins/themes)
-timeout 180 "${PHP_EXEC[@]}" /usr/local/bin/wp search-replace "//${NAME}" "//${NAME2}" --path="$duong_dan_nguon_moi" --all-tables "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-timeout 180 "${PHP_EXEC[@]}" /usr/local/bin/wp search-replace "/usr/local/lsws/${NAME}/html" "/usr/local/lsws/${NAME2}/html" --path="$duong_dan_nguon_moi" --all-tables "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
+# Tìm kiếm thay thế URL dưới quyền user vhost (chống chạy PHP/WP-CLI bằng root)
+timeout 180 /sbin/runuser -u "$USER" -- "${PHP_EXEC[@]}" /usr/local/bin/wp search-replace "//${NAME}" "//${NAME2}" --path="$duong_dan_nguon_moi" --all-tables "${WP_CLI_USER_FLAGS[@]}" >/dev/null 2>&1 || true
+timeout 180 /sbin/runuser -u "$USER" -- "${PHP_EXEC[@]}" /usr/local/bin/wp search-replace "/usr/local/lsws/${NAME}/html" "/usr/local/lsws/${NAME2}/html" --path="$duong_dan_nguon_moi" --all-tables "${WP_CLI_USER_FLAGS[@]}" >/dev/null 2>&1 || true
 
-# Xử lý SQLite riêng
+# Tối ưu lại tệp SQLite sau khi search-replace (không xóa hằng số SQLite cần thiết)
 if ((IS_SQLITE_SOURCE == 1)); then
-  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set WP_SQLITE_AST_DRIVER true --raw --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config set DB_ENGINE "'sqlite'" --raw --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-
   if [[ -f "$duong_dan_nguon_moi/wp-content/database/.ht.sqlite" ]] && command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$duong_dan_nguon_moi/wp-content/database/.ht.sqlite" "VACUUM;" >/dev/null 2>&1
+    sqlite3 "$duong_dan_nguon_moi/wp-content/database/.ht.sqlite" "VACUUM;" >/dev/null 2>&1 || true
   fi
-
-  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config delete WP_SQLITE_AST_DRIVER --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-  timeout 30 "${PHP_EXEC[@]}" /usr/local/bin/wp config delete DB_ENGINE --type=constant --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1
-  chown -Rh "$USER:$USER" "$duong_dan_nguon_moi/wp-content/database" 2>/dev/null
+  chown -Rh "$USER:$USER" "$duong_dan_nguon_moi/wp-content/database" 2>/dev/null || true
 fi
 
 _rundone "Nhân bản dữ liệu và đồng bộ cấu hình" "từ $NAME sang $NAME2"
@@ -690,14 +769,10 @@ if [[ -n "${REDIS_MASTER_PASS:-}" ]]; then
       if [[ "$acl_out" != *"OK"* ]]; then
         acl_out="$(REDISCLI_AUTH="$raw_master_pass" "$cache_cli" -s "$socket_path" ACL SETUSER "$redis_acl_user" "${ACL_RULES_KEYDB[@]}" 2>&1 || true)"
       fi
-      if [[ "$acl_out" != *"OK"* ]]; then
-        acl_out="$("$cache_cli" -s "$socket_path" -a "$raw_master_pass" --no-auth-warning ACL SETUSER "$redis_acl_user" "${ACL_RULES_KEYDB[@]}" 2>&1 || true)"
-      fi
 
       if [[ "$acl_out" == *"OK"* ]]; then
         # Lưu cấu hình ACL xuống ổ cứng và làm sạch sẵn DB ID mới cấp phát
-        REDISCLI_AUTH="$raw_master_pass" "$cache_cli" -s "$socket_path" ACL SAVE >/dev/null 2>&1 || \
-          "$cache_cli" -s "$socket_path" -a "$raw_master_pass" --no-auth-warning ACL SAVE >/dev/null 2>&1 || true
+        REDISCLI_AUTH="$raw_master_pass" "$cache_cli" -s "$socket_path" ACL SAVE >/dev/null 2>&1 || true
         REDISCLI_AUTH="$raw_master_pass" "$cache_cli" -s "$socket_path" -n "$redis_db_id" FLUSHDB ASYNC >/dev/null 2>&1 || true
 
         # Ghi thông tin ACL mới vào file cấu hình VHost của website nhân bản (.NAME2.conf)

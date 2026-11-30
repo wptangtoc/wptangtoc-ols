@@ -222,7 +222,21 @@ if [[ -n "$HOME_DEV" && -n "$ROOT_DEV" && "$HOME_DEV" != "$ROOT_DEV" ]]; then
     done
 
     SECURE_HOME_BACKUP=$(mktemp -d)
-    cp -a /home/. "$SECURE_HOME_BACKUP/" 2>/dev/null || true
+    home_bytes=$(du -sb /home 2>/dev/null | awk '{print $1}')
+    home_bytes=${home_bytes:-0}
+    avail_bytes=$(df -B1 --output=avail "$SECURE_HOME_BACKUP" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+    avail_bytes=${avail_bytes:-0}
+    if (( avail_bytes <= home_bytes )); then
+      rm -rf "$SECURE_HOME_BACKUP" || true
+      echo -e "\e[31mTHẤT BẠI: Không đủ dung lượng trống tại $(dirname "$SECURE_HOME_BACKUP") để sao lưu /home (cần ${home_bytes} bytes, còn ${avail_bytes} bytes).\e[0m"
+      exit 1
+    fi
+
+    if ! cp -a /home/. "$SECURE_HOME_BACKUP/"; then
+      rm -rf "$SECURE_HOME_BACKUP" || true
+      echo -e "\e[31mTHẤT BẠI: Không thể sao lưu dữ liệu /home trước khi gộp phân vùng. Hủy tiến trình để bảo vệ dữ liệu.\e[0m"
+      exit 1
+    fi
 
     for user_dir in /home/*; do
       if [[ -d "$user_dir" ]]; then
@@ -252,20 +266,31 @@ if [[ -n "$HOME_DEV" && -n "$ROOT_DEV" && "$HOME_DEV" != "$ROOT_DEV" ]]; then
       clear
       echo -e "\e[31mTHẤT BẠI: Không thể ngắt kết nối ổ /home.\e[0m"
       echo "Vui lòng khởi động lại (reboot) máy chủ và chạy lại kịch bản từ /root."
+      rm -rf "$SECURE_HOME_BACKUP" || true
       exit 1
     fi
 
     if ! lvremove -y "$HOME_DEV" >/dev/null 2>&1; then
       mount "$HOME_DEV" /home 2>/dev/null || true
+      rm -rf "$SECURE_HOME_BACKUP" || true
       echo -e "\e[31mTHẤT BẠI: Lỗi khi xóa Logical Volume.\e[0m"
       exit 1
     fi
 
-    lvextend -l +100%FREE "$ROOT_DEV" >/dev/null 2>&1 || true
+    if ! lvextend -l +100%FREE "$ROOT_DEV" >/dev/null 2>&1; then
+      echo -e "\e[31mTHẤT BẠI: Lỗi khi mở rộng phân vùng gốc ($ROOT_DEV). Dữ liệu sao lưu /home vẫn được giữ an toàn tại: $SECURE_HOME_BACKUP\e[0m"
+      exit 1
+    fi
     if [[ "$FS_TYPE" == "xfs" ]]; then
-      xfs_growfs / >/dev/null 2>&1 || true
+      if ! xfs_growfs / >/dev/null 2>&1; then
+        echo -e "\e[31mTHẤT BẠI: Lỗi khi mở rộng hệ thống tệp XFS (/). Dữ liệu sao lưu /home vẫn được giữ an toàn tại: $SECURE_HOME_BACKUP\e[0m"
+        exit 1
+      fi
     else
-      resize2fs "$ROOT_DEV" >/dev/null 2>&1 || true
+      if ! resize2fs "$ROOT_DEV" >/dev/null 2>&1; then
+        echo -e "\e[31mTHẤT BẠI: Lỗi khi mở rộng hệ thống tệp ($ROOT_DEV). Dữ liệu sao lưu /home vẫn được giữ an toàn tại: $SECURE_HOME_BACKUP\e[0m"
+        exit 1
+      fi
     fi
 
     sed -i '/[[:space:]]\/home[[:space:]]/d' /etc/fstab || true

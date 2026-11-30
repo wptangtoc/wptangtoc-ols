@@ -41,9 +41,9 @@ run_audit() {
     AUDIT_RESULTS+=("${C_RED}[FAIL]${C_RESET} Lỗ hổng quyền truy cập /etc/passwd")
   fi
 
-  # 2. /etc/shadow (0, 000, 400 - Fix lỗi hiển thị stat)
+  # 2. /etc/shadow (0, 000, 400 trên RHEL; 640 nhóm shadow trên Debian/Ubuntu)
   perm_shadow=$(stat -c %a /etc/shadow 2>/dev/null)
-  if [[ "$perm_shadow" == "0" || "$perm_shadow" == "000" || "$perm_shadow" == "400" ]]; then
+  if [[ "$perm_shadow" == "0" || "$perm_shadow" == "000" || "$perm_shadow" == "400" ]] || { { [[ -f /etc/debian_version ]] || grep -qiE 'ubuntu|debian' /etc/os-release 2>/dev/null; } && [[ "$perm_shadow" == "640" ]]; }; then
     AUDIT_RESULTS+=("${C_GREEN}[PASS]${C_RESET} Mật khẩu hệ thống /etc/shadow đã khóa chặt")
     ((SCORE++))
   else
@@ -164,7 +164,12 @@ auto_fix_security() {
 
   # 1. Fix File Permissions
   chmod 644 /etc/passwd
-  chmod 000 /etc/shadow
+  if [[ -f /etc/debian_version ]] || grep -qiE 'ubuntu|debian' /etc/os-release 2>/dev/null; then
+    chmod 640 /etc/shadow
+    chgrp shadow /etc/shadow 2>/dev/null || true
+  else
+    chmod 000 /etc/shadow
+  fi
 
   # 2. Fix Kernel Parameters
   cat <<EOF >/etc/sysctl.d/99-wptt-security.conf
@@ -187,11 +192,39 @@ kernel.randomize_va_space = 2
 EOF
   sysctl -p /etc/sysctl.d/99-wptt-security.conf >/dev/null 2>&1
 
-  # 3. Fix SSH Config
-  sed -i -E 's/^#?X11Forwarding.*/X11Forwarding no/' /etc/ssh/sshd_config
-  sed -i -E 's/^#?MaxAuthTries.*/MaxAuthTries 4/' /etc/ssh/sshd_config
-  sed -i -E 's/^#?PermitEmptyPasswords.*/PermitEmptyPasswords no/' /etc/ssh/sshd_config
-  systemctl restart sshd >/dev/null 2>&1
+  # 3. Fix SSH Config (An toàn trên bản sao tạm + kiểm tra sshd -t -f trước khi áp dụng)
+  local tmp_sshd=""
+  tmp_sshd="$(mktemp /tmp/wptt_cis_sshd_XXXXXX)"
+  if [[ -n "$tmp_sshd" && -f /etc/ssh/sshd_config ]]; then
+    cp -a /etc/ssh/sshd_config "$tmp_sshd"
+    if grep -qE '^[#[:space:]]*X11Forwarding[[:space:]]+' "$tmp_sshd"; then
+      sed -i -E 's/^[#[:space:]]*X11Forwarding.*/X11Forwarding no/' "$tmp_sshd"
+    else
+      printf '\nX11Forwarding no\n' >>"$tmp_sshd"
+    fi
+    if grep -qE '^[#[:space:]]*MaxAuthTries[[:space:]]+' "$tmp_sshd"; then
+      sed -i -E 's/^[#[:space:]]*MaxAuthTries.*/MaxAuthTries 4/' "$tmp_sshd"
+    else
+      printf '\nMaxAuthTries 4\n' >>"$tmp_sshd"
+    fi
+    if grep -qE '^[#[:space:]]*PermitEmptyPasswords[[:space:]]+' "$tmp_sshd"; then
+      sed -i -E 's/^[#[:space:]]*PermitEmptyPasswords.*/PermitEmptyPasswords no/' "$tmp_sshd"
+    else
+      printf '\nPermitEmptyPasswords no\n' >>"$tmp_sshd"
+    fi
+
+    if /usr/sbin/sshd -t -f "$tmp_sshd" 2>/dev/null; then
+      mv -T -- "$tmp_sshd" /etc/ssh/sshd_config
+      if systemctl is-active --quiet ssh 2>/dev/null; then
+        systemctl reload ssh >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1
+      else
+        systemctl reload sshd >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1
+      fi
+    else
+      rm -f -- "$tmp_sshd"
+      echo -e "${C_RED}Cảnh báo: Cấu hình SSH mới không vượt qua kiểm tra sshd -t, đã giữ nguyên bản cũ.${C_RESET}"
+    fi
+  fi
 
   echo -e "${C_GREEN}Vá lỗi hoàn tất! 15/15 Hạng mục đã được Đổ Bê Tông Cốt Thép.${C_RESET}"
   sleep 2

@@ -298,23 +298,32 @@ fi
 
 # Bổ sung CHỐT CHẶN BẢO MẬT DB trước khi nạp
 if [[ "$duong_dan_thu_path_sql" == *".sql.zst" ]]; then
-	if ! zstd -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
-		_runloi "File SQL.ZST bị hỏng cấu trúc (Corrupt)!"
-		rm -f "${TEMP_CNF_ROOT}"
-		wptt_quay_ve_menu "${1:-}" 1
-	fi
+  if ! command -v zstd &>/dev/null; then
+    if command -v dnf &>/dev/null; then
+      dnf install zstd -y -q >/dev/null 2>&1
+    elif command -v yum &>/dev/null; then
+      yum install zstd -y -q >/dev/null 2>&1
+    elif command -v apt-get &>/dev/null; then
+      apt-get update -q >/dev/null 2>&1 && apt-get install zstd -y -qq >/dev/null 2>&1
+    fi
+  fi
+  if ! zstd -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
+    _runloi "File SQL.ZST bị hỏng cấu trúc (Corrupt)!"
+    rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 elif [[ "$duong_dan_thu_path_sql" == *".sql.gz" ]]; then
-	if ! gzip -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
-		_runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
-		rm -f "${TEMP_CNF_ROOT}"
-		wptt_quay_ve_menu "${1:-}" 1
-	fi
+  if ! gzip -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
+    _runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
+    rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 elif [[ "$duong_dan_thu_path_sql" == *".sql" ]]; then
-	if ! head -c 65536 "$duong_dan_thu_path_sql" | grep -qaiE 'CREATE TABLE|INSERT INTO|DROP TABLE|MariaDB dump|MySQL dump|/\*!'; then
-		_runloi "File SQL bị hỏng cấu trúc (Corrupt)!"
-		rm -f "${TEMP_CNF_ROOT}"
-		wptt_quay_ve_menu "${1:-}" 1
-	fi
+  if ! head -c 65536 "$duong_dan_thu_path_sql" | grep -qaiE 'CREATE TABLE|INSERT INTO|DROP TABLE|MariaDB dump|MySQL dump|/\*!'; then
+    _runloi "File SQL bị hỏng cấu trúc (Corrupt)!"
+    rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 fi
 
 clear
@@ -431,7 +440,15 @@ _runing "$khoi_phuc_database website $NAME"
 if command -v pv &>/dev/null; then
   echo "" # Tạo khoảng trống để vẽ thanh PV
   if [[ "$duong_dan_thu_path_sql" == *".sql.zst" ]]; then
-    if ! command -v zstd &>/dev/null; then dnf install zstd -y -q >/dev/null 2>&1; fi
+    if ! command -v zstd &>/dev/null; then
+      if command -v dnf &>/dev/null; then
+        dnf install zstd -y -q >/dev/null 2>&1
+      elif command -v yum &>/dev/null; then
+        yum install zstd -y -q >/dev/null 2>&1
+      elif command -v apt-get &>/dev/null; then
+        apt-get update -q >/dev/null 2>&1 && apt-get install zstd -y -qq >/dev/null 2>&1
+      fi
+    fi
     (
       echo "$INIT_SQL"
       pv -w 78 -f -p -N "Tiến độ DB" "$duong_dan_thu_path_sql" | zstd -d
@@ -495,9 +512,20 @@ if [[ $IMPORT_STATUS -eq 0 ]]; then
 
   if [[ "$RENAME_QUERY" != "RENAME TABLE " ]]; then
     RENAME_QUERY=${RENAME_QUERY%, }
-    mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "$RENAME_QUERY;" 2>/dev/null
-    if [[ $? -eq 0 ]]; then
+    if mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "$RENAME_QUERY;" 2>/dev/null; then
       mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TRASH}\`; DROP DATABASE IF EXISTS \`${DB_TEMP}\`;" 2>/dev/null
+    else
+      mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TEMP}\`; DROP DATABASE IF EXISTS \`${DB_TRASH}\`;" 2>/dev/null
+      _runloi "$khoi_phuc_database website $NAME (Lỗi RENAME TABLE Atomic Swap, DB giữ nguyên)"
+      if [[ -n "${bao_tri_restore_atomic:-}" && -f "/usr/local/lsws/$NAME/html/.maintenance" ]]; then
+        rm -f "/usr/local/lsws/$NAME/html/.maintenance"
+      fi
+      rm -f "${TEMP_CNF_ROOT}"
+      flock -u 200
+      exec 200>&-
+      rm -f "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null
+      rm -f "/etc/wptt/tmp/lock_chmod_watcher_${NAME:?}.active" 2>/dev/null
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
     fi
   else
     mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TRASH}\`; DROP DATABASE IF EXISTS \`${DB_TEMP}\`;" 2>/dev/null
@@ -507,6 +535,9 @@ else
   mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TEMP}\`;" 2>/dev/null
   _runloi "$khoi_phuc_database website $NAME (Có lỗi xảy ra, DB giữ nguyên)"
 
+  if [[ -n "${bao_tri_restore_atomic:-}" && -f "/usr/local/lsws/$NAME/html/.maintenance" ]]; then
+    rm -f "/usr/local/lsws/$NAME/html/.maintenance"
+  fi
   #nếu database bị lỗi khi khôi phục thì ngừng tiến trình luôn
   rm -f "${TEMP_CNF_ROOT}"
   flock -u 200
@@ -763,6 +794,15 @@ else
       wptt_quay_ve_menu "${1:-}" 1 "enter"
     fi
   elif [[ "$file" == *".tar.zst" ]]; then
+    if ! command -v zstd &>/dev/null; then
+      if command -v dnf &>/dev/null; then
+        dnf install zstd -y -q >/dev/null 2>&1
+      elif command -v yum &>/dev/null; then
+        yum install zstd -y -q >/dev/null 2>&1
+      elif command -v apt-get &>/dev/null; then
+        apt-get update -q >/dev/null 2>&1 && apt-get install zstd -y -qq >/dev/null 2>&1
+      fi
+    fi
     if ! tar --use-compress-program="zstd" -tf "$duong_dan_thu_muc_ma_nguon" >/dev/null 2>&1; then
       _runloi "Lỗi: File .tar.zst bị hỏng! Bảo lưu nguyên vẹn mã nguồn cũ."
 
@@ -937,8 +977,8 @@ clear
 # BẢNG TÓM TẮT THÀNH CÔNG
 # ==============================================================================
 unset thong_bao_ma_nguon thong_bao_sql
-thong_bao_sql=$(echo "$duong_dan_thu_path_sql" | sed 's/_[0-9]\+phut_//' | cut -f6 -d '/' | grep "^$NAME" | sed "s/^$NAME//g" | cut -f1 -d '.')
-thong_bao_ma_nguon=$(echo "$duong_dan_thu_muc_ma_nguon" | sed 's/_[0-9]\+phut_//' | cut -f6 -d '/' | grep "^$NAME" | sed "s/^$NAME//g" | cut -f1 -d '.')
+thong_bao_sql=$(basename "$duong_dan_thu_path_sql" | sed 's/_[0-9]\+phut_//' | grep "^$NAME" | sed "s/^$NAME//g" | cut -f1 -d '.')
+thong_bao_ma_nguon=$(basename "$duong_dan_thu_muc_ma_nguon" | sed 's/_[0-9]\+phut_//' | grep "^$NAME" | sed "s/^$NAME//g" | cut -f1 -d '.')
 
 echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_BOLD_WHITE}$khoi_phuc_website $NAME thành công${C_RESET}"

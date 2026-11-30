@@ -183,23 +183,30 @@ fi
 
 # Bổ sung CHỐT CHẶN BẢO MẬT DB trước khi nạp
 if [[ "$duong_dan_thu_path_sql" == *".sql.zst" ]]; then
-	if ! zstd -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
-		_runloi "File SQL.ZST bị hỏng cấu trúc (Corrupt)!"
-		rm -f "${TEMP_CNF_ROOT}"
-		wptt_quay_ve_menu "${1:-}" 1
-	fi
+  if ! command -v zstd >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -q >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd >/dev/null 2>&1
+    else
+      dnf install zstd -y -q >/dev/null 2>&1 || yum install zstd -y -q >/dev/null 2>&1
+    fi
+  fi
+  if ! zstd -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
+    _runloi "File SQL.ZST bị hỏng cấu trúc (Corrupt)!"
+    rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 elif [[ "$duong_dan_thu_path_sql" == *".sql.gz" ]]; then
-	if ! gzip -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
-		_runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
-		rm -f "${TEMP_CNF_ROOT}"
-		wptt_quay_ve_menu "${1:-}" 1
-	fi
+  if ! gzip -t "$duong_dan_thu_path_sql" >/dev/null 2>&1; then
+    _runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
+    rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 elif [[ "$duong_dan_thu_path_sql" == *".sql" ]]; then
-	if ! head -c 65536 "$duong_dan_thu_path_sql" | grep -qaiE 'CREATE TABLE|INSERT INTO|DROP TABLE|MariaDB dump|MySQL dump|/\*!'; then
-		_runloi "File SQL bị hỏng cấu trúc (Corrupt)!"
-		rm -f "${TEMP_CNF_ROOT}"
-		wptt_quay_ve_menu "${1:-}" 1
-	fi
+  if ! head -c 65536 "$duong_dan_thu_path_sql" | grep -qaiE 'CREATE TABLE|INSERT INTO|DROP TABLE|MariaDB dump|MySQL dump|/\*!'; then
+    _runloi "File SQL bị hỏng cấu trúc (Corrupt)!"
+    rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 fi
 
 
@@ -232,14 +239,32 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
   fi
 fi
 
-wptt_abort_db_injection() {
-  _runloi "$1"
-  sleep 2
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+wptt_nhapdb_cleanup() {
+  local drop_temp="${1:-0}"
+  if [[ "$drop_temp" == "1" && -n "${TEMP_CNF_ROOT:-}" && -f "${TEMP_CNF_ROOT}" ]]; then
+    [[ -n "${DB_TEMP:-}" ]] && mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TEMP}\`;" 2>/dev/null
+    [[ -n "${DB_TRASH:-}" ]] && mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TRASH}\`;" 2>/dev/null
+  fi
+  if [[ -n "${bao_tri_restore_atomic:-}" && -f "/usr/local/lsws/$NAME/html/.maintenance" ]]; then
+    rm -f "/usr/local/lsws/$NAME/html/.maintenance"
+  fi
+  [[ -n "${TEMP_CNF_ROOT:-}" ]] && rm -f "${TEMP_CNF_ROOT}" 2>/dev/null
+  if [[ -n "${LOCK_FILE:-}" ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&- 2>/dev/null || true
+    rm -f "$LOCK_FILE" 2>/dev/null
+  fi
 }
 
-[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!"
-[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!"
+wptt_abort_db_injection() {
+  _runloi "$1"
+  wptt_nhapdb_cleanup 1
+  sleep 2
+  wptt_quay_ve_menu "${2:-}" 1 "enter"
+}
+
+[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
+[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
 
 password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password"
@@ -320,11 +345,12 @@ if [[ -f $wp_config_php_path ]]; then
 		echo -e "  các tệp tin hệ điều hành, tiến trình này đã bị chặn tự động an toàn."
 		echo -e "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
 		echo -e "${C_CYAN}  HƯỚNG DẪN CÁCH KHẮC PHỤC:${C_RESET}"
-		echo -e "  1. Truy cập thư mục: ${C_YELLOW}$path${C_RESET}"
+		echo -e "  1. Truy cập thư mục: ${C_YELLOW}/usr/local/lsws/$NAME/html${C_RESET}"
 		echo -e "  2. Xóa liên kết ảo wp-config.php hiện tại đi."
 		echo -e "  3. Copy/Tạo lại một file wp-config.php vật lý (file thật) vào đó."
 		echo -e "  4. Chạy lại tính năng này sau khi đã xử lý xong."
 		echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
+		wptt_nhapdb_cleanup 1
 		wptt_quay_ve_menu "${1:-}" 1 "enter"
 	fi
 
@@ -336,7 +362,8 @@ if [[ -f $wp_config_php_path ]]; then
 	if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
 	  wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
 	  _runloi "Không xác định được phiên bản PHP"
-	  return 1 2>/dev/null || exit 1
+	  wptt_nhapdb_cleanup 1
+	  wptt_quay_ve_menu "${1:-}" 1 "enter"
 	fi
 	WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp )
 
@@ -456,13 +483,12 @@ if [[ $IMPORT_STATUS -eq 0 ]]; then
 
   if [[ "$RENAME_QUERY" != "RENAME TABLE " ]]; then
     RENAME_QUERY=${RENAME_QUERY%, }
-    mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "$RENAME_QUERY;" 2>/dev/null
-
-    if [[ $? -eq 0 ]]; then
+    if mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "$RENAME_QUERY;" 2>/dev/null; then
       khoi_phuc_database_status='1'
       mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TRASH}\`; DROP DATABASE IF EXISTS \`${DB_TEMP}\`;" 2>/dev/null
     else
       unset khoi_phuc_database_status
+      mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TEMP}\`; DROP DATABASE IF EXISTS \`${DB_TRASH}\`;" 2>/dev/null
     fi
   else
     khoi_phuc_database_status='1'
@@ -498,7 +524,7 @@ fi
 clear
 
 if [[ -n "$khoi_phuc_database_status" ]]; then
-  thong_bao_sql=$(echo "$duong_dan_thu_path_sql" | cut -f6 -d '/' | grep "^$NAME" | sed "s/^$NAME//g" | cut -f1 -d '.')
+  thong_bao_sql=$(basename "$duong_dan_thu_path_sql" | grep "^$NAME" | sed "s/^$NAME//g" | cut -f1 -d '.')
   echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   center_text "${C_BOLD_WHITE}$khoi_phuc_database $NAME thành công${C_RESET}"
   echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
