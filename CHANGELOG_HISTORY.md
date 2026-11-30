@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.4.2.5
+
+## 🚀 WPTangToc OLS v8.4.2.5
+
+### 🚀 Tính năng mới
+- **Hỗ trợ nguyên bản ZSTD:** Tích hợp sâu thuật toán nén ZSTD tốc độ cao vào toàn bộ quy trình sao lưu, khôi phục website và quản lý cơ sở dữ liệu, giúp tối ưu hóa không gian lưu trữ và tăng tốc độ xử lý dữ liệu.
+
+### 🛠️ Tối ưu hệ thống
+- **Hiệu năng xử lý dữ liệu lớn vượt trội:** Tận dụng tối đa sức mạnh đa luồng CPU cho việc nén và giải nén tệp mã nguồn cũng như cơ sở dữ liệu, rút ngắn đáng kể thời gian thực thi các tác vụ nặng trên máy chủ.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.4
 
 ## 🚀 WPTangToc OLS v8.4.2.4
