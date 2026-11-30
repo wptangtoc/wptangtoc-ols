@@ -1,6 +1,25 @@
 #!/usr/bin/env bats
 # Regression & E2E tests for critical logic, security, and cross-platform fixes
 
+
+
+# Nó chạy 8 kịch bản kiểm tra tự động (trong thư mục tạm riêng, không đụng hệ thống thật) để xác nhận các lỗi nghiêm trọng nhất vừa sửa thực sự hoạt động đúng:
+
+# 1. Kiểm tra dung lượng ổ cứng trước khi backup không bị cộng trùng 3–6 lần hay lỗi số thập phân.
+# 2. Kiểm tra bộ lọc quét virus YARA không bỏ sót file WordPress core bị nhiễm mã độc.
+# 3. Kiểm tra mã hóa/giải mã AES (wptt_ma_hoa/wptt_giai_ma) không làm hỏng mật khẩu bắt đầu bằng -n/-e và báo lỗi rõ khi thiếu file khóa.
+# 4. Kiểm tra các script service/ bắt đúng mã lỗi và huy-lscache chạy đúng lệnh WP-CLI.
+# 5. Kiểm tra wptt-preload-cache2 cô lập đúng /etc/hosts và wptt-chuyen-huong không còn lỗi khoảng trắng gây HTTP 500.
+# 6. Kiểm tra Cloudflare/SSL giữ nguyên khóa Base64 =, chạy subprocess an toàn và không dùng cờ sai usermod -R.
+# 7. Kiểm tra User Panel không còn chạy DROP/CREATE DATABASE bằng user thường, xóa mã nguồn đúng cách và không tự pkill chính mình.
+# 8. Kiểm tra trình cài đặt Ubuntu/AlmaLinux và các lỗi WordPress trọng yếu (WPTT_SECURE_TMP, CACHE_TRASH_DIR, escape LIKE).
+
+# Lợi ích thực tế:
+
+# • Chống tái phát lỗi (Regression): Sau này khi cộng đồng sửa code, thêm tính năng mới, chỉ cần chạy bats tests/24-critical-logic-fixes.bats (mất ~2 giây) là biết ngay có vô tình
+# làm hỏng lại lỗi cũ nào không.
+# • Tự tin trước khi đóng gói phát hành: Không cần cài lại cả VPS để test tay từng lỗi nhỏ mỗi lần release phiên bản mới.
+
 setup() {
   REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
   TEST_TMP="$(mktemp -d)"
@@ -8,6 +27,18 @@ setup() {
 
 teardown() {
   [[ -n "${TEST_TMP:-}" && -d "$TEST_TMP" ]] && rm -rf -- "${TEST_TMP:?}"
+}
+
+read_repo_file() {
+  local rel_path="$1"
+  if [[ -f "$REPO_ROOT/$rel_path" ]]; then
+    cat "$REPO_ROOT/$rel_path"
+  elif command -v git >/dev/null 2>&1; then
+    # CI chạy wptangtoc-ols --auto ngay tại $GITHUB_WORKSPACE nên installer tự xóa wptangtoc-ols-<os> sau khi cài
+    git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" show "HEAD:$rel_path"
+  else
+    return 1
+  fi
 }
 
 @test "E2E 1. [Backup Disk Check] wptt-check-disk-dieu-kien-backup không cộng trùng thư mục và không lỗi số thập phân" {
@@ -115,8 +146,12 @@ teardown() {
 }
 
 @test "E2E 8. [Installers & WP] Khắc phục lỗi tạo /etc/wptt/tmp, export WPTT_SECURE_TMP, \%s, CACHE_TRASH_DIR và escape LIKE" {
-  grep -q 'export WPTT_SECURE_TMP' "$REPO_ROOT/wptangtoc-ols-ubuntu"
-  ! grep -q "printf '\\\\%s" "$REPO_ROOT/wptangtoc-ols-almalinux"
+  local ubuntu_installer alma_installer
+  ubuntu_installer="$(read_repo_file "wptangtoc-ols-ubuntu")"
+  alma_installer="$(read_repo_file "wptangtoc-ols-almalinux")"
+
+  grep -q 'export WPTT_SECURE_TMP' <<<"$ubuntu_installer"
+  ! grep -q "printf '\\\\%s" <<<"$alma_installer"
   grep -q 'CACHE_TRASH_DIR=' "$REPO_ROOT/tool-wptangtoc-ols/wptt-install-wordpress2"
   grep -q 'OLD_PREFIX_LIKE=' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/thay-doi-tien-to"
   grep -q 'else' "$REPO_ROOT/tool-wptangtoc-ols/wptt-wordpress-main"
