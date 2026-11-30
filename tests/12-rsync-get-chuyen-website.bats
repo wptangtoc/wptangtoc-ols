@@ -1,4 +1,4 @@
- #!/usr/bin/env bats
+#!/usr/bin/env bats
 
 # WPTangToc OLS - RSYNC MOVE (MIGRATION) TESTS
 export SCRIPT_GOC="/etc/wptt/chuyen-web/get-rsync-move"

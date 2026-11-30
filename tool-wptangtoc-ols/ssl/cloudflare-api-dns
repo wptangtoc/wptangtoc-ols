@@ -223,10 +223,12 @@ wptt_logs "INFO" "Thiết lập Cloudflare DNS API website $NAME "
 # Mã hóa AES-256 (Ép phẳng chuỗi bằng tr -d)
 key_ma_hoa_api_cloudflare=$(wptt_ma_hoa "$KEY" | tr -d '\n\r')
 
-# Lưu dưới dạng file Bash Source (.conf) thay vì .ini
-echo "dns_cloudflare_email='$email_cloudflare'
-dns_cloudflare_api_key='${key_ma_hoa_api_cloudflare}'" >"/etc/wptt/.cloudflare/wptt-$NAME.conf"
-
+# Lưu dưới dạng file Bash Source (.conf) với quyền 600 ngay từ lúc tạo (chống race condition), sau đó khóa 400
+(
+  umask 077
+  printf "dns_cloudflare_email='%s'\ndns_cloudflare_api_key='%s'\n" \
+    "$email_cloudflare" "$key_ma_hoa_api_cloudflare" >"/etc/wptt/.cloudflare/wptt-$NAME.conf"
+)
 chmod 400 "/etc/wptt/.cloudflare/wptt-$NAME.conf" # Siêu bảo vệ, read-only cho root
 
 # Cài đặt gói Python Certbot Cloudflare nếu chưa có (tương thích cả Ubuntu/Debian và AlmaLinux/RHEL)
@@ -240,35 +242,64 @@ if ! python3 -c 'import certbot_dns_cloudflare' >/dev/null 2>&1; then
   fi
 fi
 
-# Tạo File Tạm an toàn bằng mktemp để tránh rủi ro Symlink Attack
-TMP_ZONE=$(mktemp)
+# Tạo File Tạm an toàn trong /etc/wptt/tmp + dọn dẹp tự động
+mkdir -p /etc/wptt/tmp 2>/dev/null || true
+chmod 700 /etc/wptt/tmp 2>/dev/null || true
+TMP_ZONE="$(mktemp -p /etc/wptt/tmp cf_zone.XXXXXX)"
+trap '[[ -n "${TMP_ZONE:-}" && -f "$TMP_ZONE" ]] && /bin/rm -f -- "${TMP_ZONE:?}" 2>/dev/null || true' EXIT
 
-# Hàm xác thực Zone ID
+CF_NET_FAIL=0
+
+# Hàm xác thực Zone ID (có timeout, retry, tách stderr để không nhận Traceback làm Zone ID)
 function dns_coudflare_xac_thuc_zones() {
-  local target_domain=$1
-  AUTH_HEADERS=("X-Auth-Email: $email_cloudflare" "X-Auth-Key: $KEY")
-  
-  # Dùng curl gọi API và Python để parse JSON lấy Zone ID
-  curl -s -X GET "https://api.cloudflare.com/client/v4/zones?name=$target_domain" \
-    "${AUTH_HEADERS[@]/#/-H}" \
-    -H "Content-Type: application/json" |
-    python3 -c "import sys,json;data=json.loads(sys.stdin.read()); print(data['result'][0]['id'] if 'result' in data and data['result'] else '')" >"$TMP_ZONE" 2>&1
+  local target_domain="$1"
+  local resp="" curl_rc=0
+
+  resp="$(curl -sS --connect-timeout 5 --max-time 15 --retry 2 --retry-delay 1 \
+    -X GET "https://api.cloudflare.com/client/v4/zones?name=$target_domain" \
+    -H "X-Auth-Email: $email_cloudflare" \
+    -H "X-Auth-Key: $KEY" \
+    -H "Content-Type: application/json" 2>/dev/null)" || curl_rc=$?
+
+  if ((curl_rc != 0)); then
+    CF_NET_FAIL=1
+    : >"$TMP_ZONE"
+    return 2
+  fi
+
+  printf '%s' "$resp" | python3 -c '
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict) and data.get("success") is True:
+        res = data.get("result") or []
+        if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+            print(res[0].get("id", ""))
+except Exception:
+    pass
+' >"$TMP_ZONE" 2>/dev/null || : >"$TMP_ZONE"
 }
 
 # Thực thi xác thực dựa trên tên miền gốc hoặc subdomain
 if [[ -n "$check_dns_subdomain" ]]; then
-  dns_coudflare_xac_thuc_zones "$subdomain_to_domain"
+  dns_coudflare_xac_thuc_zones "$subdomain_to_domain" || true
 else
-  dns_coudflare_xac_thuc_zones "$NAME"
+  dns_coudflare_xac_thuc_zones "$NAME" || true
 fi
 
-# Đọc kết quả Zone ID
-ZONE_ID=$(cat "$TMP_ZONE")
-rm -f "${TMP_ZONE:?}"
+# Đọc và validate chặt định dạng Zone ID (32 ký tự hex)
+ZONE_ID="$(tr -d '[:space:]' <"$TMP_ZONE" 2>/dev/null || true)"
+/bin/rm -f -- "${TMP_ZONE:?}" 2>/dev/null || true
+TMP_ZONE=""
+
+if [[ ! "$ZONE_ID" =~ ^[a-fA-F0-9]{32}$ ]]; then
+  ZONE_ID=""
+fi
 
 # ==============================================================================
-# BÁO CÁO KẾT QUẢ
+# BÁO CÁO KẾT QUẢ & ROLLBACK NẾU XÁC THỰC THẤT BẠI
 # ==============================================================================
+cf_status_rc=0
 if [[ -n "$ZONE_ID" ]]; then
   _rundone "Xác thực API và Mã hóa dữ liệu thành công"
   
@@ -281,19 +312,26 @@ if [[ -n "$ZONE_ID" ]]; then
   left_text "  Trạng thái        : ${C_GREEN}Dữ liệu đã mã hóa (Zero Trust). Sẵn sàng Cài SSL.${C_RESET}" 2
   echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 else
-  rm -f "/etc/wptt/.cloudflare/wptt-${NAME:?}.conf"
+  cf_status_rc=1
+  /bin/rm -f -- "/etc/wptt/.cloudflare/wptt-${NAME:?}.conf" 2>/dev/null || true
   _runloi "Xác thực API Cloudflare thất bại"
   
   echo -e "\n${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_BOLD_WHITE}LỖI KẾT NỐI API CLOUDFLARE${C_RESET}"
+  center_text "${C_BOLD_WHITE}LỖI KẾT NỐI API CLOUDFLARE (ĐÃ TỰ ĐỘNG ROLLBACK)${C_RESET}"
   echo -e "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  left_text "  Nguyên nhân 1: Bạn nhập sai Email đăng nhập Cloudflare." 2
-  left_text "  Nguyên nhân 2: Bạn nhập sai Global API Key." 2
-  left_text "  Cách xử lý   : Vui lòng kiểm tra lại thông tin và thử lại." 2
+  if ((CF_NET_FAIL == 1)); then
+    left_text "  Nguyên nhân : Mất kết nối mạng hoặc quá thời gian chờ tới API Cloudflare." 2
+  else
+    left_text "  Nguyên nhân 1: Bạn nhập sai Email đăng nhập Cloudflare." 2
+    left_text "  Nguyên nhân 2: Bạn nhập sai Global API Key hoặc API trả lỗi 5xx." 2
+  fi
+  left_text "  Cách xử lý   : Hệ thống đã xóa file cấu hình lỗi. Vui lòng kiểm tra và thử lại." 2
   echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 fi
 
 check_menu_wptangtoc_active=${1:-}
 if [[ "$check_menu_wptangtoc_active" == "98" ]]; then
+  trap - EXIT
   exec /etc/wptt/ssl/cloudflare-api-dns-main 1
 fi
+exit "$cf_status_rc"

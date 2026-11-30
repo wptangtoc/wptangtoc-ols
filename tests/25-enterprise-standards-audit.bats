@@ -1,0 +1,147 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Enterprise Standards & Security Audit (Hermetic / Repo-Level)
+# ==============================================================================
+# Chạy độc lập ngay trên máy cá nhân (không cần root, không cần VPS) VÀ trên CI.
+# Quét cả Core (tool-wptangtoc-ols), User Panel (tool-wptangtoc-ols-user) và tests/.
+# ==============================================================================
+
+load 'helpers/wptt_test_helper'
+
+setup() {
+  wptt_test_init
+}
+
+teardown() {
+  wptt_test_cleanup
+}
+
+# Thu thập danh sách toàn bộ shell script trong Core & User Panel
+_collect_repo_scripts() {
+  local out_file="$1"
+  : >"$out_file"
+
+  local dir fpath first_line
+  for dir in "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user"; do
+    [[ -d "$dir" ]] || continue
+    while IFS= read -r -d '' fpath; do
+      first_line=""
+      IFS= read -r -n 128 first_line <"$fpath" 2>/dev/null || true
+      [[ "$first_line" == $'\x7f'* ]] && continue
+      if [[ "$first_line" == "#!"*"sh"* || "$fpath" == *.sh ]]; then
+        printf '%s\n' "$fpath" >>"$out_file"
+      fi
+    done < <(find "$dir" \
+      -type f \
+      ! -name '*.c' ! -name '*.go' ! -name '*.yar' ! -name '*.md' ! -name '*.txt' \
+      ! -name '*.json' ! -name '*.yml' ! -name '*.yaml' ! -name '*.zip' ! -name '*.tar*' \
+      ! -name '*.gz' ! -name '*.sig' ! -name '*.key' ! -name '*.php' ! -name '*.sql' \
+      ! -name '*.conf' ! -name '*.cnf' ! -name '*.service' ! -name '*.timer' \
+      ! -name '*.png' ! -name '*.jpg' ! -name '*.o' ! -name '*.so' \
+      -print0)
+  done
+}
+
+@test "Enterprise 1. [Syntax] Toàn bộ scripts trong Core & User Panel phải pass bash -n" {
+  local list_file="$TEST_TMP/scripts.list"
+  _collect_repo_scripts "$list_file"
+  [[ -s "$list_file" ]]
+
+  run bash -c 'xargs -r -P 4 -n 50 bash -n < "$1"' _ "$list_file"
+  wptt_assert_status 0
+}
+
+@test "Enterprise 2. [CRLF] Không có ký tự CRLF (\\r) ở dòng Shebang trên Core, User Panel và tests/*.bats" {
+  local list_file="$TEST_TMP/crlf.list"
+  _collect_repo_scripts "$list_file"
+  for f in "$REPO_ROOT"/tests/*.bats "$REPO_ROOT"/tests/helpers/*.bash; do
+    [[ -f "$f" ]] && printf '%s\n' "$f" >>"$list_file"
+  done
+
+  local bad=""
+  bad="$(LC_ALL=C xargs -r awk 'FNR == 1 && /\r$/ { printf "%s:1: CRLF detected\n", FILENAME }' <"$list_file")"
+  if [[ -n "$bad" ]]; then
+    printf '\n[LỖI CRLF]:\n%s\n' "$bad" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 3. [Security] Cấm thực thi trực tiếp qua pipe mạng (curl|bash, wget|sh) trong Core & User Panel" {
+  local hits=""
+  hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    '(^|[[:space:];|&])(curl|wget)[^|#\n]*\|[[:space:]]*(sudo[[:space:]]+)?(ba)?sh([[:space:]]|$)' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$hits" ]]; then
+    printf '\n[LỖI BẢO MẬT - PIPE TO SHELL]:\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 4. [Security] Cấm cấp quyền nguy hiểm chmod 777 hoặc o+w trong Core & User Panel" {
+  local hits=""
+  hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    'chmod[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*(0?777|[^;#]*o\+w)([[:space:]]|$)' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$hits" ]]; then
+    printf '\n[LỖI BẢO MẬT - WORLD WRITABLE]:\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 5. [User Panel Isolation] tool-wptangtoc-ols-user không dùng mktemp vào /etc/wptt/tmp và không DROP/CREATE DATABASE" {
+  local tmp_hits="" db_hits=""
+  tmp_hits="$(grep -RInE 'mktemp[^#\n]*/etc/wptt/tmp' "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null || true)"
+  db_hits="$(grep -RInE '(DROP|CREATE)[[:space:]]+DATABASE([[:space:]]+IF)?' "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$tmp_hits" || -n "$db_hits" ]]; then
+    printf '\n[LỖI CÔ LẬP USER PANEL]:\n%s\n%s\n' "$tmp_hits" "$db_hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 6. [Test Suite Hygiene] Mọi file tests/*.bats có shebang chuẩn, không lộ đường dẫn cá nhân và helper không đặt trap toàn cục" {
+  local f first_line bad_shebang=""
+  for f in "$REPO_ROOT"/tests/*.bats; do
+    [[ -f "$f" ]] || continue
+    IFS= read -r first_line <"$f" || true
+    if [[ "$first_line" != "#!/usr/bin/env bats" ]]; then
+      bad_shebang+="${f}:1 -> '${first_line}'"$'\n'
+    fi
+  done
+
+  if [[ -n "$bad_shebang" ]]; then
+    printf '\n[LỖI SHEBANG BATS]:\n%s\n' "$bad_shebang" >&3
+    return 1
+  fi
+
+  # Không để lọt đường dẫn máy cá nhân vào bộ test hoặc mã nguồn
+  local personal_paths=""
+  personal_paths="$(grep -RIn '/home/giatuan' \
+    "$REPO_ROOT/tests" "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null \
+    | grep -v '25-enterprise-standards-audit.bats' || true)"
+  if [[ -n "$personal_paths" ]]; then
+    printf '\n[LỖI ĐƯỜNG DẪN CÁ NHÂN]:\n%s\n' "$personal_paths" >&3
+    return 1
+  fi
+
+  # Thư viện helper dùng chung phải sạch cú pháp và không đặt trap toàn cục
+  bash -n "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
+  ! grep -qE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
+}
+
+@test "Enterprise 7. [Helper Self-Test] Kiểm chứng wptt_mock_bin, wptt_read_repo_file và wptt_assert_file_mode hoạt động chuẩn" {
+  wptt_mock_bin "fake-wptt-cli" 'echo "MOCK_OK:$1"; exit 0'
+  run fake-wptt-cli "enterprise"
+  wptt_assert_status 0
+  wptt_assert_output_contains "MOCK_OK:enterprise"
+
+  local secret_file="$TEST_TMP/secret.cnf"
+  (umask 077 && printf '[client]\npassword="demo"\n' >"$secret_file")
+  wptt_assert_file_mode "$secret_file" "600"
+
+  local ubuntu_content
+  ubuntu_content="$(wptt_read_repo_file "wptangtoc-ols-ubuntu")"
+  [[ "$ubuntu_content" == *"WPTT_SECURE_TMP"* ]]
+}
