@@ -81,7 +81,7 @@ in_log_neu_loi() {
   # KIỂM CHỨNG FILE:
   [ -f "/etc/wptt/chuyen-huong/.$DOMAIN_NGUON.conf" ]
   [ -f "/usr/local/lsws/conf/vhosts/$DOMAIN_NGUON/$DOMAIN_NGUON.conf" ]
-  run grep "RewriteRule (.*)\$ https://$DOMAIN_DICH/\$1 \[L, R=301,NC\]" "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
+  run grep "RewriteRule (.*)\$ https://$DOMAIN_DICH/\$1 \[L,R=301,NC\]" "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
   [ "$status" -eq 0 ]
 
   # ==========================================================
@@ -155,7 +155,7 @@ in_log_neu_loi() {
       sed -i '1i RewriteEngine On\n' "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
   fi
 
-  run grep "RewriteRule (.*)\$ https://$DOMAIN_DICH/\$1 \[L, R=301,NC\]" "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
+  run grep "RewriteRule (.*)\$ https://$DOMAIN_DICH/\$1 \[L,R=301,NC\]" "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
   [ "$status" -eq 0 ]
 
   # ==========================================================
