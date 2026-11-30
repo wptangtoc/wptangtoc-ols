@@ -1,3 +1,22 @@
+## 🚀 Phiên bản 8.4.2.4
+
+## 🚀 WPTangToc OLS v8.4.2.4
+
+### 🚀 Tính năng mới
+- **Tương thích socket External App:** Nâng cấp toàn diện khả năng tương thích của socket External App trên mọi phiên bản OpenLiteSpeed, giúp tối ưu hóa hiệu suất và sự ổn định của web server.
+- **Đồng bộ cấu hình tự động:** Tự động đồng bộ hóa cấu hình hệ thống một cách chính xác ngay sau khi hoàn tất các tác vụ khôi phục dữ liệu, chuyển website hoặc cập nhật phần mềm.
+
+### 🛠️ Tối ưu hệ thống & Sửa lỗi
+- **Nâng cấp bảo mật và tương thích đa nền tảng:** Khắc phục toàn diện các lỗi logic, tăng cường bảo mật, ngăn ngừa rủi ro mất dữ liệu và nâng cao độ tương thích trên các hệ điều hành Ubuntu và RHEL qua 6 phân hệ cốt lõi.
+- **Xử lý sự cố mạng và Cloudflare thông minh:** Gia tăng độ tin cậy khi cập nhật cấu hình, tự động nhận diện và xử lý mượt mà các sự cố gián đoạn đường truyền hoặc phản hồi không hợp lệ từ Cloudflare.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.3
 
 ## 🚀 WPTangToc OLS v8.4.2.3

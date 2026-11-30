@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.3)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.4)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.3**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.4**.
 
 ---
 
@@ -517,6 +517,18 @@ Quản lý truy cập:
 * Khi người dùng quên mất khẩu WordPress Admin có thể reset khôi phục lại.
 
 Việc thay đổi mật khẩu admin là một thao tác đơn giản nhưng thiết yếu để duy trì bảo đảm bảo mật cho website WordPress của bạn. Nên sử dụng mật khẩu mạnh và thay đổi định kỳ hoặc khi cần thiết.
+```
+
+---
+
+## Login wp-admin magic link (`login-wpadmin-magic`)
+
+- **Danh mục:** Quản lý WordPress
+- **Vị trí menu:** Menu chính › 1. Quản lý WordPress › 14. Login wp-admin magic link  _(bấm lần lượt: 1 → 14)_
+- **Tệp nguồn:** `/etc/wptt/wordpress/login-wpadmin-magic`
+
+```text
+Tính năng này đăng nhập nhanh vào tài khoản dashboard WP-admin không cần biết tài khoản admin WordPress.
 ```
 
 ---
