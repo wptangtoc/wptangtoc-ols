@@ -42,18 +42,28 @@ function wptt_get_os_family() {
 
 # ------------------------------------------------------------------------------
 # 2. HÀM LẤY IP PUBLIC SIÊU TỐC VÀ CHỐNG LỖI MẠNG
-# Tự động thử các API khác nhau, có timeout 3s để không làm treo panel
+# Tự động thử các API khác nhau, có timeout 3s và validate chặt IPv4 để không nhận rác HTML/502
+# Trả về: stdout là IPv4 hợp lệ + exit 0; nếu tất cả API lỗi/mất mạng -> trả exit 1
 # ------------------------------------------------------------------------------
 function wptt_get_public_ip() {
-  local ip
-  ip=$(curl -sf -m 3 ipv4.icanhazip.com)
-  if [[ -z "$ip" ]]; then
-    ip=$(curl -sf -m 3 api.ipify.org)
-  fi
-  if [[ -z "$ip" ]]; then
-    ip=$(curl -sf -m 3 ifconfig.me)
-  fi
-  echo "$ip"
+  local endpoint ip o1 o2 o3 o4
+  local -a endpoints=("https://ipv4.icanhazip.com" "https://api.ipify.org" "https://ifconfig.me/ip")
+
+  for endpoint in "${endpoints[@]}"; do
+    ip="$(curl -4 -sfS --connect-timeout 2 --max-time 3 "$endpoint" 2>/dev/null | tr -d '[:space:]')" || continue
+    if [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+      o1=$((10#${BASH_REMATCH[1]}))
+      o2=$((10#${BASH_REMATCH[2]}))
+      o3=$((10#${BASH_REMATCH[3]}))
+      o4=$((10#${BASH_REMATCH[4]}))
+      if ((o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255)); then
+        printf '%s\n' "$ip"
+        return 0
+      fi
+    fi
+  done
+
+  return 1
 }
 
 # ------------------------------------------------------------------------------
@@ -725,13 +735,85 @@ wptt_atomic_commit() {
   local target_file="${2:?Chưa truyền file gốc}"
 
   if [[ -s "$tmp_file" ]]; then
-    if /bin/mv -fT "$tmp_file" "$target_file"; then
+    if /bin/mv -fT -- "$tmp_file" "$target_file"; then
       return 0
     fi
   fi
 
-  /bin/rm -f "$tmp_file" 2>/dev/null || true
+  /bin/rm -f -- "$tmp_file" 2>/dev/null || true
   return 1
+}
+
+# 3. GIAO DỊCH NGUYÊN TỬ KÈM VALIDATE & TỰ ĐỘNG ROLLBACK KHI CONFIG HỎNG
+# Cách dùng:
+#   wptt_atomic_commit_with_rollback "$tmp_file" "$target_file" /usr/local/lsws/bin/openlitespeed -t
+# Hành vi:
+#   - Nếu file nháp rỗng/không tồn tại -> từ chối, giữ nguyên file gốc (chống crash/hết đĩa).
+#   - Sao lưu file gốc (giữ nguyên quyền/owner) -> hoán đổi nguyên tử -> chạy lệnh kiểm định.
+#   - Nếu kiểm định THẤT BẠI -> tự động Rollback nguyên tử về bản gốc + trả mã lỗi 1.
+wptt_atomic_commit_with_rollback() {
+  local tmp_file="${1:-}"
+  local target_file="${2:-}"
+  shift 2 2>/dev/null || return 2
+
+  local wptt_tmp_dir="/etc/wptt/tmp"
+  local backup_file=""
+  local had_original=0
+
+  # Chặn commit nếu file nháp rỗng hoặc thiếu đích (tránh ghi đè trắng file cấu hình)
+  if [[ -z "$tmp_file" || -z "$target_file" || ! -s "$tmp_file" ]]; then
+    [[ -n "$tmp_file" && -f "$tmp_file" ]] && /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+    return 1
+  fi
+
+  if [[ ! -d "$wptt_tmp_dir" ]]; then
+    mkdir -p -- "$wptt_tmp_dir" && chmod 700 -- "$wptt_tmp_dir" || {
+      /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+      return 1
+    }
+  fi
+
+  # Lưu bản backup gốc (giữ quyền, timestamp, owner) trước khi tráo file
+  if [[ -f "$target_file" ]]; then
+    had_original=1
+    backup_file="$(mktemp -p "$wptt_tmp_dir" ".rollback.$(basename -- "$target_file").XXXXXX")" || {
+      /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+      return 1
+    }
+    if ! /bin/cp -fp -- "$target_file" "$backup_file"; then
+      /bin/rm -f -- "$tmp_file" "$backup_file" 2>/dev/null || true
+      return 1
+    fi
+  fi
+
+  # Hoán đổi nguyên tử file nháp -> file đích
+  if ! /bin/mv -fT -- "$tmp_file" "$target_file"; then
+    /bin/rm -f -- "$tmp_file" "$backup_file" 2>/dev/null || true
+    return 1
+  fi
+
+  # Nếu không truyền lệnh kiểm định thì coi như commit xong
+  if (($# == 0)); then
+    [[ -n "$backup_file" ]] && /bin/rm -f -- "$backup_file" 2>/dev/null || true
+    return 0
+  fi
+
+  # Kiểm định cấu hình mới; nếu hỏng -> Rollback nguyên tử về bản gốc
+  if "$@" >/dev/null 2>&1; then
+    [[ -n "$backup_file" ]] && /bin/rm -f -- "$backup_file" 2>/dev/null || true
+    return 0
+  else
+    if ((had_original == 1)) && [[ -n "$backup_file" && -f "$backup_file" ]]; then
+      /bin/mv -fT -- "$backup_file" "$target_file" 2>/dev/null || {
+        /bin/cp -fp -- "$backup_file" "$target_file" 2>/dev/null || true
+        /bin/rm -f -- "$backup_file" 2>/dev/null || true
+      }
+    else
+      /bin/rm -f -- "$target_file" 2>/dev/null || true
+    fi
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Cấu hình $target_file không hợp lệ khi kiểm định ($*) -> đã tự động Rollback về bản gốc" 2>/dev/null || true
+    return 1
+  fi
 }
 
 # ==============================================================================

@@ -1,84 +1,146 @@
 #!/bin/bash
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color
-. /etc/wptt/core-functions 2>/dev/null
+# shellcheck source=/dev/null
+. /etc/wptt/core-functions 2>/dev/null || true
 
-domain=$1
+domain="${1:-}"
 _runing "Xoá cache cloudflare"
+
+if [[ -z "$domain" || ! "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ || "$domain" == -* || "$domain" == *..* ]]; then
+  _runloi "Xoá cache cloudflare"
+  printf '%b❌ Tên miền không hợp lệ: %s%b\n' "${C_RED:-}" "$domain" "${C_RESET:-}" >&2
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 
 KEY=""
 EMAIL=""
 
 # 1. THỬ LẤY KEY TỪ WORDPRESS PLUGIN (NẾU CÓ)
 if [[ -d "/usr/local/lsws/$domain/html/wp-content/plugins/cloudflare" ]]; then
-  KEY=$(wp option get cloudflare_api_key --path="/usr/local/lsws/$domain/html" --allow-root 2>/dev/null)
-  EMAIL=$(wp option get cloudflare_api_email --path="/usr/local/lsws/$domain/html" --allow-root 2>/dev/null)
+  KEY=$(wp option get cloudflare_api_key --path="/usr/local/lsws/$domain/html" --allow-root 2>/dev/null || true)
+  EMAIL=$(wp option get cloudflare_api_email --path="/usr/local/lsws/$domain/html" --allow-root 2>/dev/null || true)
 fi
 
 # 2. NẾU KHÔNG CÓ TỪ PLUGIN, LẤY TỪ FILE CONFIG WPTANGTOC
 if [[ -z "$KEY" || -z "$EMAIL" ]]; then
   if [[ -f "/etc/wptt/cloudflare-cdn-cache/.wptt-$domain.conf" ]]; then
-    
     # Kỹ thuật bóc tách an toàn 100% (Tương thích ngược file cũ có khoảng trắng)
     # Lệnh tr -d " '\"\r\n" sẽ gọt sạch khoảng trắng, nháy đơn, nháy kép và ký tự xuống dòng
     EMAIL=$(grep 'dns_cloudflare_email' "/etc/wptt/cloudflare-cdn-cache/.wptt-$domain.conf" | cut -d '=' -f2- | tr -d " '\"\r\n")
     raw_key=$(grep 'dns_cloudflare_api_key' "/etc/wptt/cloudflare-cdn-cache/.wptt-$domain.conf" | cut -d '=' -f2- | tr -d " '\"\r\n")
 
     # Xử lý giải mã tự động (Fallback về raw_key nếu là chuỗi chưa mã hóa của bản cũ)
-    cloudflare_tmp_key=$(wptt_giai_ma "$raw_key" 2>/dev/null)
+    cloudflare_tmp_key=$(wptt_giai_ma "$raw_key" 2>/dev/null || true)
     KEY="${cloudflare_tmp_key:-$raw_key}"
   fi
 fi
 
 # 3. CHỐT CHẶN AN TOÀN
 if [[ -z "$KEY" || -z "$EMAIL" ]]; then
-  _runloi "Chưa tìm thấy cấu hình kết nối Cloudflare."
-	wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _runloi "Xoá cache cloudflare"
+  printf '%b❌ Chưa tìm thấy cấu hình kết nối Cloudflare cho %s.%b\n' "${C_RED:-}" "$domain" "${C_RESET:-}" >&2
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 wptt_status_ma_loi='0'
+cf_net_error=0
 
 # ==============================================================================
-# HÀM XÁC THỰC VÀ LẤY ZONE ID TỪ CLOUDFLARE
+# HÀM XÁC THỰC VÀ LẤY ZONE ID TỪ CLOUDFLARE (CÓ TIMEOUT, RETRY & PARSE AN TOÀN)
 # ==============================================================================
 function dns_coudflare_xac_thuc_zones() {
   local target_domain="$1"
-  local auth_headers=("X-Auth-Email: $EMAIL" "X-Auth-Key: $KEY")
+  local resp="" curl_rc=0 zone_id=""
 
-  curl -s -X GET "https://api.cloudflare.com/client/v4/zones?name=$target_domain" \
-    "${auth_headers[@]/#/-H}" \
-    -H "Content-Type: application/json" | \
-    python3 -c "import sys,json;data=json.loads(sys.stdin.read()); print(data['result'][0]['id'] if 'result' in data and len(data['result']) > 0 else '')" 2>/dev/null
+  resp="$(curl -sS --connect-timeout 5 --max-time 15 --retry 2 --retry-delay 1 \
+    -X GET "https://api.cloudflare.com/client/v4/zones?name=$target_domain" \
+    -H "X-Auth-Email: $EMAIL" \
+    -H "X-Auth-Key: $KEY" \
+    -H "Content-Type: application/json" 2>/dev/null)" || curl_rc=$?
+
+  if ((curl_rc != 0)); then
+    return 2
+  fi
+
+  zone_id="$(printf '%s' "$resp" | python3 -c '
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict) and data.get("success") is True:
+        res = data.get("result") or []
+        if isinstance(res, list) and len(res) > 0 and isinstance(res[0], dict):
+            print(res[0].get("id", ""))
+except Exception:
+    pass
+' 2>/dev/null)" || true
+
+  if [[ "$zone_id" =~ ^[a-fA-F0-9]{32}$ ]]; then
+    printf '%s\n' "$zone_id"
+    return 0
+  fi
+  return 1
 }
 
 # 4. GỌI API LẤY ZONE ID (Hỗ trợ fallback về domain cha cho subdomain)
 zones=""
 candidate_domain="$domain"
 while [[ "$candidate_domain" == *.* ]]; do
-  zones="$(dns_coudflare_xac_thuc_zones "$candidate_domain")"
-  [[ -n "$zones" ]] && break
+  zone_rc=0
+  zones="$(dns_coudflare_xac_thuc_zones "$candidate_domain")" || zone_rc=$?
+  if ((zone_rc == 0)) && [[ -n "$zones" ]]; then
+    break
+  elif ((zone_rc == 2)); then
+    cf_net_error=1
+    break
+  fi
+  zones=""
   candidate_domain="${candidate_domain#*.}"
 done
 
 # 5. THỰC THI LỆNH XÓA CACHE ALL (PURGE EVERYTHING)
 if [[ -n "$zones" ]]; then
-  api_response=$(curl -s -X POST "https://api.cloudflare.com/client/v4/zones/$zones/purge_cache" \
-       -H "X-Auth-Email: $EMAIL" \
-       -H "X-Auth-Key: $KEY" \
-       -H "Content-Type: application/json" \
-       --data '{"purge_everything":true}')
-       
-  # Kiểm tra kết quả trả về từ Cloudflare
-  if echo "$api_response" | grep -qi '"success":true'; then
-    _rundone "Xoá cache cloudflare thành công"
+  purge_curl_rc=0
+  api_response="$(curl -sS --connect-timeout 5 --max-time 15 --retry 2 --retry-delay 1 \
+    -X POST "https://api.cloudflare.com/client/v4/zones/$zones/purge_cache" \
+    -H "X-Auth-Email: $EMAIL" \
+    -H "X-Auth-Key: $KEY" \
+    -H "Content-Type: application/json" \
+    --data '{"purge_everything":true}' 2>/dev/null)" || purge_curl_rc=$?
+
+  if ((purge_curl_rc != 0)); then
+    _runloi "Xoá cache cloudflare"
+    printf '%b❌ Lỗi kết nối mạng / Timeout khi gọi API Cloudflare (mã curl: %s).%b\n' "${C_RED:-}" "$purge_curl_rc" "${C_RESET:-}" >&2
+    wptt_status_ma_loi='1'
   else
-    _runloi "Xoá cache cloudflare thất bại (API từ chối)"
-		wptt_status_ma_loi='1'
+    purge_ok="$(printf '%s' "$api_response" | python3 -c '
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict) and data.get("success") is True:
+        print("OK")
+except Exception:
+    pass
+' 2>/dev/null)" || true
+
+    if [[ "$purge_ok" == "OK" ]]; then
+      _rundone "Xoá cache cloudflare"
+    else
+      _runloi "Xoá cache cloudflare"
+      printf '%b❌ API Cloudflare từ chối yêu cầu hoặc trả về dữ liệu không hợp lệ.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+      wptt_status_ma_loi='1'
+    fi
   fi
 else
-  _runloi "Xoá cache cloudflare thất bại (Không lấy được Zone ID)"
-	wptt_status_ma_loi='1'
+  _runloi "Xoá cache cloudflare"
+  if ((cf_net_error == 1)); then
+    printf '%b❌ Không thể kết nối tới API Cloudflare (mất mạng hoặc quá thời gian chờ).%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  else
+    printf '%b❌ Không lấy được Zone ID từ Cloudflare (sai API Key/Email hoặc tên miền không nằm trên Cloudflare).%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  fi
+  wptt_status_ma_loi='1'
 fi
 
-wptt_quay_ve_menu "${1:-}" ${wptt_status_ma_loi:-0}
+wptt_quay_ve_menu "${1:-}" "${wptt_status_ma_loi:-0}"
 
 
