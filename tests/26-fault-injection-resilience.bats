@@ -266,3 +266,34 @@ EOF
   wptt_assert_output_contains "abcdef0123456789abcdef0123456789"
   wptt_assert_file_mode "$TEST_TMP/etc/wptt/.cloudflare/wptt-demo.vn.conf" "400"
 }
+
+@test "Fault 9. [Cloudflare Cache - Punycode TLD] Chấp nhận TLD Punycode (example.xn--p1ai) và chặn path traversal/ký tự điều khiển/.." {
+  local cf_script="$TEST_TMP/cloudflare-cdn-cache-xoa"
+  _prepare_sandbox_script "tool-wptangtoc-ols/cache/cloudflare-cdn-cache-xoa" "$cf_script"
+
+  cat >"$TEST_TMP/etc/wptt/cloudflare-cdn-cache/.wptt-example.xn--p1ai.conf" <<'EOF'
+dns_cloudflare_email='admin@example.xn--p1ai'
+dns_cloudflare_api_key='fake_raw_key_123456'
+EOF
+
+  wptt_mock_bin "curl" '
+    if [[ "$*" == *"purge_cache"* ]]; then
+      printf "{\"success\": true, \"result\": {\"id\": \"0123456789abcdef0123456789abcdef\"}}"
+      exit 0
+    fi
+    printf "{\"success\": true, \"result\": [{\"id\": \"0123456789abcdef0123456789abcdef\"}]}"
+    exit 0
+  '
+
+  # TLD Punycode hợp lệ -> phải xóa cache thành công
+  run bash "$cf_script" "example.xn--p1ai"
+  wptt_assert_status 0
+
+  # Các input độc hại / sai định dạng -> phải bị chặn ngay ở bước validate
+  local bad_dom=""
+  for bad_dom in "../etc/passwd" "example..com" "example.com/evil" "-example.com" "example.xn--" "example.xn---" "example.xn--p1ai-" $'example.com\nfoo'; do
+    run bash "$cf_script" "$bad_dom"
+    wptt_assert_status 1
+    wptt_assert_output_contains "Tên miền không hợp lệ"
+  done
+}
