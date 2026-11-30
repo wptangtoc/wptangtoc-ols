@@ -2743,6 +2743,19 @@ Lợi ích chính:
 
 ---
 
+## Thời gian timeout SSH (`wptt-set-timeout-ssh`)
+
+- **Danh mục:** Quản lý SSH/SFTP
+- **Vị trí menu:** Menu chính › 9. Quản lý SSH/SFTP › 3. Thời gian timeout SSH  _(bấm lần lượt: 9 → 3)_
+- **Tệp nguồn:** `/etc/wptt/ssh/wptt-set-timeout-ssh`
+
+```text
+Thời gian chờ SSH [SSH timeout] là khoảng thời gian được định cấu hình mà sau đó một kết nối SSH không hoạt động sẽ tự động bị ngắt bởi máy chủ hoặc máy khách.
+Mục đích chính của việc này là để tăng cường bảo mật bằng cách đóng các phiên không sử dụng và giải phóng tài nguyên hệ thống.
+```
+
+---
+
 ## Quản lý cập nhật webserver (`wptt-update-main`)
 
 - **Danh mục:** Quản lý cập nhật webserver

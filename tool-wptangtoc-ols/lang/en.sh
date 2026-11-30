@@ -210,6 +210,7 @@ ban_nhap_khong_dung_dinh_dang_ipv6="You entered the IPv6 format incorrectly"
 #quản lý ssh/sftp menu main
 thay_doi_password_ssh="Change password"
 thay_doi_port_ssh="Change port SSH/SFTP"
+thoi_gian_timeout_ssh="Timeout SSH"
 thiet_lap_canh_bao_login_ssh_qua_telegram="Set up SSH login alerts via telegram"
 nhap_nhap_lua_chon_user_ban_muon="Type the user you want to change the password"
 khong_dung_dinh_dang="Malformed"
