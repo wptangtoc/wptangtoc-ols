@@ -1354,3 +1354,171 @@ wptt_load_main_conf() {
   : "${ngon_ngu:=vi}"
   return 0
 }
+
+# ==============================================================================
+# TƯƠNG THÍCH OPENLITESPEED 1.9.5+ (EXTERNAL APP SOCKETS: /usr/local/lsws/extapp-sock/)
+# - OLS < 1.9.5 : /tmp/lshttpd/<name>.sock              -> uds://tmp/lshttpd/<name>.sock
+# - OLS >= 1.9.5: /usr/local/lsws/extapp-sock/<name>.sock -> uds://usr/local/lsws/extapp-sock/<name>.sock
+# - Lưu ý: lshttpd.pid, .rtreport*, swappingDir vẫn giữ nguyên ở /tmp/lshttpd/
+# ==============================================================================
+# Mã trả về: 0 = đạt phiên bản yêu cầu, 1 = thấp hơn phiên bản yêu cầu, 2 = không xác định được phiên bản
+wptt_ols_is_at_least() {
+  local req_ver="${1:-1.9.5}"
+  local cur_ver=""
+  local ver_file="${WPTT_OLS_VERSION_FILE:-/usr/local/lsws/VERSION}"
+
+  if [[ -r "$ver_file" ]]; then
+    IFS= read -r cur_ver <"$ver_file" || true
+  elif [[ -x /usr/local/lsws/bin/openlitespeed ]]; then
+    cur_ver="$(/usr/local/lsws/bin/openlitespeed -v 2>/dev/null | head -n 1 || true)"
+  fi
+
+  local cur_maj=0 cur_min=0 cur_pat=0 req_maj=0 req_min=0 req_pat=0
+  if [[ "$cur_ver" =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    cur_maj=$((10#${BASH_REMATCH[1]}))
+    cur_min=$((10#${BASH_REMATCH[2]}))
+    cur_pat=$((10#${BASH_REMATCH[3]}))
+  elif [[ "$cur_ver" =~ ([0-9]+)\.([0-9]+) ]]; then
+    cur_maj=$((10#${BASH_REMATCH[1]}))
+    cur_min=$((10#${BASH_REMATCH[2]}))
+  else
+    return 2
+  fi
+
+  if [[ "$req_ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    req_maj=$((10#${BASH_REMATCH[1]}))
+    req_min=$((10#${BASH_REMATCH[2]}))
+    req_pat=$((10#${BASH_REMATCH[3]}))
+  elif [[ "$req_ver" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    req_maj=$((10#${BASH_REMATCH[1]}))
+    req_min=$((10#${BASH_REMATCH[2]}))
+  else
+    return 2
+  fi
+
+  if (((cur_maj * 10000 + cur_min * 100 + cur_pat) >= (req_maj * 10000 + req_min * 100 + req_pat))); then
+    return 0
+  fi
+  return 1
+}
+
+wptt_get_ols_extapp_sock_dir() {
+  local new_dir="/usr/local/lsws/extapp-sock"
+  local old_dir="/tmp/lshttpd"
+  local ver_rc=0
+  wptt_ols_is_at_least "1.9.5" || ver_rc=$?
+
+  # Ưu tiên phiên bản OLS thực tế:
+  # - Nếu OLS >= 1.9.5 (ver_rc=0): dùng /usr/local/lsws/extapp-sock (tự tạo nếu thiếu)
+  # - Nếu không đọc được phiên bản (ver_rc=2) nhưng thư mục mới đã tồn tại: dùng /usr/local/lsws/extapp-sock
+  # - Nếu OLS < 1.9.5 (ver_rc=1): luôn dùng /tmp/lshttpd (kể cả khi thư mục mới còn sót sau khi hạ cấp)
+  if ((ver_rc == 0)) || { ((ver_rc == 2)) && [[ -d "$new_dir" ]]; }; then
+    if [[ ! -d "$new_dir" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+      /bin/mkdir -p -- "$new_dir" 2>/dev/null || true
+      if getent group nogroup >/dev/null 2>&1; then
+        chown nobody:nogroup -- "$new_dir" 2>/dev/null || true
+      else
+        chown nobody:nobody -- "$new_dir" 2>/dev/null || true
+      fi
+      chmod 755 -- "$new_dir" 2>/dev/null || true
+      if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R -- "$new_dir" 2>/dev/null || true
+      fi
+    fi
+    printf '%s\n' "$new_dir"
+  else
+    printf '%s\n' "$old_dir"
+  fi
+}
+
+# Trả về chuỗi address UDS chuẩn cho extprocessor (ví dụ: uds://usr/local/lsws/extapp-sock/lsphp.sock)
+wptt_get_ols_extapp_uds_addr() {
+  local sock_name="${1:-lsphp}"
+  sock_name="${sock_name%.sock}"
+  local sock_dir
+  sock_dir="$(wptt_get_ols_extapp_sock_dir)"
+  printf 'uds://%s/%s.sock\n' "${sock_dir#/}" "$sock_name"
+}
+
+# Dọn sạch file socket rác của External App ở CẢ 2 đường dẫn (cũ & mới) để tránh lỗi 503 khi đổi user/xóa web/nâng cấp OLS
+wptt_cleanup_ols_extapp_sock() {
+  local sock_name="${1:-}"
+  sock_name="${sock_name%.sock}"
+  if [[ -z "$sock_name" || ! "$sock_name" =~ ^[a-zA-Z0-9._-]+$ || "$sock_name" == *..* ]]; then
+    return 1
+  fi
+  /bin/rm -f -- "/tmp/lshttpd/${sock_name}.sock"* "/usr/local/lsws/extapp-sock/${sock_name}.sock"* 2>/dev/null || true
+  return 0
+}
+
+# Đồng bộ nguyên tử 1 file cấu hình OLS theo đúng phiên bản OLS hiện tại (tương thích 2 chiều < 1.9.5 <-> >= 1.9.5)
+# Trả về: 0 = đã đồng bộ hoặc không cần sửa, 1 = có lỗi khi sửa/validate (đã rollback giữ nguyên file gốc)
+wptt_sync_ols_extapp_sock_conf() {
+  local conf_file="${1:-}"
+  local validator_bin="${2:-/usr/local/lsws/bin/openlitespeed}"
+  [[ -n "$conf_file" && -f "$conf_file" ]] || return 0
+
+  local target_dir="" src_prefix="" dst_prefix=""
+  target_dir="$(wptt_get_ols_extapp_sock_dir)"
+  if [[ "$target_dir" == "/usr/local/lsws/extapp-sock" ]]; then
+    src_prefix="uds://tmp/lshttpd/"
+    dst_prefix="uds://usr/local/lsws/extapp-sock/"
+  else
+    src_prefix="uds://usr/local/lsws/extapp-sock/"
+    dst_prefix="uds://tmp/lshttpd/"
+  fi
+
+  grep -qF -- "$src_prefix" "$conf_file" 2>/dev/null || return 0
+
+  local tmp_f=""
+  tmp_f="$(wptt_atomic_begin "$conf_file")" || return 1
+  if sed "s|${src_prefix}|${dst_prefix}|g" "$tmp_f" >"${tmp_f}.new" &&
+    /bin/mv -fT -- "${tmp_f}.new" "$tmp_f"; then
+    if [[ -x "$validator_bin" ]]; then
+      wptt_atomic_commit_with_rollback "$tmp_f" "$conf_file" "$validator_bin" -t
+      return $?
+    else
+      wptt_atomic_commit "$tmp_f" "$conf_file"
+      return $?
+    fi
+  else
+    /bin/rm -f -- "$tmp_f" "${tmp_f}.new" 2>/dev/null || true
+    return 1
+  fi
+}
+
+# Di trú idempotent toàn bộ cấu hình OLS (httpd_config.conf & vhosts/*/*.conf) theo phiên bản OLS hiện tại (2 chiều)
+wptt_migrate_ols_extapp_sock_configs() {
+  local lsws_conf_dir="${1:-/usr/local/lsws/conf}"
+  local validator_bin="${2:-/usr/local/lsws/bin/openlitespeed}"
+
+  local target_dir="" src_prefix=""
+  target_dir="$(wptt_get_ols_extapp_sock_dir)"
+  if [[ "$target_dir" == "/usr/local/lsws/extapp-sock" ]]; then
+    src_prefix="uds://tmp/lshttpd/"
+  else
+    src_prefix="uds://usr/local/lsws/extapp-sock/"
+  fi
+
+  local conf_file="" changed=0
+  local -a targets=()
+  [[ -f "${lsws_conf_dir}/httpd_config.conf" ]] && targets+=("${lsws_conf_dir}/httpd_config.conf")
+
+  if [[ -d "${lsws_conf_dir}/vhosts" ]]; then
+    while IFS= read -r -d '' conf_file; do
+      targets+=("$conf_file")
+    done < <(find "${lsws_conf_dir}/vhosts" -maxdepth 2 -type f -name '*.conf' -print0 2>/dev/null)
+  fi
+
+  for conf_file in "${targets[@]}"; do
+    grep -qF -- "$src_prefix" "$conf_file" 2>/dev/null || continue
+    if wptt_sync_ols_extapp_sock_conf "$conf_file" "$validator_bin"; then
+      changed=1
+    fi
+  done
+
+  if ((changed == 1)); then
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Đã tự động đồng bộ đường dẫn External App Socket sang ${target_dir}/" 2>/dev/null || true
+  fi
+  return 0
+}
