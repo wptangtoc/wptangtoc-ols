@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.5)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.6)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.5**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.6**.
 
 ---
 
@@ -51,8 +51,14 @@ Tính năng này làm cho WPTangToc OLS trở thành một lựa chọn hấp d�
 - **Tệp nguồn:** `/etc/wptt/wordpress/update-core`
 
 ```text
-Tính năng cập nhật core WordPress nâng cấp toàn bộ mã nguồn lõi WordPress và cấu trúc
-CSDL (update-db) lên phiên bản mới nhất, tự động xử lý khóa file (Lockdown) và dọn cache.
+Tính năng Cập nhật lõi WordPress [Update Core] giúp bạn nâng cấp toàn bộ mã nguồn nhân WordPress và đồng bộ hóa cấu trúc cơ sở dữ liệu [update-db] lên phiên bản mới nhất ngay từ dòng lệnh WP-CLI với tốc độ cao và độ ổn định vượt trội so với cập nhật qua trình duyệt.
+
+Lợi ích và tự động hóa tích hợp sẵn:
+* Vá kịp thời các lỗ hổng bảo mật quan trọng, cải thiện hiệu năng xử lý và đảm bảo khả năng tương thích tốt nhất với các phiên bản PHP, theme và plugin đời mới.
+* Tự động xử lý mượt mà chế độ khóa tệp [Lockdown] nếu đang kích hoạt, đồng thời tự động dọn sạch bộ nhớ đệm [Cache] sau khi nâng cấp để tránh lỗi kẹt giao diện hay lỗi trang quản trị.
+* Tránh hoàn toàn tình trạng lỗi timeout hay treo chế độ bảo trì [.maintenance] thường gặp khi cập nhật trực tiếp trong WP-Admin trên mạng chậm.
+
+Khuyến nghị: Nên tạo một bản sao lưu nhanh trước khi nâng cấp các phiên bản lớn [Major Release] để luôn có phương án dự phòng an toàn.
 ```
 
 ---
@@ -123,8 +129,8 @@ Mỗi website được xử lý tuần tự với giới hạn thời gian (time
 - Tương thích Chroot Jail: Tự tạo thư mục HOME và WP-CLI cache tạm (quyền 0700) trong /tmp, tự động xóa sạch sau khi xử lý xong từng website.
 - Bảo vệ hiệu năng VPS: Chạy ở mức ưu tiên CPU thấp (nice -n 10) và tự động giới hạn RAM WP-CLI (256M với VPS <= 768MB RAM, 512M với VPS lớn hơn).
 - Bẫy lỗi an toàn kép (Trap EXIT/INT/TERM/HUP):
-  + Tự động tạm tắt Lockdown (chattr +i) khi cập nhật và bật lại ngay lập tức khi hoàn tất hoặc khi tiến trình bị ngắt đột ngột (Ctrl+C, rớt kết nối SSH).
-  + Tự động xóa file .maintenance bị sót lại nếu quá trình cập nhật bị gián đoạn (chỉ xóa nếu trước đó website không chủ động bật chế độ bảo trì).
++ Tự động tạm tắt Lockdown (chattr +i) khi cập nhật và bật lại ngay lập tức khi hoàn tất hoặc khi tiến trình bị ngắt đột ngột (Ctrl+C, rớt kết nối SSH).
++ Tự động xóa file .maintenance bị sót lại nếu quá trình cập nhật bị gián đoạn (chỉ xóa nếu trước đó website không chủ động bật chế độ bảo trì).
 
 4. THEO DÕI NHẬT KÝ & XỬ LÝ LỖI
 - Nếu một website gặp lỗi, hệ thống sẽ ghi nhận bước bị lỗi (plugin, theme, core hoặc core-db) và tiếp tục cập nhật các website còn lại.
@@ -149,14 +155,14 @@ Mỗi website được xử lý tuần tự với giới hạn thời gian (time
 Thay vì phải đăng nhập vào trang quản trị (wp-admin) rườm rà và chờ đợi tải trang, công cụ này sẽ giao tiếp trực tiếp với hệ sinh thái WordPress thông qua WP-CLI để xuất báo cáo toàn diện chỉ trong vài giây.
 
 🚀 NHỮNG GÌ CÔNG CỤ NÀY SẼ BÁO CÁO?
- ➜ WordPress Core: Kiểm tra chính xác phiên bản mã nguồn nền tảng.
- ➜ Danh sách Plugins: Liệt kê toàn bộ Plugin đang có trên website, hiển thị rõ phiên bản đang dùng và BÁO CÁO PHIÊN BẢN MỚI (nếu có bản cập nhật).
- ➜ Danh sách Themes: Hiển thị chi tiết các giao diện (Themes) đang cài đặt và tình trạng cập nhật của chúng.
+➜ WordPress Core: Kiểm tra chính xác phiên bản mã nguồn nền tảng.
+➜ Danh sách Plugins: Liệt kê toàn bộ Plugin đang có trên website, hiển thị rõ phiên bản đang dùng và BÁO CÁO PHIÊN BẢN MỚI (nếu có bản cập nhật).
+➜ Danh sách Themes: Hiển thị chi tiết các giao diện (Themes) đang cài đặt và tình trạng cập nhật của chúng.
 
 🛡️ TẠI SAO TÍNH NĂNG NÀY RẤT QUAN TRỌNG?
- - Rà soát bảo mật: Plugin/Theme cũ, không được cập nhật là nguyên nhân số 1 (chiếm 90%) khiến website bị dính mã độc. Bảng báo cáo này giúp bạn "nhìn thấu" ngay lập tức thành phần nào đang lỗi thời.
- - Siêu tốc & Tiện lợi: Chạy hoàn toàn dưới nền dòng lệnh, không tiêu tốn tài nguyên Web Server. Giúp bạn kiểm tra nhanh trước khi quyết định có nên bấm nút "Cập nhật tất cả" hay không.
- - Chuẩn quyền (Isolated): Tự động nhận diện phiên bản PHP riêng biệt của từng website để thực thi lệnh an toàn.
+- Rà soát bảo mật: Plugin/Theme cũ, không được cập nhật là nguyên nhân số 1 (chiếm 90%) khiến website bị dính mã độc. Bảng báo cáo này giúp bạn "nhìn thấu" ngay lập tức thành phần nào đang lỗi thời.
+- Siêu tốc & Tiện lợi: Chạy hoàn toàn dưới nền dòng lệnh, không tiêu tốn tài nguyên Web Server. Giúp bạn kiểm tra nhanh trước khi quyết định có nên bấm nút "Cập nhật tất cả" hay không.
+- Chuẩn quyền (Isolated): Tự động nhận diện phiên bản PHP riêng biệt của từng website để thực thi lệnh an toàn.
 ```
 
 ---
@@ -289,14 +295,14 @@ Trong WordPress, "Home URL" (Địa chỉ trang chủ) và "Site URL" (Địa ch
 Tính năng này giúp bạn tự động chuẩn hóa và ép lại chính xác địa chỉ tên miền vào sâu trong Cơ sở dữ liệu (Database) chỉ với một thao tác siêu tốc.
 
 🚀 ỨNG DỤNG THỰC TẾ (KHI NÀO CẦN DÙNG?):
- ➜ Chuyển nhà/Đổi tên miền (Migration): Khi bạn chuyển website từ Localhost lên Server, hoặc đổi từ tên miền cũ sang tên miền mới, bạn BẮT BUỘC phải cập nhật URL. Nếu không, website sẽ bị vỡ nát giao diện hoặc tự động chuyển hướng (Redirect) ngược về trang cũ.
- ➜ Xử lý lỗi Redirect Loop: Khi website bị lỗi chuyển hướng vòng lặp (Too many redirects) do vô tình cấu hình sai URL trong trang wp-admin, công cụ này sẽ giúp "nắn" lại đường dẫn chuẩn ngay từ bên ngoài dòng lệnh.
- ➜ Chuẩn hóa HTTPS (Ổ khóa xanh): Chuyển đổi hàng loạt URL hệ thống từ `http://` sang `https://` sau khi đã cài đặt thành công chứng chỉ bảo mật SSL.
+➜ Chuyển nhà/Đổi tên miền (Migration): Khi bạn chuyển website từ Localhost lên Server, hoặc đổi từ tên miền cũ sang tên miền mới, bạn BẮT BUỘC phải cập nhật URL. Nếu không, website sẽ bị vỡ nát giao diện hoặc tự động chuyển hướng (Redirect) ngược về trang cũ.
+➜ Xử lý lỗi Redirect Loop: Khi website bị lỗi chuyển hướng vòng lặp (Too many redirects) do vô tình cấu hình sai URL trong trang wp-admin, công cụ này sẽ giúp "nắn" lại đường dẫn chuẩn ngay từ bên ngoài dòng lệnh.
+➜ Chuẩn hóa HTTPS (Ổ khóa xanh): Chuyển đổi hàng loạt URL hệ thống từ `http://` sang `https://` sau khi đã cài đặt thành công chứng chỉ bảo mật SSL.
 
 💡 CƠ CHẾ NHẬN DIỆN THÔNG MINH (SMART DETECTION):
- ➜ Tự động bắt SSL: Hệ thống sẽ tự động kiểm tra chứng chỉ bảo mật hiện tại. Nếu chứng chỉ hợp lệ, URL sẽ được tự động thiết lập là `https://`, ngược lại sẽ dùng an toàn ở mức `http://`.
- ➜ Tôn trọng cấu trúc WWW: Tự động phân tích và giữ nguyên định dạng `www.` (nếu website của bạn đang sử dụng) để đảm bảo không làm ảnh hưởng đến cấu trúc SEO.
- ➜ Xóa Cache thời gian thực: Lập tức dọn dẹp sạch sẽ bộ nhớ đệm Object Cache (Valkey/Redis/Memcached) ngay sau khi cập nhật để đường dẫn mới có hiệu lực tức thì trên toàn hệ thống.
+➜ Tự động bắt SSL: Hệ thống sẽ tự động kiểm tra chứng chỉ bảo mật hiện tại. Nếu chứng chỉ hợp lệ, URL sẽ được tự động thiết lập là `https://`, ngược lại sẽ dùng an toàn ở mức `http://`.
+➜ Tôn trọng cấu trúc WWW: Tự động phân tích và giữ nguyên định dạng `www.` (nếu website của bạn đang sử dụng) để đảm bảo không làm ảnh hưởng đến cấu trúc SEO.
+➜ Xóa Cache thời gian thực: Lập tức dọn dẹp sạch sẽ bộ nhớ đệm Object Cache (Valkey/Redis/Memcached) ngay sau khi cập nhật để đường dẫn mới có hiệu lực tức thì trên toàn hệ thống.
 ```
 
 ---
@@ -308,18 +314,11 @@ Tính năng này giúp bạn tự động chuẩn hóa và ép lại chính xác
 - **Tệp nguồn:** `/etc/wptt/wordpress/rewrite`
 
 ```text
-tính năng rewrite trong WordPress, hay còn gọi là WordPress Rewrite API và thường được biết đến qua Permalinks [Đường dẫn tĩnh], là một hệ thống mạnh mẽ cho phép WordPress chuyển đổi các URL [địa chỉ web] mặc định khó hiểu thành các URL thân thiện, dễ đọc và tốt cho SEO.
+Tính năng Làm mới đường dẫn tĩnh [Flush Rewrite Rules / Permalinks] giúp xây dựng lại toàn bộ quy tắc định tuyến URL của WordPress thông qua WP-CLI mà không cần đăng nhập vào trang quản trị WP-Admin.
 
-Giải thích ngắn gọn:
-
-Thay vì một URL dạng:
-* http://example.com/?p=123 [khó nhớ, không thân thiện với SEO]
-WordPress có thể rewrite [viết lại] nó thành dạng:
-* http://example.com/ten-bai-viet-cua-ban/ [dễ đọc, dễ nhớ, tốt cho SEO]
-hoặc
-* http://example.com/chuyen-muc/ten-bai-viet/
-
-Tính năng rewrite của WordPress là một công cụ thiết yếu giúp website của bạn có các đường dẫn URL đẹp mắt, dễ hiểu, thân thiện với người dùng và đặc biệt quan trọng cho việc tối ưu hóa công cụ tìm kiếm [SEO].
+Khi nào nên sử dụng và lợi ích mang lại:
+* Khắc phục ngay lỗi 404 Not Found trên các bài viết, trang sản phẩm WooCommerce hoặc Custom Post Type sau khi di chuyển website, khôi phục backup, đổi cấu trúc Permalink hoặc kích hoạt plugin mới.
+* Đồng bộ lại cấu trúc URL thân thiện SEO một cách nhanh chóng, an toàn và không làm mất dữ liệu bài viết.
 ```
 
 ---
@@ -383,9 +382,13 @@ Với dạng: subdomain hoặc subfolder
 - **Tệp nguồn:** `/etc/wptt/wordpress/image`
 
 ```text
-Công cụ tối ưu hóa hình ảnh với 2 chế độ:
-1. Lossy: Giảm dung lượng nhiều, giảm chất lượng nhẹ [Khuyên dùng cho Blog/Tin tức].
-2. Lossless: Giữ nguyên 100% chất lượng [Khuyên dùng cho Web ảnh]
+Tính năng Tối ưu hóa hình ảnh WordPress nén trực tiếp các tệp ảnh trên máy chủ ngay ở tầng hệ thống mà không cần cài thêm plugin nặng nề hay tốn phí mua quota API nén ảnh bên ngoài.
+
+Hai chế độ nén linh hoạt phù hợp với mọi loại website:
+* Chế độ Lossy [Nén có mất mát nhẹ]: Giảm dung lượng tệp ảnh rất mạnh nhưng vẫn giữ độ sắc nét rất tốt bằng mắt thường. Cực kỳ khuyên dùng cho Blog, báo điện tử, website tin tức và bán hàng cần tốc độ tải siêu nhanh.
+* Chế độ Lossless [Nén không mất chất lượng]: Xóa siêu dữ liệu thừa [EXIF] và tối ưu cấu trúc mã hóa ảnh mà vẫn bảo toàn 100% điểm ảnh gốc. Phù hợp cho website nhiếp ảnh, thiết kế đồ họa hoặc trưng bày sản phẩm yêu cầu độ chi tiết tuyệt đối.
+
+Lợi ích trực tiếp: Tiết kiệm đáng kể dung lượng ổ cứng VPS, giảm băng thông truyền tải và cải thiện rõ rệt tốc độ tải trang cũng như điểm Google PageSpeed Insights.
 ```
 
 ---
@@ -528,7 +531,13 @@ Việc thay đổi mật khẩu admin là một thao tác đơn giản nhưng th
 - **Tệp nguồn:** `/etc/wptt/wordpress/login-wpadmin-magic`
 
 ```text
-Tính năng này đăng nhập nhanh vào tài khoản dashboard WP-admin không cần biết tài khoản admin WordPress.
+Tính năng Đăng nhập nhanh WP-Admin bằng Magic Link tạo ra một đường dẫn đăng nhập dùng một lần có thời hạn ngắn [thông qua wp-cli-login-command], giúp bạn truy cập thẳng vào trang quản trị WordPress mà không cần nhớ tên đăng nhập hay mật khẩu Admin.
+
+Lợi ích thực tế cho người quản trị:
+* Cứu hộ nhanh khi quên mật khẩu, không nhận được email khôi phục, bị kẹt ở màn hình đăng nhập hoặc nhận bàn giao quản trị website từ khách hàng.
+* An toàn cao: Đường dẫn Magic Link tự động hết hiệu lực ngay sau khi sử dụng hoặc quá thời gian quy định, không làm lộ hay thay đổi mật khẩu gốc của tài khoản Admin.
+
+Lưu ý kỹ thuật: Cần tắt tạm chế độ Lockdown bảo mật [nếu đang bật] trước khi chạy. Công cụ này hoạt động ổn định nhất trên PHP 8.3 trở xuống; nếu website đang chạy PHP 8.4+ hãy sử dụng tính năng Magic Link dự phòng [Dologin].
 ```
 
 ---
@@ -573,10 +582,10 @@ Mục đích chính:
 Hãy tưởng tượng bạn cần đổi một số điện thoại, email hay tên thương hiệu đang nằm rải rác ở hàng trăm, hàng ngàn bài viết và trang sản phẩm. Việc mở từng bài ra để sửa thủ công là "nhiệm vụ bất khả thi" và rất dễ sai sót. Công cụ này sẽ thay bạn làm điều đó chỉ trong vài giây, quét sâu vào database và thay thế chính xác tuyệt đối.
 
 🚀 CÁC ỨNG DỤNG THỰC TẾ TUYỆT VỜI:
- ➜ Đổi thông tin liên hệ: Thay số điện thoại, email, địa chỉ cũ thành mới.
- ➜ Cập nhật thương hiệu: Đổi tên công ty, tên sản phẩm trên toàn bộ web.
- ➜ Đổi tên miền: Chuyển toàn bộ link từ domain cũ sang domain mới, hoặc cập nhật hàng loạt link từ http sang https.
- ➜ Sửa lỗi chính tả hàng loạt hoặc thay thế mã shortcode cũ.
+➜ Đổi thông tin liên hệ: Thay số điện thoại, email, địa chỉ cũ thành mới.
+➜ Cập nhật thương hiệu: Đổi tên công ty, tên sản phẩm trên toàn bộ web.
+➜ Đổi tên miền: Chuyển toàn bộ link từ domain cũ sang domain mới, hoặc cập nhật hàng loạt link từ http sang https.
+➜ Sửa lỗi chính tả hàng loạt hoặc thay thế mã shortcode cũ.
 
 🛡️ AN TOÀN TUYỆT ĐỐI (DRY RUN):
 Hệ thống được thiết kế thông minh: luôn quét và "Chạy thử" trước để báo cáo có bao nhiêu kết quả được tìm thấy. Chỉ khi bạn xác nhận "Đồng ý", dữ liệu mới thực sự được thay thế. Không lo thao tác nhầm!
@@ -629,14 +638,14 @@ Mặc định khi cài đặt WordPress, tất cả các bảng dữ liệu (Tab
 Tính năng này sẽ tự động thay đổi (Đổi tên) toàn bộ tiền tố `wp_` thành một chuỗi ngẫu nhiên (Ví dụ: `wp_abcd_`), biến cấu trúc Database của bạn trở nên độc nhất.
 
 🚀 CƠ CHẾ HOẠT ĐỘNG (FULL AUTOMATION):
- ➜ Rename Tables: Quét và đổi tên toàn bộ hàng chục bảng dữ liệu trong MariaDB/MySQL sang tiền tố mới siêu tốc.
- ➜ Cập nhật wp-config.php: Tự động sửa lại biến `$table_prefix` trong file cấu hình lõi của WordPress để hệ thống nhận diện bảng mới.
- ➜ Vá Option & Meta Key: Đặc biệt quan trọng, tự động chạy truy vấn SQL để sửa lại các phân quyền trong bảng `usermeta` và `options` có chứa tiền tố cũ, giúp website không bị mất quyền Admin.
- ➜ Xóa Object Cache: Tự động Flush toàn bộ Cache bộ nhớ (Valkey/Redis) để mọi thay đổi khớp nhau lập tức.
+➜ Rename Tables: Quét và đổi tên toàn bộ hàng chục bảng dữ liệu trong MariaDB/MySQL sang tiền tố mới siêu tốc.
+➜ Cập nhật wp-config.php: Tự động sửa lại biến `$table_prefix` trong file cấu hình lõi của WordPress để hệ thống nhận diện bảng mới.
+➜ Vá Option & Meta Key: Đặc biệt quan trọng, tự động chạy truy vấn SQL để sửa lại các phân quyền trong bảng `usermeta` và `options` có chứa tiền tố cũ, giúp website không bị mất quyền Admin.
+➜ Xóa Object Cache: Tự động Flush toàn bộ Cache bộ nhớ (Valkey/Redis) để mọi thay đổi khớp nhau lập tức.
 
 ⚠️ CẢNH BÁO QUAN TRỌNG (HÃY ĐỌC KỸ TRƯỚC KHI BẤM BẬT):
- - Tuyệt đối bắt buộc: BẠN PHẢI BACKUP DATABASE trước khi thực hiện. Dù xác suất lỗi là rất thấp, nhưng nếu Server bị sập nguồn đúng lúc đang đổi tên bảng, Database có thể bị hỏng cấu trúc.
- - Giới hạn: Công cụ này KHÔNG hỗ trợ hệ thống WordPress mạng lưới (Multisite/MU). Nếu phát hiện file `wp-config.php` là Symlink, hệ thống sẽ từ chối chạy để bảo vệ máy chủ.
+- Tuyệt đối bắt buộc: BẠN PHẢI BACKUP DATABASE trước khi thực hiện. Dù xác suất lỗi là rất thấp, nhưng nếu Server bị sập nguồn đúng lúc đang đổi tên bảng, Database có thể bị hỏng cấu trúc.
+- Giới hạn: Công cụ này KHÔNG hỗ trợ hệ thống WordPress mạng lưới (Multisite/MU). Nếu phát hiện file `wp-config.php` là Symlink, hệ thống sẽ từ chối chạy để bảo vệ máy chủ.
 ```
 
 ---
@@ -654,14 +663,14 @@ Mặc định, WordPress kết nối với cơ sở dữ liệu (MariaDB/MySQL) 
 Tính năng này sẽ cấu hình lại file `wp-config.php` để WordPress giao tiếp trực tiếp với MariaDB thông qua Unix Socket (kết nối nội bộ vật lý), mang lại tốc độ truyền tải tối đa.
 
 🚀 LỢI ÍCH VƯỢT TRỘI:
- ➜ Tăng tốc độ truy vấn (Low Latency): Bỏ qua hoàn toàn độ trễ (Overhead) của giao thức TCP/IP, giúp các câu lệnh SQL phản hồi gần như tức thì.
- ➜ Giảm tải CPU cực mạnh: Tiết kiệm đáng kể tài nguyên máy chủ khi phải xử lý hàng nghìn truy vấn cùng lúc. Đây là "vũ khí bí mật" dành cho các trang web nặng như WooCommerce, Diễn đàn hoặc Web tin tức có lượng truy cập lớn.
- ➜ Bảo mật cấp độ Hệ điều hành: Giới hạn kết nối hoàn toàn ở mức độ file vật lý thay vì mở cổng mạng, giúp máy chủ an toàn hơn trước các rủi ro bảo mật nội bộ.
+➜ Tăng tốc độ truy vấn (Low Latency): Bỏ qua hoàn toàn độ trễ (Overhead) của giao thức TCP/IP, giúp các câu lệnh SQL phản hồi gần như tức thì.
+➜ Giảm tải CPU cực mạnh: Tiết kiệm đáng kể tài nguyên máy chủ khi phải xử lý hàng nghìn truy vấn cùng lúc. Đây là "vũ khí bí mật" dành cho các trang web nặng như WooCommerce, Diễn đàn hoặc Web tin tức có lượng truy cập lớn.
+➜ Bảo mật cấp độ Hệ điều hành: Giới hạn kết nối hoàn toàn ở mức độ file vật lý thay vì mở cổng mạng, giúp máy chủ an toàn hơn trước các rủi ro bảo mật nội bộ.
 
 ⚙️ CƠ CHẾ HOẠT ĐỘNG THÔNG MINH (SMART AUTOMATION):
- - Nhận diện linh hoạt (Auto-Detect): Tự động dò tìm vị trí file Socket chuẩn xác của MariaDB (tương thích hoàn hảo với kiến trúc của cả Ubuntu và AlmaLinux).
- - Triển khai hàng loạt (Mass Update): Hỗ trợ thao tác 1-Click để đồng loạt thay đổi cấu hình cho "Tất cả website" đang chạy trên hệ thống mà không cần vào từng thư mục.
- - Vượt rào bảo vệ an toàn: Nếu file `wp-config.php` của bạn đang bị khóa cứng bởi tính năng bảo mật (thuộc tính `chattr`), công cụ sẽ tự động mở khóa tạm thời, tiêm cấu hình Socket, và lập tức khóa lại để đảm bảo an toàn tuyệt đối.
+- Nhận diện linh hoạt (Auto-Detect): Tự động dò tìm vị trí file Socket chuẩn xác của MariaDB (tương thích hoàn hảo với kiến trúc của cả Ubuntu và AlmaLinux).
+- Triển khai hàng loạt (Mass Update): Hỗ trợ thao tác 1-Click để đồng loạt thay đổi cấu hình cho "Tất cả website" đang chạy trên hệ thống mà không cần vào từng thư mục.
+- Vượt rào bảo vệ an toàn: Nếu file `wp-config.php` của bạn đang bị khóa cứng bởi tính năng bảo mật (thuộc tính `chattr`), công cụ sẽ tự động mở khóa tạm thời, tiêm cấu hình Socket, và lập tức khóa lại để đảm bảo an toàn tuyệt đối.
 ```
 
 ---
@@ -688,6 +697,53 @@ Sau khi tùy chỉnh, WordPress sẽ có thêm [hoặc bớt] bộ nhớ để h
 
 ---
 
+## Kiểm tra autoload database (`check-autoload`)
+
+- **Danh mục:** Quản lý WordPress
+- **Vị trí menu:** Menu chính › 1. Quản lý WordPress › 22. Kiểm tra autoload database  _(bấm lần lượt: 1 → 22)_
+- **Tệp nguồn:** `/etc/wptt/wordpress/check-autoload`
+
+```text
+Tính năng kiểm tra Autoload trong WordPress là một công cụ chẩn đoán hiệu suất chuyên sâu, giúp đo lường dung lượng dữ liệu tự động tải từ bảng wp_options mỗi khi có người truy cập vào website.
+
+Giải thích ngắn gọn:
+
+Trong WordPress, các plugin và theme thường lưu cài đặt với chế độ autoload=yes. Nghĩa là dù khách truy cập bất kỳ trang nào, toàn bộ lượng dữ liệu này cũng bị ép tải vào RAM. Theo thời gian, rác từ các plugin cũ bị xóa bỏ vẫn nằm lại đây và làm phình to Autoload.
+
+Tác hại khi Autoload quá lớn [vượt mốc 900 KB]:
+
+* Làm tăng vọt thời gian chờ phản hồi máy chủ [TTFB].
+* Vắt kiệt tài nguyên RAM và làm chậm toàn bộ website.
+
+Tính năng này là công cụ thiết yếu giúp bạn phát hiện sớm nút thắt cổ chai Database, từ đó có phương án dọn dẹp để website WordPress luôn giữ được tốc độ phản hồi chớp nhoáng.
+```
+
+---
+
+## Kiểm tra tốc độ hook (`check-hook-speed`)
+
+- **Danh mục:** Quản lý WordPress
+- **Vị trí menu:** Menu chính › 1. Quản lý WordPress › 23. Kiểm tra tốc độ hook  _(bấm lần lượt: 1 → 23)_
+- **Tệp nguồn:** `/etc/wptt/wordpress/check-hook-speed`
+
+```text
+Tính năng kiểm tra tốc độ Hook trong WordPress là công cụ chẩn đoán chuyên sâu [Profiling], giúp đo lường chính xác thời gian thực thi của từng Action và Filter trên website.
+
+Giải thích ngắn gọn:
+
+Mọi tính năng của Theme và Plugin đều bám vào các "móc" [Hook] của WordPress để hoạt động. Đôi khi chỉ một đoạn code nhỏ hoặc một Plugin code lởm bám vào hook init hoặc wp_loaded cũng đủ kéo sập toàn bộ tốc độ phản hồi của máy chủ.
+
+Lợi ích của công cụ này:
+
+Chỉ điểm chính xác Plugin/Theme nào đang gây nghẽn cổ chai [Nút thắt TTFB].
+
+Hiển thị thời gian chạy tính bằng giây [s] để bạn quyết định giữ hay xóa Plugin đó.
+
+Hoạt động ngầm an toàn và không ảnh hưởng đến trải nghiệm của khách truy cập.
+```
+
+---
+
 ## Kiểm tra Code mã hóa base64 (`check-decode-base64`)
 
 - **Danh mục:** Quản lý WordPress
@@ -703,9 +759,9 @@ Thay vào đó, chúng sẽ "Ngụy trang" các đoạn mã phá hoại này b�
 
 🚀 TÍNH NĂNG NÀY SẼ LÀM GÌ?
 Công cụ này đóng vai trò như một "Cỗ máy X-Quang" quét sâu vào toàn bộ các tập tin mã nguồn PHP của bạn để bóc trần những mánh khóe này:
- ➜ Quét siêu tốc (High-speed Scan): Sử dụng lõi `grep` bản địa của Linux để lướt qua hàng chục ngàn file PHP chỉ trong vài giây, hoàn toàn không đụng chạm đến Database nên cực kỳ an toàn.
- ➜ Nhận diện mẫu (Pattern Matching): Tự động đánh hơi và săn lùng các cấu trúc lệnh nguy hiểm thường được Hacker sử dụng như: `eval(base64_decode(...))`, `eval(gzinflate(...))`, hoặc `assert(...)`.
- ➜ Khoanh vùng chính xác: Ngay khi phát hiện điểm khả nghi, hệ thống sẽ chỉ điểm chính xác đường dẫn của tập tin bị nhiễm bệnh để bạn (hoặc lập trình viên) tiến hành cách ly và gỡ bỏ mã độc bằng tay.
+➜ Quét siêu tốc (High-speed Scan): Sử dụng lõi `grep` bản địa của Linux để lướt qua hàng chục ngàn file PHP chỉ trong vài giây, hoàn toàn không đụng chạm đến Database nên cực kỳ an toàn.
+➜ Nhận diện mẫu (Pattern Matching): Tự động đánh hơi và săn lùng các cấu trúc lệnh nguy hiểm thường được Hacker sử dụng như: `eval(base64_decode(...))`, `eval(gzinflate(...))`, hoặc `assert(...)`.
+➜ Khoanh vùng chính xác: Ngay khi phát hiện điểm khả nghi, hệ thống sẽ chỉ điểm chính xác đường dẫn của tập tin bị nhiễm bệnh để bạn (hoặc lập trình viên) tiến hành cách ly và gỡ bỏ mã độc bằng tay.
 
 💡 LƯU Ý KHI SỬ DỤNG:
 Một số ít Plugin/Theme bản quyền (được cấp phép hợp lệ) vẫn sử dụng thuật toán mã hóa Base64 để bảo vệ mã nguồn (giấu bản quyền) của tác giả. Do đó, nếu tool báo đỏ, bạn hãy mở file đó lên kiểm tra kỹ trước khi xóa để tránh xóa nhầm file cốt lõi của Theme.
@@ -751,24 +807,13 @@ Kết quả: Website sẽ không hiển thị các thông báo lỗi PHP ra ngo�
 - **Tệp nguồn:** `/etc/wptt/wordpress/thay-salt`
 
 ```text
-tính năng thay đổi salt WordPress đề cập đến việc cập nhật các Khóa bảo mật và Salt [Security Keys and Salts] trong file wp-config.php của website WordPress. Đây là một biện pháp quan trọng để tăng cường bảo mật cho website của bạn.
+Tính năng Thay đổi Khóa bảo mật & Salt WordPress [Security Keys & Salts] tự động sinh mới toàn bộ 8 chuỗi khóa mã hóa ngẫu nhiên chuẩn cao và cập nhật thẳng vào tệp wp-config.php của website.
 
-Salt WordPress là gì?
-Đó là một tập hợp các chuỗi ký tự ngẫu nhiên, dài và phức tạp được WordPress sử dụng để mã hóa thông tin nhạy cảm, đặc biệt là mật khẩu người dùng và cookies [dữ liệu lưu trữ phiên đăng nhập]. Chúng thêm một lớp gia vị [salt] vào quá trình mã hóa, làm cho việc giải mã mật khẩu hoặc giả mạo phiên đăng nhập trở nên khó khăn hơn rất nhiều, ngay cả khi kẻ tấn công có được bản sao cơ sở dữ liệu.
+Lợi ích bảo mật thiết thực:
+* Đăng xuất bắt buộc toàn bộ phiên đăng nhập hiện có trên mọi thiết bị: Ngay khi đổi Salt, mọi cookie đăng nhập cũ đều lập tức mất hiệu lực, buộc tất cả người dùng [kể cả phiên bị đánh cắp trái phép] phải đăng nhập lại từ đầu.
+* Tăng cường khả năng bảo vệ cookie và phiên làm việc trước các cuộc tấn công chiếm quyền phiên [Session Hijacking].
 
-Có 8 khóa và salt: AUTH_KEY, SECURE_AUTH_KEY, LOGGED_IN_KEY, NONCE_KEY, AUTH_SALT, SECURE_AUTH_SALT, LOGGED_IN_SALT, và NONCE_SALT.
-
-Tại sao cần thay đổi [tính năng/lợi ích]:
-
-Tăng cường Bảo mật Nghiêm ngặt:
-* Vô hiệu hóa các phiên đăng nhập hiện tại: Khi bạn thay đổi các salt này, tất cả các cookies đăng nhập hiện tại của người dùng sẽ trở nên vô hiệu. Điều này buộc tất cả người dùng [bao gồm cả admin] phải đăng nhập lại.
-* Quan trọng sau sự cố bảo mật: Nếu bạn nghi ngờ website đã bị xâm nhập hoặc có khả năng bị lộ thông tin đăng nhập, việc thay đổi salt ngay lập tức sẽ giúp ngăn chặn kẻ tấn công tiếp tục sử dụng các phiên đăng nhập đã bị đánh cắp.
-* Khi tiếp quản website: Nếu bạn mới tiếp quản một website WordPress từ người khác, việc thay đổi salt là một bước bảo mật tốt để đảm bảo không có cửa hậu nào tồn tại.
-
-Làm Khó khăn cho Kẻ tấn công:
-* Các salt độc nhất làm cho việc sử dụng các kỹ thuật tấn công dựa trên bảng tra cầu vồng [rainbow table attacks] để dò mật khẩu trở nên kém hiệu quả hơn nhiều.
-
-Thay đổi salt WordPress là một tính năng bảo mật quan trọng, giúp bảo vệ thông tin đăng nhập và phiên làm việc của người dùng bằng cách làm cho quá trình mã hóa trở nên mạnh mẽ hơn. Đây là một hành động nên thực hiện định kỳ hoặc ngay khi có dấu hiệu bất thường về bảo mật.
+Khi nào nên dùng: Ngay sau khi nghi ngờ website bị xâm nhập, sau khi xử lý mã độc, khi thu hồi quyền truy cập nhân sự cũ hoặc thực hiện định kỳ để nâng cao an ninh website.
 ```
 
 ---
@@ -782,26 +827,26 @@ Thay đổi salt WordPress là một tính năng bảo mật quan trọng, giúp
 ```text
 WPTangToc OLS có tính năng tắt XML-RPC WordPress, thì đây là một biện pháp bảo mật và tối ưu hóa quan trọng, giúp bạn vô hiệu hóa tệp xmlrpc.php trên các website WordPress của mình.
 
- XML-RPC là gì?
- * xmlrpc.php là một tệp tin trong WordPress, hoạt động như một Giao diện Lập trình Ứng dụng [API]. Nó cho phép các ứng dụng và dịch vụ bên ngoài kết nối và thực hiện các hành động trên website WordPress của bạn từ xa [ví dụ: đăng bài từ điện thoại, nhận thông báo pingback/trackback, kết nối với các dịch vụ như Jetpack].
+XML-RPC là gì?
+* xmlrpc.php là một tệp tin trong WordPress, hoạt động như một Giao diện Lập trình Ứng dụng [API]. Nó cho phép các ứng dụng và dịch vụ bên ngoài kết nối và thực hiện các hành động trên website WordPress của bạn từ xa [ví dụ: đăng bài từ điện thoại, nhận thông báo pingback/trackback, kết nối với các dịch vụ như Jetpack].
 
- 🎯 Tại sao cần tắt XML-RPC?
- * Tăng cường Bảo mật: Đây là lý do chính. xmlrpc.php là một mục tiêu tấn công rất phổ biến:
- * Tấn công Brute-Force: Kẻ tấn công có thể thử hàng ngàn mật khẩu qua xmlrpc.php để dò tài khoản admin.
- * Tấn công DDoS [Khuếch đại]: Lợi dụng tính năng pingback để tấn công các website khác.
- * Quét và Thu thập Thông tin: Bị lợi dụng để tìm kiếm người dùng hoặc thông tin khác.
- * Giảm tải Server: Vô hiệu hóa xmlrpc.php giúp ngăn chặn các truy cập không mong muốn từ bot và kẻ tấn công, giảm bớt gánh nặng không cần thiết cho máy chủ.
- * Không còn Cần thiết: Với sự phát triển của REST API trong WordPress, nhiều chức năng của XML-RPC đã trở nên lỗi thời hoặc ít được sử dụng đối với nhiều website hiện đại.
+🎯 Tại sao cần tắt XML-RPC?
+* Tăng cường Bảo mật: Đây là lý do chính. xmlrpc.php là một mục tiêu tấn công rất phổ biến:
+* Tấn công Brute-Force: Kẻ tấn công có thể thử hàng ngàn mật khẩu qua xmlrpc.php để dò tài khoản admin.
+* Tấn công DDoS [Khuếch đại]: Lợi dụng tính năng pingback để tấn công các website khác.
+* Quét và Thu thập Thông tin: Bị lợi dụng để tìm kiếm người dùng hoặc thông tin khác.
+* Giảm tải Server: Vô hiệu hóa xmlrpc.php giúp ngăn chặn các truy cập không mong muốn từ bot và kẻ tấn công, giảm bớt gánh nặng không cần thiết cho máy chủ.
+* Không còn Cần thiết: Với sự phát triển của REST API trong WordPress, nhiều chức năng của XML-RPC đã trở nên lỗi thời hoặc ít được sử dụng đối với nhiều website hiện đại.
 
- Tính năng Quản lý Bật / Tắt XML-RPC WordPress trên WPTangToc OLS vận hành đồng bộ 2 lớp:
- 1. Tầng Webserver (OpenLiteSpeed .htaccess): Chặn trực tiếp mọi truy cập vào xmlrpc.php bằng mã 403 Forbidden (0 PHP, 0 MariaDB) với thẻ # BEGIN / # END WPTangToc Block XML-RPC.
- 2. Tầng Ứng dụng (WordPress Plugin): Cài và kích hoạt plugin xml-rpc-wptangtoc để tắt toàn diện phương thức XML-RPC, Pingback/Trackback, header X-Pingback và thẻ RSD/WLW.
+Tính năng Quản lý Bật / Tắt XML-RPC WordPress trên WPTangToc OLS vận hành đồng bộ 2 lớp:
+1. Tầng Webserver (OpenLiteSpeed .htaccess): Chặn trực tiếp mọi truy cập vào xmlrpc.php bằng mã 403 Forbidden (0 PHP, 0 MariaDB) với thẻ # BEGIN / # END WPTangToc Block XML-RPC.
+2. Tầng Ứng dụng (WordPress Plugin): Cài và kích hoạt plugin xml-rpc-wptangtoc để tắt toàn diện phương thức XML-RPC, Pingback/Trackback, header X-Pingback và thẻ RSD/WLW.
 
- Cơ chế thông minh:
- * Tự động phát hiện trạng thái hiện tại của từng lớp để đề xuất TẮT (Chặn) hoặc BẬT LẠI.
- * Khi BẬT LẠI XML-RPC: Tự động gỡ đúng khối cấu hình trong .htaccess, reload OpenLiteSpeed và vô hiệu hóa + xóa sạch plugin xml-rpc-wptangtoc.
+Cơ chế thông minh:
+* Tự động phát hiện trạng thái hiện tại của từng lớp để đề xuất TẮT (Chặn) hoặc BẬT LẠI.
+* Khi BẬT LẠI XML-RPC: Tự động gỡ đúng khối cấu hình trong .htaccess, reload OpenLiteSpeed và vô hiệu hóa + xóa sạch plugin xml-rpc-wptangtoc.
 
- Tóm lại: Tính năng tắt xmlrpc.php trong WPTangToc OLS là một công cụ hữu ích giúp bạn gia cố bảo mật và giảm tải cho website WordPress bằng cách loại bỏ một cổng giao tiếp thường bị lợi dụng để tấn công. Đây là một trong những bước bảo mật cơ bản được khuyến nghị cho hầu hết các website WordPress hiện nay, miễn là bạn không còn phụ thuộc vào các chức năng của XML-RPC.
+Tóm lại: Tính năng tắt xmlrpc.php trong WPTangToc OLS là một công cụ hữu ích giúp bạn gia cố bảo mật và giảm tải cho website WordPress bằng cách loại bỏ một cổng giao tiếp thường bị lợi dụng để tấn công. Đây là một trong những bước bảo mật cơ bản được khuyến nghị cho hầu hết các website WordPress hiện nay, miễn là bạn không còn phụ thuộc vào các chức năng của XML-RPC.
 ```
 
 ---
@@ -869,9 +914,9 @@ Ghi chú: WPTangTocOLS không giới hạn số lượng domain bạn thêm vào
 - **Tệp nguồn:** `/etc/wptt/domain/wptt-xoa-website`
 
 ```text
-  Tính năng Xóa domain website [hay Xóa tên miền] trong quản lý máy chủ là quá trình gỡ bỏ một tên miền khỏi cấu hình của máy chủ đó. Sau khi xóa, máy chủ sẽ ngừng phục vụ website và các dịch vụ khác liên quan [mã nguồn, database, ssl, sao lưu...] đến tên miền đó từ máy chủ cụ thể này.
+Tính năng Xóa domain website [hay Xóa tên miền] trong quản lý máy chủ là quá trình gỡ bỏ một tên miền khỏi cấu hình của máy chủ đó. Sau khi xóa, máy chủ sẽ ngừng phục vụ website và các dịch vụ khác liên quan [mã nguồn, database, ssl, sao lưu...] đến tên miền đó từ máy chủ cụ thể này.
 
-  Mục Đích Chính
+Mục Đích Chính
 - Website không còn cần thiết: Ngừng hoạt động hoàn toàn website trên máy chủ.
 - Chuyển web sang nhà cung cấp khác: Xóa domain cũ sau khi đã di chuyển thành công.
 - Dọn dẹp tài khoản host: Loại bỏ các tên miền phụ không còn sử dụng.
@@ -888,12 +933,14 @@ Ghi chú: WPTangTocOLS không giới hạn số lượng domain bạn thêm vào
 - **Tệp nguồn:** `/etc/wptt/domain/wptt-list-domain`
 
 ```text
-Tính năng xem danh sách toàn bộ domain và kiểm toán nhanh cấu hình trên hệ thống:
-* Thẩm định thực chất chứng chỉ SSL (Phân biệt rõ SSL do CA cấp còn hạn, SSL sắp hết hạn,
-  SSL đã quá hạn, SSL tự ký Self-Signed và chưa cài SSL).
-* Hiển thị phiên bản PHP, trạng thái Hoạt động/Tạm khóa và các nhãn bảo mật (Chính, Lock, HSTS).
-* Tự co giãn cột theo độ dài domain; tự chuyển sang dạng danh sách thuần (TSV) khi
-  đầu ra không phải terminal (pipe/cron) hoặc terminal hẹp hơn 80 cột.
+Tính năng Liệt kê danh sách tên miền không chỉ hiển thị toàn bộ website đang chạy trên VPS mà còn đóng vai trò như một công cụ kiểm toán nhanh cấu hình và trạng thái bảo mật cho từng tên miền.
+
+Các thông tin quan trọng được thống kê chi tiết:
+* Thẩm định thực chất chứng chỉ SSL: Phân biệt rõ ràng chứng chỉ do CA cấp còn hạn, SSL sắp hết hạn cần gia hạn, SSL đã quá hạn, chứng chỉ tự ký [Self-Signed] hoặc tên miền chưa cài SSL.
+* Hiển thị đồng bộ phiên bản PHP đang chạy, trạng thái Hoạt động hay Tạm khóa, cùng các nhãn cấu hình quan trọng [tên miền Chính, khóa bảo vệ Lock, bật HSTS].
+* Hiển thị thông minh theo môi trường: Tự động co giãn độ rộng cột theo tên miền dài nhất; tự chuyển sang định dạng danh sách thuần [TSV] khi chạy qua pipe/cron hoặc khi cửa sổ terminal hẹp dưới 80 cột để dễ lọc dữ liệu.
+
+Khi nào nên dùng: Kiểm tra sức khỏe toàn bộ tên miền định kỳ, rà soát SSL sắp hết hạn hoặc đối chiếu phiên bản PHP trước khi nâng cấp hệ thống.
 ```
 
 ---
@@ -907,22 +954,22 @@ Tính năng xem danh sách toàn bộ domain và kiểm toán nhanh cấu hình 
 ```text
 🔗 TÍNH NĂNG: THIẾT LẬP TÊN MIỀN BÍ DANH (PARKED DOMAIN / ALIAS)
 
-Alias Domain (Parked Domain) là kỹ thuật cho phép bạn "cắm" thêm nhiều tên miền phụ vào một website gốc đang hoạt động. 
+Alias Domain (Parked Domain) là kỹ thuật cho phép bạn "cắm" thêm nhiều tên miền phụ vào một website gốc đang hoạt động.
 
 Ví dụ: Website chính là `wptangtoc.com`. Bạn có thể thiết lập thêm `wptangtoc.vn` và `wptangtoc.net` làm Alias. Kết quả là khi người dùng gõ bất kỳ tên miền nào trong 3 tên miền trên, họ đều sẽ nhìn thấy chung một nội dung, chung Database và dùng chung một mã nguồn WordPress.
 
 🚀 TÍNH NĂNG NÀY ĐỂ LÀM GÌ?
- ➜ Quản lý đa tên miền: Rất hữu ích khi bạn mua bao vây các đuôi tên miền (.vn, .com.vn, .net) để bảo vệ thương hiệu và muốn gom tất cả chúng chạy về chung một trang web duy nhất.
- ➜ Tự động cấu hình Web Server: Hệ thống sẽ tự động khai báo Alias vào bên trong Virtual Host của OpenLiteSpeed và thiết lập ánh xạ (Domain Mapping) ở tầng Listener để máy chủ nhận diện được tên miền mới.
- ➜ Tích hợp SSL tự động: Nếu website gốc đã có chứng chỉ bảo mật SSL (HTTPS), công cụ sẽ tự động mở rộng (Expand) chứng chỉ đó để bao bọc luôn cho các tên miền Alias mới vừa thêm vào.
+➜ Quản lý đa tên miền: Rất hữu ích khi bạn mua bao vây các đuôi tên miền (.vn, .com.vn, .net) để bảo vệ thương hiệu và muốn gom tất cả chúng chạy về chung một trang web duy nhất.
+➜ Tự động cấu hình Web Server: Hệ thống sẽ tự động khai báo Alias vào bên trong Virtual Host của OpenLiteSpeed và thiết lập ánh xạ (Domain Mapping) ở tầng Listener để máy chủ nhận diện được tên miền mới.
+➜ Tích hợp SSL tự động: Nếu website gốc đã có chứng chỉ bảo mật SSL (HTTPS), công cụ sẽ tự động mở rộng (Expand) chứng chỉ đó để bao bọc luôn cho các tên miền Alias mới vừa thêm vào.
 
 ⚠️ YÊU CẦU BẮT BUỘC TRƯỚC KHI CHẠY (CHUẨN BỊ DNS):
- - Bạn PHẢI truy cập vào nhà cung cấp tên miền (hoặc Cloudflare) và trỏ bản ghi A (hoặc AAAA cho IPv6) của tên miền Alias về đúng địa chỉ IP của VPS này.
- - Nếu DNS chưa được cập nhật, hệ thống vẫn sẽ thiết lập Alias cho bạn nhưng bước Cấp phát chứng chỉ SSL sẽ tự động bị hủy để tránh lỗi.
+- Bạn PHẢI truy cập vào nhà cung cấp tên miền (hoặc Cloudflare) và trỏ bản ghi A (hoặc AAAA cho IPv6) của tên miền Alias về đúng địa chỉ IP của VPS này.
+- Nếu DNS chưa được cập nhật, hệ thống vẫn sẽ thiết lập Alias cho bạn nhưng bước Cấp phát chứng chỉ SSL sẽ tự động bị hủy để tránh lỗi.
 
 💡 LƯU Ý QUAN TRỌNG VỀ SEO VÀ DATABASE:
- - Alias KHÔNG tạo ra website mới. Nó chỉ là một "Cánh cửa khác" đi vào cùng một ngôi nhà.
- - Khi có nhiều tên miền cùng trỏ về một website, để tránh bị Google phạt lỗi "Trùng lặp nội dung" (Duplicate Content), bạn nên cài đặt thêm các Plugin SEO (như Rank Math, Yoast) để cấu hình chuyển hướng 301 (Redirect) hoặc thiết lập Canonical URL đưa toàn bộ sức mạnh SEO về tên miền chính.
+- Alias KHÔNG tạo ra website mới. Nó chỉ là một "Cánh cửa khác" đi vào cùng một ngôi nhà.
+- Khi có nhiều tên miền cùng trỏ về một website, để tránh bị Google phạt lỗi "Trùng lặp nội dung" (Duplicate Content), bạn nên cài đặt thêm các Plugin SEO (như Rank Math, Yoast) để cấu hình chuyển hướng 301 (Redirect) hoặc thiết lập Canonical URL đưa toàn bộ sức mạnh SEO về tên miền chính.
 ```
 
 ---
@@ -941,14 +988,14 @@ Tính năng này giúp bạn gỡ bỏ an toàn một tên miền phụ (Alias D
 Ví dụ: Website chính của bạn là `wptangtoc.com`, đang được gắn thêm các Alias là `wptangtoc.vn` và `wptangtoc.net`. Khi bạn thao tác xóa Alias `.vn`, tên miền này sẽ bị ngắt kết nối khỏi hệ thống, trong khi website chính `.com` và Alias `.net` vẫn tiếp tục hoạt động hoàn toàn bình thường.
 
 🚀 CƠ CHẾ HOẠT ĐỘNG & BẢO VỆ (FAIL-SAFE):
- ➜ Quản lý trực quan: Hệ thống tự động quét và liệt kê danh sách các Alias đang tồn tại, giúp bạn chọn đích danh tên miền cần xóa theo số thứ tự mà không sợ gõ nhầm.
- ➜ Xử lý cấu hình thông minh: Gỡ bỏ chuẩn xác tên miền khỏi lõi Virtual Host và Listener của OpenLiteSpeed. Tự động định dạng lại cấu hình vhAliases nếu đó là Alias cuối cùng bị xóa.
- ➜ Tự động hoàn tác (Auto-Rollback): Trước khi xóa, hệ thống luôn tự động Backup cấu hình hiện tại. Nếu OpenLiteSpeed báo lỗi cú pháp (Syntax Error) sau khi gỡ, công cụ sẽ lập tức khôi phục cấu hình cũ để đảm bảo máy chủ không bao giờ bị sập.
+➜ Quản lý trực quan: Hệ thống tự động quét và liệt kê danh sách các Alias đang tồn tại, giúp bạn chọn đích danh tên miền cần xóa theo số thứ tự mà không sợ gõ nhầm.
+➜ Xử lý cấu hình thông minh: Gỡ bỏ chuẩn xác tên miền khỏi lõi Virtual Host và Listener của OpenLiteSpeed. Tự động định dạng lại cấu hình vhAliases nếu đó là Alias cuối cùng bị xóa.
+➜ Tự động hoàn tác (Auto-Rollback): Trước khi xóa, hệ thống luôn tự động Backup cấu hình hiện tại. Nếu OpenLiteSpeed báo lỗi cú pháp (Syntax Error) sau khi gỡ, công cụ sẽ lập tức khôi phục cấu hình cũ để đảm bảo máy chủ không bao giờ bị sập.
 
 ⚠️ LƯU Ý & CẢNH BÁO QUAN TRỌNG:
- - KHÔNG MẤT DỮ LIỆU: Thao tác này CHỈ xóa cấu hình định tuyến tên miền ở tầng Web Server. Tuyệt đối KHÔNG xóa mã nguồn WordPress, KHÔNG xóa Database, và KHÔNG ảnh hưởng đến dữ liệu của website gốc.
- - Xử lý DNS: Sau khi gỡ Alias trên VPS, đường dẫn của tên miền đó sẽ bị đứt. Nếu bạn không còn nhu cầu sử dụng, hãy truy cập vào nhà cung cấp DNS (như Cloudflare) để xóa bản ghi trỏ về IP máy chủ.
- - SSL Let's Encrypt: Để đảm bảo an toàn, hệ thống sẽ không chủ động xóa các chứng chỉ SSL cũ đã cấp phát cho tên miền Alias đó.
+- KHÔNG MẤT DỮ LIỆU: Thao tác này CHỈ xóa cấu hình định tuyến tên miền ở tầng Web Server. Tuyệt đối KHÔNG xóa mã nguồn WordPress, KHÔNG xóa Database, và KHÔNG ảnh hưởng đến dữ liệu của website gốc.
+- Xử lý DNS: Sau khi gỡ Alias trên VPS, đường dẫn của tên miền đó sẽ bị đứt. Nếu bạn không còn nhu cầu sử dụng, hãy truy cập vào nhà cung cấp DNS (như Cloudflare) để xóa bản ghi trỏ về IP máy chủ.
+- SSL Let's Encrypt: Để đảm bảo an toàn, hệ thống sẽ không chủ động xóa các chứng chỉ SSL cũ đã cấp phát cho tên miền Alias đó.
 ```
 
 ---
@@ -983,11 +1030,11 @@ Tính năng chuyển hướng domain rất quan trọng để quản lý truy c�
 - **Tệp nguồn:** `/etc/wptt/domain/wptt-xoa-domain-chuyen-huong`
 
 ```text
-  Tính năng Xóa chuyển hướng domain là quá trình gỡ bỏ hoặc vô hiệu hóa một cài đặt đã được thiết lập trước đó để tự động điều hướng người dùng và công cụ tìm kiếm từ một tên miền này sang một tên miền khác.
+Tính năng Xóa chuyển hướng domain là quá trình gỡ bỏ hoặc vô hiệu hóa một cài đặt đã được thiết lập trước đó để tự động điều hướng người dùng và công cụ tìm kiếm từ một tên miền này sang một tên miền khác.
 
-  Nói một cách đơn giản, đây là hành động dừng việc tự động chuyển tiếp từ tên miền A sang tên miền B. Sau khi xóa chuyển hướng, khi người dùng truy cập vào tên miền A, họ sẽ không còn bị tự động đưa đến tên miền B nữa.
+Nói một cách đơn giản, đây là hành động dừng việc tự động chuyển tiếp từ tên miền A sang tên miền B. Sau khi xóa chuyển hướng, khi người dùng truy cập vào tên miền A, họ sẽ không còn bị tự động đưa đến tên miền B nữa.
 
-  Mục Đích Chính
+Mục Đích Chính
 - Khôi phục nội dung gốc: Khi bạn muốn tên miền đang bị chuyển hướng [ví dụ: tên miền A] bắt đầu hiển thị nội dung riêng của nó, thay vì trỏ sang nơi khác.
 - Thay đổi đích đến của chuyển hướng: Nếu bạn muốn tên miền A chuyển hướng đến một tên miền C hoàn toàn mới, bạn có thể cần xóa chuyển hướng cũ [sang B] trước khi thiết lập chuyển hướng mới [sang C].
 - Hủy bỏ việc gộp tên miền: Nếu trước đó bạn gộp nhiều tên miền về một, nay muốn tách chúng ra hoạt động độc lập.
@@ -1011,20 +1058,20 @@ Tính năng chuyển hướng domain rất quan trọng để quản lý truy c�
 Tính năng này cho phép bạn Đổi tên Username của một website đang hoạt động thành một tên mới, đồng thời tự động cấu hình lại toàn bộ quyền sở hữu (Ownership) trên máy chủ mà không làm gián đoạn website.
 
 🚀 KHI NÀO BẠN CẦN SỬ DỤNG TÍNH NĂNG NÀY?
- ➜ Tiêu chuẩn hóa: Bạn muốn quy hoạch lại tên Username cho dễ nhớ và đồng nhất với tên công ty hoặc tên dự án.
- ➜ Chuyển nhượng website: Bạn bán website cho một chủ sở hữu mới và cần đổi Username để bàn giao lại thông tin đăng nhập SFTP/SSH.
- ➜ Bảo mật: Bạn nghi ngờ lộ thông tin đăng nhập SFTP cũ và muốn đổi Username mới kết hợp với việc cấp lại mật khẩu.
+➜ Tiêu chuẩn hóa: Bạn muốn quy hoạch lại tên Username cho dễ nhớ và đồng nhất với tên công ty hoặc tên dự án.
+➜ Chuyển nhượng website: Bạn bán website cho một chủ sở hữu mới và cần đổi Username để bàn giao lại thông tin đăng nhập SFTP/SSH.
+➜ Bảo mật: Bạn nghi ngờ lộ thông tin đăng nhập SFTP cũ và muốn đổi Username mới kết hợp với việc cấp lại mật khẩu.
 
 ⚙️ HỆ THỐNG SẼ TỰ ĐỘNG LÀM NHỮNG GÌ?
- - Cắt đuôi tiến trình (Process Kill): Tiêu diệt toàn bộ các tiến trình PHP/Bộ nhớ đệm đang chạy dưới tên User cũ để chống treo (Crash).
- - Tháo gỡ Namespace & Jail: Tự động Unmount các liên kết cách ly bảo mật (Jail) để tránh xóa nhầm dữ liệu gốc của hệ điều hành.
- - Chuyển giao tài sản (Chown): Đổi quyền sở hữu toàn bộ Thư mục chứa mã nguồn (html), thư mục sao lưu (backup-website) và các file ẩn của Linux sang User mới.
- - Cập nhật Web Server: Sửa lại cấu hình gốc của Virtual Host (OpenLiteSpeed) để máy chủ Web nhận diện và chạy mã nguồn PHP dưới danh nghĩa User mới.
- - Đồng bộ tác vụ ngầm (Cronjob): Chỉnh sửa lại lịch trình tự động (WP-Cron) để chạy bằng User mới thay vì User cũ đã bị xóa.
+- Cắt đuôi tiến trình (Process Kill): Tiêu diệt toàn bộ các tiến trình PHP/Bộ nhớ đệm đang chạy dưới tên User cũ để chống treo (Crash).
+- Tháo gỡ Namespace & Jail: Tự động Unmount các liên kết cách ly bảo mật (Jail) để tránh xóa nhầm dữ liệu gốc của hệ điều hành.
+- Chuyển giao tài sản (Chown): Đổi quyền sở hữu toàn bộ Thư mục chứa mã nguồn (html), thư mục sao lưu (backup-website) và các file ẩn của Linux sang User mới.
+- Cập nhật Web Server: Sửa lại cấu hình gốc của Virtual Host (OpenLiteSpeed) để máy chủ Web nhận diện và chạy mã nguồn PHP dưới danh nghĩa User mới.
+- Đồng bộ tác vụ ngầm (Cronjob): Chỉnh sửa lại lịch trình tự động (WP-Cron) để chạy bằng User mới thay vì User cũ đã bị xóa.
 
 ⚠️ LƯU Ý QUAN TRỌNG:
- - Username chỉ được phép chứa CHỮ CÁI (không dấu) và SỐ. Tuyệt đối không chứa khoảng trắng (Space) hay các ký tự đặc biệt (!@#$...).
- - Nếu bạn đang kết nối SFTP/SSH bằng tài khoản của Website này, kết nối của bạn sẽ bị văng ra (Disconnect) ngay lập tức do hệ thống vừa tiêu diệt User cũ.
+- Username chỉ được phép chứa CHỮ CÁI (không dấu) và SỐ. Tuyệt đối không chứa khoảng trắng (Space) hay các ký tự đặc biệt (!@#$...).
+- Nếu bạn đang kết nối SFTP/SSH bằng tài khoản của Website này, kết nối của bạn sẽ bị văng ra (Disconnect) ngay lập tức do hệ thống vừa tiêu diệt User cũ.
 ```
 
 ---
@@ -1044,9 +1091,9 @@ Mặc định, trên các hệ thống Linux, tài khoản Root nắm giữ toà
 Công cụ này giải quyết triệt để bài toán đó bằng công nghệ "Nhà giam Chroot" (Chroot Jail) chuẩn Enterprise.
 
 🚀 KHI BẠN BẬT TÍNH NĂNG NÀY:
- ➜ Cấp quyền độc lập: Cấp cho lập trình viên một bộ Username/Password riêng biệt, chỉ có quyền đăng nhập SSH/SFTP vào ĐÚNG MỘT WEBSITE duy nhất.
- ➜ Giam lỏng bảo mật (Chroot Isolation): Hệ thống sẽ tự động "đúc" một hệ điều hành thu nhỏ ảo ngay bên trong thư mục gốc của website. Khi Lập trình viên đăng nhập qua SSH, họ sẽ bị "giam" trong thư mục này, không thể lùi lại thư mục cha (`cd ..`) và hoàn toàn mù tịt về sự tồn tại của các website khác trên VPS.
- ➜ Công cụ tích hợp: Trong nhà giam đó, hệ thống vẫn "bơm" đầy đủ các bộ công cụ dòng lệnh cơ bản (WP-CLI, ls, mysql, zip, vi...) để họ làm việc bình thường.
+➜ Cấp quyền độc lập: Cấp cho lập trình viên một bộ Username/Password riêng biệt, chỉ có quyền đăng nhập SSH/SFTP vào ĐÚNG MỘT WEBSITE duy nhất.
+➜ Giam lỏng bảo mật (Chroot Isolation): Hệ thống sẽ tự động "đúc" một hệ điều hành thu nhỏ ảo ngay bên trong thư mục gốc của website. Khi Lập trình viên đăng nhập qua SSH, họ sẽ bị "giam" trong thư mục này, không thể lùi lại thư mục cha (`cd ..`) và hoàn toàn mù tịt về sự tồn tại của các website khác trên VPS.
+➜ Công cụ tích hợp: Trong nhà giam đó, hệ thống vẫn "bơm" đầy đủ các bộ công cụ dòng lệnh cơ bản (WP-CLI, ls, mysql, zip, vi...) để họ làm việc bình thường.
 
 🔄 KHI BẠN TẮT TÍNH NĂNG NÀY:
 Khi Freelancer hoàn thành công việc, bạn chỉ cần 1 click để TẮT tính năng này đi. Hệ thống sẽ lập tức "khóa mõm" Username đó, đá (kick) họ văng khỏi máy chủ, dọn dẹp nhà giam ảo và trả website về trạng thái hoạt động cô lập tiêu chuẩn.
@@ -1064,8 +1111,14 @@ Công nghệ bảo mật Chroot Jail yêu cầu VPS phải được ảo hóa c�
 - **Tệp nguồn:** `/etc/wptt/domain/wptt-subfolder-website`
 
 ```text
-Đây là tính năng khởi tạo subfolder website
-Ví dụ: bạn có website A.com bạn sử dụng tính năng này để khởi tạo một website A.com/abc [abc là subfolder được tính là một website riêng - abc là do bạn thiết lập - nhìn nó như là một url bình thường của trong 1 domain nhưng thực tế nó là một website riêng biệt]
+Tính năng Khởi tạo Subfolder Website cho phép bạn chạy một website độc lập hoàn toàn ngay bên dưới một thư mục con của tên miền chính [ví dụ: domain.com/blog, domain.com/shop hoặc domain.com/en].
+
+Lợi ích và ưu điểm vượt trội:
+* Thừa hưởng sức mạnh SEO trực tiếp từ tên miền gốc: Khác với subdomain [blog.domain.com] thường bị công cụ tìm kiếm đánh giá tách biệt, subfolder [domain.com/blog] giúp tập trung toàn bộ uy tín [Domain Authority] về chung một tên miền chính.
+* Cách ly mã nguồn và cơ sở dữ liệu độc lập: Dù đường dẫn trông như một trang con bình thường, bên dưới hệ thống vẫn là một bộ mã nguồn riêng biệt [có thể chạy WordPress hoặc ứng dụng khác] để dễ quản trị và tránh xung đột plugin với site chính.
+* Không cần cấu hình thêm bản ghi DNS hay mua chứng chỉ SSL riêng vì dùng chung hoàn toàn hạ tầng HTTPS của tên miền chính.
+
+Khi nào nên dùng: Khi bạn muốn xây dựng chuyên trang Blog, trang bán hàng, phiên bản đa ngôn ngữ hoặc Landing Page riêng biệt mà vẫn giữ trọn lợi thế SEO trên tên miền chính.
 ```
 
 ---
@@ -1079,19 +1132,19 @@ Ví dụ: bạn có website A.com bạn sử dụng tính năng này để khở
 ```text
 🔒 TÍNH NĂNG: TẠM KHÓA / KÍCH HOẠT LẠI WEBSITE
 
-Đây là công cụ giúp bạn ngay lập tức NGỪNG HOẠT ĐỘNG hoặc MỞ LẠI một website (hoặc toàn bộ website trên máy chủ) chỉ với một thao tác. 
+Đây là công cụ giúp bạn ngay lập tức NGỪNG HOẠT ĐỘNG hoặc MỞ LẠI một website (hoặc toàn bộ website trên máy chủ) chỉ với một thao tác.
 
 🛡️ AN TOÀN TUYỆT ĐỐI - KHÔNG XÓA DỮ LIỆU:
 Tính năng này KHÔNG xóa bất kỳ file mã nguồn hay cơ sở dữ liệu nào của bạn. Khi bạn chọn "Tạm khóa", hệ thống sẽ thực hiện các bước bảo mật cấp cao:
- ➜ Đóng băng mã nguồn: Thu hồi quyền của User, chuyển sở hữu về cho `root` và đưa quyền truy cập về `000` (Không đọc - Không ghi - Không chạy).
- ➜ Ngắt kết nối Server: Ẩn cấu hình VHost khỏi OpenLiteSpeed, khiến website lập tức báo lỗi ngắt kết nối (hoặc không tìm thấy) trên trình duyệt.
- ➜ Tiêu diệt tiến trình: Bắt buộc dừng mọi luồng xử lý ngầm (PHP) của website đó để giải phóng hoàn toàn tài nguyên CPU/RAM (pkill).
- ➜ Dọn dẹp bộ nhớ đệm: Xóa sạch LSCache để đảm bảo không bị rò rỉ dữ liệu cũ.
+➜ Đóng băng mã nguồn: Thu hồi quyền của User, chuyển sở hữu về cho `root` và đưa quyền truy cập về `000` (Không đọc - Không ghi - Không chạy).
+➜ Ngắt kết nối Server: Ẩn cấu hình VHost khỏi OpenLiteSpeed, khiến website lập tức báo lỗi ngắt kết nối (hoặc không tìm thấy) trên trình duyệt.
+➜ Tiêu diệt tiến trình: Bắt buộc dừng mọi luồng xử lý ngầm (PHP) của website đó để giải phóng hoàn toàn tài nguyên CPU/RAM (pkill).
+➜ Dọn dẹp bộ nhớ đệm: Xóa sạch LSCache để đảm bảo không bị rò rỉ dữ liệu cũ.
 
 🚀 ỨNG DỤNG THỰC TẾ:
- - Khi website bị tấn công (DDoS, Malware) và bạn cần cách ly gấp.
- - Khi bạn muốn tạm đóng cửa website chưa dùng đến để tiết kiệm RAM/CPU cho các website khác trên máy chủ.
- - Khóa nhanh hàng loạt website khi bàn giao hoặc bảo trì Server.
+- Khi website bị tấn công (DDoS, Malware) và bạn cần cách ly gấp.
+- Khi bạn muốn tạm đóng cửa website chưa dùng đến để tiết kiệm RAM/CPU cho các website khác trên máy chủ.
+- Khóa nhanh hàng loạt website khi bàn giao hoặc bảo trì Server.
 ```
 
 ---
@@ -1109,7 +1162,7 @@ Tính năng Kiểm tra Hoạt động Website thời gian thực (Realtime Uptim
 * Hỗ trợ Bộ lọc tức thời (chỉ xem web Lỗi/Offline, Chậm, Online...) và Sắp xếp gom nhóm nhanh.
 * Khi nhấn [Space] Tạm dừng, màn hình được đóng băng tĩnh 100% để bôi đen Copy trên Bitvise/PuTTY.
 * Phím tắt: [q] thoát | [r] quét ngay | [f] hoặc [0-5] lọc trạng thái | [s] đổi cách sắp xếp
-            [i] chú thích | [d] chế độ gọn | [Space] dừng để copy | [←][→] đổi trang.
+[i] chú thích | [d] chế độ gọn | [Space] dừng để copy | [←][→] đổi trang.
 ```
 
 ---
@@ -1121,15 +1174,12 @@ Tính năng Kiểm tra Hoạt động Website thời gian thực (Realtime Uptim
 - **Tệp nguồn:** `/etc/wptt/ssl/cloudflare-api-dns`
 
 ```text
-Tính năng SSL Lets Encrypt [sử dụng] Cloudflare API DNS là một phương pháp tự động hóa việc xin cấp và gia hạn chứng chỉ SSL miễn phí từ Lets Encrypt bằng cách sử dụng API [giao diện lập trình ứng dụng] của Cloudflare để xác thực quyền sở hữu tên miền thông qua bản ghi DNS.
+Tính năng Kích hoạt SSL Let's Encrypt qua Cloudflare API DNS cho phép hệ thống tự động cấp phát và gia hạn chứng chỉ SSL miễn phí bằng phương thức xác thực DNS-01 thông qua API của Cloudflare thay vì xác thực tệp HTTP-01 thông thường.
 
-Nói một cách đơn giản, thay vì phải tạo file trên web server để Lets Encrypt kiểm tra [phương pháp HTTP-01], bạn cho phép một công cụ [như Certbot, acme.sh] tự động thêm và xóa các bản ghi TXT đặc biệt trong cài đặt DNS của tên miền bạn trên Cloudflare. Lets Encrypt sẽ kiểm tra các bản ghi DNS này để xác nhận bạn là chủ sở hữu tên miền và cấp chứng chỉ.
-
-Mục Đích Chính và Lợi Ích
-* Tự động hóa hoàn toàn: Toàn bộ quá trình từ xác thực, xin cấp đến gia hạn chứng chỉ có thể được tự động hóa hoàn toàn, kể cả với chứng chỉ wildcard.
-* Không cần thay đổi web server: Không yêu cầu web server phải truy cập được từ bên ngoài hoặc phải đặt file xác thực lên đó. Hữu ích khi web server nằm sau tường lửa chặt chẽ tường lửa chặn quốc gia hoặc webserver chưa công khai.
-* Bảo mật với API Token: Cloudflare cho phép tạo API token với quyền hạn chế [chỉ cho phép sửa đổi bản ghi DNS của một zone cụ thể], an toàn hơn so với việc dùng Global API Key.
-* Thuận tiện cho người dùng Cloudflare: Nếu bạn đã sử dụng Cloudflare làm nhà cung cấp DNS, việc này giữ mọi thứ trong cùng một hệ sinh thái.
+Ưu điểm vượt trội so với cấp SSL thông thường:
+* Hỗ trợ cấp chứng chỉ Wildcard SSL [*.domain.com] bảo vệ đồng loạt tên miền chính và mọi tên miền phụ chỉ bằng một chứng chỉ duy nhất.
+* Hoạt động hoàn hảo ngay cả khi bạn đang bật đám mây cam [Proxy] của Cloudflare, chặn truy cập theo quốc gia, bật tường lửa WAF gắt hoặc tên miền chưa mở cổng 80 công khai.
+* Hoàn toàn tự động thêm và dọn bản ghi TXT xác thực mỗi khi đến kỳ gia hạn SSL, không lo chứng chỉ hết hạn ngoài ý muốn.
 ```
 
 ---
@@ -1242,15 +1292,11 @@ Tính năng này rất hữu ích với anh em sử dụng multisite subdomain
 - **Tệp nguồn:** `/etc/wptt/ssl/cloudflare-api-dns-main`
 
 ```text
-Tính năng SSL Lets Encrypt [sử dụng] Cloudflare API DNS là một phương pháp tự động hóa việc xin cấp và gia hạn chứng chỉ SSL miễn phí từ Lets Encrypt bằng cách sử dụng API [giao diện lập trình ứng dụng] của Cloudflare để xác thực quyền sở hữu tên miền thông qua bản ghi DNS.
+Menu Quản lý Cloudflare API DNS [SSL] tập trung các công cụ giúp bạn thiết lập, kết nối hoặc gỡ bỏ khóa Cloudflare API dùng cho việc cấp phát và gia hạn chứng chỉ SSL tự động theo chuẩn xác thực DNS-01.
 
-Nói một cách đơn giản, thay vì phải tạo file trên web server để Lets Encrypt kiểm tra [phương pháp HTTP-01], bạn cho phép một công cụ [như Certbot, acme.sh] tự động thêm và xóa các bản ghi TXT đặc biệt trong cài đặt DNS của tên miền bạn trên Cloudflare. Lets Encrypt sẽ kiểm tra các bản ghi DNS này để xác nhận bạn là chủ sở hữu tên miền và cấp chứng chỉ.
-
-Mục Đích Chính và Lợi Ích
-* Tự động hóa hoàn toàn: Toàn bộ quá trình từ xác thực, xin cấp đến gia hạn chứng chỉ có thể được tự động hóa hoàn toàn, kể cả với chứng chỉ wildcard.
-* Không cần thay đổi web server: Không yêu cầu web server phải truy cập được từ bên ngoài hoặc phải đặt file xác thực lên đó. Hữu ích khi web server nằm sau tường lửa chặn quốc gia hoặc webserver chưa công khai.
-* Bảo mật với API Token: Cloudflare cho phép tạo API token với quyền hạn chế [chỉ cho phép sửa đổi bản ghi DNS của một zone cụ thể], an toàn hơn so với việc dùng Global API Key.
-* Thuận tiện cho người dùng Cloudflare: Nếu bạn đã sử dụng Cloudflare làm nhà cung cấp DNS, việc này giữ mọi thứ trong cùng một hệ sinh thái.
+Các thao tác bạn có thể thực hiện trong menu:
+* Kích hoạt & lưu cấu hình Cloudflare API: Cho phép WPTangToc OLS tự động xác thực bản ghi TXT trên Cloudflare để cấp SSL miễn phí và Wildcard SSL ngay cả khi đang bật Proxy Cloudflare.
+* Xóa/Hủy cấu hình Cloudflare API: Thu hồi thông tin khóa API đã lưu trên máy chủ khi bạn đổi tài khoản Cloudflare, đổi DNS sang nhà cung cấp khác hoặc không còn nhu cầu sử dụng.
 ```
 
 ---
@@ -1425,12 +1471,12 @@ Công cụ này giúp bạn khởi tạo nhanh một Cơ sở dữ liệu (Datab
 
 🚀 CƠ CHẾ NHẬN DIỆN THÔNG MINH (SMART DETECTION):
 Hệ thống được trang bị "Trạm kiểm lâm" tự động quét và phân loại tình trạng của website để đưa ra hành động cấp phát DB phù hợp nhất:
- ➜ Cấp phát Chính thức (Primary DB): Nếu website hiện tại hoàn toàn trắng Database, hoặc cấu hình DB cũ bị lỗi (mất kết nối / "DB Ma"), hệ thống sẽ tự động gán DB mới này làm cơ sở dữ liệu chính thức. Mật khẩu sẽ được mã hóa an toàn và lưu vào cấu hình lõi của WPTangToc.
- ➜ Cấp phát Dự phòng (Standby DB): Nếu website đã có DB chính đang hoạt động ổn định, hệ thống sẽ tuyệt đối bảo vệ cấu hình hiện tại. DB mới được tạo ra sẽ ở trạng thái chờ (Standby), cực kỳ hữu ích khi bạn cần làm môi trường Staging (Thử nghiệm), Clone web, hoặc Import dữ liệu tạm thời mà không làm hỏng web gốc.
+➜ Cấp phát Chính thức (Primary DB): Nếu website hiện tại hoàn toàn trắng Database, hoặc cấu hình DB cũ bị lỗi (mất kết nối / "DB Ma"), hệ thống sẽ tự động gán DB mới này làm cơ sở dữ liệu chính thức. Mật khẩu sẽ được mã hóa an toàn và lưu vào cấu hình lõi của WPTangToc.
+➜ Cấp phát Dự phòng (Standby DB): Nếu website đã có DB chính đang hoạt động ổn định, hệ thống sẽ tuyệt đối bảo vệ cấu hình hiện tại. DB mới được tạo ra sẽ ở trạng thái chờ (Standby), cực kỳ hữu ích khi bạn cần làm môi trường Staging (Thử nghiệm), Clone web, hoặc Import dữ liệu tạm thời mà không làm hỏng web gốc.
 
 🛡️ TIÊU CHUẨN BẢO MẬT KHẮT KHE:
- - Mật khẩu cực mạnh: Tự động sinh mật khẩu ngẫu nhiên dài 36 ký tự, đảm bảo vô hiệu hóa mọi nỗ lực dò quét (Brute-force).
- - An toàn tiến trình (Process Safety): Toàn bộ luồng khởi tạo được bọc trong các lớp bảo vệ nghiêm ngặt, ngăn chặn triệt để các hành vi tiêm nhiễm mã độc (Local SQL Injection) và chống rò rỉ mật khẩu qua lịch sử lệnh trên máy chủ.
+- Mật khẩu cực mạnh: Tự động sinh mật khẩu ngẫu nhiên dài 36 ký tự, đảm bảo vô hiệu hóa mọi nỗ lực dò quét (Brute-force).
+- An toàn tiến trình (Process Safety): Toàn bộ luồng khởi tạo được bọc trong các lớp bảo vệ nghiêm ngặt, ngăn chặn triệt để các hành vi tiêm nhiễm mã độc (Local SQL Injection) và chống rò rỉ mật khẩu qua lịch sử lệnh trên máy chủ.
 ```
 
 ---
@@ -1469,12 +1515,12 @@ Lưu ý quan trọng: LUÔN LUÔN SAO LƯU [BACKUP] TRƯỚC KHI XÓA: Hãy ch�
 Thay vì phải thao tác thủ công qua phpMyAdmin hay gõ lệnh SQL phức tạp, công cụ này sẽ cung cấp cho bạn một "Bức tranh toàn cảnh" siêu tốc về toàn bộ các Cơ sở dữ liệu (Database) đang tồn tại trên máy chủ MariaDB.
 
 🚀 TÍNH NĂNG NỔI BẬT (SMART MAPPING):
- ➜ Nhận diện "Chính chủ" (Auto-Mapping): Hệ thống tự động rà soát chéo cấu hình Virtual Host của tất cả website, từ đó báo cáo chính xác Database nào đang phục vụ (thuộc biên chế) cho Website nào. Xóa bỏ hoàn toàn tình trạng "thấy tên DB nhưng không biết của web nào".
- ➜ Phát hiện "Database Mồ Côi" (Orphan DB): Tự động khoanh vùng và phân lập các Database tự do, bị bỏ quên hoặc không được gắn với bất kỳ mã nguồn nào. Tính năng này cực kỳ hữu ích để dọn dẹp rác, giải phóng dung lượng ổ cứng mà không lo xóa nhầm dữ liệu quan trọng.
- ➜ Lọc nhiễu thông minh (Smart Filter): Tự động ẩn đi các Database lõi của hệ thống MariaDB (như `information_schema`, `mysql`, `sys`, `performance_schema`) để bảng báo cáo luôn sạch sẽ và tập trung vào dữ liệu của bạn.
+➜ Nhận diện "Chính chủ" (Auto-Mapping): Hệ thống tự động rà soát chéo cấu hình Virtual Host của tất cả website, từ đó báo cáo chính xác Database nào đang phục vụ (thuộc biên chế) cho Website nào. Xóa bỏ hoàn toàn tình trạng "thấy tên DB nhưng không biết của web nào".
+➜ Phát hiện "Database Mồ Côi" (Orphan DB): Tự động khoanh vùng và phân lập các Database tự do, bị bỏ quên hoặc không được gắn với bất kỳ mã nguồn nào. Tính năng này cực kỳ hữu ích để dọn dẹp rác, giải phóng dung lượng ổ cứng mà không lo xóa nhầm dữ liệu quan trọng.
+➜ Lọc nhiễu thông minh (Smart Filter): Tự động ẩn đi các Database lõi của hệ thống MariaDB (như `information_schema`, `mysql`, `sys`, `performance_schema`) để bảng báo cáo luôn sạch sẽ và tập trung vào dữ liệu của bạn.
 
 🛡️ BẢO MẬT KẾT NỐI (SECURE CONNECTION):
- - Toàn bộ quá trình giao tiếp với MariaDB được thực hiện ngầm thông qua tệp cấu hình tạm thời (Temporary Config File) được mã hóa. Điều này đảm bảo an toàn tuyệt đối, ngăn chặn triệt để nguy cơ rò rỉ mật khẩu Root ra danh sách tiến trình (Process List) của hệ điều hành.
+- Toàn bộ quá trình giao tiếp với MariaDB được thực hiện ngầm thông qua tệp cấu hình tạm thời (Temporary Config File) được mã hóa. Điều này đảm bảo an toàn tuyệt đối, ngăn chặn triệt để nguy cơ rò rỉ mật khẩu Root ra danh sách tiến trình (Process List) của hệ điều hành.
 ```
 
 ---
@@ -1509,9 +1555,12 @@ Tính năng này rất cần thiết cho việc quản trị cơ sở dữ liệ
 - **Tệp nguồn:** `/etc/wptt/db/wptt-dung-luong-database`
 
 ```text
-Tính năng Kiểm tra dung lượng database cho phép bạn xem được kích thước hiện tại mà cơ sở dữ liệu của bạn đang chiếm dụng.
+Tính năng Kiểm tra dung lượng Database giúp bạn đo lường chính xác tổng kích thước cơ sở dữ liệu mà từng website đang chiếm dụng trên MariaDB, đồng thời phân rã chi tiết dung lượng đến từng bảng [Tables] bên trong.
 
-Hệ thống sẽ tự động trích xuất thông tin Database từ file cấu hình Vhost tĩnh của tên miền, hỗ trợ xem chi tiết dung lượng của từng Bảng [Tables] bên trong để bạn dễ dàng dọn dẹp và tối ưu.
+Lợi ích thực tế cho người quản trị:
+* Khoanh vùng nhanh nguyên nhân phình to Database: Dễ dàng phát hiện các bảng rác chiếm dung lượng bất thường như wp_options, wp_postmeta, bảng log của plugin bảo mật, bảng thống kê lượt truy cập hay các bản lưu nháp [revisions].
+* Tự động nhận diện thông tin kết nối Database trực tiếp từ cấu hình Vhost của tên miền, không cần nhớ tên database hay mật khẩu để truy vấn thủ công.
+* Hỗ trợ ra quyết định dọn dẹp và tối ưu chính xác trước khi sao lưu, chuyển máy chủ hoặc khi thấy truy vấn website chậm đi và ổ cứng VPS tăng nhanh bất thường.
 ```
 
 ---
@@ -1562,13 +1611,14 @@ Mục Đích Chính
 - **Tệp nguồn:** `/etc/wptt/wordpress/all-database`
 
 ```text
-Tối ưu hoá toàn bộ database trong hệ thống
-OPTIMIZE TABLE: Giải Pháp Tối Ưu Hóa Không Gian và Hiệu Suất Cơ Sở Dữ Liệu
-Mục đích chính của OPTIMIZE TABLE:
+Tính năng Tối ưu hóa toàn bộ Database WordPress tự động chạy lệnh OPTIMIZE TABLE trên cơ sở dữ liệu của tất cả các website WordPress đang có trên máy chủ chỉ với một lần thực thi.
 
-* Giảm không gian lưu trữ: Sau nhiều thao tác chèn, cập nhật hoặc xóa dữ liệu, các bảng có thể bị phân mảnh hoặc chứa nhiều không gian không được sử dụng. OPTIMIZE TABLE giúp thu hồi lại không gian thừa này.
-* Cải thiện hiệu quả I/O: Bằng cách chống phân mảnh dữ liệu và chỉ mục, lệnh này giúp giảm thiểu số lượng thao tác đọc/ghi [I/O] cần thiết khi truy cập bảng, từ đó tăng tốc độ truy vấn.
-Cập nhật thống kê chỉ mục: OPTIMIZE TABLE thường cập nhật các thông tin thống kê về chỉ mục, giúp bộ tối ưu hóa truy vấn của DBMS đưa ra các kế hoạch thực thi hiệu quả hơn.
+Lợi ích mang lại cho hệ thống:
+* Thu hồi không gian lưu trữ bị phân mảnh: Sau thời gian dài thêm, sửa, xóa bài viết, đơn hàng và dữ liệu tạm, các bảng dữ liệu thường phát sinh nhiều khoảng trống dư thừa [overhead]. Tối ưu hóa giúp sắp xếp lại bảng gọn gàng và giảm dung lượng ổ cứng.
+* Tăng tốc độ truy vấn và giảm tải I/O ổ cứng: Chống phân mảnh dữ liệu giúp MariaDB đọc/ghi ít thao tác hơn, đồng thời cập nhật lại thống kê chỉ mục [index statistics] để bộ máy truy vấn chọn lộ trình thực thi nhanh nhất.
+* Tiết kiệm thời gian bảo trì định kỳ khi VPS vận hành nhiều website WordPress cùng lúc.
+
+Lưu ý: Nên chạy vào khung giờ thấp điểm ít người truy cập nếu máy chủ có nhiều website sở hữu cơ sở dữ liệu lớn.
 ```
 
 ---
@@ -1603,12 +1653,13 @@ Tính năng này giúp cơ sở dữ liệu của bạn hoạt động ổn đ�
 - **Tệp nguồn:** `/etc/wptt/wordpress/all-database-sua-chua`
 
 ```text
-REPAIR TABLE: Công Cụ Sửa Chữa Bảng Dữ Liệu Bị Hỏng
-OPTIMIZE TABLE: Giải Pháp Tối Ưu Hóa Không Gian và Hiệu Suất Cơ Sở Dữ Liệu
-Mục đích chính của sửa chữa database:
+Tính năng Sửa chữa toàn bộ Database WordPress tự động chạy kiểm tra và sửa chữa [REPAIR TABLE] đồng loạt cho cơ sở dữ liệu của tất cả các website WordPress trên máy chủ.
 
-* Kiểm tra tệp dữ liệu và tệp chỉ mục [index] của bảng: Nó sẽ tìm kiếm các lỗi và sự không nhất quán trong cấu trúc lưu trữ của bảng.
-* Sửa chữa các lỗi tìm thấy: Tùy thuộc vào loại lỗi và mức độ hỏng hóc, DBMS sẽ cố gắng sửa chữa các khối dữ liệu bị hỏng, xây dựng lại các chỉ mục, hoặc loại bỏ các phần không thể khôi phục.
+Công dụng và lợi ích chính:
+* Quét và phát hiện lỗi cấu trúc bảng: Tự động rà soát tệp dữ liệu và tệp chỉ mục [index] trên toàn bộ các website để tìm ra các bảng bị hỏng hoặc mất đồng bộ.
+* Khắc phục sự cố hàng loạt sau rủi ro hệ thống: Tự động sửa chữa các khối dữ liệu lỗi và xây dựng lại chỉ mục, cực kỳ hữu ích sau khi VPS bị mất điện đột ngột, hết dung lượng ổ cứng, tràn RAM [OOM Killer] hoặc MariaDB bị dừng bất ngờ.
+
+Khuyến nghị: Nên sao lưu cơ sở dữ liệu trước khi thực hiện sửa chữa hàng loạt nếu hệ thống đang gặp lỗi nặng.
 ```
 
 ---
@@ -1685,19 +1736,19 @@ Lưu ý: Chỉ nên sử dụng khi hệ thống thực sự bị treo, vì vi�
 ```text
 🔄 TÍNH NĂNG: NÂNG CẤP / HẠ CẤP PHIÊN BẢN MARIADB (VERSION SWITCHER)
 
-Việc thay đổi phiên bản lõi (Core Engine) của Cơ sở dữ liệu MariaDB thường là một "cơn ác mộng" với các quản trị viên, đòi hỏi kỹ năng DBA (Database Admin) chuyên sâu để tránh rủi ro mất mát dữ liệu. 
+Việc thay đổi phiên bản lõi (Core Engine) của Cơ sở dữ liệu MariaDB thường là một "cơn ác mộng" với các quản trị viên, đòi hỏi kỹ năng DBA (Database Admin) chuyên sâu để tránh rủi ro mất mát dữ liệu.
 
 Công cụ này được thiết kế để "Tự động hóa 100%" quy trình nguy hiểm này. Giúp bạn dễ dàng nâng cấp lên các nhánh LTS mới nhất để tận dụng công nghệ hiệu suất cao, hoặc hạ cấp an toàn nếu mã nguồn website quá cũ và chưa tương thích.
 
 🚀 QUY TRÌNH CHUYỂN ĐỔI KHÉP KÍN (1-CLICK AUTOMATION):
- ➜ 1. Bảo vệ Dữ liệu (Auto-Backup): Tự động quét toàn bộ hệ thống và đóng gói toàn bộ Database, Username, và Mật khẩu của tất cả website vào phân vùng an toàn trước khi "đụng dao kéo".
- ➜ 2. Chuyển đổi Lõi (Core Switch): Gỡ bỏ MariaDB cũ, dọn sạch tàn dư và cài đặt phiên bản mới trực tiếp từ kho lưu trữ (Repository) chính hãng.
- ➜ 3. Tối ưu Hệ thống (Auto-Tuning): Đo lường lại thông số CPU/RAM thực tế của máy chủ để tính toán và viết lại cấu hình `my.cnf` hoàn hảo nhất cho phiên bản MariaDB vừa cài (Tối ưu InnoDB, Cache).
- ➜ 4. Phục sinh Dữ liệu (Auto-Restore): Tái tạo lại chính xác toàn bộ cấu trúc User/Password cũ, Import trả lại nguyên vẹn dữ liệu cho từng website và chạy lệnh nâng cấp cấu trúc bảng (Upgrade Schema).
+➜ 1. Bảo vệ Dữ liệu (Auto-Backup): Tự động quét toàn bộ hệ thống và đóng gói toàn bộ Database, Username, và Mật khẩu của tất cả website vào phân vùng an toàn trước khi "đụng dao kéo".
+➜ 2. Chuyển đổi Lõi (Core Switch): Gỡ bỏ MariaDB cũ, dọn sạch tàn dư và cài đặt phiên bản mới trực tiếp từ kho lưu trữ (Repository) chính hãng.
+➜ 3. Tối ưu Hệ thống (Auto-Tuning): Đo lường lại thông số CPU/RAM thực tế của máy chủ để tính toán và viết lại cấu hình `my.cnf` hoàn hảo nhất cho phiên bản MariaDB vừa cài (Tối ưu InnoDB, Cache).
+➜ 4. Phục sinh Dữ liệu (Auto-Restore): Tái tạo lại chính xác toàn bộ cấu trúc User/Password cũ, Import trả lại nguyên vẹn dữ liệu cho từng website và chạy lệnh nâng cấp cấu trúc bảng (Upgrade Schema).
 
 ⚠️ CẢNH BÁO QUAN TRỌNG:
- - Thời gian gián đoạn (Downtime): Tiến trình này bắt buộc phải gỡ bỏ dịch vụ Database cũ. Do đó, toàn bộ website trên máy chủ sẽ bị gián đoạn truy cập (Lỗi thiết lập kết nối cơ sở dữ liệu) trong khoảng 3 đến 10 phút tùy thuộc vào tổng dung lượng Database của hệ thống.
- - Không can thiệp thủ công: Máy chủ sẽ tự động xử lý mọi rủi ro từ A-Z. Vui lòng giữ nguyên cửa sổ Terminal và tuyệt đối không ngắt kết nối SSH cho đến khi nhận được thông báo hoàn tất!
+- Thời gian gián đoạn (Downtime): Tiến trình này bắt buộc phải gỡ bỏ dịch vụ Database cũ. Do đó, toàn bộ website trên máy chủ sẽ bị gián đoạn truy cập (Lỗi thiết lập kết nối cơ sở dữ liệu) trong khoảng 3 đến 10 phút tùy thuộc vào tổng dung lượng Database của hệ thống.
+- Không can thiệp thủ công: Máy chủ sẽ tự động xử lý mọi rủi ro từ A-Z. Vui lòng giữ nguyên cửa sổ Terminal và tuyệt đối không ngắt kết nối SSH cho đến khi nhận được thông báo hoàn tất!
 ```
 
 ---
@@ -1716,11 +1767,11 @@ Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để kh
 Quy trình Rebuild chỉ can thiệp vào "Động cơ" (Phần mềm MariaDB), hoàn toàn không chạm tới "Hàng hóa" (Dữ liệu Website của bạn).
 
 🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE (TỰ ĐỘNG 100%):
- ➜ Bước 1: Dừng an toàn dịch vụ và Gỡ cài đặt sạch sẽ Core MariaDB cũ.
- ➜ Bước 2: Tải và cài đặt mới lại Core MariaDB (Giữ nguyên phiên bản).
- ➜ Bước 3 (Auto-Tuning): Phân tích linh kiện phần cứng (RAM/CPU) hiện tại của máy chủ để tự động tiêm cấu hình tối ưu nhất vào file `my.cnf`. (Ví dụ: Tự động chia RAM cho `innodb_buffer_pool`, tối ưu Cache).
- ➜ Bước 4 (Hardening): Tự động bật tính năng `skip-networking` để tắt cổng TCP, ép MariaDB chỉ chạy trên Unix Socket để tăng tốc độ và bảo mật.
- ➜ Bước 5: Chạy tiến trình Tái cấu trúc (Upgrade Schema) để đồng bộ dữ liệu.
+➜ Bước 1: Dừng an toàn dịch vụ và Gỡ cài đặt sạch sẽ Core MariaDB cũ.
+➜ Bước 2: Tải và cài đặt mới lại Core MariaDB (Giữ nguyên phiên bản).
+➜ Bước 3 (Auto-Tuning): Phân tích linh kiện phần cứng (RAM/CPU) hiện tại của máy chủ để tự động tiêm cấu hình tối ưu nhất vào file `my.cnf`. (Ví dụ: Tự động chia RAM cho `innodb_buffer_pool`, tối ưu Cache).
+➜ Bước 4 (Hardening): Tự động bật tính năng `skip-networking` để tắt cổng TCP, ép MariaDB chỉ chạy trên Unix Socket để tăng tốc độ và bảo mật.
+➜ Bước 5: Chạy tiến trình Tái cấu trúc (Upgrade Schema) để đồng bộ dữ liệu.
 ```
 
 ---
@@ -1736,18 +1787,18 @@ Quy trình Rebuild chỉ can thiệp vào "Động cơ" (Phần mềm MariaDB), 
 Đây là công cụ cấp cao dành cho quản trị viên, cho phép bạn tương tác trực tiếp với hệ quản trị cơ sở dữ liệu MariaDB/MySQL thông qua dòng lệnh.
 
 🚀 ĐIỂM NỔI BẬT CỦA CÔNG CỤ NÀY:
- ➜ Đăng nhập 1-Click: Tự động kết nối vào database của bất kỳ website nào hoặc quyền Root (Tối cao) mà KHÔNG cần phải nhớ hay nhập mật khẩu.
- ➜ Bảo mật tuyệt đối: Script sử dụng cơ chế tệp tin cấu hình tạm thời (Temporary Config File) kết hợp mã hóa, đảm bảo mật khẩu không bao giờ bị rò rỉ ra danh sách tiến trình (Process List) của máy chủ.
- ➜ Tích hợp hệ thống khiên chắn chống Local SQL Injection đa lớp.
- ➜ Hỗ trợ tìm kiếm nhanh website thông minh bằng FZF.
+➜ Đăng nhập 1-Click: Tự động kết nối vào database của bất kỳ website nào hoặc quyền Root (Tối cao) mà KHÔNG cần phải nhớ hay nhập mật khẩu.
+➜ Bảo mật tuyệt đối: Script sử dụng cơ chế tệp tin cấu hình tạm thời (Temporary Config File) kết hợp mã hóa, đảm bảo mật khẩu không bao giờ bị rò rỉ ra danh sách tiến trình (Process List) của máy chủ.
+➜ Tích hợp hệ thống khiên chắn chống Local SQL Injection đa lớp.
+➜ Hỗ trợ tìm kiếm nhanh website thông minh bằng FZF.
 
 🛠️ ỨNG DỤNG THỰC TẾ:
- - Thực thi các câu lệnh SQL phức tạp trực tiếp (SELECT, UPDATE, DELETE).
- - Kiểm tra các tiến trình đang chạy gây nghẽn cổ chai (SHOW PROCESSLIST).
- - Dành cho người dùng nâng cao muốn kiểm soát database 100%.
+- Thực thi các câu lệnh SQL phức tạp trực tiếp (SELECT, UPDATE, DELETE).
+- Kiểm tra các tiến trình đang chạy gây nghẽn cổ chai (SHOW PROCESSLIST).
+- Dành cho người dùng nâng cao muốn kiểm soát database 100%.
 
-⚠️ LƯU Ý: 
-Thao tác trực tiếp bằng SQL rất mạnh mẽ nhưng cũng đi kèm rủi ro. 
+⚠️ LƯU Ý:
+Thao tác trực tiếp bằng SQL rất mạnh mẽ nhưng cũng đi kèm rủi ro.
 Hãy chắc chắn về câu lệnh của bạn trước khi nhấn Enter để tránh mất dữ liệu!
 ```
 
@@ -1808,17 +1859,17 @@ Lợi ích:
 - **Tệp nguồn:** `/etc/wptt/backup-restore/wptt-saoluu`
 
 ```text
-  💾 TÍNH NĂNG: SAO LƯU WEBSITE (BACKUP WEBSITE)
+💾 TÍNH NĂNG: SAO LƯU WEBSITE (BACKUP WEBSITE)
 
-  Sao lưu (Backup) là quá trình đóng gói toàn bộ dữ liệu của website (Mã nguồn & Database) và cất giữ ở một nơi an toàn. 
+Sao lưu (Backup) là quá trình đóng gói toàn bộ dữ liệu của website (Mã nguồn & Database) và cất giữ ở một nơi an toàn.
 
-  Đây là "Chiếc phao cứu sinh" quan trọng nhất của mọi quản trị viên. Nếu website của bạn bị Hacker tấn công, bị lỗi do cập nhật Plugin, hoặc bạn thao tác xóa nhầm dữ liệu, tính năng này giúp bạn "Quay ngược thời gian" để khôi phục lại website về trạng thái hoạt động hoàn hảo trước đó.
+Đây là "Chiếc phao cứu sinh" quan trọng nhất của mọi quản trị viên. Nếu website của bạn bị Hacker tấn công, bị lỗi do cập nhật Plugin, hoặc bạn thao tác xóa nhầm dữ liệu, tính năng này giúp bạn "Quay ngược thời gian" để khôi phục lại website về trạng thái hoạt động hoàn hảo trước đó.
 
-  🚀 HỆ THỐNG SAO LƯU HOẠT ĐỘNG NHƯ THẾ NÀO?
-   ➜ Sao lưu Toàn diện: Đóng gói toàn bộ file Code, Hình ảnh (Uploads) và xuất (Dump) toàn bộ Cơ sở dữ liệu (Database).
-   ➜ Đẩy lên Đám mây (Cloud Sync): Không chỉ lưu tại ổ cứng máy chủ (Local), hệ thống hỗ trợ tích hợp Rclone để tự động đẩy file Backup lên Google Drive, OneDrive, S3 Storage hoặc Telegram Cloud. Giúp dữ liệu an toàn tuyệt đối ngay cả khi máy chủ (VPS) bị hỏng ổ cứng hoặc mất quyền truy cập.
+🚀 HỆ THỐNG SAO LƯU HOẠT ĐỘNG NHƯ THẾ NÀO?
+➜ Sao lưu Toàn diện: Đóng gói toàn bộ file Code, Hình ảnh (Uploads) và xuất (Dump) toàn bộ Cơ sở dữ liệu (Database).
+➜ Đẩy lên Đám mây (Cloud Sync): Không chỉ lưu tại ổ cứng máy chủ (Local), hệ thống hỗ trợ tích hợp Rclone để tự động đẩy file Backup lên Google Drive, OneDrive, S3 Storage hoặc Telegram Cloud. Giúp dữ liệu an toàn tuyệt đối ngay cả khi máy chủ (VPS) bị hỏng ổ cứng hoặc mất quyền truy cập.
 
-  🛡️ CÔNG NGHỆ BẢO MẬT & TỐI ƯU HÓA:
+🛡️ CÔNG NGHỆ BẢO MẬT & TỐI ƯU HÓA:
 - Khóa tiến trình (Thread Lock): Nếu bạn đang chạy Backup, hệ thống sẽ khóa chức năng Restore để tránh tình trạng "Đọc - Ghi đè" cùng lúc làm hỏng dữ liệu.
 - Nén siêu tốc (Zstandard/Gzip): Tự động nén dữ liệu để tiết kiệm tối đa không gian lưu trữ và băng thông khi đẩy lên Cloud.
 - Loại bỏ file rác: Tự động loại trừ các thư mục Cache, Log lỗi và các bản backup cũ của các Plugin bên thứ 3 (như UpdraftPlus, BackupBuddy) để file Backup nhẹ nhất có thể.
@@ -1838,18 +1889,18 @@ Lợi ích:
 Nếu website của bạn bất ngờ gặp sự cố (Bị Hacker tấn công, cập nhật Plugin/Theme gây vỡ giao diện, hoặc lỡ tay xóa nhầm dữ liệu), công cụ này đóng vai trò như một "Cỗ máy thời gian" giúp bạn đưa toàn bộ hệ thống quay về trạng thái hoạt động hoàn hảo nhất một cách an toàn tuyệt đối.
 
 🚀 CÔNG NGHỆ KHÔI PHỤC ĐỘT PHÁ (ATOMIC SWAP):
- ➜ Không gián đoạn (Zero-Risk Swap): Thay vì xóa mã nguồn cũ đi rồi mới giải nén bản Backup (rất rủi ro nếu file Backup bị lỗi giữa chừng), hệ thống sẽ âm thầm bung nén vào một "Không gian tạm". Chỉ khi xác nhận thành công 100%, hệ thống mới tráo đổi (Swap) trong chớp mắt. Nếu bản Backup bị hỏng, website cũ của bạn vẫn được giữ nguyên vẹn!
- ➜ Khiên chống hỏng dữ liệu (Anti-Corrupt): Tự động quét và kiểm tra cấu trúc toàn vẹn của file nén mã nguồn và file SQL trước khi cho phép tiến trình khôi phục bắt đầu.
- ➜ Tốc độ tối đa (Multi-thread): Hỗ trợ công nghệ giải nén đa luồng thế hệ mới tận dụng toàn bộ nhân CPU với ZSTD và PIGZ, giúp rút ngắn thời gian bung nén các website dung lượng khủng.
- ➜ Tự động hóa 100%: Tự động nối lại kết nối Database (`wp-config`), căn chỉnh chuẩn xác phân quyền tệp tin (chmod/chown) cho OpenLiteSpeed, tự động bật/tắt chế độ bảo trì và dọn sạch LSCache ngay sau khi hoàn tất.
+➜ Không gián đoạn (Zero-Risk Swap): Thay vì xóa mã nguồn cũ đi rồi mới giải nén bản Backup (rất rủi ro nếu file Backup bị lỗi giữa chừng), hệ thống sẽ âm thầm bung nén vào một "Không gian tạm". Chỉ khi xác nhận thành công 100%, hệ thống mới tráo đổi (Swap) trong chớp mắt. Nếu bản Backup bị hỏng, website cũ của bạn vẫn được giữ nguyên vẹn!
+➜ Khiên chống hỏng dữ liệu (Anti-Corrupt): Tự động quét và kiểm tra cấu trúc toàn vẹn của file nén mã nguồn và file SQL trước khi cho phép tiến trình khôi phục bắt đầu.
+➜ Tốc độ tối đa (Multi-thread): Hỗ trợ công nghệ giải nén đa luồng thế hệ mới tận dụng toàn bộ nhân CPU với ZSTD và PIGZ, giúp rút ngắn thời gian bung nén các website dung lượng khủng.
+➜ Tự động hóa 100%: Tự động nối lại kết nối Database (`wp-config`), căn chỉnh chuẩn xác phân quyền tệp tin (chmod/chown) cho OpenLiteSpeed, tự động bật/tắt chế độ bảo trì và dọn sạch LSCache ngay sau khi hoàn tất.
 
 📦 ĐỊNH DẠNG SAO LƯU ĐƯỢC HỖ TRỢ:
- - Mã nguồn       : `.zip`, `.tar.gz`, `.tar.zst` (Khuyên dùng)
- - Cơ sở dữ liệu  : `.sql`, `.sql.gz`, `.sql.zst` (Khuyên dùng)
+- Mã nguồn       : `.zip`, `.tar.gz`, `.tar.zst` (Khuyên dùng)
+- Cơ sở dữ liệu  : `.sql`, `.sql.gz`, `.sql.zst` (Khuyên dùng)
 
 ⚠️ LƯU Ý QUAN TRỌNG:
- - Toàn bộ tiến trình khôi phục được bảo vệ nghiêm ngặt bằng cơ chế Khóa tiến trình (Process Lock) để chống đụng độ. 
- - Vui lòng KHÔNG đóng cửa sổ Terminal/SSH hoặc nhấn tắt đột ngột trong suốt quá trình chạy để tránh làm đứt gãy luồng khôi phục Cơ sở dữ liệu!
+- Toàn bộ tiến trình khôi phục được bảo vệ nghiêm ngặt bằng cơ chế Khóa tiến trình (Process Lock) để chống đụng độ.
+- Vui lòng KHÔNG đóng cửa sổ Terminal/SSH hoặc nhấn tắt đột ngột trong suốt quá trình chạy để tránh làm đứt gãy luồng khôi phục Cơ sở dữ liệu!
 ```
 
 ---
@@ -1862,18 +1913,18 @@ Nếu website của bạn bất ngờ gặp sự cố (Bị Hacker tấn công, 
 - **Tệp nguồn:** `/etc/wptt/db/wptt-saoluu-database`
 
 ```text
-  Tính năng Sao lưu database [Database Backup] là quá trình tạo ra một bản sao của toàn bộ cơ sở dữ liệu của bạn – bao gồm cấu trúc [các bảng, cột], dữ liệu chứa trong đó, các chỉ mục [index] – rồi lưu trữ bản sao đó ở một nơi an toàn. Khôi phục là cặp đôi không thể thiếu cho sự an toàn của dữ liệu.
+Tính năng Sao lưu database [Database Backup] là quá trình tạo ra một bản sao của toàn bộ cơ sở dữ liệu của bạn – bao gồm cấu trúc [các bảng, cột], dữ liệu chứa trong đó, các chỉ mục [index] – rồi lưu trữ bản sao đó ở một nơi an toàn. Khôi phục là cặp đôi không thể thiếu cho sự an toàn của dữ liệu.
 
-  Nói một cách đơn giản, đây là việc bạn chụp lại một bức ảnh toàn bộ kho chứa dữ liệu [database] của mình tại một thời điểm nhất định, để nếu có chuyện không may xảy ra với kho chính, bạn vẫn còn bức ảnh đó để dựng lại.
+Nói một cách đơn giản, đây là việc bạn chụp lại một bức ảnh toàn bộ kho chứa dữ liệu [database] của mình tại một thời điểm nhất định, để nếu có chuyện không may xảy ra với kho chính, bạn vẫn còn bức ảnh đó để dựng lại.
 
-  Mục Đích Chính [Vô Cùng Quan Trọng]
+Mục Đích Chính [Vô Cùng Quan Trọng]
 - Phòng chống mất mát dữ liệu: Đây là mục đích hàng đầu. Bảo vệ dữ liệu khỏi lỗi phần cứng, lỗi phần mềm, xóa nhầm bởi con người, tấn công mạng [malware, ransomware], hoặc thiên tai.
 - Khôi phục sau sự cố [Disaster Recovery]: Cho phép bạn đưa database trở lại trạng thái hoạt động ổn định sau khi gặp vấn đề.
 - Di chuyển dữ liệu [Data Migration]: Sử dụng bản sao lưu để chuyển database sang một máy chủ mới hoặc một môi trường khác.
 - Phục vụ thử nghiệm và phát triển: Tạo bản sao của database sản xuất để thử nghiệm tính năng mới hoặc gỡ lỗi mà không ảnh hưởng đến dữ liệu thật.
 - Lưu trữ và tuân thủ quy định: Một số ngành nghề yêu cầu phải sao lưu và lưu trữ dữ liệu định kỳ.
 
-  Để sẵn sàng để sử dụng khi cần khôi phục.
+Để sẵn sàng để sử dụng khi cần khôi phục.
 ```
 
 ---
@@ -1911,13 +1962,13 @@ Mục Đích Chính
 Sao lưu (Backup) là "Chiếc phao cứu sinh" duy nhất cứu sống website của bạn khi gặp sự cố máy chủ, bị hacker tấn công, hoặc lỡ tay xóa nhầm dữ liệu. Tính năng này giúp bạn thiết lập một lịch trình tự động (Cronjob) để máy chủ tự làm việc này lúc nửa đêm mà không cần bạn phải can thiệp.
 
 🚀 TÍNH NĂNG NỔI BẬT VÀ THÔNG MINH (SMART BACKUP):
- ➜ Đồng bộ Đám mây (Cloud Sync): Hỗ trợ tích hợp hoàn hảo với Google Drive, OneDrive hoặc S3 Compatible (Amazon/Cloudflare R2). Tool sẽ tự động đẩy dữ liệu lên Cloud và có thể tự động Xóa File ở Local để tiết kiệm dung lượng ổ cứng cho bạn.
- ➜ Quản lý Đơn giản (Multi-Domain): Hỗ trợ lập lịch riêng lẻ cho từng website hoặc thiết lập đồng loạt cho "Tất cả Website" chỉ bằng 1 Click.
+➜ Đồng bộ Đám mây (Cloud Sync): Hỗ trợ tích hợp hoàn hảo với Google Drive, OneDrive hoặc S3 Compatible (Amazon/Cloudflare R2). Tool sẽ tự động đẩy dữ liệu lên Cloud và có thể tự động Xóa File ở Local để tiết kiệm dung lượng ổ cứng cho bạn.
+➜ Quản lý Đơn giản (Multi-Domain): Hỗ trợ lập lịch riêng lẻ cho từng website hoặc thiết lập đồng loạt cho "Tất cả Website" chỉ bằng 1 Click.
 
 ⚙️ HƯỚNG DẪN SỬ DỤNG LỊCH TRÌNH:
- - Bạn có thể chọn sao lưu Hàng ngày (Khuyên dùng) hoặc theo Ngày/Thứ cụ thể.
- - Hệ thống sẽ tự động Random số phút (từ 2-58) để tránh các tiến trình chạy đè lên nhau gây sập máy chủ.
- - Định dạng sao lưu: Mã nguồn (.zip/.tar.zst/.tar.gz) và Database (.sql/.sql.gz/.sql.zst).
+- Bạn có thể chọn sao lưu Hàng ngày (Khuyên dùng) hoặc theo Ngày/Thứ cụ thể.
+- Hệ thống sẽ tự động Random số phút (từ 2-58) để tránh các tiến trình chạy đè lên nhau gây sập máy chủ.
+- Định dạng sao lưu: Mã nguồn (.zip/.tar.zst/.tar.gz) và Database (.sql/.sql.gz/.sql.zst).
 ```
 
 ---
@@ -1934,14 +1985,14 @@ Sao lưu (Backup) là "Chiếc phao cứu sinh" duy nhất cứu sống website 
 Tính năng này giúp bạn dừng hoàn toàn các tiến trình tự động sao lưu dữ liệu (mã nguồn, database) của website xuống ổ cứng máy chủ hoặc đẩy lên Đám mây (S3/Drive/OneDrive) theo lịch trình đã thiết lập trước đó.
 
 🚀 ĐIỂM NỔI BẬT CỦA CÔNG CỤ (SMART DASHBOARD & CLEANUP):
- ➜ Bảng điều khiển trực quan (Dashboard): Trước khi thao tác, hệ thống sẽ tự động quét toàn bộ máy chủ và hiển thị cho bạn "Bức tranh toàn cảnh" về những website ĐANG chạy backup, chạy lúc mấy giờ, lưu ở Cloud nào và có bật chế độ "Xóa Local" (tiết kiệm ổ cứng) hay không.
- ➜ Lọc Menu Thông minh: Thay vì hiển thị toàn bộ danh sách tên miền gây rối mắt, công cụ chỉ lọc ra đúng những website đang có lịch trình Auto Backup để bạn chọn (hoặc chọn "Tất cả website" để gỡ bỏ đồng loạt).
- ➜ Dọn dẹp sạch sẽ (Clean Removal): Không chỉ tắt tính năng đơn thuần, hệ thống tự động gỡ bỏ triệt để các Cronjob, xóa script tự động trong thư mục hệ thống và khởi động lại dịch vụ Cron (crond/cron.service) một cách an toàn để giải phóng 100% tài nguyên.
+➜ Bảng điều khiển trực quan (Dashboard): Trước khi thao tác, hệ thống sẽ tự động quét toàn bộ máy chủ và hiển thị cho bạn "Bức tranh toàn cảnh" về những website ĐANG chạy backup, chạy lúc mấy giờ, lưu ở Cloud nào và có bật chế độ "Xóa Local" (tiết kiệm ổ cứng) hay không.
+➜ Lọc Menu Thông minh: Thay vì hiển thị toàn bộ danh sách tên miền gây rối mắt, công cụ chỉ lọc ra đúng những website đang có lịch trình Auto Backup để bạn chọn (hoặc chọn "Tất cả website" để gỡ bỏ đồng loạt).
+➜ Dọn dẹp sạch sẽ (Clean Removal): Không chỉ tắt tính năng đơn thuần, hệ thống tự động gỡ bỏ triệt để các Cronjob, xóa script tự động trong thư mục hệ thống và khởi động lại dịch vụ Cron (crond/cron.service) một cách an toàn để giải phóng 100% tài nguyên.
 
 💡 KHI NÀO BẠN CẦN SỬ DỤNG?
- - Khi VPS/Server của bạn đang bị đầy dung lượng ổ cứng và cần tạm ngưng.
- - Khi bạn đang trong quá trình sửa chữa, bảo trì web hoặc Migrate (chuyển nhà) và không muốn tốn dung lượng Cloud lưu các bản sao lưu đang bị lỗi.
- - Khi bạn muốn thay đổi cấu hình giờ giấc sao lưu (Cần tắt đi để bật lại).
+- Khi VPS/Server của bạn đang bị đầy dung lượng ổ cứng và cần tạm ngưng.
+- Khi bạn đang trong quá trình sửa chữa, bảo trì web hoặc Migrate (chuyển nhà) và không muốn tốn dung lượng Cloud lưu các bản sao lưu đang bị lỗi.
+- Khi bạn muốn thay đổi cấu hình giờ giấc sao lưu (Cần tắt đi để bật lại).
 ```
 
 ---
@@ -1958,12 +2009,12 @@ Tính năng này giúp bạn dừng hoàn toàn các tiến trình tự động 
 Database (Cơ sở dữ liệu) là "Trái tim" của mọi website. Nó chứa toàn bộ bài viết, thông tin người dùng, đơn hàng và cấu hình. Mất Database đồng nghĩa với việc mất trắng website. Tính năng này sẽ giúp bạn thiết lập một lịch trình (Cronjob) để máy chủ tự động "chụp" lại Database định kỳ.
 
 🚀 TÍNH NĂNG NỔI BẬT & THÔNG MINH (SMART DB BACKUP):
- ➜ Siêu nhẹ & Chuyên biệt: Khác với việc sao lưu toàn bộ mã nguồn (rất nặng và tốn thời gian), việc chỉ sao lưu Database diễn ra nhanh hơn. Bạn có thể thiết lập sao lưu Database mỗi ngày mà không sợ đầy ổ cứng.
- ➜ Đồng bộ Đám mây (Cloud Sync): Hỗ trợ kết nối API trực tiếp đẩy file lên Google Drive, OneDrive hoặc S3 Storage (Amazon, Cloudflare R2). Tự động dọn dẹp file Local nếu cần.
- ➜ Tản tải thông minh (Load Balancing): Hệ thống sẽ không chạy Backup tròn giờ (ví dụ 1:00) mà sẽ tự động Random số phút (từ phút thứ 2 đến 58) để tránh trường hợp hàng chục website cùng Backup một lúc gây quá tải CPU máy chủ (Spike Load).
+➜ Siêu nhẹ & Chuyên biệt: Khác với việc sao lưu toàn bộ mã nguồn (rất nặng và tốn thời gian), việc chỉ sao lưu Database diễn ra nhanh hơn. Bạn có thể thiết lập sao lưu Database mỗi ngày mà không sợ đầy ổ cứng.
+➜ Đồng bộ Đám mây (Cloud Sync): Hỗ trợ kết nối API trực tiếp đẩy file lên Google Drive, OneDrive hoặc S3 Storage (Amazon, Cloudflare R2). Tự động dọn dẹp file Local nếu cần.
+➜ Tản tải thông minh (Load Balancing): Hệ thống sẽ không chạy Backup tròn giờ (ví dụ 1:00) mà sẽ tự động Random số phút (từ phút thứ 2 đến 58) để tránh trường hợp hàng chục website cùng Backup một lúc gây quá tải CPU máy chủ (Spike Load).
 
 ⚙️ ĐỊNH DẠNG XUẤT CHUẨN ENTERPRISE:
- - Hệ thống hỗ trợ sao lưu theo 3 định dạng linh hoạt (.sql, .sql.gz, hoặc .sql.zst) đảm bảo tối đa hóa dung lượng nén mà không làm hỏng dữ liệu.
+- Hệ thống hỗ trợ sao lưu theo 3 định dạng linh hoạt (.sql, .sql.gz, hoặc .sql.zst) đảm bảo tối đa hóa dung lượng nén mà không làm hỏng dữ liệu.
 ```
 
 ---
@@ -1975,9 +2026,14 @@ Database (Cơ sở dữ liệu) là "Trái tim" của mọi website. Nó chứa 
 - **Tệp nguồn:** `/etc/wptt/backup-restore/wptt-tat-auto-backup-database`
 
 ```text
-Tính năng tắt tự động sao lưu database là một tùy chọn cho phép bạn dừng hoặc tạm ngưng việc hệ thống tự động tạo ra các bản sao lưu [backup] riêng cho cơ sở dữ liệu [database] của website theo lịch trình đã định sẵn.
+Tính năng Tắt tự động sao lưu Database cho phép bạn dừng hẳn lịch trình tự động sao lưu riêng cơ sở dữ liệu [chạy qua Cronjob định kỳ] cho website trên máy chủ.
 
-Nói một cách đơn giản, nếu bạn có một tác vụ tự động chạy mysqldump mỗi đêm để sao lưu cơ sở dữ liệu, việc tắt tính năng này sẽ làm cho tác vụ đó không còn thực hiện nữa. Cơ sở dữ liệu sẽ không được tự động sao lưu riêng lẻ cho đến khi bạn kích hoạt lại.
+Lợi ích và khi nào nên sử dụng:
+* Tiết kiệm tài nguyên CPU, I/O ổ cứng và dung lượng lưu trữ khi bạn đã dùng lịch sao lưu toàn phần [Full Backup cả mã nguồn lẫn Database] hoặc đã chuyển sang giải pháp backup bên ngoài, tránh tình trạng chạy trùng lặp nhiều tác vụ sao lưu cùng lúc.
+* Tạm ngưng sao lưu trong giai đoạn bảo trì lớn, di chuyển máy chủ hoặc khi website tạm dừng hoạt động.
+* Không xóa các bản sao lưu Database đã được tạo trước đó và bạn có thể bật lại lịch tự động bất cứ lúc nào.
+
+Lưu ý: Hãy đảm bảo bạn vẫn có một phương án sao lưu khác đang hoạt động để bảo vệ an toàn cho dữ liệu website.
 ```
 
 ---
@@ -2035,15 +2091,14 @@ Lưu ý: Khi tắt tính năng này, dung lượng lưu trữ sẽ tăng lên th
 - **Tệp nguồn:** `/etc/wptt/backup-restore/wptt-xoa-file-backup`
 
 ```text
-Tính năng xóa file backup thủ công đơn giản là việc bạn tự tay lựa chọn và xóa các tệp tin hoặc thư mục sao lưu [backup] không còn cần thiết nữa.
+Tính năng Xóa file backup thủ công cho phép bạn rà soát và chủ động xóa bỏ các tệp sao lưu [mã nguồn hoặc cơ sở dữ liệu] đang lưu cục bộ trên ổ cứng VPS mà không cần chờ đến chu kỳ tự động dọn dẹp.
 
-Khi nào cần dùng:
+Khi nào nên sử dụng:
+* Giải phóng nhanh dung lượng ổ cứng khi VPS sắp đầy [tránh lỗi MariaDB không thể ghi dữ liệu hoặc website bị dừng đột ngột do hết dung lượng đĩa].
+* Loại bỏ các bản sao lưu tạo tạm trước khi nâng cấp, các bản backup cũ không còn giá trị hoặc bị lỗi giữa chừng.
+* Chủ động dọn dẹp dữ liệu thừa sau khi bạn đã tải bản sao lưu an toàn về máy tính cá nhân hoặc đồng bộ lên đám mây.
 
-* Khi bạn cần giải phóng dung lượng lưu trữ ngay lập tức.
-* Khi bạn biết chắc chắn một bản sao lưu cụ thể không còn giá trị hoặc bị lỗi.
-* Để dọn dẹp đột xuất ngoài lịch trình tự động.
-
-Lưu ý quan trọng: Việc xóa thủ công cần cẩn trọng để tránh vô tình xóa nhầm những bản sao lưu quan trọng mà bạn có thể cần đến sau này.
+Lưu ý quan trọng: Dữ liệu đã xóa sẽ không thể khôi phục lại, vì vậy hãy kiểm tra kỹ tên miền và ngày tạo bản backup trước khi xác nhận xóa.
 ```
 
 ---
@@ -2063,11 +2118,11 @@ Sao lưu lũy tiến (Incremental Backup) là công nghệ sinh ra để giải 
 
 🚀 NGUYÊN LÝ HOẠT ĐỘNG THÔNG MINH (CHỈ WORDPRESS):
 Hệ thống sẽ bóc tách cấu trúc website WordPress thành 3 phần riêng biệt thay vì gộp chung vào 1 file zip khổng lồ:
- ➜ Phần 1: Database (Dữ liệu chữ) - Luôn được sao lưu mới hoàn toàn mỗi lần chạy vì dung lượng rất nhỏ.
- ➜ Phần 2: Core (Mã nguồn & Plugin) - Chỉ nặng khoảng vài chục đến vài trăm MB, luôn được sao lưu mới.
- ➜ Phần 3: Hình ảnh (Uploads) - Đây là phần nặng nhất.
-     + Đầu mỗi tháng, hệ thống sẽ chốt hạ 1 file zip chứa TOÀN BỘ hình ảnh từ trước đến nay.
-     + Những ngày tiếp theo trong tháng, khi bạn chạy tính năng này, hệ thống CHỈ ZIP thêm thư mục hình ảnh của tháng hiện tại (rất nhẹ, vài MB) rồi nối đè (Merge) vào file Core.
+➜ Phần 1: Database (Dữ liệu chữ) - Luôn được sao lưu mới hoàn toàn mỗi lần chạy vì dung lượng rất nhỏ.
+➜ Phần 2: Core (Mã nguồn & Plugin) - Chỉ nặng khoảng vài chục đến vài trăm MB, luôn được sao lưu mới.
+➜ Phần 3: Hình ảnh (Uploads) - Đây là phần nặng nhất.
++ Đầu mỗi tháng, hệ thống sẽ chốt hạ 1 file zip chứa TOÀN BỘ hình ảnh từ trước đến nay.
++ Những ngày tiếp theo trong tháng, khi bạn chạy tính năng này, hệ thống CHỈ ZIP thêm thư mục hình ảnh của tháng hiện tại (rất nhẹ, vài MB) rồi nối đè (Merge) vào file Core.
 
 💡 KẾT QUẢ VƯỢT TRỘI:
 Nhờ kỹ thuật này, thay vì mỗi ngày tạo ra 1 file 10GB (30 ngày = 300GB), bạn chỉ cần lưu 1 file gốc 9GB vào đầu tháng, và 29 ngày tiếp theo mỗi ngày tạo ra 1 file vài chục MB. Tổng dung lượng lưu trữ 30 ngày giảm từ 300GB xuống chỉ còn khoảng 11GB.
@@ -2092,14 +2147,14 @@ Nếu website của bạn sử dụng tính năng "Sao lưu Lũy tiến" (Increm
 Công cụ này được thiết kế để tự động "lắp ráp" các mảnh ghép lũy tiến đó lại với nhau và khôi phục website của bạn về trạng thái hoàn hảo nhất một cách an toàn tuyệt đối.
 
 🚀 CÔNG NGHỆ KHÔI PHỤC ĐỘT PHÁ (ATOMIC SWAP):
- ➜ Khôi phục tĩnh lặng (Zero-Downtime Swap): Thay vì xóa mã nguồn cũ đi rồi mới giải nén bản Backup (rất rủi ro nếu file bị hỏng giữa chừng), hệ thống sẽ âm thầm bung nén Core + Uploads vào một "Không gian tạm". Chỉ khi xác nhận ghép nối thành công 100%, hệ thống mới tráo đổi (Swap) trong chớp mắt. Nếu bản Backup bị lỗi, website cũ của bạn vẫn được giữ nguyên!
- ➜ Gắn kết Cơ sở dữ liệu: Tự động Import (nhập) Database thông qua tệp cấu hình mã hóa. Đồng thời tự động cập nhật file `wp-config.php` để kết nối mã nguồn với Database mà không cần bạn phải cấu hình tay.
- ➜ Tốc độ tối đa (Multi-thread): Hỗ trợ công nghệ bung nén đa luồng thế hệ mới tận dụng tối đa nhân CPU với ZSTD và PIGZ, giúp rút ngắn thời gian xử lý các website có dữ liệu khổng lồ.
- ➜ Dọn dẹp & Phân quyền: Tự động căn chỉnh chuẩn xác phân quyền tệp tin (chmod/chown), tháo gỡ chế độ bảo trì (Maintenance Mode) và dọn sạch LSCache ngay sau khi hoàn tất.
+➜ Khôi phục tĩnh lặng (Zero-Downtime Swap): Thay vì xóa mã nguồn cũ đi rồi mới giải nén bản Backup (rất rủi ro nếu file bị hỏng giữa chừng), hệ thống sẽ âm thầm bung nén Core + Uploads vào một "Không gian tạm". Chỉ khi xác nhận ghép nối thành công 100%, hệ thống mới tráo đổi (Swap) trong chớp mắt. Nếu bản Backup bị lỗi, website cũ của bạn vẫn được giữ nguyên!
+➜ Gắn kết Cơ sở dữ liệu: Tự động Import (nhập) Database thông qua tệp cấu hình mã hóa. Đồng thời tự động cập nhật file `wp-config.php` để kết nối mã nguồn với Database mà không cần bạn phải cấu hình tay.
+➜ Tốc độ tối đa (Multi-thread): Hỗ trợ công nghệ bung nén đa luồng thế hệ mới tận dụng tối đa nhân CPU với ZSTD và PIGZ, giúp rút ngắn thời gian xử lý các website có dữ liệu khổng lồ.
+➜ Dọn dẹp & Phân quyền: Tự động căn chỉnh chuẩn xác phân quyền tệp tin (chmod/chown), tháo gỡ chế độ bảo trì (Maintenance Mode) và dọn sạch LSCache ngay sau khi hoàn tất.
 
 ⚠️ LƯU Ý QUAN TRỌNG KHI VẬN HÀNH:
- - Toàn bộ tiến trình khôi phục được bảo vệ nghiêm ngặt bằng cơ chế Khóa tiến trình (Process Lock) để chống đụng độ. 
- - Vui lòng KHÔNG đóng cửa sổ Terminal/SSH hoặc nhấn tắt đột ngột (Ctrl+C) trong suốt quá trình chạy để tránh làm đứt gãy luồng khôi phục dữ liệu!
+- Toàn bộ tiến trình khôi phục được bảo vệ nghiêm ngặt bằng cơ chế Khóa tiến trình (Process Lock) để chống đụng độ.
+- Vui lòng KHÔNG đóng cửa sổ Terminal/SSH hoặc nhấn tắt đột ngột (Ctrl+C) trong suốt quá trình chạy để tránh làm đứt gãy luồng khôi phục dữ liệu!
 ```
 
 ---
@@ -2116,9 +2171,9 @@ Công cụ này được thiết kế để tự động "lắp ráp" các mản
 Lưu trữ các bản sao lưu (Backup) ngay trên ổ cứng máy chủ VPS là một sự mạo hiểm. Nếu máy chủ hỏng ổ cứng hoặc bị nhà cung cấp khóa, bạn sẽ mất toàn bộ. Google Drive là giải pháp hoàn hảo: Miễn phí 15GB, độ ổn định tuyệt đối và hoàn toàn tách biệt khỏi máy chủ của bạn.
 
 🚀 ĐIỂM NỔI BẬT CỦA CÔNG CỤ TÍCH HỢP WPTANGTOC:
- ➜ Bảo mật (GPG Verified): Mã nguồn Rclone (Công cụ đồng bộ) được tự động tải xuống và kiểm tra toàn vẹn bằng GPG Fingerprint và mã băm SHA256 để chống các cuộc tấn công thay đổi mã nguồn.
- ➜ Chống Rate Limit (Lỗi 403): Tích hợp tính năng sử dụng Google Client ID và Secret cá nhân. Thay vì đi chung một luồng mạng chật chội với hàng triệu người, bạn sẽ có một "Làn đường cao tốc" riêng biệt để bứt tốc độ Upload và không bao giờ bị Google chặn (Rate Limit).
- ➜ Tự động Khởi tạo: Sau khi kết nối thành công, hệ thống tự động tạo thư mục riêng `wptangtoc_ols_backup` trên Drive của bạn để dữ liệu luôn ngăn nắp. 
+➜ Bảo mật (GPG Verified): Mã nguồn Rclone (Công cụ đồng bộ) được tự động tải xuống và kiểm tra toàn vẹn bằng GPG Fingerprint và mã băm SHA256 để chống các cuộc tấn công thay đổi mã nguồn.
+➜ Chống Rate Limit (Lỗi 403): Tích hợp tính năng sử dụng Google Client ID và Secret cá nhân. Thay vì đi chung một luồng mạng chật chội với hàng triệu người, bạn sẽ có một "Làn đường cao tốc" riêng biệt để bứt tốc độ Upload và không bao giờ bị Google chặn (Rate Limit).
+➜ Tự động Khởi tạo: Sau khi kết nối thành công, hệ thống tự động tạo thư mục riêng `wptangtoc_ols_backup` trên Drive của bạn để dữ liệu luôn ngăn nắp.
 
 🛠️ LƯU Ý KHI XÁC THỰC (TOKEN SLURP):
 Công cụ đã được thiết kế một bộ đọc siêu nhạy (Slurp) để hỗ trợ bạn Copy và Paste nguyên một khối Token dài hàng ngàn ký tự từ Windows/Macbook vào Terminal (Linux) mà không bị rớt chữ, tự động dọn dẹp các mã rác.
@@ -2138,9 +2193,9 @@ Công cụ đã được thiết kế một bộ đọc siêu nhạy (Slurp) đ�
 Bên cạnh Google Drive, OneDrive của Microsoft (đặc biệt là các tài khoản Office 365 có 1TB dung lượng) là một kho lưu trữ sao lưu website tuyệt vời và cực kỳ rộng rãi. Việc đồng bộ dữ liệu ra bên ngoài máy chủ VPS sẽ bảo vệ bạn khỏi các thảm họa như hỏng ổ cứng vật lý hay mất dữ liệu.
 
 🚀 CÔNG NGHỆ NHẬN DIỆN VÀ TÍCH HỢP TỰ ĐỘNG CỦA WPTANGTOC:
- ➜ Bảo mật nền tảng (GPG Verified): Tương tự cơ chế của Google Drive, toàn bộ mã nguồn Rclone được kiểm định chống giả mạo thông qua chữ ký GPG Fingerprint và mã băm SHA256 trước khi được phép chạy trên Server.
- ➜ Tự động bắt Token (Smart Slurp): Hỗ trợ nhận diện cả hai định dạng: Chuỗi Base64 và file Raw JSON. Máy chủ sẽ tự động lọc và làm sạch dữ liệu bạn copy vào từ Windows (Loại bỏ các ký tự CRLF thừa thãi) để đảm bảo không bị lỗi đọc cấu hình.
- ➜ Giao tiếp Microsoft Graph API: Bứt phá giới hạn so với việc cấu hình thủ công! Ngay khi nhận được Token, hệ thống sẽ tự động gọi lên Microsoft API để trích xuất `drive_id` và `drive_type` (Phân biệt Personal, Business, hay SharePoint). Việc chỉ định cứng Drive ID giúp tốc độ đọc/ghi thư mục siêu nhanh và chống lỗi phân mảnh dữ liệu.
+➜ Bảo mật nền tảng (GPG Verified): Tương tự cơ chế của Google Drive, toàn bộ mã nguồn Rclone được kiểm định chống giả mạo thông qua chữ ký GPG Fingerprint và mã băm SHA256 trước khi được phép chạy trên Server.
+➜ Tự động bắt Token (Smart Slurp): Hỗ trợ nhận diện cả hai định dạng: Chuỗi Base64 và file Raw JSON. Máy chủ sẽ tự động lọc và làm sạch dữ liệu bạn copy vào từ Windows (Loại bỏ các ký tự CRLF thừa thãi) để đảm bảo không bị lỗi đọc cấu hình.
+➜ Giao tiếp Microsoft Graph API: Bứt phá giới hạn so với việc cấu hình thủ công! Ngay khi nhận được Token, hệ thống sẽ tự động gọi lên Microsoft API để trích xuất `drive_id` và `drive_type` (Phân biệt Personal, Business, hay SharePoint). Việc chỉ định cứng Drive ID giúp tốc độ đọc/ghi thư mục siêu nhanh và chống lỗi phân mảnh dữ liệu.
 ```
 
 ---
@@ -2157,17 +2212,17 @@ Bên cạnh Google Drive, OneDrive của Microsoft (đặc biệt là các tài 
 Lưu trữ S3 (như Cloudflare R2, Amazon S3, DigitalOcean Spaces, MinIO...) hiện là tiêu chuẩn vàng của thế giới Cloud: chi phí cực rẻ, tốc độ siêu nhanh và hoạt động độc lập hoàn toàn với Server vật lý.
 
 🚀 ĐIỂM NỔI BẬT CỦA CÔNG CỤ TÍCH HỢP WPTANGTOC:
- ➜ Bảo mật quân sự: Mã nguồn Rclone được tải xuống và kiểm định tự động bằng GPG Fingerprint & SHA256 để chống giả mạo (Man-in-the-Middle). File cấu hình được cấp quyền `600`, vô hình trước các User thường.
- ➜ Thuật toán Adaptive Bucket (Tự thích nghi): 
-    - Nếu hãng (R2/S3) cho phép -> Tự động tạo Bucket `wptangtoc-ols-backup`.
-    - Nếu hãng khóa quyền -> Tự động dò tìm Bucket có sẵn và dùng công nghệ "Alias Mode" tráo đổi thư mục mà không báo lỗi 403.
- ➜ Chuyển đổi siêu mượt: Tự động ghi đè lên các bản sao lưu Cronjob (Tự động Backup) cũ. Kể từ chu kỳ sau, dữ liệu sẽ chảy thẳng lên S3!
+➜ Bảo mật quân sự: Mã nguồn Rclone được tải xuống và kiểm định tự động bằng GPG Fingerprint & SHA256 để chống giả mạo (Man-in-the-Middle). File cấu hình được cấp quyền `600`, vô hình trước các User thường.
+➜ Thuật toán Adaptive Bucket (Tự thích nghi):
+- Nếu hãng (R2/S3) cho phép -> Tự động tạo Bucket `wptangtoc-ols-backup`.
+- Nếu hãng khóa quyền -> Tự động dò tìm Bucket có sẵn và dùng công nghệ "Alias Mode" tráo đổi thư mục mà không báo lỗi 403.
+➜ Chuyển đổi siêu mượt: Tự động ghi đè lên các bản sao lưu Cronjob (Tự động Backup) cũ. Kể từ chu kỳ sau, dữ liệu sẽ chảy thẳng lên S3!
 
 🛠️ NHỮNG GÌ BẠN CẦN CHUẨN BỊ?
 Hãy lấy 3 thông số này từ nhà cung cấp Cloud của bạn:
- 1. Access Key ID
- 2. Secret Access Key
- 3. Endpoint URL (Phải có tiền tố https://)
+1. Access Key ID
+2. Secret Access Key
+3. Endpoint URL (Phải có tiền tố https://)
 ```
 
 ---
@@ -2257,13 +2312,13 @@ Nói một cách đơn giản, nếu bạn đã thiết lập để hệ thống
 - **Tệp nguồn:** `/etc/wptt/backup-restore/wptt-xoa-file-backup-google-driver`
 
 ```text
-Tính năng xóa file backup thủ công trên lưu trữ đám mây [OneDrive, Google Drive, S3] đơn giản là việc bạn tự tay lựa chọn và xóa các tệp tin hoặc thư mục sao lưu [backup] không còn cần thiết nữa.
+Tính năng Xóa file backup trên lưu trữ đám mây giúp bạn chủ động chọn và xóa các tệp hoặc thư mục sao lưu cũ đang nằm trên Google Drive, OneDrive hoặc S3 [thông qua kết nối Rclone] ngay từ giao diện WPTangToc OLS mà không cần đăng nhập trình duyệt web.
 
-Khi nào cần dùng:
-* Khi bạn cần giải phóng dung lượng lưu trữ ngay lập tức. Tiết kiệm chi phí lưu trữ đám mây.
-* Dọn dẹp đột xuất ngoài lịch trình tự động.
+Lợi ích và khi nào cần dùng:
+* Giải phóng nhanh dung lượng lưu trữ đám mây khi tài khoản sắp chạm giới hạn, giúp các lịch sao lưu tự động tiếp theo không bị gián đoạn và tiết kiệm chi phí mở rộng gói lưu trữ.
+* Dọn dẹp đột xuất các bản backup thử nghiệm, bản lỗi hoặc dữ liệu của những website đã ngừng vận hành ngoài lịch trình tự động xóa.
 
-Lưu ý quan trọng: Việc xóa thủ công cần cẩn trọng để tránh vô tình xóa nhầm những bản sao lưu quan trọng.
+Lưu ý quan trọng: Hãy kiểm tra kỹ ngày tháng và tên bản sao lưu trước khi xóa để tránh xóa nhầm bản dự phòng mới nhất hoặc quan trọng nhất của website.
 ```
 
 ---
@@ -2302,21 +2357,12 @@ Mặc định thiết lập là: .sql
 - **Tệp nguồn:** `/etc/wptt/backup-restore/dinh-dang-backup-ma-nguon-option`
 
 ```text
-WPTangToc OLS nay cho phép bạn lựa chọn giữa 3 định dạng nén mã nguồn khi sao lưu, giúp tối ưu hóa giữa hiệu suất, tính toàn vẹn và sự tiện lợi.
+Tính năng Chọn định dạng nén sao lưu mã nguồn cho phép bạn linh hoạt lựa chọn chuẩn nén phù hợp nhất giữa tốc độ nén, dung lượng tệp và khả năng tương thích cho các bản backup website trên WPTangToc OLS.
 
-1. ZIP [.zip]: Lựa chọn Tương Thích Tối Đa
-File .zip có thể mở được trên mọi máy tính [Windows, macOS] mà không cần cài đặt thêm phần mềm.
-Khuyên dùng: Khi mục đích chính là tải file backup về máy tính cá nhân [đặc biệt là Windows] hoặc chia sẻ cho người dùng không chuyên.
-
-2. ZSTD [.tar.zst]: Lựa chọn Hiệu Suất Tối Đa
-Nén và giải nén cực nhanh, tốn ít CPU và thường tạo ra file backup có dung lượng nhỏ nhất.
-Khuyên dùng: Cho các tác vụ tự động trên máy chủ khi tốc độ là ưu tiên tuyệt đối, giúp giảm tải cho server và tiết kiệm thời gian.
-
-3. TAR.GZ [.tar.gz]: Lựa chọn Tiêu Chuẩn Vàng
-Cân bằng giữa tỉ lệ nén tốt và tính tương thích cao trên mọi môi trường máy chủ [Linux, macOS].
-Khuyên dùng: Làm định dạng mặc định cho hầu hết nhu cầu sao lưu. Đảm bảo tính toàn vẹn và dễ dàng phục hồi website nhất.
-
-Mặc định thiết lập là: .zip
+So sánh 3 định dạng nén được hỗ trợ:
+* ZIP [.zip - Mặc định]: Tương thích tối đa trên mọi hệ điều hành [Windows, macOS, Linux] mà không cần cài thêm phần mềm giải nén. Phù hợp nhất khi bạn thường xuyên tải bản backup về máy tính cá nhân hoặc gửi cho khách hàng.
+* ZSTD [.tar.zst]: Hiệu suất vượt trội với tốc độ nén và giải nén cực nhanh, ít ngốn CPU và thường cho dung lượng tệp nhỏ nhất. Rất khuyên dùng cho hệ thống sao lưu tự động trên VPS có mã nguồn lớn để giảm tải máy chủ và tiết kiệm ổ cứng.
+* TAR.GZ [.tar.gz]: Tiêu chuẩn kinh điển trên máy chủ Linux, cân bằng tốt giữa tỷ lệ nén, độ ổn định và bảo toàn trọn vẹn thuộc tính phân quyền file khi di chuyển giữa các VPS.
 ```
 
 ---
@@ -2598,10 +2644,10 @@ Tính năng này là một phần quan trọng của việc quản trị bảo m
 Đây là công cụ bảo mật cấp thấp (Layer 3/4) giúp bạn ngay lập tức chặt đứt mọi kết nối từ một kẻ tấn công (DDoS, Brute-force, Spam) đến máy chủ.
 
 🚀 ĐIỂM VƯỢT TRỘI CỦA WPTANGTOC SO VỚI LỆNH BLOCK THÔNG THƯỜNG:
- ➜ Chống "Tự sát" (Self-Lockout Guard): Tính năng thông minh sẽ tự động quét và TỪ CHỐI khóa nếu bạn lỡ tay nhập: IP của chính bạn, IP của VPS, Loopback (127.0.0.1) hoặc IP của DNS Cloudflare/Google. (Giúp bạn không bao giờ bị tự khóa chính mình ra khỏi máy chủ).
- ➜ Cắt đứt Socket tức thì (Kill Session): Không chỉ đưa vào danh sách đen, công cụ còn can thiệp sâu vào RAM (thông qua `ss` và `conntrack`) để "đá văng" ngay lập tức các kết nối TCP đang mở của kẻ xấu.
- ➜ Hỗ trợ toàn diện: Tương thích hoàn hảo với cả IPv4, IPv6 và dải mạng CIDR (Ví dụ: 192.168.1.0/24).
- ➜ Tự động nhận diện Tường lửa: Tự động tương thích và ra lệnh cho Firewall đang chạy (CSF, Nftables hoặc Firewalld) để chặn IP.
+➜ Chống "Tự sát" (Self-Lockout Guard): Tính năng thông minh sẽ tự động quét và TỪ CHỐI khóa nếu bạn lỡ tay nhập: IP của chính bạn, IP của VPS, Loopback (127.0.0.1) hoặc IP của DNS Cloudflare/Google. (Giúp bạn không bao giờ bị tự khóa chính mình ra khỏi máy chủ).
+➜ Cắt đứt Socket tức thì (Kill Session): Không chỉ đưa vào danh sách đen, công cụ còn can thiệp sâu vào RAM (thông qua `ss` và `conntrack`) để "đá văng" ngay lập tức các kết nối TCP đang mở của kẻ xấu.
+➜ Hỗ trợ toàn diện: Tương thích hoàn hảo với cả IPv4, IPv6 và dải mạng CIDR (Ví dụ: 192.168.1.0/24).
+➜ Tự động nhận diện Tường lửa: Tự động tương thích và ra lệnh cho Firewall đang chạy (CSF, Nftables hoặc Firewalld) để chặn IP.
 ```
 
 ---
@@ -2617,13 +2663,13 @@ Tính năng này là một phần quan trọng của việc quản trị bảo m
 Đây là công cụ "Ân xá" toàn diện, giúp bạn khôi phục lại quyền truy cập cho một địa chỉ IP (hoặc dải mạng CIDR) đã từng bị chặn trước đó.
 
 🚀 SỰ MẠNH MẼ CỦA TÍNH NĂNG MỞ KHÓA TỪ WPTANGTOC:
- ➜ Quét và Gỡ Đa Tầng (Multi-Layer Unban): Khác với việc gỡ IP thủ công, công cụ này sẽ lùng sục và gỡ IP đó ra khỏi TẤT CẢ các hệ thống phòng thủ đang chạy trên máy chủ cùng một lúc: Tường lửa lõi (CSF Firewall, Nftables, Firewalld), Hệ thống chống Brute-force (Fail2ban, SSHGuard), và Web Server (OpenLiteSpeed Dynamic Anti-DDoS).
- ➜ Giao diện "Chọn Nhanh" (FZF): Bạn không cần phải nhớ IP nào đang bị cấm! Chỉ cần gõ `00`, hệ thống sẽ xuất ra toàn bộ danh sách các IP đang nằm trong "danh sách đen" trên toàn bộ máy chủ để bạn dễ dàng chọn và gỡ.
- ➜ Xử lý chuỗi thông minh: Tự động chuẩn hóa định dạng IPv4/IPv6, xóa bỏ các tiền tố /32 hoặc /128 dư thừa để đảm bảo Firewall đọc và gỡ bỏ chính xác tuyệt đối.
+➜ Quét và Gỡ Đa Tầng (Multi-Layer Unban): Khác với việc gỡ IP thủ công, công cụ này sẽ lùng sục và gỡ IP đó ra khỏi TẤT CẢ các hệ thống phòng thủ đang chạy trên máy chủ cùng một lúc: Tường lửa lõi (CSF Firewall, Nftables, Firewalld), Hệ thống chống Brute-force (Fail2ban, SSHGuard), và Web Server (OpenLiteSpeed Dynamic Anti-DDoS).
+➜ Giao diện "Chọn Nhanh" (FZF): Bạn không cần phải nhớ IP nào đang bị cấm! Chỉ cần gõ `00`, hệ thống sẽ xuất ra toàn bộ danh sách các IP đang nằm trong "danh sách đen" trên toàn bộ máy chủ để bạn dễ dàng chọn và gỡ.
+➜ Xử lý chuỗi thông minh: Tự động chuẩn hóa định dạng IPv4/IPv6, xóa bỏ các tiền tố /32 hoặc /128 dư thừa để đảm bảo Firewall đọc và gỡ bỏ chính xác tuyệt đối.
 
 💡 ỨNG DỤNG THỰC TẾ:
- - Khi bạn (hoặc khách hàng) vô tình gõ sai mật khẩu quá nhiều lần khiến IP bị hệ thống tự động khóa lại (Fail2ban/SSHGuard).
- - Khi bạn muốn mở lại quyền truy cập cho một đối tác hoặc dịch vụ bên thứ ba đã từng bị cấm trước đó.
+- Khi bạn (hoặc khách hàng) vô tình gõ sai mật khẩu quá nhiều lần khiến IP bị hệ thống tự động khóa lại (Fail2ban/SSHGuard).
+- Khi bạn muốn mở lại quyền truy cập cho một đối tác hoặc dịch vụ bên thứ ba đã từng bị cấm trước đó.
 ```
 
 ---
@@ -2639,16 +2685,16 @@ Tính năng này là một phần quan trọng của việc quản trị bảo m
 Thay vì phải gõ hàng chục câu lệnh phức tạp để kiểm tra từng loại tường lửa khác nhau, tính năng này mang đến cho bạn một Bảng điều khiển (Dashboard) duy nhất để giám sát toàn bộ các IP đang bị cấm cửa trên máy chủ.
 
 🚀 ĐIỂM NỔI BẬT CỦA CÔNG CỤ (MULTI-LAYER SCANNER):
- ➜ Quét Đa Tầng (Multi-Layer): Tự động luồn sâu vào mọi ngóc ngách của hệ thống bảo mật để lôi ra các IP bị chặn từ:
-     - Tường lửa L3/L4: CSF Firewall, Nftables, Firewalld (Zone Drop).
-     - Botnet & Brute-force: Fail2ban (Quét tất cả Jails), SSHGuard (Đọc trực tiếp từ Database .db và Ipset).
-     - Web Server (L7): OpenLiteSpeed (Bao gồm cả cấu hình cấm tĩnh và danh sách cấm tự động Dynamic Anti-DDoS).
- ➜ Nhận diện nguồn chặn (Tags): Chức năng gộp nhóm thông minh (Deduplicate) sẽ cho bạn biết chính xác IP đó bị cấm bởi dịch vụ nào (Ví dụ: bị cấm bởi cả Fail2ban và Nftables).
- ➜ Lọc nhiễu siêu tốc: Tự động loại trừ các dải IP Whitelist (IP cho phép), IP Tracking hoặc GeoIP để đảm bảo danh sách hiển thị là danh sách ĐEN 100%, không có sai sót.
+➜ Quét Đa Tầng (Multi-Layer): Tự động luồn sâu vào mọi ngóc ngách của hệ thống bảo mật để lôi ra các IP bị chặn từ:
+- Tường lửa L3/L4: CSF Firewall, Nftables, Firewalld (Zone Drop).
+- Botnet & Brute-force: Fail2ban (Quét tất cả Jails), SSHGuard (Đọc trực tiếp từ Database .db và Ipset).
+- Web Server (L7): OpenLiteSpeed (Bao gồm cả cấu hình cấm tĩnh và danh sách cấm tự động Dynamic Anti-DDoS).
+➜ Nhận diện nguồn chặn (Tags): Chức năng gộp nhóm thông minh (Deduplicate) sẽ cho bạn biết chính xác IP đó bị cấm bởi dịch vụ nào (Ví dụ: bị cấm bởi cả Fail2ban và Nftables).
+➜ Lọc nhiễu siêu tốc: Tự động loại trừ các dải IP Whitelist (IP cho phép), IP Tracking hoặc GeoIP để đảm bảo danh sách hiển thị là danh sách ĐEN 100%, không có sai sót.
 
 💡 ỨNG DỤNG THỰC TẾ:
- - Giám sát xem hệ thống bảo mật có đang hoạt động hiệu quả không (Có đang chặn được bot xấu không).
- - Kiểm tra xem IP của khách hàng/đối tác có vô tình bị lọt vào danh sách đen của máy chủ hay không trước khi tiến hành Mở khóa.
+- Giám sát xem hệ thống bảo mật có đang hoạt động hiệu quả không (Có đang chặn được bot xấu không).
+- Kiểm tra xem IP của khách hàng/đối tác có vô tình bị lọt vào danh sách đen của máy chủ hay không trước khi tiến hành Mở khóa.
 ```
 
 ---
@@ -2660,11 +2706,14 @@ Thay vì phải gõ hàng chục câu lệnh phức tạp để kiểm tra từn
 - **Tệp nguồn:** `/etc/wptt/fail2ban/unban-all`
 
 ```text
-Tính năng Mở khóa toàn bộ IP [Unban All] trong WPTangToc OLS giúp người quản trị xóa nhanh toàn bộ danh sách đen (Blacklist) đang bị khóa trên tất cả các lớp bảo vệ của máy chủ (SSHGuard, Fail2ban, CSF, Nftables, Firewalld và OpenLiteSpeed).
+Tính năng Mở khóa toàn bộ IP [Unban All] giúp bạn xóa sạch tức thì toàn bộ danh sách đen [Blacklist] đang bị chặn đồng loạt trên tất cả các lớp tường lửa và bảo mật của máy chủ, bao gồm SSHGuard, Fail2ban, CSF, Nftables, Firewalld và OpenLiteSpeed.
 
-Mục đích sử dụng:
-* Khắc phục sự cố chặn nhầm hàng loạt sau khi cấu hình sai ngưỡng bảo mật hoặc sau đợt kiểm thử chịu tải (Stress Test).
-* Làm sạch toàn bộ bộ nhớ tường lửa để đưa hệ thống về trạng thái ban đầu.
+Khi nào nên sử dụng:
+* Khắc phục khẩn cấp tình trạng chặn nhầm hàng loạt IP người dùng thật hoặc nhân viên văn phòng sau khi thiết lập ngưỡng bảo mật quá gắt.
+* Dọn dẹp toàn bộ danh sách chặn phát sinh sau các đợt kiểm thử chịu tải [Stress Test], quét SEO hoặc di chuyển hệ thống.
+* Đưa bộ nhớ tường lửa về trạng thái sạch ban đầu mà không cần kiểm tra và mở khóa thủ công từng công cụ một.
+
+Lưu ý: Sau khi mở khóa toàn bộ, các quy tắc bảo vệ vẫn tiếp tục hoạt động bình thường và sẽ tự động chặn lại nếu phát hiện hành vi tấn công mới.
 ```
 
 ---
@@ -2750,8 +2799,12 @@ Lợi ích chính:
 - **Tệp nguồn:** `/etc/wptt/ssh/wptt-set-timeout-ssh`
 
 ```text
-Thời gian chờ SSH [SSH timeout] là khoảng thời gian được định cấu hình mà sau đó một kết nối SSH không hoạt động sẽ tự động bị ngắt bởi máy chủ hoặc máy khách.
-Mục đích chính của việc này là để tăng cường bảo mật bằng cách đóng các phiên không sử dụng và giải phóng tài nguyên hệ thống.
+Tính năng Cấu hình Thời gian chờ SSH [SSH Timeout] cho phép bạn thiết lập khoảng thời gian tối đa mà một phiên kết nối SSH không có thao tác sẽ tự động bị ngắt khỏi máy chủ [thông qua cấu hình ClientAliveInterval và ClientAliveCountMax trong sshd_config].
+
+Lợi ích thiết thực:
+* Tăng cường bảo mật truy cập máy chủ: Tự động đóng các phiên SSH bị bỏ quên trên máy tính công cộng, máy văn phòng hoặc khi bạn rời khỏi bàn làm việc, ngăn người khác lợi dụng phiên đang mở với quyền root.
+* Giải phóng tài nguyên hệ thống: Dọn dẹp các phiên kết nối treo [zombie/idle sessions] do mất mạng đột ngột, giúp giảm tải bộ nhớ và tránh đầy giới hạn kết nối SSH.
+* Linh hoạt theo thói quen làm việc: Bạn có thể đặt thời gian ngắn [ví dụ 5-15 phút] để ưu tiên bảo mật cao, hoặc kéo dài hơn nếu thường xuyên theo dõi log và chạy tác vụ dài qua SSH.
 ```
 
 ---
@@ -2835,9 +2888,12 @@ Tóm lại, tính năng chuyển đổi nhánh trong WPTangToc OLS mang lại s�
 - **Tệp nguồn:** `/etc/wptt/update/wptt-rollback-update-wptangtoc`
 
 ```text
-Rollback System: Cỗ máy thời gian cho WPTangToc OLS. Cho phép bạn quay lại phiên bản cũ ngay lập tức nếu bản cập nhật mới gặp lỗi hoặc không ưng ý.
+Tính năng Rollback System đóng vai trò như một cỗ máy thời gian cho WPTangToc OLS, cho phép bạn đưa bộ công cụ quản trị quay về phiên bản ổn định trước đó ngay lập tức nếu bản cập nhật mới phát sinh sự cố hoặc không phù hợp với nhu cầu sử dụng.
 
-An tâm tuyệt đối khi cập nhật! Tính năng Rollback sẽ tự động sao lưu hệ thống trước khi nâng cấp. Bạn có thể khôi phục lại phiên bản ổn định trước đó bất cứ lúc nào chỉ với một phím bấm.
+Lợi ích cốt lõi:
+* An tâm tuyệt đối mỗi khi nâng cấp: Trước mỗi lần cập nhật WPTangToc OLS, hệ thống tự động tạo bản chụp dự phòng của phiên bản hiện tại để làm điểm khôi phục an toàn.
+* Khôi phục siêu tốc không làm gián đoạn website: Việc quay lại phiên bản cũ chỉ tác động lên bộ lệnh quản trị WPTangToc OLS mà không ảnh hưởng đến mã nguồn, cơ sở dữ liệu hay lưu lượng truy cập của các website đang chạy.
+* Giảm thiểu rủi ro vận hành: Giúp quản trị viên thoải mái trải nghiệm các tính năng mới và có sẵn lối thoát an toàn chỉ bằng vài thao tác chọn phiên bản.
 ```
 
 ---
@@ -2872,16 +2928,15 @@ Cập nhật toàn bộ hệ thống Linux định kỳ là một trong những 
 - **Tệp nguồn:** `/etc/wptt/update/update-mariadb`
 
 ```text
-TÍNH NĂNG CẬP NHẬT MARIADB AN TOÀN [ZERO DATA LOSS]
-- Mục đích: Cập nhật máy chủ MariaDB lên bản vá mới nhất để vá lỗ hổng
-bảo mật và tăng cường hiệu suất.
-- Cơ chế An toàn:
-+ Tự động kiểm tra phiên bản: Khước từ chạy nếu DB đã ở bản mới nhất.
-+ Tự động kiểm tra ổ cứng và sao lưu vật lý toàn bộ Database trước khi chạy.
-+ Tạm ngưng hệ thống giám sát [Monit] để tránh xung đột tiến trình.
-+ Bẫy lỗi thông minh [Auto-Rollback]: Nếu quá trình cập nhật bị đứt mạng
-hoặc lỗi nhị phân, hệ thống sẽ tự động khôi phục dữ liệu gốc trong tích tắc.
-- Lưu ý: Quá trình này hoàn toàn tự động, vui lòng không tắt Terminal.
+Tính năng Cập nhật MariaDB an toàn [Zero Data Loss] giúp nâng cấp hệ quản trị cơ sở dữ liệu MariaDB lên bản vá mới nhất trong cùng nhánh phiên bản để vá lỗ hổng bảo mật, sửa lỗi và cải thiện hiệu suất truy vấn.
+
+Cơ chế bảo vệ dữ liệu nhiều lớp được tích hợp sẵn:
+* Tự động kiểm tra phiên bản: Bỏ qua ngay nếu MariaDB trên máy chủ đã ở bản mới nhất để tránh thao tác dư thừa.
+* Kiểm tra dung lượng ổ cứng trống và tự động sao lưu vật lý toàn bộ Database trước khi tiến hành nâng cấp.
+* Chủ động tạm ngưng tiến trình giám sát [Monit] trong suốt thời gian cập nhật để tránh xung đột khởi động lại dịch vụ.
+* Cơ chế tự phục hồi khi gặp sự cố [Auto-Rollback]: Nếu quá trình nâng cấp bị gián đoạn do đứt mạng hoặc lỗi gói nhị phân, hệ thống sẽ tự động khôi phục lại trạng thái dữ liệu gốc an toàn.
+
+Lưu ý quan trọng: Toàn bộ tiến trình diễn ra tự động, vui lòng giữ nguyên kết nối và không tắt cửa sổ Terminal cho đến khi hoàn tất.
 ```
 
 ---
@@ -2893,15 +2948,11 @@ hoặc lỗi nhị phân, hệ thống sẽ tự động khôi phục dữ liệ
 - **Tệp nguồn:** `/etc/wptt/update/wptt-wp-cli`
 
 ```text
-tính năng cập nhật WP-CLI thì đây là một chức năng tiện ích giúp bạn dễ dàng nâng cấp WP-CLI [WordPress Command-Line Interface] lên phiên bản mới nhất ngay trên máy chủ của mình.
+Tính năng Cập nhật WP-CLI nâng cấp công cụ quản trị WordPress dòng lệnh [WP-CLI] lên phiên bản ổn định mới nhất, đảm bảo tương thích hoàn hảo với các phiên bản WordPress và PHP mới.
 
-[NÂNG CẤP BẢO MẬT ZERO TRUST]
-Tính năng này đã được nâng cấp cơ chế bảo mật GPG. Thay vì tải và cài đặt thông thường, hệ thống sẽ tự động xác thực chữ ký điện tử trực tiếp từ đội ngũ lõi của WP-CLI. Đảm bảo file thực thi an toàn tuyệt đối 100%, không bị giả mạo hay cài cắm mã độc [Man-in-the-Middle].
-
-🎯 Mục đích của tính năng cập nhật WP-CLI:
-* Sử dụng Tính năng Mới: WP-CLI liên tục được phát triển.
-* Vá lỗi & Tăng Ổn định: Các phiên bản mới sửa các lỗi được phát hiện trong các phiên bản cũ.
-* Bảo mật: Đảm bảo tương thích tốt nhất với các phiên bản WordPress mới nhất và PHP.
+Cơ chế bảo mật Zero Trust tích hợp sẵn:
+* Xác thực chữ ký số GPG và mã băm toàn vẹn trước khi cài đặt thay vì tải về ghi đè thông thường, loại bỏ hoàn toàn nguy cơ tệp nhị phân bị giả mạo hoặc chỉnh sửa trái phép.
+* Đảm bảo toàn bộ các tính năng quản lý WordPress tự động trong WPTangToc OLS [cập nhật core/plugin, tối ưu database, tạo Magic Link, kiểm tra autoload...] luôn hoạt động trơn tru và chính xác.
 ```
 
 ---
@@ -2913,12 +2964,14 @@ Tính năng này đã được nâng cấp cơ chế bảo mật GPG. Thay vì t
 - **Tệp nguồn:** `/etc/wptt/wptt-preload-cache2`
 
 ```text
-Tính năng Preload Cache [Tải trước bộ nhớ đệm] là một kỹ thuật chủ động tạo và lưu trữ các phiên bản đã được cache [lưu tạm] của các trang web [hoặc các tài nguyên khác] trước khi có bất kỳ người dùng nào thực sự truy cập vào những trang đó.
+Tính năng Preload Cache [Tải trước bộ nhớ đệm] chủ động quét qua các đường dẫn trên website và tạo sẵn bản lưu đệm [LiteSpeed Cache] trước khi có khách truy cập thật ghé thăm.
 
-Mục Đích Chính:
-* Đảm bảo khách truy cập đầu tiên cũng có trải nghiệm nhanh.
-* Cải thiện hiệu suất cảm nhận được & Nâng cao trải nghiệm người dùng.
-* Lợi ích SEO [gián tiếp]: Tốc độ website là một yếu tố xếp hạng.
+Lợi ích thiết thực cho website:
+* Loại bỏ tình trạng tải chậm ở lượt truy cập đầu tiên [Cache Miss]: Ngay cả vị khách đầu tiên mở trang sau khi xóa cache cũng nhận được phản hồi tức thì [HIT Cache].
+* Giảm đột biến tải CPU và MariaDB: Thay vì để nhiều người dùng cùng lúc kích hoạt tạo cache gây nghẽn máy chủ, hệ thống chủ động làm ấm cache một cách có kiểm soát.
+* Hỗ trợ cải thiện chỉ số Core Web Vitals [đặc biệt là TTFB] và trải nghiệm người dùng, từ đó mang lại lợi thế gián tiếp cho thứ hạng SEO.
+
+Khi nào nên dùng: Ngay sau khi bạn vừa xóa toàn bộ cache, cập nhật giao diện/plugin lớn, đăng tải nhiều nội dung mới hoặc trước các chiến dịch chạy quảng cáo đón lưu lượng truy cập cao.
 ```
 
 ---
@@ -2980,16 +3033,12 @@ Ghi chú: sử dụng webguiadmin đồng nghĩa với việc một port đượ
 - **Tệp nguồn:** `/etc/wptt/webadmin/wptt-dong-webgui`
 
 ```text
-mặc dù WebAdmin GUI của OpenLiteSpeed rất hữu ích, có những trường hợp bạn muốn hủy kích hoạt [vô hiệu hóa] nó, chủ yếu vì lý do bảo mật sau khi đã hoàn tất cấu hình ban đầu hoặc nếu bạn chỉ muốn quản lý máy chủ qua dòng lệnh.
+Tính năng Đóng / Hủy kích hoạt WebAdmin GUI cho phép bạn tắt giao diện quản trị web của OpenLiteSpeed [cổng 7080] khi không cần dùng tới để thu hẹp tối đa bề mặt tấn công trên máy chủ.
 
-Dưới đây là giới thiệu ngắn gọn về tính năng hủy kích hoạt WebAdmin GUI của OpenLiteSpeed:
-
-Mục đích của việc hủy kích hoạt WebAdmin GUI:
-* Tăng cường bảo mật: Giảm bề mặt tấn công [attack surface] của máy chủ. Việc không có một giao diện quản trị web chạy công khai sẽ loại bỏ một vectơ tấn công tiềm năng.
-* Tuân thủ chính sách: Một số chính sách bảo mật yêu cầu hạn chế tối đa các giao diện quản trị qua web.
-* Quản lý tập trung: Nếu bạn quản lý nhiều máy chủ và sử dụng các công cụ quản lý cấu hình tự động [như Ansible, Puppet, Chef], việc phụ thuộc vào WebAdmin GUI có thể không cần thiết.
-
-Việc hủy kích hoạt WebAdmin GUI là một biện pháp bảo mật tốt sau khi bạn đã hoàn tất việc thiết lập ban đầu cho máy chủ OpenLiteSpeed của mình và ưa thích quản lý qua dòng lệnh hoặc các công cụ tự động hóa.
+Lợi ích bảo mật nổi bật:
+* Ngăn chặn hoàn toàn các cuộc tấn công dò mật khẩu [Brute-Force] hoặc khai thác lỗ hổng nhắm vào trang đăng nhập WebAdmin cổng 7080.
+* Không hề ảnh hưởng đến hoạt động của các website đang chạy hay bộ công cụ quản trị WPTangToc OLS qua SSH.
+* Bạn có thể mở lại WebAdmin GUI bất cứ lúc nào khi cần tùy chỉnh chuyên sâu trên giao diện web.
 ```
 
 ---
@@ -3022,17 +3071,11 @@ Luôn nhớ sao lưu tệp cấu hình trước khi thực hiện thay đổi v�
 - **Tệp nguồn:** `/etc/wptt/webadmin/wptt-thay-doi-password-user`
 
 ```text
-thay đổi tài khoản [username] và mật khẩu [password] cho WebAdmin GUI của OpenLiteSpeed là một thao tác quản trị quan trọng để duy trì bảo mật cho máy chủ của bạn.
+Tính năng Thay đổi tài khoản và mật khẩu WebAdmin GUI cho phép bạn cập nhật lại tên đăng nhập [Username] và mật khẩu quản trị giao diện web của OpenLiteSpeed [cổng 7080] một cách nhanh chóng và an toàn.
 
-Dưới đây là giới thiệu ngắn gọn về tính năng này:
-
-Tại sao cần thay đổi tài khoản và mật khẩu WebAdmin?
-* Bảo mật định kỳ: Thay đổi mật khẩu thường xuyên là một biện pháp bảo mật tốt để giảm thiểu rủi ro nếu thông tin đăng nhập cũ bị lộ.
-* Sau khi người dùng cũ rời đi: Nếu người quản trị trước đó không còn làm việc, bạn cần thay đổi thông tin đăng nhập để đảm bảo chỉ những người được ủy quyền mới có quyền truy cập.
-* Nghi ngờ bị xâm phạm: Nếu có bất kỳ nghi ngờ nào về việc tài khoản quản trị có thể đã bị xâm phạm, việc thay đổi ngay lập tức là cần thiết.
-* Thiết lập ban đầu không an toàn: Nếu bạn sử dụng mật khẩu yếu trong quá trình cài đặt ban đầu, bạn nên đổi sang một mật khẩu mạnh hơn.
-
-cập nhật thông tin đăng nhập cho giao diện quản trị WebAdmin của OpenLiteSpeed, giúp bạn bảo vệ máy chủ web của mình một cách hiệu quả.
+Khi nào bạn nên thực hiện:
+* Ngay sau khi cài đặt VPS để thay thế tài khoản mặc định [như admin] bằng tên đăng nhập riêng khó đoán kết hợp mật khẩu mạnh.
+* Định kỳ nâng cao bảo mật hoặc ngay sau khi bàn giao/ngừng chia sẻ quyền truy cập WebAdmin cho nhân sự kỹ thuật bên ngoài, hoặc khi bạn quên mật khẩu đăng nhập cũ.
 ```
 
 ---
@@ -3049,8 +3092,8 @@ WebAdmin GUI là giao diện bảng điều khiển nền Web gốc của OpenLi
 Công cụ này giúp bạn giải mã và trích xuất lại thông tin đăng nhập trong trường hợp bạn bị quên.
 
 🚀 TÍNH NĂNG NỔI BẬT:
- ➜ Tự động lấy Link đăng nhập: Hệ thống sẽ tự động quét địa chỉ IP (Hỗ trợ cả IPv4 và IPv6) và dò tìm Port bảo mật (Ví dụ: 19019) để tạo sẵn đường Link Click-to-Access cho bạn.
- ➜ Cảnh báo bảo mật thông minh: Nếu WebAdmin GUI của bạn đang bị "Đóng băng" để chống Brute-force (thông qua tính năng Tắt WebAdmin của WPTangToc), công cụ sẽ cảnh báo ngay lập tức để bạn biết và Mở khóa trước khi truy cập, tránh tình trạng lỗi "Không thể kết nối".
+➜ Tự động lấy Link đăng nhập: Hệ thống sẽ tự động quét địa chỉ IP (Hỗ trợ cả IPv4 và IPv6) và dò tìm Port bảo mật (Ví dụ: 19019) để tạo sẵn đường Link Click-to-Access cho bạn.
+➜ Cảnh báo bảo mật thông minh: Nếu WebAdmin GUI của bạn đang bị "Đóng băng" để chống Brute-force (thông qua tính năng Tắt WebAdmin của WPTangToc), công cụ sẽ cảnh báo ngay lập tức để bạn biết và Mở khóa trước khi truy cập, tránh tình trạng lỗi "Không thể kết nối".
 ```
 
 ---
@@ -3266,9 +3309,14 @@ Ghi chú: Phải cài đặt dịch vụ Memcached trước đó thì bạn mớ
 - **Tệp nguồn:** `/etc/wptt/cau-hinh/wptt-cau-hinh-fail2ban`
 
 ```text
-Tính năng Cấu hình Fail2ban là việc bạn tùy chỉnh cách Fail2ban hoạt động để bảo vệ máy chủ của mình, chủ yếu bằng cách dạy nó theo dõi nhật ký [log] của các dịch vụ [như SSH, web server], phát hiện các hành vi đáng ngờ [như đăng nhập sai nhiều lần] và thực hiện hành động [như chặn IP] dựa trên các quy tắc bạn đặt ra.
+Tính năng Chỉnh sửa cấu hình Fail2ban mở trực tiếp tệp cấu hình chính [/etc/fail2ban/jail.local] để bạn tùy chỉnh sâu các quy tắc phát hiện và ngăn chặn tấn công tự động trên máy chủ.
 
-Sau khi cấu hình, Fail2ban sẽ tự động theo dõi và chặn các địa chỉ IP có hành vi tấn công theo đúng những gì bạn đã thiết lập, giúp tăng cường an ninh cho máy chủ.
+Những tham số quan trọng bạn có thể kiểm soát:
+* maxretry & findtime: Số lần đăng nhập sai hoặc hành vi bất thường tối đa trong một khoảng thời gian trước khi bị chặn.
+* bantime: Thời lượng khóa địa chỉ IP vi phạm [tính bằng giây, giờ hoặc khóa vĩnh viễn].
+* ignoreip: Danh sách địa chỉ IP tin cậy [Whitelist] như IP văn phòng hoặc IP nhà riêng để đảm bảo bạn không bao giờ bị Fail2ban khóa nhầm.
+
+Lưu ý quan trọng: Các thông số mặc định đã được WPTangToc OLS tối ưu sẵn để cân bằng giữa bảo mật cao và chống chặn nhầm; bạn chỉ nên chỉnh sửa khi hiểu rõ ý nghĩa từng tham số và nhớ kiểm tra lại trạng thái dịch vụ sau khi lưu.
 ```
 
 ---
@@ -3595,9 +3643,13 @@ Sau khi xóa hoặc vô hiệu hóa và khởi động lại web server, PHP s�
 - **Tệp nguồn:** `/etc/wptt/php/wptt-khoi-phuc-sua-phpini`
 
 ```text
-Tính năng khôi phục php.ini về trạng thái tối ưu mặc định của WPTangToc OLS.
-Trong quá trình vận hành, có thể bạn đã tùy biến file php.ini và vô tình gây ra lỗi [như trắng trang, lỗi 500, quá tải RAM].
-Bạn có thể sử dụng tính năng này để reset lại cấu hình, đồng thời hệ thống sẽ tự động Auto-Tune lại OPcache và JIT theo đúng phần cứng hiện tại của VPS.
+Tính năng Khôi phục php.ini giúp đưa tệp cấu hình PHP về lại trạng thái chuẩn mực, ổn định và tối ưu mặc định của WPTangToc OLS chỉ trong vài giây.
+
+Lợi ích và cơ chế tự động thông minh:
+* Khắc phục sự cố nhanh chóng: Nếu trong quá trình tùy chỉnh php.ini bạn vô tình thiết lập sai tham số dẫn đến lỗi trắng trang, lỗi 500, không tải được file hoặc tiến trình PHP ăn quá nhiều RAM, tính năng này sẽ khôi phục hệ thống hoạt động bình thường ngay lập tức.
+* Tự động Auto-Tune theo phần cứng thực tế: Ngay sau khi reset về mẫu gốc, hệ thống sẽ tự động tính toán và tinh chỉnh lại dung lượng bộ nhớ OPcache, JIT và các giới hạn tài nguyên sao cho khớp nhất với số nhân CPU và dung lượng RAM hiện tại của VPS.
+
+Khi nào nên dùng: Sau khi chỉnh tay php.ini bị lỗi, hoặc sau khi bạn vừa nâng cấp/hạ cấp cấu hình RAM và CPU của VPS và muốn đồng bộ lại thông số PHP tối ưu nhất.
 ```
 
 ---
@@ -3664,13 +3716,11 @@ Bạn có thể dễ dàng Bật/Tắt bằng 1 cú chạm. Hệ thống sẽ t�
 - **Tệp nguồn:** `/etc/wptt/logs/wptt-xem-access-log-domain`
 
 ```text
-Việc xem access log cho một domain cụ thể thông qua WPTangToc OLS thường sẽ tận dụng các công cụ sẵn có của hệ điều hành Linux.
+Tính năng Xem Access Log của tên miền giúp bạn mở và đọc toàn bộ lịch sử truy cập HTTP/HTTPS của một website cụ thể [/usr/local/lsws/<domain>/logs/access.log] thông qua trình đọc chuyên dụng [less] cực nhẹ, không làm treo máy chủ dù tệp log có dung lượng lớn.
 
-Tính năng xem access log domain trong wptangtoc ols có thể được hiểu ngắn gọn như sau:
-
-Xác định vị trí file log: OpenLiteSpeed thường lưu access log cho mỗi virtual host [tương ứng với mỗi domain] trong một file riêng biệt. Đường dẫn phổ biến có thể là /usr/local/lsws/domain.com/logs/access.log. Script wptangtoc ols cung cấp một trình đọc Log chuyên nghiệp giúp bạn phân trang và tìm kiếm dễ dàng.
-
-Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và sử dụng các công cụ có sẵn của hệ thống để xem access log của OpenLiteSpeed cho từng domain. Điều này giúp quản trị viên website nhanh chóng kiểm tra lưu lượng truy cập, phát hiện lỗi hoặc các hoạt động bất thường liên quan đến một website cụ thể.
+Những gì bạn dễ dàng kiểm tra được:
+* Toàn bộ địa chỉ IP truy cập, thời gian, đường dẫn URL được gọi, trình duyệt [User-Agent] và mã trạng thái HTTP [200, 301, 403, 404, 500].
+* Hỗ trợ điều tra lại các đợt tăng tải bất thường, kiểm tra lưu lượng bot tìm kiếm [Googlebot, Bingbot] và đối chiếu lỗi truy cập sau khi sự cố đã xảy ra.
 ```
 
 ---
@@ -3682,13 +3732,13 @@ Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và
 - **Tệp nguồn:** `/etc/wptt/logs/wptt-xem-access-log-domain-truy-van`
 
 ```text
-Việc xem access log cho một domain cụ thể thông qua WPTangToc OLS thường sẽ tận dụng các công cụ sẵn có của hệ điều hành Linux.
+Tính năng Truy vấn Access Log Domain siêu tốc tích hợp bộ lọc tương tác FZF giúp bạn tìm kiếm, lọc và khoanh vùng dữ liệu trong tệp Access Log của một website [/usr/local/lsws/<domain>/logs/access.log] chỉ trong tích tắc.
 
-Tính năng xem access log domain trong WPTangToc OLS có thể được hiểu ngắn gọn như sau:
+Lợi ích vượt trội so với đọc log thủ công:
+* Gõ trực tiếp từ khóa để lọc tức thì theo địa chỉ IP, mã lỗi [404, 403, 500, 503], đường dẫn URL [như wp-login.php, wp-admin, /checkout] hoặc User-Agent mà không cần nhớ các câu lệnh grep phức tạp.
+* Nhanh chóng khoanh vùng thủ phạm gây nghẽn máy chủ, phát hiện IP tấn công hoặc kiểm tra chính xác lượt truy cập lỗi trên website cụ thể.
 
-Xác định vị trí file log: OpenLiteSpeed thường lưu access log cho mỗi virtual host [tương ứng với mỗi domain] trong một file riêng biệt. Đường dẫn phổ biến có thể là /usr/local/lsws/domain.com/logs/access.log. Script cung cấp một công cụ tìm kiếm siêu tốc [FZF] để truy vấn nhanh vào file log này.
-
-Tính năng này hỗ trợ người dùng dễ dàng lọc, tìm kiếm IP, mã trạng thái [như 404, 500], hoặc URL truy cập. Điều này giúp quản trị viên website nhanh chóng kiểm tra lưu lượng truy cập, phát hiện lỗi hoặc các hoạt động bất thường [như DDoS, Scan lỗi] liên quan đến một website cụ thể.
+Lưu ý: Tính năng yêu cầu công cụ FZF đã được cài đặt sẵn trên máy chủ.
 ```
 
 ---
@@ -3700,13 +3750,11 @@ Tính năng này hỗ trợ người dùng dễ dàng lọc, tìm kiếm IP, mã
 - **Tệp nguồn:** `/etc/wptt/logs/wptt-xem-error-log-domain`
 
 ```text
-việc xem error log cho một domain cụ thể thông qua wptangtoc ols thường sẽ tận dụng các công cụ sẵn có của hệ điều hành Linux.
+Tính năng Xem Error Log tên miền giúp bạn mở trực tiếp nhật ký lỗi riêng của một website [/usr/local/lsws/<domain>/logs/error.log] bằng trình đọc chuyên dụng để nhanh chóng chẩn đoán nguyên nhân sự cố kỹ thuật.
 
-Tính năng xem access log domain trong wptangtoc ols có thể được hiểu ngắn gọn như sau:
-
-Xác định vị trí file log: OpenLiteSpeed thường lưu error log cho mỗi virtual host [tương ứng với mỗi domain] trong một file riêng biệt. Đường dẫn phổ biến có thể là /usr/local/lsws/domain.com/logs/error.log Script wptangtoc ols có thể cung cấp một lệnh hoặc tùy chọn để nhanh chóng xác định hoặc truy cập vào file log này.
-
-Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và sử dụng các công cụ có sẵn của hệ thống để xem error log của OpenLiteSpeed cho từng domain. Điều này giúp quản trị viên nhanh chóng kiểm tra, phát hiện lỗi, phục vụ công việc gỡ lỗi hoặc các hoạt động bất thường liên quan đến một website cụ thể.
+Lợi ích quan trọng khi gỡ lỗi website:
+* Bắt chính xác nguyên nhân gây ra lỗi trắng trang, lỗi 500 Internal Server Error, lỗi 503 Service Unavailable, lỗi PHP Fatal Error, xung đột plugin/theme hoặc lỗi hết bộ nhớ RAM PHP [Allowed memory size exhausted].
+* Hiển thị rõ thời điểm phát sinh lỗi, đường dẫn tệp mã nguồn và dòng lệnh bị lỗi giúp bạn hoặc lập trình viên xử lý đúng trọng tâm thay vì phỏng đoán.
 ```
 
 ---
@@ -3779,13 +3827,13 @@ Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và
 - **Tệp nguồn:** `/etc/wptt/logs/wptt-tail-f-realtime-xem-access-log-domain`
 
 ```text
-Việc xem access log theo thời gian thực cho một domain cụ thể thông qua WPTangToc OLS.
+Tính năng Xem Access Log tên miền theo thời gian thực [Realtime - tail -f] hiển thị trực tiếp từng lượt truy cập HTTP/HTTPS đổ vào một website cụ thể ngay tại thời điểm phát sinh [từ tệp /usr/local/lsws/<domain>/logs/access.log].
 
-Tính năng xem access log domain theo thời gian thực trong wptangtoc ols có thể được hiểu ngắn gọn như sau:
+Lợi ích thực tế khi quản trị:
+* Phát hiện tức thì dấu hiệu bị tấn công DDoS, spam form, quét lỗ hổng [xmlrpc.php, wp-login.php] hoặc bot xấu đang càn quét tài nguyên máy chủ.
+* Kiểm thử trực tiếp cấu hình chuyển hướng [301/302], trạng thái cache, webhook hay API ngay lúc bạn thao tác trên trình duyệt để xem phản hồi thực tế từ OpenLiteSpeed.
 
-Xác định vị trí file log: OpenLiteSpeed thường lưu access log cho mỗi virtual host [tương ứng với mỗi domain] trong một file riêng biệt. Đường dẫn phổ biến có thể là /usr/local/lsws/domain.com/logs/access.log. Script wptangtoc ols cung cấp lệnh để xem nhật ký ngay khi có người truy cập vào website.
-
-Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và sử dụng các công cụ có sẵn của hệ thống để xem access log của OpenLiteSpeed cho từng domain. Điều này giúp quản trị viên website nhanh chóng kiểm tra lưu lượng truy cập, phát hiện lỗi hoặc các hoạt động bất thường liên quan đến một website cụ thể.
+Mẹo: Nhấn tổ hợp phím Ctrl + C bất cứ lúc nào để dừng theo dõi và quay lại menu.
 ```
 
 ---
@@ -3821,13 +3869,11 @@ Tóm lại, đây là một công cụ giúp tối ưu hiệu suất và dung l�
 - **Tệp nguồn:** `/etc/wptt/logs/wptt-xem-log-db`
 
 ```text
-Việc xem log cho database server thông qua WPTangToc OLS thường sẽ tận dụng các công cụ sẵn có của hệ điều hành Linux.
+Tính năng Xem nhật ký Database [MariaDB Log] mở trực tiếp tệp nhật ký hoạt động và lỗi của hệ quản trị cơ sở dữ liệu [/var/log/mysql/mysql.log] bằng trình đọc an toàn [less] mà không gây quá tải bộ nhớ.
 
-Tính năng xem log database trong WPTangToc OLS có thể được hiểu ngắn gọn như sau:
-
-Xác định vị trí file log: Đường dẫn phổ biến thường là /var/log/mysql/mysql.log. Script cung cấp trình đọc chuyên nghiệp [Less] để truy cập an toàn vào file log này mà không làm treo máy chủ.
-
-Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và sử dụng các công cụ có sẵn của hệ thống để xem toàn bộ các truy vấn SQL đang diễn ra. Điều này giúp quản trị viên hệ thống nhanh chóng kiểm tra, phát hiện các truy vấn bất thường hoặc gỡ lỗi [Debug] ứng dụng kết nối tới database.
+Khi nào nên kiểm tra nhật ký MariaDB:
+* Khi MariaDB khởi động lỗi, tự động dừng đột ngột, từ chối kết nối hoặc website báo lỗi "Error establishing a database connection".
+* Theo dõi các cảnh báo hệ thống, lỗi hỏng bảng [corrupted tables], lỗi phân quyền hoặc sự cố thiếu tài nguyên RAM/ổ cứng ảnh hưởng đến cơ sở dữ liệu.
 ```
 
 ---
@@ -3839,13 +3885,13 @@ Tính năng này hỗ trợ người dùng dễ dàng hơn trong việc tìm và
 - **Tệp nguồn:** `/etc/wptt/logs/wptt-xem-log-db-truy-van-cham`
 
 ```text
-Việc xem log truy vấn chậm [Slow Query Log] cho database server thông qua WPTangToc OLS thường sẽ tận dụng các công cụ sẵn có của hệ điều hành Linux.
+Tính năng Xem nhật ký truy vấn chậm [MariaDB Slow Query Log] mở tệp ghi nhận riêng những câu lệnh SQL thực thi quá lâu [/var/log/mysql/mysql-slow.log] để bạn phát hiện chính xác nút thắt cổ chai ở tầng Database.
 
-Tính năng xem log database truy vấn chậm trong WPTangToc OLS có thể được hiểu ngắn gọn như sau:
+Lợi ích tối ưu hiệu năng chuyên sâu:
+* Chỉ điểm đúng truy vấn SQL nào đang ngốn CPU và làm chậm thời gian phản hồi máy chủ [TTFB], thường xuất phát từ plugin lọc sản phẩm nặng, bảng wp_postmeta/wp_options phình to hoặc thiếu chỉ mục [index].
+* Giúp lập trình viên và quản trị viên có cơ sở dữ liệu thực tế để tối ưu lại truy vấn, đánh lại index hoặc thay thế plugin gây chậm.
 
-Xác định vị trí file log: Đường dẫn chuẩn là /var/log/mysql/mysql-slow.log. Script cung cấp một trình đọc chuyên nghiệp [Less] để truy cập an toàn vào file log này.
-
-Tính năng này hỗ trợ người dùng dễ dàng theo dõi các câu lệnh SQL mất nhiều thời gian để thực thi. Điều này giúp quản trị viên website nhanh chóng kiểm tra, phát hiện các plugin/theme hoặc đoạn code gây nghẽn cổ chai [bottleneck] và làm chậm website.
+Lưu ý: Cần bật tính năng ghi Slow Query Log trước thì hệ thống mới ghi nhận dữ liệu vào tệp nhật ký này.
 ```
 
 ---
@@ -3920,10 +3966,14 @@ Lợi ích nổi bật:
 - **Tệp nguồn:** `/etc/wptt/wptt-ma-nguon-main`
 
 ```text
-Tính năng quản lý mã nguồn
-* xoá mã nguồn
-* xem dung lượng mã nguồn
-* xem tổng quan mã nguồn
+Menu Quản lý Mã nguồn tập trung các công cụ giúp bạn kiểm soát thư mục mã nguồn [public_html] của toàn bộ website trên máy chủ một cách trực quan, nhanh chóng và an toàn.
+
+Các tác vụ chính bạn có thể thực hiện:
+* Kiểm tra dung lượng mã nguồn từng website: Nhanh chóng phát hiện website nào đang phình to bất thường do ảnh chưa nén, file backup cũ hoặc file log rác để kịp thời giải phóng ổ cứng.
+* Xem tổng quan cấu trúc mã nguồn: Nắm bắt nhanh tình trạng tệp tin và thư mục của website mà không cần gõ các lệnh dòng lệnh phức tạp.
+* Xóa sạch mã nguồn website khi cần dọn dẹp hoặc cài đặt lại từ đầu, giúp giữ cho máy chủ gọn gàng và sạch dữ liệu dư thừa.
+
+Lưu ý: Trước khi thực hiện thao tác xóa mã nguồn, hãy luôn chắc chắn rằng bạn đã sao lưu dữ liệu quan trọng sang nơi an toàn.
 ```
 
 ---
@@ -4021,14 +4071,14 @@ Tính năng này là một trong những điểm mạnh của WPTangToc OLS, gi�
 LiteSpeed Cache (LSCache) là "linh hồn" của OpenLiteSpeed với hàng trăm thông số tinh chỉnh phức tạp. Việc tự cấu hình thủ công nếu thiếu kinh nghiệm rất dễ dẫn đến tình trạng vỡ giao diện (Layout) hoặc lỗi chức năng. Công cụ này giúp bạn cài đặt và Tự động Import (nhập) bản cấu hình tối ưu nhất - chuẩn mực từ kinh nghiệm thực chiến của WPTangToc.
 
 🔥 CƠ CHẾ TỐI ƯU VÀ LỢI ÍCH VƯỢT TRỘI:
- ➜ Tiết kiệm 99% thời gian: Chỉ với 1-Click để thay thế cho việc thiết lập thủ công hơn 100 tùy chọn. Đảm bảo website đạt điểm PageSpeed cực cao mà vẫn giữ được sự ổn định tuyệt đối.
- ➜ Object Cache Siêu Tốc (Smart Auto-Detect): Hệ thống thông minh tự động dò tìm bộ nhớ đệm đang chạy (Valkey, KeyDB, Redis hoặc Memcached), ưu tiên cấu hình kết nối qua Unix Socket (nhanh hơn TCP 30%) và tự nạp Mật khẩu/ACL bảo mật.
- ➜ Chống chéo dữ liệu (Cache Collision): Tự động sinh mã khóa `WP_CACHE_KEY_SALT` độc nhất cho từng web, đảm bảo không bao giờ xảy ra hiện tượng lẫn lộn dữ liệu giữa các website trên cùng 1 máy chủ.
- ➜ Tối ưu Crawler & CDN: Tự động trích xuất chuẩn xác địa chỉ IP thật của máy chủ (`server_ip`) để "Cỗ máy thu thập dữ liệu" (Crawler) của LSCache hoạt động mượt mà, ngay cả khi web đang ẩn sau Cloudflare.
+➜ Tiết kiệm 99% thời gian: Chỉ với 1-Click để thay thế cho việc thiết lập thủ công hơn 100 tùy chọn. Đảm bảo website đạt điểm PageSpeed cực cao mà vẫn giữ được sự ổn định tuyệt đối.
+➜ Object Cache Siêu Tốc (Smart Auto-Detect): Hệ thống thông minh tự động dò tìm bộ nhớ đệm đang chạy (Valkey, KeyDB, Redis hoặc Memcached), ưu tiên cấu hình kết nối qua Unix Socket (nhanh hơn TCP 30%) và tự nạp Mật khẩu/ACL bảo mật.
+➜ Chống chéo dữ liệu (Cache Collision): Tự động sinh mã khóa `WP_CACHE_KEY_SALT` độc nhất cho từng web, đảm bảo không bao giờ xảy ra hiện tượng lẫn lộn dữ liệu giữa các website trên cùng 1 máy chủ.
+➜ Tối ưu Crawler & CDN: Tự động trích xuất chuẩn xác địa chỉ IP thật của máy chủ (`server_ip`) để "Cỗ máy thu thập dữ liệu" (Crawler) của LSCache hoạt động mượt mà, ngay cả khi web đang ẩn sau Cloudflare.
 
 🛡️ AN TOÀN & CHỐNG XUNG ĐỘT TUYỆT ĐỐI:
- - Khắc tinh của lỗi 500: Hệ thống sẽ quét qua hơn 20+ plugin cache phổ biến khác (như WP Rocket, W3 Total Cache, NitroPack...). Nếu phát hiện chúng đang hoạt động, công cụ sẽ lập tức cảnh báo và dừng lại để tránh xung đột hệ thống gây trắng trang.
- - Dọn dẹp trơn tru: Tự động dọn dẹp bộ đệm OPcache và tiến hành khởi động lại LiteSpeed một cách êm ái (Graceful Restart) để nạp cấu hình mới mà không làm gián đoạn người dùng.
+- Khắc tinh của lỗi 500: Hệ thống sẽ quét qua hơn 20+ plugin cache phổ biến khác (như WP Rocket, W3 Total Cache, NitroPack...). Nếu phát hiện chúng đang hoạt động, công cụ sẽ lập tức cảnh báo và dừng lại để tránh xung đột hệ thống gây trắng trang.
+- Dọn dẹp trơn tru: Tự động dọn dẹp bộ đệm OPcache và tiến hành khởi động lại LiteSpeed một cách êm ái (Graceful Restart) để nạp cấu hình mới mà không làm gián đoạn người dùng.
 ```
 
 ---
@@ -4068,20 +4118,20 @@ Hướng dẫn: Màn hình sẽ tự động làm mới sau mỗi 1 giây. Để
 - **Tệp nguồn:** `/etc/wptt/cache/wptt-redis-valkey-keydb`
 
 ```text
-  🚀 TÍNH NĂNG: QUẢN LÝ OBJECT CACHE (VALKEY / KEYDB / REDIS)
+🚀 TÍNH NĂNG: QUẢN LÝ OBJECT CACHE (VALKEY / KEYDB / REDIS)
 
-  Object Cache là một công nghệ tối ưu hóa bộ nhớ tạm (In-Memory Database), giúp WordPress lưu trữ các câu lệnh truy vấn phức tạp thẳng vào bộ nhớ RAM thay vì phải bắt MariaDB/MySQL chạy lại từ đầu. Tính năng này được coi là "Trái tim" để tăng tốc các trang web động (Dynamic Sites) như WooCommerce, các diễn đàn hoặc các trang quản trị wp-admin.
+Object Cache là một công nghệ tối ưu hóa bộ nhớ tạm (In-Memory Database), giúp WordPress lưu trữ các câu lệnh truy vấn phức tạp thẳng vào bộ nhớ RAM thay vì phải bắt MariaDB/MySQL chạy lại từ đầu. Tính năng này được coi là "Trái tim" để tăng tốc các trang web động (Dynamic Sites) như WooCommerce, các diễn đàn hoặc các trang quản trị wp-admin.
 
 1. TÍNH NĂNG CÀI ĐẶT (INSTALL OBJECT CACHE):
-   ➜ Tăng tốc đột phá: Tự động tải, biên dịch và cấu hình một trong 3 Engine hàng đầu (Valkey, KeyDB hoặc Redis).
-   ➜ Unix Socket & ACL: Bỏ qua kết nối mạng TCP chậm chạp, hệ thống tự động cấu hình giao tiếp qua Unix Socket để tối đa hóa băng thông nội bộ. Đồng thời, kích hoạt tính năng ACL (Phân quyền bảo mật) để cấp cho mỗi website một User/Pass và Database ID độc lập, ngăn chặn hoàn toàn việc nhìn trộm dữ liệu chéo giữa các web.
-   ➜ Tương thích PHP: Tự động nhúng Extension `redis.so` và `igbinary.so` vào toàn bộ các phiên bản PHP đang chạy trên OpenLiteSpeed.
+➜ Tăng tốc đột phá: Tự động tải, biên dịch và cấu hình một trong 3 Engine hàng đầu (Valkey, KeyDB hoặc Redis).
+➜ Unix Socket & ACL: Bỏ qua kết nối mạng TCP chậm chạp, hệ thống tự động cấu hình giao tiếp qua Unix Socket để tối đa hóa băng thông nội bộ. Đồng thời, kích hoạt tính năng ACL (Phân quyền bảo mật) để cấp cho mỗi website một User/Pass và Database ID độc lập, ngăn chặn hoàn toàn việc nhìn trộm dữ liệu chéo giữa các web.
+➜ Tương thích PHP: Tự động nhúng Extension `redis.so` và `igbinary.so` vào toàn bộ các phiên bản PHP đang chạy trên OpenLiteSpeed.
 
 2. TÍNH NĂNG HỦY CÀI ĐẶT (UNINSTALL OBJECT CACHE):
-   ➜ Dọn dẹp sạch sẽ: Tự động dừng dịch vụ (Stop Service), gỡ bỏ gói cài đặt, xóa thư mục dữ liệu, và dọn dẹp các tài khoản ACL đã được mã hóa trong hệ thống để trả lại dung lượng RAM cho máy chủ.
-   ➜ An toàn: Hệ thống sẽ tự động tắt Extension PHP liên quan, do đó bạn không cần lo lắng về lỗi 500 khi gỡ bỏ.
+➜ Dọn dẹp sạch sẽ: Tự động dừng dịch vụ (Stop Service), gỡ bỏ gói cài đặt, xóa thư mục dữ liệu, và dọn dẹp các tài khoản ACL đã được mã hóa trong hệ thống để trả lại dung lượng RAM cho máy chủ.
+➜ An toàn: Hệ thống sẽ tự động tắt Extension PHP liên quan, do đó bạn không cần lo lắng về lỗi 500 khi gỡ bỏ.
 
-  ⚠️ CẢNH BÁO QUAN TRỌNG KHI SỬ DỤNG:
+⚠️ CẢNH BÁO QUAN TRỌNG KHI SỬ DỤNG:
 - "Đại gia sát RAM": Object Cache ngốn rất nhiều RAM. Tuyệt đối KHÔNG nên cài đặt tính năng này nếu VPS của bạn chỉ có 1GB RAM, vì nó sẽ dễ dàng đẩy máy chủ vào trạng thái tràn bộ nhớ (OOM) làm sập luôn cả MariaDB.
 - Bảo mật Mật khẩu: Master Password (Mật khẩu gốc) chỉ dành cho hệ thống quản trị nội bộ. Tuyệt đối KHÔNG sử dụng Master Password để điền vào cấu hình các Plugin trên WordPress. Hãy sử dụng Mật khẩu ACL riêng biệt được hệ thống cấp phát cho từng trang web.
 ```
@@ -4161,14 +4211,14 @@ JIT Compiler HOẠT ĐỘNG DỰA TRÊN OPCACHE. Nếu bạn chưa bật OPcache
 
 🛡️ CƠ CHẾ AUTO-TUNE (BẢO VỆ PHẦN CỨNG TỰ ĐỘNG):
 Việc cấu hình JIT bằng tay cực kỳ rủi ro vì nếu cấp phát sai lượng RAM (`jit_buffer_size`), máy chủ của bạn sẽ bị "Sặc RAM" và Crash toàn bộ dịch vụ. WPTangToc OLS khắc phục hoàn toàn điều đó:
- ➜ VPS siêu nhỏ (RAM <= 1GB): Khóa cứng JIT để bảo vệ MySQL không bị OOM (Out of Memory).
- ➜ VPS vừa (RAM ~2GB): Tự động cấp phát 64MB cho bộ đệm JIT.
- ➜ VPS lớn (RAM 4GB - 8GB+): Tự động cấp phát 128MB đến 256MB để tối đa hóa hiệu suất mã máy.
+➜ VPS siêu nhỏ (RAM <= 1GB): Khóa cứng JIT để bảo vệ MySQL không bị OOM (Out of Memory).
+➜ VPS vừa (RAM ~2GB): Tự động cấp phát 64MB cho bộ đệm JIT.
+➜ VPS lớn (RAM 4GB - 8GB+): Tự động cấp phát 128MB đến 256MB để tối đa hóa hiệu suất mã máy.
 
 🛑 NHỮNG LƯU Ý KHI SỬ DỤNG JIT COMPILER:
- 1. Xung đột phần mềm: JIT và ionCube Loader KHÔNG THỂ sống chung trên cùng một phiên bản PHP. Nếu hệ thống phát hiện có ionCube, JIT sẽ tự động bị chặn bật.
- 2. Không phải website nào cũng hợp: JIT rất tuyệt vời hãy đo lường theo dõi kỹ xem JIT hoạt động có phù hợp với website của bạn không.
- 3. Khuyên dùng: Hãy bật JIT nếu website của bạn làm các tác vụ nặng như Render ảnh, xuất file PDF/Excel, mã hóa dữ liệu. Nếu web chỉ đọc bài viết bình thường, chỉ cần OPcache là đã quá đủ mạnh mẽ.
+1. Xung đột phần mềm: JIT và ionCube Loader KHÔNG THỂ sống chung trên cùng một phiên bản PHP. Nếu hệ thống phát hiện có ionCube, JIT sẽ tự động bị chặn bật.
+2. Không phải website nào cũng hợp: JIT rất tuyệt vời hãy đo lường theo dõi kỹ xem JIT hoạt động có phù hợp với website của bạn không.
+3. Khuyên dùng: Hãy bật JIT nếu website của bạn làm các tác vụ nặng như Render ảnh, xuất file PDF/Excel, mã hóa dữ liệu. Nếu web chỉ đọc bài viết bình thường, chỉ cần OPcache là đã quá đủ mạnh mẽ.
 ```
 
 ---
@@ -4180,21 +4230,14 @@ Việc cấu hình JIT bằng tay cực kỳ rủi ro vì nếu cấp phát sai 
 - **Tệp nguồn:** `/etc/wptt/cache/wptt-xoacache`
 
 ```text
-Đây là tính năng xoá cache website WordPress
-Nó sẽ giúp bạn tự động xoá cache: OpCache, Object Cache, Page Cache HTML, CDN Cache
-Với điều kiện: website bạn đang sử dụng công nghệ Cache đó
+Tính năng Xóa toàn bộ Cache WordPress dọn dẹp đồng loạt mọi lớp bộ nhớ đệm mà website đang sử dụng [bao gồm OPcache, Object Cache Redis/Valkey/KeyDB/Memcached, Page Cache HTML của LiteSpeed và CDN Cache nếu có cấu hình] chỉ trong một thao tác duy nhất.
 
-Tính năng Xóa toàn bộ cache WordPress là hành động loại bỏ tất cả các dữ liệu đã được lưu trữ tạm thời [bộ nhớ đệm] mà website WordPress của bạn sử dụng để tăng tốc độ tải trang và giảm tải cho máy chủ.
+Khi nào bạn nên sử dụng tính năng này:
+* Hiển thị ngay các thay đổi mới nhất: Sau khi chỉnh sửa bài viết, giao diện, tệp CSS/JS hoặc cài đặt mới nhưng trình duyệt vẫn hiển thị bản lưu cũ.
+* Khắc phục nhanh sự cố hiển thị: Khi website bị vỡ giao diện, kẹt nội dung cũ hoặc hoạt động bất thường sau khi cập nhật WordPress, theme hay plugin.
+* Làm mới đồng bộ cho một website cụ thể hoặc toàn bộ website WordPress trên máy chủ cùng lúc.
 
-Nói một cách đơn giản, đây là việc bạn dọn dẹp các bản sao lưu trữ sẵn của trang web, buộc WordPress phải tạo lại nội dung mới nhất từ cơ sở dữ liệu và các tệp gốc khi có người truy cập tiếp theo.
-
-Mục Đích Chính
-* Xem các thay đổi mới nhất: Đây là lý do phổ biến nhất. Nếu bạn vừa cập nhật nội dung, thiết kế, cài đặt theme/plugin, hoặc sửa file CSS/JS, những thay đổi này có thể không hiển thị ngay do website đang phục vụ phiên bản cũ từ cache. Xóa cache sẽ buộc website hiển thị phiên bản mới nhất.
-* Gỡ lỗi sự cố: Khi website hoạt động không như mong đợi [lỗi giao diện, thông tin cũ, lỗi hiển thị], xóa cache là một trong những bước đầu tiên để kiểm tra xem có phải do cache bị lỗi thời hay hỏng không.
-* Sau khi cập nhật: Sau khi cập nhật WordPress, theme, hoặc plugin, việc xóa cache được khuyến nghị để đảm bảo tính tương thích và các tính năng/bản vá mới được áp dụng đúng cách.
-* Khắc phục tình trạng website bị kẹt: Đôi khi website bị đóng băng ở một phiên bản cũ, xóa cache có thể giải quyết được vấn đề này.
-
-Sau khi xóa toàn bộ cache, lần truy cập tiếp theo vào website có thể chậm hơn một chút do máy chủ phải tạo lại mọi thứ từ đầu. Tuy nhiên, điều này đảm bảo bạn và người dùng sẽ thấy được phiên bản mới nhất và chính xác nhất của website.
+Lưu ý: Ngay sau khi xóa toàn bộ cache, lượt truy cập đầu tiên có thể chậm hơn đôi chút vì hệ thống cần tái tạo lại bộ nhớ đệm mới; sau đó tốc độ sẽ nhanh trở lại bình thường và đảm bảo khách truy cập luôn thấy phiên bản mới nhất.
 ```
 
 ---
@@ -4206,11 +4249,12 @@ Sau khi xóa toàn bộ cache, lần truy cập tiếp theo vào website có th�
 - **Tệp nguồn:** `/etc/wptt/cache/wptt-xoa-cache-redis-valkey-keydb`
 
 ```text
-Tính năng xóa Object Cache là công cụ dọn dẹp bộ nhớ đệm RAM [Redis/Valkey/KeyDB] của website.
+Tính năng Xóa Object Cache giúp bạn dọn sạch tức thì bộ nhớ đệm trên RAM [Redis, Valkey hoặc KeyDB] đang lưu trữ các kết quả truy vấn cơ sở dữ liệu của website.
 
-Giải thích đơn giản:
-* Object Cache lưu trữ các truy vấn cơ sở dữ liệu [Database] trực tiếp lên RAM, giúp giảm tải cho MariaDB/MySQL và tăng tốc độ xử lý PHP.
-* Tại sao cần xóa? Khi bạn cập nhật dữ liệu lớn, đổi theme, hoặc website bị kẹt dữ liệu cũ, việc xóa Object Cache sẽ ép hệ thống phải truy vấn lại Database để lấy dữ liệu mới nhất.
+Lợi ích và tình huống cần sử dụng:
+* Object Cache giúp tăng tốc độ PHP và giảm tải mạnh cho MariaDB bằng cách giữ lại kết quả truy vấn trong RAM. Tuy nhiên, đôi khi dữ liệu cũ vẫn nằm lại trong RAM dù bạn đã cập nhật nội dung mới trong cơ sở dữ liệu.
+* Nên chạy xóa Object Cache ngay sau khi bạn khôi phục Database, nhập dữ liệu hàng loạt, thay đổi giao diện/plugin, sửa tùy chọn trong wp_options hoặc gặp tình trạng trang quản trị và trang ngoài hiển thị dữ liệu cũ bị kẹt.
+* Thao tác thực thi trong tích tắc và hoàn toàn an toàn: Hệ thống sẽ tự động nạp lại dữ liệu mới nhất từ MariaDB vào RAM ở các lượt truy cập tiếp theo.
 ```
 
 ---
@@ -4334,18 +4378,11 @@ Tóm lại, tính năng này trong WPTangToc OLS cung cấp một cách nhanh ch
 - **Tệp nguồn:** `/etc/wptt/disk/wptt-larg-file-all-dung-luong-lon`
 
 ```text
-Việc kiểm tra dung lượng các file lớn nhất trong Linux là một tác vụ quản trị hệ thống thiết yếu, giúp bạn xác định những tệp tin nào đang chiếm nhiều không gian nhất trên ổ cứng của máy chủ.
+Tính năng Tìm tệp tin dung lượng lớn trên toàn máy chủ giúp bạn quét toàn bộ ổ cứng VPS và liệt kê ngay những tệp tin đơn lẻ đang chiếm nhiều dung lượng nhất.
 
-🎯 Mục đích chính:
-* Giải phóng Dung lượng Ổ cứng: Khi ổ cứng đầy, việc tìm và xử lý các file lớn không cần thiết [như log cũ, backup lỗi thời, file tạm dung lượng lớn] là cách nhanh nhất để lấy lại không gian.
-* Quản lý Tài nguyên Hiệu quả: Giúp bạn hiểu rõ hơn về việc sử dụng ổ đĩa, từ đó có kế hoạch lưu trữ và dọn dẹp hợp lý.
-* Phát hiện Bất thường: Đôi khi, các file lớn bất thường có thể là dấu hiệu của một lỗi ứng dụng [ví dụ: file log ghi không kiểm soát] hoặc hoạt động không mong muốn.
-* Hỗ trợ Tối ưu hóa: Biết được file nào lớn giúp đưa ra quyết định nên xóa, nén, hay di chuyển chúng sang nơi lưu trữ khác.
-
-✨ Tại sao lại quan trọng?
-* Trên một máy chủ web, đặc biệt là máy chủ được quản lý qua các script như WPTangToc OLS, việc ổ cứng bị đầy có thể dẫn đến website ngừng hoạt động, không thể tạo backup, hoặc các dịch vụ khác bị lỗi. Khả năng nhanh chóng tìm ra các thủ phạm chiếm dụng dung lượng là rất cần thiết.
-
-Tóm lại, kiểm tra và xác định các file lớn nhất là một kỹ năng quản trị Linux cơ bản giúp duy trì sự ổn định và hiệu quả cho máy chủ của bạn.
+Lợi ích thiết thực khi quản trị VPS:
+* Giải phóng ổ cứng nhanh chóng khi máy chủ sắp đầy: Phát hiện tức thì các tệp log khổng lồ [/var/log], bản sao lưu cũ bị bỏ quên, tệp nén giải nén dở hoặc tệp dump database chiếm hàng GB.
+* Ngăn ngừa sự cố ngừng dịch vụ: Giúp bạn dọn dẹp kịp thời trước khi ổ cứng chạm 100% khiến MariaDB không thể ghi dữ liệu hoặc website bị lỗi.
 ```
 
 ---
@@ -4357,18 +4394,11 @@ Tóm lại, kiểm tra và xác định các file lớn nhất là một kỹ n�
 - **Tệp nguồn:** `/etc/wptt/disk/wptt-larg-thu-muc-all-dung-luong-lon`
 
 ```text
-Việc kiểm tra dung lượng các thư mục lớn nhất trong Linux là một tác vụ quản trị hệ thống quan trọng, giúp bạn nhanh chóng xác định những thư mục nào đang chiếm dụng nhiều không gian đĩa nhất trên máy chủ.
+Tính năng Kiểm tra thư mục dung lượng lớn trên toàn máy chủ giúp bạn nhìn rõ cấu trúc phân bổ ổ cứng của toàn bộ VPS và xác định ngay khu vực nào đang ngốn nhiều dung lượng đĩa nhất.
 
-🎯 Mục đích chính:
-* Xác định Nguồn Gốc Chiếm Dung Lượng: Khi ổ cứng gần đầy, việc này giúp bạn tìm ra các điểm nóng – những thư mục gốc rễ chứa nhiều dữ liệu nhất [ví dụ: thư mục backups, thư mục logs, thư mục chứa nhiều website, hoặc thư mục home của người dùng nào đó].
-* Dọn dẹp Có Mục tiêu: Thay vì tìm từng file lẻ, việc xác định thư mục lớn cho phép bạn tập trung dọn dẹp hoặc tối ưu hóa không gian lưu trữ một cách hiệu quả hơn.
-* Hiểu Cấu trúc Sử dụng Đĩa: Cung cấp cái nhìn tổng quan về cách dung lượng ổ cứng được phân bổ giữa các thư mục khác nhau.
-* Bảo trì Hệ thống Định kỳ: Là một phần của việc kiểm tra sức khỏe máy chủ, giúp ngăn chặn tình trạng hết dung lượng đột ngột.
-
-✨ Tại sao lại quan trọng?
-Trên máy chủ, đặc biệt là máy chủ web được quản lý bằng các script như WPTangToc OLS, việc các thư mục [như thư mục chứa uploads, backups, hoặc logs] phình to không kiểm soát có thể nhanh chóng làm cạn kiệt dung lượng ổ cứng, ảnh hưởng đến hoạt động của website và các dịch vụ khác. Khả năng xác định nhanh các thư mục này là rất cần thiết.
-
-Tóm lại, kiểm tra dung lượng thư mục lớn nhất là một kỹ năng quản trị Linux cơ bản giúp bạn duy trì sự ổn định và hiệu quả cho không gian lưu trữ của máy chủ.
+Lợi ích quản trị hệ thống:
+* Khoanh vùng nhanh nguồn gốc đầy ổ cứng: Phân biệt ngay dung lượng đang nằm ở thư mục website [/usr/local/lsws], cơ sở dữ liệu [/var/lib/mysql], thư mục sao lưu [/backup] hay nhật ký hệ thống [/var/log].
+* Hỗ trợ lên kế hoạch nâng cấp ổ cứng hoặc tối ưu lưu trữ chính xác dựa trên số liệu thực tế.
 ```
 
 ---
@@ -4380,18 +4410,11 @@ Tóm lại, kiểm tra dung lượng thư mục lớn nhất là một kỹ năn
 - **Tệp nguồn:** `/etc/wptt/disk/wptt-larg-file-website-dung-luong-lon`
 
 ```text
-Việc kiểm tra dung lượng các file lớn nhất trong mã nguồn website là một tác vụ quản trị hệ thống thiết yếu, giúp bạn xác định những tệp tin nào đang chiếm nhiều không gian nhất trên ổ cứng của máy chủ.
+Tính năng Tìm tệp tin dung lượng lớn trong website tập trung quét riêng thư mục mã nguồn của một tên miền bạn chọn để chỉ điểm chính xác những tệp tin nặng nhất bên trong website đó.
 
-🎯 Mục đích chính:
-* Giải phóng Dung lượng Ổ cứng: Khi ổ cứng đầy, việc tìm và xử lý các file lớn không cần thiết [như log cũ, backup lỗi thời, file tạm dung lượng lớn] là cách nhanh nhất để lấy lại không gian.
-* Quản lý Tài nguyên Hiệu quả: Giúp bạn hiểu rõ hơn về việc sử dụng ổ đĩa, từ đó có kế hoạch lưu trữ và dọn dẹp hợp lý.
-* Phát hiện Bất thường: Đôi khi, các file lớn bất thường có thể là dấu hiệu của một lỗi ứng dụng [ví dụ: file log ghi không kiểm soát] hoặc hoạt động không mong muốn.
-* Hỗ trợ Tối ưu hóa: Biết được file nào lớn giúp đưa ra quyết định nên xóa, nén, hay di chuyển chúng sang nơi lưu trữ khác.
-
-✨ Tại sao lại quan trọng?
-* Trên một máy chủ web, đặc biệt là máy chủ được quản lý qua các script như WPTangToc OLS, việc ổ cứng bị đầy có thể dẫn đến website ngừng hoạt động, không thể tạo backup, hoặc các dịch vụ khác bị lỗi. Khả năng nhanh chóng tìm ra các thủ phạm chiếm dụng dung lượng là rất cần thiết.
-
-Tóm lại, kiểm tra và xác định các file lớn nhất là một kỹ năng quản trị Linux cơ bản giúp duy trì sự ổn định và hiệu quả cho máy chủ của bạn.
+Lợi ích cho quản trị viên website:
+* Phát hiện nhanh các tệp video, ảnh gốc chưa nén, tệp backup tự tạo bởi plugin WordPress [như All-in-One WP Migration, UpdraftPlus] hoặc tệp debug.log phình to bất thường trong wp-content.
+* Tiết kiệm thời gian rà soát và giúp thu gọn dung lượng mã nguồn trước khi sao lưu hoặc di chuyển website.
 ```
 
 ---
@@ -4403,18 +4426,11 @@ Tóm lại, kiểm tra và xác định các file lớn nhất là một kỹ n�
 - **Tệp nguồn:** `/etc/wptt/disk/wptt-larg-thu-muc-website-dung-luong-lon`
 
 ```text
-Việc kiểm tra dung lượng các thư mục lớn nhất trong mã nguồn website là một tác vụ quản trị hệ thống quan trọng, giúp bạn nhanh chóng xác định những thư mục nào đang chiếm dụng nhiều không gian đĩa nhất trên máy chủ.
+Tính năng Kiểm tra thư mục dung lượng lớn trong website phân tích chi tiết từng thư mục con bên trong mã nguồn của một tên miền cụ thể để bạn biết rõ phần nào của website đang chiếm nhiều ổ cứng nhất.
 
-🎯 Mục đích chính:
-* Xác định Nguồn Gốc Chiếm Dung Lượng: Khi ổ cứng gần đầy, việc này giúp bạn tìm ra các điểm nóng – những thư mục gốc rễ chứa nhiều dữ liệu nhất [ví dụ: thư mục backups, thư mục logs, thư mục chứa nhiều website, hoặc thư mục home của người dùng nào đó].
-* Dọn dẹp Có Mục tiêu: Thay vì tìm từng file lẻ, việc xác định thư mục lớn cho phép bạn tập trung dọn dẹp hoặc tối ưu hóa không gian lưu trữ một cách hiệu quả hơn.
-* Hiểu Cấu trúc Sử dụng Đĩa: Cung cấp cái nhìn tổng quan về cách dung lượng ổ cứng được phân bổ giữa các thư mục khác nhau.
-* Bảo trì Hệ thống Định kỳ: Là một phần của việc kiểm tra sức khỏe máy chủ, giúp ngăn chặn tình trạng hết dung lượng đột ngột.
-
-✨ Tại sao lại quan trọng?
-Trên máy chủ, đặc biệt là máy chủ web được quản lý bằng các script như WPTangToc OLS, việc các thư mục [như thư mục chứa uploads, backups, hoặc logs] phình to không kiểm soát có thể nhanh chóng làm cạn kiệt dung lượng ổ cứng, ảnh hưởng đến hoạt động của website và các dịch vụ khác. Khả năng xác định nhanh các thư mục này là rất cần thiết.
-
-Tóm lại, kiểm tra dung lượng thư mục lớn nhất là một kỹ năng quản trị Linux cơ bản giúp bạn duy trì sự ổn định và hiệu quả cho không gian lưu trữ của máy chủ.
+Lợi ích thực tế:
+* Dễ dàng so sánh dung lượng giữa wp-content/uploads, wp-content/cache, thư mục plugin, theme hay thư mục sao lưu nội bộ.
+* Giúp bạn tối ưu hóa cấu trúc lưu trữ, dọn dẹp thư mục rác của plugin cũ và giảm kích thước bản backup website đáng kể.
 ```
 
 ---
@@ -4445,7 +4461,14 @@ Mục Đích Chính
 - **Tệp nguồn:** `/etc/wptt/wptt-kiemtra`
 
 ```text
-Tính năng Thông tin Webserver trong WPTangToc OLS là một công cụ tiện ích cung cấp cho người quản trị cái nhìn tổng quan và nhanh chóng về các thông số kỹ thuật cũng như trạng thái hiện tại của máy chủ.
+Tính năng Thông tin Webserver cung cấp bảng tổng quan toàn diện và tức thì về cấu hình phần cứng, phiên bản phần mềm cũng như trạng thái vận hành hiện tại của toàn bộ máy chủ WPTangToc OLS.
+
+Những thông tin hữu ích bạn sẽ nắm được ngay:
+* Thông số hạ tầng VPS: Hệ điều hành, phiên bản nhân Linux, số nhân CPU, dung lượng RAM/Swap khả dụng, dung lượng ổ cứng và địa chỉ IP máy chủ.
+* Phiên bản các thành phần cốt lõi: OpenLiteSpeed, MariaDB, phiên bản PHP đang sử dụng, tình trạng các dịch vụ bộ nhớ đệm [Redis/Memcached] và tường lửa bảo mật.
+* Trạng thái sức khỏe dịch vụ: Giúp phát hiện nhanh dịch vụ nào đang dừng, quá tải hoặc cần cập nhật mà không phải gõ hàng loạt lệnh kiểm tra thủ công.
+
+Khi nào nên dùng: Khi mới bàn giao VPS, trước khi nâng cấp phần mềm, hoặc khi cần chụp lại thông số hệ thống để nhờ hỗ trợ kỹ thuật và chẩn đoán sự cố.
 ```
 
 ---
@@ -4527,27 +4550,17 @@ Ghi chú: Khi kích hoạt tường lửa 8G sẽ làm giảm một phần nhỏ
 - **Tệp nguồn:** `/etc/wptt/bao-mat/mod-ddos-litespeed`
 
 ```text
-WPTangToc OLS có tính năng chống DDoS LiteSpeed Web Server, thì đây là chức năng giúp bạn cấu hình và tận dụng các cơ chế bảo vệ tích hợp sẵn ngay bên trong máy chủ web OpenLiteSpeed [OLS] để chống lại các cuộc tấn công từ chối dịch vụ [DDoS] hoặc các truy cập quá mức.
+Tính năng Chống DDoS tích hợp của OpenLiteSpeed cho phép bạn kích hoạt và quản lý cơ chế giới hạn kết nối và yêu cầu [Per-Client Throttling] ngay tại tầng Web Server mà không cần cài thêm phần mềm bên ngoài.
 
-Khác với Fail2ban [hoạt động bằng cách đọc log và chặn qua firewall], các tính năng này hoạt động trực tiếp tại tầng web server, thường tập trung vào việc giới hạn kết nối và yêu cầu [throttling].
+Khác với Fail2ban hoạt động gián tiếp qua việc đọc file log, cơ chế này xử lý trực tiếp ngay khi yêu cầu chạm vào OpenLiteSpeed nên phản ứng cực nhanh và tiết kiệm tối đa CPU/RAM.
 
-Tính năng Chống DDoS Tích hợp của LiteSpeed Web Server
-🛡️ Mục đích chính:
-* Bảo vệ Máy chủ: Ngăn chặn các địa chỉ IP đơn lẻ hoặc các bot tạo ra quá nhiều kết nối hoặc yêu cầu, làm cạn kiệt tài nguyên máy chủ [CPU, RAM, connections].
-* Duy trì Ổn định: Giúp website hoạt động ổn định hơn ngay cả khi có lượng truy cập cao hoặc đang bị tấn công ở mức độ nhỏ đến vừa.
-* Phản ứng Nhanh: Vì là tính năng tích hợp, OLS có thể phản ứng rất nhanh với các thay đổi về lưu lượng truy cập.
+Lợi ích nổi bật:
+* Bảo vệ tài nguyên máy chủ: Ngăn chặn các địa chỉ IP hoặc bot gửi hàng loạt kết nối đồng thời làm nghẽn CPU, RAM và kết nối PHP/MariaDB.
+* Giữ website luôn ổn định: Hấp thụ và chặn đứng các đợt tấn công DDoS tầng ứng dụng [Layer 7] quy mô nhỏ đến vừa, giúp người dùng thật vẫn truy cập mượt mà.
 
-✅ Lợi ích:
-* Hiệu suất Cao: Xử lý ngay tại tầng web server, rất nhanh và hiệu quả.
-* Tích hợp Sẵn: Không cần cài đặt thêm phần mềm bên ngoài.
-* Kiểm soát Trực tiếp: Quản lý trực tiếp cách OLS xử lý các kết nối.
-
-Tóm lại: Tính năng này trong WPTangToc OLS giúp bạn khai thác và quản lý các cơ chế phòng thủ DDoS tích hợp sẵn của OpenLiteSpeed, chủ yếu thông qua việc giới hạn kết nối và yêu cầu từ mỗi IP, tạo thêm một lớp bảo vệ quan trọng cho website của bạn.
-
-Mode limit chống ddos LiteSpeed thiết lập như sau:
-Nếu IP đó truy cập gọi file tính static 40 yêu cầu / giây sẽ bị chặn
-Nếu IP đó truy cập gọi file tính động [html document] 3 yêu cầu / giây sẽ bị chặn
-Nếu IP đó truy cập gọi file tính động [html document] quá 20 giây sẽ bị chặn
+Ngưỡng giới hạn mặc định khi bật chế độ chống DDoS LiteSpeed:
+* Tài nguyên tĩnh [Static files]: Chặn nếu một IP gửi quá 40 yêu cầu/giây.
+* Trang động [Dynamic/HTML]: Chặn nếu một IP gửi quá 3 yêu cầu/giây hoặc duy trì kết nối yêu cầu động quá 20 giây.
 ```
 
 ---
@@ -4603,19 +4616,19 @@ Bạn có thể dễ dàng Bật/Tắt tính năng này cho từng website hoặ
 ```text
 🛡️ TÍNH NĂNG: BẢO VỆ WEBSITE KHỎI TẤN CÔNG DDOS (LỖI 404)
 
-Lỗi HTTP 404 (Not Found) xảy ra khi người dùng (hoặc Bot) yêu cầu truy cập vào một trang web, một bài viết hoặc một thư mục không tồn tại trên máy chủ của bạn. 
+Lỗi HTTP 404 (Not Found) xảy ra khi người dùng (hoặc Bot) yêu cầu truy cập vào một trang web, một bài viết hoặc một thư mục không tồn tại trên máy chủ của bạn.
 
 Lợi dụng điều này, Hacker thường tung ra các đợt tấn công DDoS (Từ chối dịch vụ) bằng cách liên tục tạo ra hàng ngàn yêu cầu giả mạo truy cập vào các đường dẫn "ảo". Máy chủ của bạn sẽ phải vắt kiệt CPU và RAM để xử lý các yêu cầu này, dẫn đến quá tải và sập web.
 
 🚀 TÍNH NĂNG NÀY HOẠT ĐỘNG NHƯ THẾ NÀO?
 WPTangToc OLS tích hợp trực tiếp với Fail2ban và công nghệ đọc Log thời gian thực (Pyinotify) để "Bắt mạch" liên tục vào Access Log của toàn bộ máy chủ.
 
- ➜ Thuật toán Trừng phạt (Auto-Ban): Nếu hệ thống phát hiện bất kỳ địa chỉ IP nào liên tục tạo ra 5 lỗi 404 chỉ trong vòng 15 giây, nó sẽ coi đó là Hacker/Botnet đang quét lỗ hổng hoặc DDoS.
- ➜ Khóa chặt vòng ngoài: Lập tức ra lệnh cho Tường lửa (CSF, Nftables hoặc Firewalld) cấm cửa IP đó trong 2 tiếng, không cho phép kết nối vào máy chủ để bảo vệ CPU.
+➜ Thuật toán Trừng phạt (Auto-Ban): Nếu hệ thống phát hiện bất kỳ địa chỉ IP nào liên tục tạo ra 5 lỗi 404 chỉ trong vòng 15 giây, nó sẽ coi đó là Hacker/Botnet đang quét lỗ hổng hoặc DDoS.
+➜ Khóa chặt vòng ngoài: Lập tức ra lệnh cho Tường lửa (CSF, Nftables hoặc Firewalld) cấm cửa IP đó trong 2 tiếng, không cho phép kết nối vào máy chủ để bảo vệ CPU.
 
 💡 SỰ THÔNG MINH CỦA BỘ LỌC (SMART FILTER):
- - Chống chặn nhầm người dùng thật: Tính năng được thiết kế với bộ lọc Regex cực kỳ thông minh. Nó chỉ đếm các lỗi 404 phát sinh từ việc truy cập Trang (Page/HTML). Các lỗi 404 vô hại do thiếu file tĩnh (hình ảnh jpg, png, file css, js, font chữ) sẽ bị loại trừ hoàn toàn, giúp người dùng thật không bao giờ bị khóa nhầm.
- - Chống chặn nhầm Cloudflare: Nếu website của bạn dùng Cloudflare CDN, hệ thống sẽ cảnh báo và hỗ trợ kích hoạt tính năng "Hiển thị IP Thật" trước khi chạy.
+- Chống chặn nhầm người dùng thật: Tính năng được thiết kế với bộ lọc Regex cực kỳ thông minh. Nó chỉ đếm các lỗi 404 phát sinh từ việc truy cập Trang (Page/HTML). Các lỗi 404 vô hại do thiếu file tĩnh (hình ảnh jpg, png, file css, js, font chữ) sẽ bị loại trừ hoàn toàn, giúp người dùng thật không bao giờ bị khóa nhầm.
+- Chống chặn nhầm Cloudflare: Nếu website của bạn dùng Cloudflare CDN, hệ thống sẽ cảnh báo và hỗ trợ kích hoạt tính năng "Hiển thị IP Thật" trước khi chạy.
 ```
 
 ---
@@ -4632,9 +4645,9 @@ WPTangToc OLS tích hợp trực tiếp với Fail2ban và công nghệ đọc L
 Chức năng Tìm kiếm (Search) của WordPress và các CMS khác là "Tử huyệt" thường xuyên bị Hacker nhắm tới. Vì mỗi truy vấn tìm kiếm (?s=keyword) đều ép máy chủ phải lục lọi toàn bộ Database (Bỏ qua Cache), dẫn đến việc chỉ cần vài Botnet Spam Search là CPU máy chủ sẽ lập tức đạt 100% (MySQL Overload).
 
 🚀 CƠ CHẾ PHÒNG THỦ CHỦ ĐỘNG CỦA CÔNG CỤ NÀY:
- ➜ Giám sát Thời gian thực (Real-time): Hệ thống tự động triển khai Fail2ban kết hợp Pyinotify để "Bắt mạch" liên tục vào Access Log của toàn bộ các Website trên máy chủ OpenLiteSpeed.
- ➜ Thuật toán Trừng phạt (Auto-Ban): Nếu phát hiện bất kỳ địa chỉ IP nào liên tục Spam 5 truy vấn tìm kiếm trong vòng 15 giây, nó sẽ coi đó là Hacker/Botnet.
- ➜ Khóa chặt vòng ngoài: Lập tức ra lệnh cho Tường lửa (CSF, Nftables hoặc Firewalld) cấm cửa IP đó trong 2 tiếng, không cho phép kết nối vào máy chủ để bảo vệ CPU.
+➜ Giám sát Thời gian thực (Real-time): Hệ thống tự động triển khai Fail2ban kết hợp Pyinotify để "Bắt mạch" liên tục vào Access Log của toàn bộ các Website trên máy chủ OpenLiteSpeed.
+➜ Thuật toán Trừng phạt (Auto-Ban): Nếu phát hiện bất kỳ địa chỉ IP nào liên tục Spam 5 truy vấn tìm kiếm trong vòng 15 giây, nó sẽ coi đó là Hacker/Botnet.
+➜ Khóa chặt vòng ngoài: Lập tức ra lệnh cho Tường lửa (CSF, Nftables hoặc Firewalld) cấm cửa IP đó trong 2 tiếng, không cho phép kết nối vào máy chủ để bảo vệ CPU.
 
 💡 TỰ ĐỘNG HÓA THÔNG MINH (SMART DETECT):
 Nếu website của bạn dùng Cloudflare CDN (Đám mây màu cam), công cụ sẽ cảnh báo và hỗ trợ kích hoạt tính năng "Hiển thị IP Thật" trước khi chạy để đảm bảo hệ thống không vô tình khóa nhầm IP của máy chủ Cloudflare.
@@ -4655,12 +4668,12 @@ Mã lỗi HTTP 403 (Forbidden) xuất hiện khi máy chủ hiểu yêu cầu c�
 
 🚀 CƠ CHẾ PHÒNG THỦ CHỦ ĐỘNG:
 Hệ thống WPTangToc OLS triển khai Fail2ban kết hợp cùng công nghệ Pyinotify để "Bắt mạch" Access Log của máy chủ theo thời gian thực (Real-time):
- ➜ Thuật toán Trừng phạt (Auto-Ban): Nếu phát hiện một địa chỉ IP liên tục phát sinh quá 5 lỗi 403 chỉ trong vòng 10 giây, hệ thống sẽ ngay lập tức liệt IP đó vào danh sách đen.
- ➜ Khóa chặt vòng ngoài: Ra lệnh cho Tường lửa (CSF, Nftables hoặc Firewalld) cấm cửa kết nối từ IP vi phạm trong 2 tiếng, chặt đứt luồng tấn công từ vòng ngoài để bảo vệ CPU/RAM.
+➜ Thuật toán Trừng phạt (Auto-Ban): Nếu phát hiện một địa chỉ IP liên tục phát sinh quá 5 lỗi 403 chỉ trong vòng 10 giây, hệ thống sẽ ngay lập tức liệt IP đó vào danh sách đen.
+➜ Khóa chặt vòng ngoài: Ra lệnh cho Tường lửa (CSF, Nftables hoặc Firewalld) cấm cửa kết nối từ IP vi phạm trong 2 tiếng, chặt đứt luồng tấn công từ vòng ngoài để bảo vệ CPU/RAM.
 
 💡 SỰ THÔNG MINH CỦA BỘ LỌC (SMART FILTER):
- - Chống chặn nhầm bằng Regex: Bộ lọc được thiết kế để CHỈ đếm số lần vi phạm khi kẻ tấn công nhắm vào các đường dẫn thực thi (Trang, HTML, PHP). Mọi lỗi 403 vô hại phát sinh từ việc tải thiếu tài nguyên tĩnh (hình ảnh, css, js, font chữ, robots.txt) đều được tự động bỏ qua để bảo vệ người dùng thật.
- - Nhận diện Cloudflare CDN: Nếu website đang bật đám mây màu cam của Cloudflare, công cụ sẽ lập tức cảnh báo và hỗ trợ kích hoạt tính năng "Hiển thị IP Thật" để đảm bảo hệ thống không bao giờ chặn nhầm IP của máy chủ CDN.
+- Chống chặn nhầm bằng Regex: Bộ lọc được thiết kế để CHỈ đếm số lần vi phạm khi kẻ tấn công nhắm vào các đường dẫn thực thi (Trang, HTML, PHP). Mọi lỗi 403 vô hại phát sinh từ việc tải thiếu tài nguyên tĩnh (hình ảnh, css, js, font chữ, robots.txt) đều được tự động bỏ qua để bảo vệ người dùng thật.
+- Nhận diện Cloudflare CDN: Nếu website đang bật đám mây màu cam của Cloudflare, công cụ sẽ lập tức cảnh báo và hỗ trợ kích hoạt tính năng "Hiển thị IP Thật" để đảm bảo hệ thống không bao giờ chặn nhầm IP của máy chủ CDN.
 ```
 
 ---
@@ -4761,9 +4774,9 @@ Bảo vệ 2 lớp (2FA) là chìa khóa vàng để chống lại các cuộc t
 Nếu bạn lỡ quên Tên đăng nhập (ID) hoặc Mật khẩu của vòng bảo vệ cấp 1 (HTTP Auth), công cụ này sẽ giúp bạn trích xuất và xem lại thông tin đó một cách nhanh chóng và bảo mật tuyệt đối.
 
 💡 SỰ TIỆN LỢI CỦA CÔNG CỤ:
- ➜ Quét thông minh: Tính năng chỉ hiển thị danh sách các Website ĐÃ KÍCH HOẠT bảo mật 2 lớp. Bạn không phải mò mẫm tìm kiếm trong một rừng danh sách web.
- ➜ Thao tác đồng loạt: Bạn có thể chọn "Tất cả Website" để hệ thống xuất ra một bảng báo cáo toàn bộ ID và Pass của mọi web trên Server.
- ➜ Tìm nhanh (FZF): Tích hợp tính năng gõ để tìm kiếm (Gõ 00), giúp bạn truy xuất thông tin trong tích tắc dù Server có hàng trăm website.
+➜ Quét thông minh: Tính năng chỉ hiển thị danh sách các Website ĐÃ KÍCH HOẠT bảo mật 2 lớp. Bạn không phải mò mẫm tìm kiếm trong một rừng danh sách web.
+➜ Thao tác đồng loạt: Bạn có thể chọn "Tất cả Website" để hệ thống xuất ra một bảng báo cáo toàn bộ ID và Pass của mọi web trên Server.
+➜ Tìm nhanh (FZF): Tích hợp tính năng gõ để tìm kiếm (Gõ 00), giúp bạn truy xuất thông tin trong tích tắc dù Server có hàng trăm website.
 ```
 
 ---
@@ -4782,12 +4795,12 @@ Trang đăng nhập (wp-login.php / wp-admin) của WordPress là mục tiêu s�
 🚀 TÍNH NĂNG NÀY HOẠT ĐỘNG NHƯ THẾ NÀO?
 WPTangToc OLS tích hợp trực tiếp với Fail2ban (Hệ thống phòng thủ cấp hệ điều hành) kết hợp cùng Pyinotify để đọc Access Log theo thời gian thực (Real-time).
 
- ➜ Quy tắc trừng phạt: Nếu một IP nào đó nhập sai mật khẩu quá 3 lần chỉ trong vòng 5 phút, IP đó sẽ ngay lập tức bị liệt vào danh sách đen (Blacklist) và bị Firewall (CSF/Nftables/Firewalld) chặn đứng MỌI kết nối đến máy chủ trong 2 tiếng tiếp theo.
+➜ Quy tắc trừng phạt: Nếu một IP nào đó nhập sai mật khẩu quá 3 lần chỉ trong vòng 5 phút, IP đó sẽ ngay lập tức bị liệt vào danh sách đen (Blacklist) và bị Firewall (CSF/Nftables/Firewalld) chặn đứng MỌI kết nối đến máy chủ trong 2 tiếng tiếp theo.
 
 💡 SỰ THÔNG MINH CỦA CÔNG CỤ (SMART DETECT):
- - Chống chặn nhầm Cloudflare: Nếu bạn đang bật đám mây màu cam, công cụ sẽ quét và tự động nhắc nhở bạn bật tính năng "Real IP" trước khi khóa, đảm bảo Fail2ban chỉ khóa Hacker chứ không khóa IP của Cloudflare.
- - Thao tác đồng loạt: Bạn có thể bật/tắt khiên bảo vệ cho TẤT CẢ các website WordPress trên máy chủ chỉ với 1 Click.
- - Tiết kiệm tài nguyên: Khi bạn tắt tính năng này, hệ thống sẽ tự động gỡ bỏ Access Log thừa và vô hiệu hóa các luồng theo dõi để trả lại tài nguyên cho máy chủ.
+- Chống chặn nhầm Cloudflare: Nếu bạn đang bật đám mây màu cam, công cụ sẽ quét và tự động nhắc nhở bạn bật tính năng "Real IP" trước khi khóa, đảm bảo Fail2ban chỉ khóa Hacker chứ không khóa IP của Cloudflare.
+- Thao tác đồng loạt: Bạn có thể bật/tắt khiên bảo vệ cho TẤT CẢ các website WordPress trên máy chủ chỉ với 1 Click.
+- Tiết kiệm tài nguyên: Khi bạn tắt tính năng này, hệ thống sẽ tự động gỡ bỏ Access Log thừa và vô hiệu hóa các luồng theo dõi để trả lại tài nguyên cho máy chủ.
 ```
 
 ---
@@ -4883,13 +4896,13 @@ Hotlinking (Trộm băng thông) là hành vi một website khác copy trực ti
 Công cụ này giúp bạn thiết lập hàng rào lửa (Firewall) ngay tại tầng Web Server thông qua file `.htaccess` để chặt đứt hoàn toàn hành vi ăn bám này.
 
 🚀 TÍNH NĂNG BẬT CHỐNG HOTLINKING:
- ➜ Bảo vệ Băng thông: Khóa chặt hình ảnh và tài nguyên tĩnh. Nếu một website khác cố tình chèn link ảnh của bạn, ảnh sẽ bị vỡ và trả về lỗi 403 (Forbidden).
- ➜ Whitelist Thông minh (SEO Safe): Hệ thống được thiết kế khéo léo để luôn cho phép "Ngoại lệ" đối với các mạng xã hội và bộ máy tìm kiếm (Google, Bing, Facebook, Zalo, Pinterest). Khi người dùng chia sẻ link lên Facebook, ảnh Thumbnail vẫn sẽ hiển thị bình thường.
- ➜ Tối ưu Hiệu năng: Các luật chặn được tiêm lên "Đỉnh" của file `.htaccess`, giúp Server bắt được và chặn yêu cầu của kẻ trộm ngay lập tức, tiết kiệm tối đa tài nguyên máy chủ.
+➜ Bảo vệ Băng thông: Khóa chặt hình ảnh và tài nguyên tĩnh. Nếu một website khác cố tình chèn link ảnh của bạn, ảnh sẽ bị vỡ và trả về lỗi 403 (Forbidden).
+➜ Whitelist Thông minh (SEO Safe): Hệ thống được thiết kế khéo léo để luôn cho phép "Ngoại lệ" đối với các mạng xã hội và bộ máy tìm kiếm (Google, Bing, Facebook, Zalo, Pinterest). Khi người dùng chia sẻ link lên Facebook, ảnh Thumbnail vẫn sẽ hiển thị bình thường.
+➜ Tối ưu Hiệu năng: Các luật chặn được tiêm lên "Đỉnh" của file `.htaccess`, giúp Server bắt được và chặn yêu cầu của kẻ trộm ngay lập tức, tiết kiệm tối đa tài nguyên máy chủ.
 
 🔓 TÍNH NĂNG TẮT CHỐNG HOTLINKING:
 Đây là thao tác gỡ bỏ tường lửa chặn ảnh, trả website về trạng thái tự do (Cho phép mọi website khác dùng chung tài nguyên).
- - Mục đích sử dụng: Khi bạn muốn chia sẻ ảnh cho các trang vệ tinh của chính mình, hoặc khi bạn cài đặt các dịch vụ CDN (Mạng phân phối nội dung) yêu cầu máy chủ gốc phải mở cửa để CDN có thể kéo (Pull) ảnh về cụm máy chủ của họ.
+- Mục đích sử dụng: Khi bạn muốn chia sẻ ảnh cho các trang vệ tinh của chính mình, hoặc khi bạn cài đặt các dịch vụ CDN (Mạng phân phối nội dung) yêu cầu máy chủ gốc phải mở cửa để CDN có thể kéo (Pull) ảnh về cụm máy chủ của họ.
 ```
 
 ---
@@ -4908,13 +4921,13 @@ Khi bạn bật tính năng "Chống trộm ảnh và tài nguyên (Hotlinking)"
 Tuy nhiên, trong một số trường hợp, bạn có một mạng lưới các website vệ tinh, một trang Landing Page khác tên miền, hoặc hợp tác với một đối tác nào đó và muốn HỌ CÓ QUYỀN hiển thị hình ảnh từ máy chủ của bạn mà không bị lỗi. Đây chính là lúc bạn cần dùng đến tính năng "Bypass" này.
 
 🚀 TÍNH NĂNG NÀY ĐỂ LÀM GÌ?
- ➜ Cấp quyền ngoại lệ: Cho phép một Tên miền (Domain) cụ thể được quyền nhúng và hiển thị trực tiếp tài nguyên từ website của bạn mà không bị tường lửa chặn lại.
- ➜ Quản lý trực quan: Cung cấp một bảng điều khiển liệt kê rõ ràng danh sách toàn bộ các Domain nào đang được hệ thống cho phép "Bypass", phân loại rõ đâu là Domain hệ thống cấp sẵn, đâu là Domain do bạn tự thêm.
+➜ Cấp quyền ngoại lệ: Cho phép một Tên miền (Domain) cụ thể được quyền nhúng và hiển thị trực tiếp tài nguyên từ website của bạn mà không bị tường lửa chặn lại.
+➜ Quản lý trực quan: Cung cấp một bảng điều khiển liệt kê rõ ràng danh sách toàn bộ các Domain nào đang được hệ thống cho phép "Bypass", phân loại rõ đâu là Domain hệ thống cấp sẵn, đâu là Domain do bạn tự thêm.
 
 💡 SỰ TIỆN LỢI & BỘ LỌC THÔNG MINH (SMART SANITIZE):
 Bạn không cần phải là một chuyên gia về Regex (Biểu thức chính quy) hay phải mò mẫm sửa file `.htaccess` dễ gây lỗi trắng trang.
- - Bạn chỉ việc Copy/Paste, hệ thống sẽ tự động gọt bỏ các thành phần thừa thãi như khoảng trắng, chữ in hoa, `http://`, `https://`, `www.` hay các đường dẫn con ở đuôi để lấy ra đúng lõi Domain cần thiết.
- - Tự động nhận diện và chặn bạn thêm trùng lặp (Duplicate) một Domain đã tồn tại trong danh sách.
+- Bạn chỉ việc Copy/Paste, hệ thống sẽ tự động gọt bỏ các thành phần thừa thãi như khoảng trắng, chữ in hoa, `http://`, `https://`, `www.` hay các đường dẫn con ở đuôi để lấy ra đúng lõi Domain cần thiết.
+- Tự động nhận diện và chặn bạn thêm trùng lặp (Duplicate) một Domain đã tồn tại trong danh sách.
 ```
 
 ---
@@ -4946,8 +4959,12 @@ Lợi ích khi sử dụng công cụ này so với các kiểu quét truyền t
 - **Tệp nguồn:** `/etc/wptt/bao-mat/wptt-scan-virus-xoa-phan-mem`
 
 ```text
-Tính năng này giúp bạn gỡ bỏ hoàn toàn YARA Engine và các bộ luật [Rules] nhận diện mã độc khỏi hệ thống.
-Dù YARA cực kỳ nhẹ và không chạy ngầm, nhưng nếu bạn không còn nhu cầu quét mã độc trên máy chủ, bạn có thể gỡ cài đặt để làm sạch hoàn toàn hệ thống.
+Tính năng Gỡ cài đặt phần mềm quét mã độc giúp bạn loại bỏ hoàn toàn YARA Engine cùng toàn bộ bộ luật nhận diện mã độc [YARA Rules] và các tệp phụ trợ liên quan ra khỏi máy chủ.
+
+Lợi ích và lưu ý khi sử dụng:
+* Dọn dẹp gọn gàng hệ thống và giải phóng dung lượng ổ cứng nếu bạn không còn nhu cầu quét mã độc định kỳ bằng YARA hoặc đang sử dụng giải pháp quét bảo mật chuyên biệt khác.
+* An toàn tuyệt đối với website: Việc gỡ bỏ công cụ quét hoàn toàn không ảnh hưởng đến mã nguồn, cơ sở dữ liệu hay các lớp tường lửa bảo vệ khác của WPTangToc OLS.
+* Dù YARA vốn rất nhẹ và không chạy tiến trình ngầm tốn RAM, bạn vẫn có thể gỡ đi cho tinh gọn và cài đặt lại bất cứ lúc nào khi cần kiểm tra mã độc.
 ```
 
 ---
@@ -4964,17 +4981,17 @@ Dù YARA cực kỳ nhẹ và không chạy ngầm, nhưng nếu bạn không c�
 Telegram là nền tảng nhắn tin nhanh và bảo mật bậc nhất hiện nay. WPTangToc OLS tích hợp sâu Telegram API để biến ứng dụng này trên điện thoại của bạn thành một "Trung tâm kiểm soát" máy chủ theo thời gian thực (Real-time).
 
 🚀 TÍNH NĂNG NÀY LÀ TIỀN ĐỀ QUAN TRỌNG CHO CÁC CÔNG CỤ:
- ➜ Cảnh báo Bảo mật (Security Alerts): Nhận thông báo ngay lập tức khi có bất kỳ ai đăng nhập thành công vào VPS qua giao thức SSH, giúp bạn phát hiện sớm các cuộc xâm nhập trái phép.
- ➜ Giám sát Hệ thống (Monitor): Nhận thông báo tự động khi chứng chỉ SSL sắp hết hạn, hoặc khi tên miền (Domain) chuẩn bị hết hạn.
- ➜ Sao lưu Đám mây (Telegram Cloud Backup): Việc kết nối Bot là BẮT BUỘC để hệ thống có thể đẩy các file sao lưu (Database, Mã nguồn) lên không gian lưu trữ không giới hạn của Telegram Cloud.
+➜ Cảnh báo Bảo mật (Security Alerts): Nhận thông báo ngay lập tức khi có bất kỳ ai đăng nhập thành công vào VPS qua giao thức SSH, giúp bạn phát hiện sớm các cuộc xâm nhập trái phép.
+➜ Giám sát Hệ thống (Monitor): Nhận thông báo tự động khi chứng chỉ SSL sắp hết hạn, hoặc khi tên miền (Domain) chuẩn bị hết hạn.
+➜ Sao lưu Đám mây (Telegram Cloud Backup): Việc kết nối Bot là BẮT BUỘC để hệ thống có thể đẩy các file sao lưu (Database, Mã nguồn) lên không gian lưu trữ không giới hạn của Telegram Cloud.
 
 💡 CƠ CHẾ HOẠT ĐỘNG THÔNG MINH:
- - Tự động Kiểm tra (Auto-Ping): Ngay khi bạn nhập Token và Chat ID, hệ thống sẽ gửi một tin nhắn "Test" về điện thoại của bạn. Cấu hình chỉ được lưu khi và chỉ khi tin nhắn này gửi thành công!
- - Chống chặn (Anti-Block Proxy): Tích hợp mạng lưới Proxy ngầm. Dù VPS của bạn có vô tình bị chặn kết nối quốc tế tới API của Telegram, cảnh báo vẫn sẽ được "luồn" qua Proxy để đến tay bạn an toàn.
+- Tự động Kiểm tra (Auto-Ping): Ngay khi bạn nhập Token và Chat ID, hệ thống sẽ gửi một tin nhắn "Test" về điện thoại của bạn. Cấu hình chỉ được lưu khi và chỉ khi tin nhắn này gửi thành công!
+- Chống chặn (Anti-Block Proxy): Tích hợp mạng lưới Proxy ngầm. Dù VPS của bạn có vô tình bị chặn kết nối quốc tế tới API của Telegram, cảnh báo vẫn sẽ được "luồn" qua Proxy để đến tay bạn an toàn.
 
 🛠️ LƯU Ý TỬ HUYỆT TRƯỚC KHI THIẾT LẬP:
- 1. Bạn cần chuẩn bị sẵn 2 thông số: API Token (Tạo từ @BotFather) và Chat ID của bạn.
- 2. Bắt buộc phải bấm nút "START" (Hoặc gửi 1 tin nhắn bất kỳ cho Bot) trên điện thoại TRƯỚC KHI điền thông số vào đây. Nếu không làm vậy, cơ chế chống Spam của Telegram sẽ chặn không cho Bot gửi tin nhắn cho bạn!
+1. Bạn cần chuẩn bị sẵn 2 thông số: API Token (Tạo từ @BotFather) và Chat ID của bạn.
+2. Bắt buộc phải bấm nút "START" (Hoặc gửi 1 tin nhắn bất kỳ cho Bot) trên điện thoại TRƯỚC KHI điền thông số vào đây. Nếu không làm vậy, cơ chế chống Spam của Telegram sẽ chặn không cho Bot gửi tin nhắn cho bạn!
 ```
 
 ---
@@ -4987,9 +5004,12 @@ Telegram là nền tảng nhắn tin nhanh và bảo mật bậc nhất hiện n
 - **Tệp nguồn:** `/etc/wptt/bao-mat/thong-bao-login-ssh`
 
 ```text
-Tính năng thiết lập kích hoạt.
-Nếu ai đó truy cập vào SSH của bạn, ngay lập tức nó sẽ thông báo qua telegram về thời gian đăng nhập, ip đăng nhập...
-Để bạn dễ dàng kiểm soát hệ thống
+Tính năng Cảnh báo đăng nhập SSH qua Telegram giúp bạn giám sát an ninh máy chủ theo thời gian thực 24/7. Ngay khi có bất kỳ ai đăng nhập thành công vào SSH [kể cả chính bạn hay kẻ gian], hệ thống sẽ lập tức gửi tin nhắn cảnh báo về Telegram.
+
+Lợi ích bảo mật vượt trội:
+* Nắm bắt đầy đủ chi tiết phiên truy cập: Thời điểm đăng nhập, tài khoản được sử dụng, địa chỉ IP nguồn và tên máy chủ [Hostname].
+* Phát hiện xâm nhập trái phép ngay trong vài giây: Nếu bạn nhận được thông báo đăng nhập vào khung giờ lạ hoặc từ IP không quen thuộc, bạn có thể lập tức đổi mật khẩu, ngắt phiên SSH và khóa IP kẻ tấn công trước khi dữ liệu bị xâm hại.
+* Hoạt động siêu nhẹ, không tiêu tốn tài nguyên máy chủ và chỉ kích hoạt đúng thời điểm có phiên SSH mới mở ra.
 ```
 
 ---
@@ -5321,15 +5341,15 @@ phpMyAdmin là công cụ quản trị Cơ sở dữ liệu (Database) qua giao 
 Do tính chất nhạy cảm (nắm giữ toàn bộ dữ liệu website), WPTangToc OLS đã tái thiết kế lại toàn bộ quy trình cài đặt phpMyAdmin để biến nó thành một "Pháo đài bất khả xâm phạm" chuẩn Enterprise.
 
 🚀 CƠ CHẾ BẢO MẬT ĐỘT PHÁ (ZERO TRUST ARCHITECTURE):
- ➜ Xác thực chống giả mạo (GPG Verification): Không tải file mù quáng. Hệ thống sẽ đối chiếu Chữ ký điện tử (GPG) của gói cài đặt với Public Key gốc của đội ngũ phpMyAdmin. Nếu phát hiện file bị tiêm nhiễm mã độc trên đường truyền, tiến trình sẽ bị hủy ngay lập tức.
- ➜ Bảo mật Kép (Double Layer Auth): 
-    - Lớp 1 (HTTP Basic Auth): Khiên chặn Bot và Scanner ở tầng Web Server. Tài khoản và Mật khẩu (36 ký tự) được sinh ngẫu nhiên, mã hóa AES-256 và lưu sâu trong hệ thống.
-    - Lớp 2 (Database Auth): Đăng nhập bằng tài khoản Database gốc của từng website.
- ➜ Cô lập môi trường (Strict Sandboxing): Tự động tiêm cấu hình `open_basedir` vào OpenLiteSpeed để nhốt chặt phpMyAdmin. Ngay cả khi phpMyAdmin bị khai thác lỗ hổng (Zero-day), Hacker cũng không thể đọc trộm các file nhạy cảm khác trên máy chủ (như wp-config.php hay /etc/passwd).
- ➜ Tự động thích ứng Tường lửa: Tự động đàm phán và tạo ngoại lệ (Whitelist) với tường lửa 8G Firewall để bạn thao tác mượt mà không bị chặn nhầm.
+➜ Xác thực chống giả mạo (GPG Verification): Không tải file mù quáng. Hệ thống sẽ đối chiếu Chữ ký điện tử (GPG) của gói cài đặt với Public Key gốc của đội ngũ phpMyAdmin. Nếu phát hiện file bị tiêm nhiễm mã độc trên đường truyền, tiến trình sẽ bị hủy ngay lập tức.
+➜ Bảo mật Kép (Double Layer Auth):
+- Lớp 1 (HTTP Basic Auth): Khiên chặn Bot và Scanner ở tầng Web Server. Tài khoản và Mật khẩu (36 ký tự) được sinh ngẫu nhiên, mã hóa AES-256 và lưu sâu trong hệ thống.
+- Lớp 2 (Database Auth): Đăng nhập bằng tài khoản Database gốc của từng website.
+➜ Cô lập môi trường (Strict Sandboxing): Tự động tiêm cấu hình `open_basedir` vào OpenLiteSpeed để nhốt chặt phpMyAdmin. Ngay cả khi phpMyAdmin bị khai thác lỗ hổng (Zero-day), Hacker cũng không thể đọc trộm các file nhạy cảm khác trên máy chủ (như wp-config.php hay /etc/passwd).
+➜ Tự động thích ứng Tường lửa: Tự động đàm phán và tạo ngoại lệ (Whitelist) với tường lửa 8G Firewall để bạn thao tác mượt mà không bị chặn nhầm.
 
 ⚠️ KHUYẾN NGHỊ VẬN HÀNH QUAN TRỌNG:
-Để đảm bảo an toàn tuyệt đối, hệ thống chỉ cài đặt phpMyAdmin lên Website Chính (Primary Website). 
+Để đảm bảo an toàn tuyệt đối, hệ thống chỉ cài đặt phpMyAdmin lên Website Chính (Primary Website).
 Sau khi hoàn tất công việc (như Import/Export hoặc sửa lỗi Data), bạn HÃY QUAY LẠI MENU VÀ TẮT PHPMYADMIN. Khi nào cần sử dụng mới bật lại. Đây là nguyên tắc bảo mật!
 ```
 
@@ -5493,25 +5513,25 @@ Sau khi xóa swap thành công, không gian đĩa đó sẽ được giải phó
 
 ```text
 1. Tính Năng Cài Đặt ZRAM [Install ZRAM Swap]
-  Cài đặt ZRAM là quá trình thiết lập một phân vùng Swap [bộ nhớ ảo] hoạt động hoàn toàn trên RAM vật lý, sử dụng thuật toán nén dữ liệu thời gian thực.
+Cài đặt ZRAM là quá trình thiết lập một phân vùng Swap [bộ nhớ ảo] hoạt động hoàn toàn trên RAM vật lý, sử dụng thuật toán nén dữ liệu thời gian thực.
 
-  ZRAM là một công cụ chuẩn Enterprise giúp máy chủ:
+ZRAM là một công cụ chuẩn Enterprise giúp máy chủ:
 - Tránh sập nguồn [OOM] khi bị quá tải RAM cục bộ.
 - Tăng tốc độ đọc/ghi Swap lên gấp hàng nghìn lần so với Swap trên ổ cứng SSD/NVMe.
 - Bảo vệ tuổi thọ ổ cứng vật lý do không còn phải ghi/xóa các file rác liên tục.
 - Tự động điều chỉnh thông minh: Sử dụng 50% lượng RAM hiện có đối với máy chủ nhỏ, hoặc khóa trần ở mức tối đa 4GB đối với máy chủ lớn để bảo vệ CPU.
 - Tự động dọn dẹp và xóa hoàn toàn Swap đĩa cũ để giải phóng dung lượng SSD.
 
-  Kết quả: Sau khi cài đặt, hệ thống sẽ có một ổ đĩa nén ZRAM [zram0] siêu tốc. Máy chủ sẽ lỳ lợm hơn khi chịu tải nặng.
+Kết quả: Sau khi cài đặt, hệ thống sẽ có một ổ đĩa nén ZRAM [zram0] siêu tốc. Máy chủ sẽ lỳ lợm hơn khi chịu tải nặng.
 
 2. Tính Năng Hủy Cài Đặt ZRAM [Uninstall ZRAM Swap]
-  Hủy cài đặt ZRAM là quá trình gỡ bỏ module nén bộ nhớ và trả lại không gian RAM vật lý cũng như trả lại cơ chế Swap đĩa truyền thống của Linux.
+Hủy cài đặt ZRAM là quá trình gỡ bỏ module nén bộ nhớ và trả lại không gian RAM vật lý cũng như trả lại cơ chế Swap đĩa truyền thống của Linux.
 
-  Mục đích chính:
+Mục đích chính:
 - CPU của VPS quá yếu, không thể gánh được thuật toán nén.
 - Máy chủ chuyên dụng cho Database [không dùng chung Web Server].
 
-  Kết quả: Dịch vụ ZRAM sẽ được dừng, xóa cấu hình và hệ thống sẽ tự động khởi tạo lại một Swap đĩa dung lượng 1GB [/var/swap.1] để đảm bảo an toàn cơ bản.
+Kết quả: Dịch vụ ZRAM sẽ được dừng, xóa cấu hình và hệ thống sẽ tự động khởi tạo lại một Swap đĩa dung lượng 1GB [/var/swap.1] để đảm bảo an toàn cơ bản.
 ```
 
 ---
@@ -5546,17 +5566,13 @@ Lợi ích:
 - **Tệp nguồn:** `/etc/wptt/chuyen-web/rsync-move`
 
 ```text
-rsync là một công cụ mạnh mẽ và linh hoạt dùng để đồng bộ hóa [synchronize] và truyền tải [transfer] file/thư mục giữa các máy tính/máy chủ. Khi nói về chuyển website rsync tự động hóa quá trình sao chép dữ liệu website từ một nơi này sang một nơi khác [ví dụ: từ server phát triển sang server sản phẩm, hoặc để sao lưu website].
+Tính năng Chuyển toàn bộ website giữa hai VPS bằng Rsync tự động hóa quá trình di chuyển đồng loạt toàn bộ website [mã nguồn, cơ sở dữ liệu, cấu hình Vhost và SSL] từ máy chủ cũ sang máy chủ mới cùng chạy WPTangToc OLS.
 
-Các tính năng nổi bật khi dùng rsync để chuyển website tự động:
+Ưu điểm vượt trội của công nghệ Rsync:
+* Đồng bộ thông minh theo từng khối dữ liệu thay đổi [Delta Transfer]: Tốc độ truyền tải nhanh hơn nhiều so với sao lưu nén rồi tải lại, đặc biệt hiệu quả với các VPS dung lượng lớn và hỗ trợ tiếp tục nếu mạng chập chờn.
+* Chuyển trực tiếp Server-to-Server qua kênh SSH mã hóa an toàn mà không cần qua máy tính trung gian, giảm thiểu tối đa thời gian gián đoạn dịch vụ [downtime].
 
-Đồng bộ hóa thông minh: rsync chỉ sao chép những phần file đã thay đổi hoặc những file mới, giúp tiết kiệm băng thông và thời gian so với việc sao chép toàn bộ.
-* Hiệu quả và Nhanh chóng: Nhờ thuật toán delta-transfer, rsync truyền dữ liệu rất hiệu quả.
-* Bảo toàn thuộc tính file: rsync có thể giữ nguyên các thuộc tính của file như quyền truy cập, thời gian sửa đổi, v.v.
-* Bảo mật: Có thể truyền dữ liệu qua các kênh mã hóa như SSH để đảm bảo an toàn.
-* Nén dữ liệu: rsync hỗ trợ nén dữ liệu trong quá trình truyền để giảm dung lượng và tăng tốc độ.
-* Linh hoạt: Nhiều tùy chọn cấu hình cho phép bạn tùy chỉnh quá trình đồng bộ hóa theo nhu cầu cụ thể.
-Nói tóm lại, sử dụng rsync để tự động hóa việc chuyển website giúp đảm bảo dữ liệu luôn được cập nhật, tiết kiệm thời gian quản trị và giảm thiểu rủi ro lỗi do con người.
+Lưu ý: Yêu cầu cả máy chủ nguồn và máy chủ đích đều đang sử dụng WPTangToc OLS và đã mở kết nối SSH giữa hai máy chủ.
 ```
 
 ---
@@ -5568,20 +5584,13 @@ Nói tóm lại, sử dụng rsync để tự động hóa việc chuyển websi
 - **Tệp nguồn:** `/etc/wptt/chuyen-web/rsync-move-only`
 
 ```text
-rsync là một công cụ mạnh mẽ và linh hoạt dùng để đồng bộ hóa [synchronize] và truyền tải [transfer] file/thư mục giữa các máy tính/máy chủ. Khi nói về chuyển website rsync tự động hóa quá trình sao chép dữ liệu website từ một nơi này sang một nơi khác [ví dụ: từ server phát triển sang server sản phẩm, hoặc để sao lưu website].
+Tính năng Chuyển riêng từng website giữa hai VPS bằng Rsync cho phép bạn chỉ định chính xác một tên miền duy nhất để di chuyển [mã nguồn, cơ sở dữ liệu và cấu hình] sang máy chủ WPTangToc OLS mới mà không tác động đến các website khác.
 
-Tính năng này chỉ chuyển từ server nguồn đang dùng [wptangtoc ols] sang hệ thống đích cũng đang wptantoc ols
-Bạn thực thi menu server nguồn bắt đầu sử dụng tính năng
+Lợi ích khi di chuyển chọn lọc:
+* Linh hoạt tách riêng một website có lưu lượng lớn sang VPS riêng hoặc thử nghiệm di chuyển từng site một để kiểm soát rủi ro tuyệt đối.
+* Truyền tải trực tiếp Server-to-Server qua SSH bằng Rsync: Nhanh, bảo toàn trọn vẹn cấu trúc tệp tin và không cần nén giải nén thủ công qua máy cá nhân.
 
-Các tính năng nổi bật khi dùng rsync để chuyển website:
-
-Đồng bộ hóa thông minh: rsync chỉ sao chép những phần file đã thay đổi hoặc những file mới, giúp tiết kiệm băng thông và thời gian so với việc sao chép toàn bộ.
-* Hiệu quả và Nhanh chóng: Nhờ thuật toán delta-transfer, rsync truyền dữ liệu rất hiệu quả.
-* Bảo toàn thuộc tính file: rsync có thể giữ nguyên các thuộc tính của file như quyền truy cập, thời gian sửa đổi, v.v.
-* Bảo mật: Có thể truyền dữ liệu qua các kênh mã hóa như SSH để đảm bảo an toàn.
-* Nén dữ liệu: rsync hỗ trợ nén dữ liệu trong quá trình truyền để giảm dung lượng và tăng tốc độ.
-* Linh hoạt: Nhiều tùy chọn cấu hình cho phép bạn tùy chỉnh quá trình đồng bộ hóa theo nhu cầu cụ thể.
-Nói tóm lại, sử dụng rsync để tự động hóa việc chuyển website giúp đảm bảo dữ liệu luôn được cập nhật, tiết kiệm thời gian quản trị và giảm thiểu rủi ro lỗi do con người. Rất phù hợp với mã nguồn lớn
+Lưu ý: Yêu cầu cả máy chủ nguồn và máy chủ đích đều đang sử dụng WPTangToc OLS; thực thi tính năng này từ máy chủ đích hoặc theo hướng dẫn hiển thị trên màn hình.
 ```
 
 ---
@@ -5669,16 +5678,16 @@ Tuy nhiên, đây là một công cụ hữu ích để quản lý website một
 Tính năng này sẽ tải và nhúng một ứng dụng quản lý tệp tin (File Manager) có giao diện đồ họa trực quan (như Windows Explorer) thẳng vào website của bạn. Từ đó, bạn có thể dễ dàng quản lý mã nguồn thông qua trình duyệt web mà không cần cài đặt các phần mềm FTP rườm rà như FileZilla hay WinSCP.
 
 🚀 NHỮNG GÌ BẠN CÓ THỂ LÀM:
- ➜ Chỉnh sửa nóng: Mở và sửa trực tiếp mã nguồn (HTML, CSS, PHP, wp-config.php...) cực kỳ nhanh chóng.
- ➜ Quản lý quyền hạn (Permissions): Dễ dàng thay đổi quyền đọc/ghi (Chmod) cho từng file hoặc thư mục cụ thể.
- ➜ Upload / Download: Kéo thả tải lên hàng loạt ảnh, nén (Zip) hoặc giải nén (Unzip) mã nguồn siêu tốc.
+➜ Chỉnh sửa nóng: Mở và sửa trực tiếp mã nguồn (HTML, CSS, PHP, wp-config.php...) cực kỳ nhanh chóng.
+➜ Quản lý quyền hạn (Permissions): Dễ dàng thay đổi quyền đọc/ghi (Chmod) cho từng file hoặc thư mục cụ thể.
+➜ Upload / Download: Kéo thả tải lên hàng loạt ảnh, nén (Zip) hoặc giải nén (Unzip) mã nguồn siêu tốc.
 
 🛡️ KIẾN TRÚC BẢO MẬT KÉP (ZERO TRUST & DOUBLE LAYER AUTH):
 Bởi vì File Manager có quyền can thiệp rất sâu vào mã nguồn, hệ thống WPTangToc đã thiết lập những tiêu chuẩn bảo mật khắt khe nhất:
- 1. Tải ứng dụng an toàn: Tự động tải mã nguồn File Manager từ máy chủ WPTangToc và xác thực tính toàn vẹn thông qua Chữ ký điện tử (GPG Signature). Nếu phát hiện file bị nhiễm mã độc trên đường truyền, hệ thống sẽ chặn đứng quá trình cài đặt.
- 2. Bảo mật 2 lớp độc lập: 
-    - Lớp 1 (HTTP Basic Auth): Được bảo vệ bởi chính lõi của máy chủ Web OpenLiteSpeed. Chặn đứng mọi sự nhòm ngó (Scan Bot) từ bên ngoài.
-    - Lớp 2 (App Auth): Lớp đăng nhập riêng của ứng dụng File Manager. Toàn bộ thông tin tài khoản đều được tạo bằng chuỗi ngẫu nhiên dài 36-48 ký tự, không bao giờ trùng lặp và được lưu trữ mã hóa an toàn (AES-256).
+1. Tải ứng dụng an toàn: Tự động tải mã nguồn File Manager từ máy chủ WPTangToc và xác thực tính toàn vẹn thông qua Chữ ký điện tử (GPG Signature). Nếu phát hiện file bị nhiễm mã độc trên đường truyền, hệ thống sẽ chặn đứng quá trình cài đặt.
+2. Bảo mật 2 lớp độc lập:
+- Lớp 1 (HTTP Basic Auth): Được bảo vệ bởi chính lõi của máy chủ Web OpenLiteSpeed. Chặn đứng mọi sự nhòm ngó (Scan Bot) từ bên ngoài.
+- Lớp 2 (App Auth): Lớp đăng nhập riêng của ứng dụng File Manager. Toàn bộ thông tin tài khoản đều được tạo bằng chuỗi ngẫu nhiên dài 36-48 ký tự, không bao giờ trùng lặp và được lưu trữ mã hóa an toàn (AES-256).
 
 ⚠️ KHUYẾN NGHỊ:
 Sau khi hoàn tất công việc (như sửa code, up file), bạn NÊN quay lại Menu và TẮT (Xóa) File Manager đi. Khi nào cần dùng lại thì Bật lên. Đây là nguyên tắc bảo mật!
@@ -5738,11 +5747,11 @@ Mục Đích Chính
 Nếu bạn đã kích hoạt tính năng File Manager (Quản lý File trên nền Web) cho một website cụ thể nhưng không nhớ thông tin đăng nhập, công cụ này sẽ giúp bạn trích xuất và hiển thị lại toàn bộ tài khoản và mật khẩu một cách bảo mật.
 
 🚀 TÍNH NĂNG NỔI BẬT:
- ➜ Giám sát Đồng bộ (Data Integrity): Hệ thống không chỉ đơn thuần đọc file cấu hình, mà còn thực hiện kiểm tra chéo (Cross-check) giữa tệp lưu trữ gốc (`.user-giatuan.json`) và biến môi trường ảo của hệ thống (AES Decryption). Nếu dữ liệu bị hỏng hoặc không đồng bộ (do lỡ tay sửa xóa file), hệ thống sẽ cảnh báo bạn cài đặt lại ngay lập tức.
- ➜ Nhận diện HTTPS: Tự động kiểm tra trạng thái chứng chỉ SSL (Let's Encrypt) của website để xuất ra đường dẫn truy cập chuẩn xác là `https://` hay `http://`.
- ➜ Hiển thị Đa lớp Bảo mật: Bóc tách rõ ràng 2 lớp đăng nhập cho bạn dễ hiểu:
-    - Lớp 1 (HTTP Basic Auth): Lớp khiên bảo vệ ở cấp độ Máy chủ Web (Web Server).
-    - Lớp 2 (Application Auth): Lớp đăng nhập chính của ứng dụng File Manager.
+➜ Giám sát Đồng bộ (Data Integrity): Hệ thống không chỉ đơn thuần đọc file cấu hình, mà còn thực hiện kiểm tra chéo (Cross-check) giữa tệp lưu trữ gốc (`.user-giatuan.json`) và biến môi trường ảo của hệ thống (AES Decryption). Nếu dữ liệu bị hỏng hoặc không đồng bộ (do lỡ tay sửa xóa file), hệ thống sẽ cảnh báo bạn cài đặt lại ngay lập tức.
+➜ Nhận diện HTTPS: Tự động kiểm tra trạng thái chứng chỉ SSL (Let's Encrypt) của website để xuất ra đường dẫn truy cập chuẩn xác là `https://` hay `http://`.
+➜ Hiển thị Đa lớp Bảo mật: Bóc tách rõ ràng 2 lớp đăng nhập cho bạn dễ hiểu:
+- Lớp 1 (HTTP Basic Auth): Lớp khiên bảo vệ ở cấp độ Máy chủ Web (Web Server).
+- Lớp 2 (Application Auth): Lớp đăng nhập chính của ứng dụng File Manager.
 
 ⚠️ LƯU Ý BẢO MẬT:
 Tất cả Mật khẩu và ID được hiển thị đều đã được giải mã (Decrypted) từ thuật toán AES của WPTangToc. Vui lòng tuyệt đối không chia sẻ màn hình lúc đang sử dụng lệnh này!
@@ -5863,20 +5872,13 @@ Mục Đích Chính:
 - **Tệp nguồn:** `/etc/wptt/tai-nguyen-server/top`
 
 ```text
-Tính năng truy cập vào ứng dụng: top
+Tính năng Giám sát tiến trình hệ thống [top] mở công cụ theo dõi thời gian thực tiêu chuẩn của Linux, hiển thị trực quan mức tiêu thụ CPU, RAM, Swap, Load Average và danh sách các tiến trình đang hoạt động trên máy chủ.
 
-top trong Linux là một công cụ dòng lệnh cung cấp một cái nhìn động, cập nhật theo thời gian thực về các tiến trình [processes] đang chạy và tình hình sử dụng tài nguyên hệ thống của bạn.
+Lợi ích khi chẩn đoán hiệu năng:
+* Xác định ngay tiến trình nào [PHP, MariaDB, OpenLiteSpeed, Rclone hay tiến trình lạ] đang chiếm dụng nhiều CPU hoặc RAM nhất khiến VPS bị chậm.
+* Theo dõi chỉ số tải hệ thống [Load Average] và %iowait để nhận biết tình trạng nghẽn cổ chai phần cứng theo thời gian thực.
 
-Nói một cách đơn giản, top giống như bảng điều khiển trung tâm hiển thị trực tiếp những gì đang diễn ra bên trong máy chủ hoặc máy tính Linux của bạn, đặc biệt là những tiến trình nào đang ngốn CPU và RAM nhiều nhất.
-
-Mục Đích Chính
-* Theo dõi hệ thống thời gian thực: Xem ngay lập tức các tiến trình đang hoạt động và tài nguyên đang được sử dụng như thế nào.
-* Xác định tiến trình nặng gánh: Nhanh chóng tìm ra các ứng dụng hoặc dịch vụ đang chiếm dụng quá nhiều CPU hoặc bộ nhớ, có thể là nguyên nhân gây chậm hệ thống.
-* Gỡ lỗi hiệu suất: Giúp chẩn đoán các vấn đề về hiệu suất, tình trạng treo hoặc phản hồi chậm của hệ thống.
-* Quản lý tiến trình cơ bản: Cho phép bạn thực hiện một số hành động như kill [dừng] một tiến trình hoặc renice [thay đổi độ ưu tiên] một cách tương tác.
-* Hiểu về tải hệ thống: Cung cấp thông tin về mức độ bận rộn của CPU và bộ nhớ.
-
-Hướng dẫn cách xem lệnh top: https://wptangtoc.com/kiem-tra-tai-nguyen-linux-top/
+Mẹo: Nhấn phím q để thoát về menu, phím P để sắp xếp theo CPU hoặc phím M để sắp xếp theo RAM.
 ```
 
 ---
@@ -5955,15 +5957,15 @@ Tóm lại, tính năng Kiểm tra internet ping trong WPTangToc OLS là một c
 Tính năng này cho phép bạn "Nhân bản" (Clone) một website WordPress đang hoạt động (Production) thành một môi trường thử nghiệm (Staging) hoàn toàn độc lập. Giúp bạn thoải mái vọc vạch, thử nghiệm Plugin/Theme mới, hoặc cập nhật phiên bản mà không sợ làm sập website chính.
 
 🚀 TÍNH NĂNG NỔI BẬT & TỰ ĐỘNG HÓA 100%:
- ➜ Tên miền & SSL Miễn phí: Tự động cấp phát tên miền ngẫu nhiên dạng `https://tenwebsite-xxxx.wptangtoc-ols.com` kèm theo chứng chỉ bảo mật HTTPS dùng được ngay lập tức.
- ➜ Clone Toàn diện (Source & DB): Sao chép toàn bộ mã nguồn và cơ sở dữ liệu, đồng thời tự động cập nhật lại các đường dẫn (Search & Replace URL) trong Database để tương thích với tên miền mới.
- ➜ Bảo vệ SEO (Noindex Guard): Tự động tiêm luật `noindex` ở tầng Web Server để ngăn chặn Google Bot lập chỉ mục trang Staging, bảo vệ website gốc khỏi án phạt "Trùng lặp nội dung" (Duplicate Content).
- ➜ Self-Healing & Rollback: Hệ thống tự động kiểm tra DNS và phản hồi HTTP sau khi nhân bản. Nếu có bất kỳ lỗi nào xảy ra trong quá trình tạo, công cụ sẽ tự động dọn dẹp sạch sẽ để không để lại rác trên máy chủ.
+➜ Tên miền & SSL Miễn phí: Tự động cấp phát tên miền ngẫu nhiên dạng `https://tenwebsite-xxxx.wptangtoc-ols.com` kèm theo chứng chỉ bảo mật HTTPS dùng được ngay lập tức.
+➜ Clone Toàn diện (Source & DB): Sao chép toàn bộ mã nguồn và cơ sở dữ liệu, đồng thời tự động cập nhật lại các đường dẫn (Search & Replace URL) trong Database để tương thích với tên miền mới.
+➜ Bảo vệ SEO (Noindex Guard): Tự động tiêm luật `noindex` ở tầng Web Server để ngăn chặn Google Bot lập chỉ mục trang Staging, bảo vệ website gốc khỏi án phạt "Trùng lặp nội dung" (Duplicate Content).
+➜ Self-Healing & Rollback: Hệ thống tự động kiểm tra DNS và phản hồi HTTP sau khi nhân bản. Nếu có bất kỳ lỗi nào xảy ra trong quá trình tạo, công cụ sẽ tự động dọn dẹp sạch sẽ để không để lại rác trên máy chủ.
 
 ⚠️ LƯU Ý QUAN TRỌNG:
- - Yêu cầu mạng: Máy chủ BẮT BUỘC phải có địa chỉ IPv4 Public để hệ thống DNS của WPTangToc có thể trỏ tên miền giả lập về đúng VPS của bạn.
- - Tài khoản đăng nhập: Tên đăng nhập và Mật khẩu (wp-admin) của bản Staging hoàn toàn y hệt như website gốc tại thời điểm nhân bản.
- - Đồng bộ 1 chiều: Đây là môi trường thử nghiệm độc lập. Mọi thay đổi (sửa code, thêm bài viết) trên bản Staging sẽ KHÔNG tự động đồng bộ ngược lại website gốc.
+- Yêu cầu mạng: Máy chủ BẮT BUỘC phải có địa chỉ IPv4 Public để hệ thống DNS của WPTangToc có thể trỏ tên miền giả lập về đúng VPS của bạn.
+- Tài khoản đăng nhập: Tên đăng nhập và Mật khẩu (wp-admin) của bản Staging hoàn toàn y hệt như website gốc tại thời điểm nhân bản.
+- Đồng bộ 1 chiều: Đây là môi trường thử nghiệm độc lập. Mọi thay đổi (sửa code, thêm bài viết) trên bản Staging sẽ KHÔNG tự động đồng bộ ngược lại website gốc.
 ```
 
 ---
@@ -5983,27 +5985,27 @@ Công cụ này sẽ tự động khởi tạo một website WordPress hoàn to�
 Đây là giải pháp hoàn hảo để tạo ra một môi trường độc lập (Sandbox) giúp bạn phát triển, kiểm thử, và vọc vạch WordPress mà không cần tốn tiền mua tên miền mới hay làm ảnh hưởng đến các website đang chạy.
 
 🚀 TÍNH NĂNG VÀ TỰ ĐỘNG HÓA 100%:
- ➜ Triển khai siêu tốc (One-Click Deploy): Hệ thống tự động cấu hình DNS Cloudflare, tạo Virtual Host (OpenLiteSpeed), tải mã nguồn WordPress mới nhất, và kết nối Database thông qua WP-CLI chỉ trong chưa đầy 1 phút.
- ➜ Bảo mật & SEO: Tự động cài đặt chứng chỉ SSL Let's Encrypt (HTTPS), cấu hình đường dẫn chuẩn SEO (Permalinks), và tiêm mã Noindex để ngăn Google lập chỉ mục trang web nháp này.
- ➜ Bản địa hóa: Mặc định được cấu hình sẵn Ngôn ngữ Tiếng Việt và Múi giờ Việt Nam. Thông tin tài khoản Admin (User/Password) sẽ được tạo ngẫu nhiên và hiển thị cho bạn ở bước cuối.
+➜ Triển khai siêu tốc (One-Click Deploy): Hệ thống tự động cấu hình DNS Cloudflare, tạo Virtual Host (OpenLiteSpeed), tải mã nguồn WordPress mới nhất, và kết nối Database thông qua WP-CLI chỉ trong chưa đầy 1 phút.
+➜ Bảo mật & SEO: Tự động cài đặt chứng chỉ SSL Let's Encrypt (HTTPS), cấu hình đường dẫn chuẩn SEO (Permalinks), và tiêm mã Noindex để ngăn Google lập chỉ mục trang web nháp này.
+➜ Bản địa hóa: Mặc định được cấu hình sẵn Ngôn ngữ Tiếng Việt và Múi giờ Việt Nam. Thông tin tài khoản Admin (User/Password) sẽ được tạo ngẫu nhiên và hiển thị cho bạn ở bước cuối.
 
 💡 MỤC ĐÍCH SỬ DỤNG LÝ TƯỞNG:
- - Thử nghiệm các Plugin/Theme "nặng đô" hoặc chưa rõ nguồn gốc trước khi cài lên web thật.
- - Làm môi trường thực hành Code, thiết kế giao diện (Page Builder), hoặc học tập quản trị WordPress.
- - Test khả năng chịu tải, cấu hình Cache, hoặc phiên bản PHP mới của hệ thống.
+- Thử nghiệm các Plugin/Theme "nặng đô" hoặc chưa rõ nguồn gốc trước khi cài lên web thật.
+- Làm môi trường thực hành Code, thiết kế giao diện (Page Builder), hoặc học tập quản trị WordPress.
+- Test khả năng chịu tải, cấu hình Cache, hoặc phiên bản PHP mới của hệ thống.
 
 ⚠️ LƯU Ý QUAN TRỌNG:
- - Toàn bộ dữ liệu (Mã nguồn, Database) và băng thông của trang Staging này vẫn được lấy từ chính VPS của bạn.
- - Tên miền `*.wptangtoc-ols.com` chỉ dành cho mục đích thử nghiệm nội bộ, KHÔNG dùng để chạy website kinh doanh (Production) hay lưu trữ dữ liệu nhạy cảm.
- - Hãy COPY lại thông tin đăng nhập Quản trị viên (Admin) ngay sau khi quá trình cài đặt báo thành công.
+- Toàn bộ dữ liệu (Mã nguồn, Database) và băng thông của trang Staging này vẫn được lấy từ chính VPS của bạn.
+- Tên miền `*.wptangtoc-ols.com` chỉ dành cho mục đích thử nghiệm nội bộ, KHÔNG dùng để chạy website kinh doanh (Production) hay lưu trữ dữ liệu nhạy cảm.
+- Hãy COPY lại thông tin đăng nhập Quản trị viên (Admin) ngay sau khi quá trình cài đặt báo thành công.
 
 2. TÍNH NĂNG XÓA WEBSITE THỬ NGHIỆM (REMOVE STAGING)
 Khi bạn đã thử nghiệm xong và không còn nhu cầu sử dụng, tính năng này giúp bạn dọn dẹp sạch sẽ toàn bộ "rác" để trả lại không gian ổ cứng cho máy chủ.
 
 🗑️ HỆ THỐNG SẼ DỌN DẸP NHỮNG GÌ?
- - Xóa bỏ toàn bộ mã nguồn WordPress (File & Folder) trong thư mục gốc.
- - Xóa Database (Cơ sở dữ liệu) và User Database tương ứng.
- - Gỡ bỏ cấu hình Virtual Host khỏi OpenLiteSpeed và thu hồi chứng chỉ SSL.
+- Xóa bỏ toàn bộ mã nguồn WordPress (File & Folder) trong thư mục gốc.
+- Xóa Database (Cơ sở dữ liệu) và User Database tương ứng.
+- Gỡ bỏ cấu hình Virtual Host khỏi OpenLiteSpeed và thu hồi chứng chỉ SSL.
 ```
 
 ---
@@ -6020,14 +6022,14 @@ Khi bạn đã thử nghiệm xong và không còn nhu cầu sử dụng, tính 
 Tính năng này giúp bạn "Đẩy" (Deploy) toàn bộ thành quả đã chỉnh sửa, thử nghiệm thành công từ môi trường Giả lập (Staging) lên thẳng website Chính (Production) đang chạy thực tế chỉ với một thao tác.
 
 ⚙️ CƠ CHẾ ĐỒNG BỘ THÔNG MINH (FULL DEPLOYMENT):
- ➜ Chuyển giao Toàn diện: Hệ thống tự động bốc tách toàn bộ Mã nguồn (Themes, Plugins, Uploads) và Cơ sở dữ liệu (Database) từ bản Staging ghi đè sang bản chính.
- ➜ Cập nhật URL Tự động: Chuyển đổi toàn bộ đường dẫn từ tên miền thử nghiệm (*.wptangtoc-ols.com) về lại tên miền chính xác tuyệt đối thông qua lõi WP-CLI Search & Replace.
- ➜ Khôi phục SEO & Quyền: Tự động gỡ bỏ lệnh chặn lập chỉ mục (Noindex) của bản thử nghiệm để Google có thể index lại website chính, đồng thời chuẩn hóa lại toàn bộ phân quyền file/folder và xóa sạch Cache cũ.
+➜ Chuyển giao Toàn diện: Hệ thống tự động bốc tách toàn bộ Mã nguồn (Themes, Plugins, Uploads) và Cơ sở dữ liệu (Database) từ bản Staging ghi đè sang bản chính.
+➜ Cập nhật URL Tự động: Chuyển đổi toàn bộ đường dẫn từ tên miền thử nghiệm (*.wptangtoc-ols.com) về lại tên miền chính xác tuyệt đối thông qua lõi WP-CLI Search & Replace.
+➜ Khôi phục SEO & Quyền: Tự động gỡ bỏ lệnh chặn lập chỉ mục (Noindex) của bản thử nghiệm để Google có thể index lại website chính, đồng thời chuẩn hóa lại toàn bộ phân quyền file/folder và xóa sạch Cache cũ.
 
 ⚠️ CẢNH BÁO QUAN TRỌNG - RỦI RO GHI ĐÈ (OVERWRITE):
- - Xóa sạch dữ liệu đích: Toàn bộ Mã nguồn và Database hiện tại của website chính sẽ bị XÓA BỎ hoàn toàn để nhường chỗ cho dữ liệu mới đưa sang từ bản Staging.
- - Nguy cơ mất dữ liệu mới phát sinh: Nếu website chính có phát sinh Đơn hàng (WooCommerce), Bình luận, bài viết hoặc Tài khoản mới *trong khoảng thời gian* bạn đang sửa bản Staging, các dữ liệu này sẽ BỊ MẤT.
- - Lời khuyên vàng: BẮT BUỘC phải thực hiện Backup toàn bộ website chính trước khi thao tác. Tính năng này hoàn hảo nhất cho các website doanh nghiệp/giới thiệu hoặc khi bạn tiến hành đập đi làm lại (Redesign) toàn bộ giao diện web.
+- Xóa sạch dữ liệu đích: Toàn bộ Mã nguồn và Database hiện tại của website chính sẽ bị XÓA BỎ hoàn toàn để nhường chỗ cho dữ liệu mới đưa sang từ bản Staging.
+- Nguy cơ mất dữ liệu mới phát sinh: Nếu website chính có phát sinh Đơn hàng (WooCommerce), Bình luận, bài viết hoặc Tài khoản mới *trong khoảng thời gian* bạn đang sửa bản Staging, các dữ liệu này sẽ BỊ MẤT.
+- Lời khuyên vàng: BẮT BUỘC phải thực hiện Backup toàn bộ website chính trước khi thao tác. Tính năng này hoàn hảo nhất cho các website doanh nghiệp/giới thiệu hoặc khi bạn tiến hành đập đi làm lại (Redesign) toàn bộ giao diện web.
 ```
 
 ---
@@ -6039,15 +6041,11 @@ Tính năng này giúp bạn "Đẩy" (Deploy) toàn bộ thành quả đã ch�
 - **Tệp nguồn:** `/etc/wptt/wptt-gia-lap-main`
 
 ```text
-tính năng giả lập website giúp tạo ra một phiên bản mô phỏng của website thật hoặc một phần của nó để thử nghiệm, xem trước hoặc trình bày ý tưởng mà không cần can thiệp vào website đang hoạt động hoặc trước khi bắt đầu xây dựng hoàn chỉnh.
+Menu Giả lập Website [Staging / Clone] giúp bạn tạo nhanh một bản sao thử nghiệm độc lập của website đang chạy hoặc một website WordPress giả lập mới hoàn toàn để kiểm thử mà không gây bất kỳ rủi ro nào cho trang chính thức.
 
-Mục đích: Tạo ra một bản sao của website chính [website đang hoạt động] trên một môi trường riêng biệt [trên cùng server].
-
-Tính năng chính:
-* Thử nghiệm thay đổi: Cho phép nhà phát triển, nhà thiết kế hoặc người quản trị web thử nghiệm các thay đổi về mã nguồn, giao diện, plugin, cập nhật phiên bản phần mềm mà không ảnh hưởng đến website thật đang chạy.
-* Phát hiện lỗi: Giúp tìm và sửa lỗi trước khi triển khai lên môi trường thật.
-* Đào tạo: Dùng để hướng dẫn người dùng mới cách quản trị website.
-* Lợi ích: An toàn, giảm thiểu rủi ro khi cập nhật hoặc thay đổi website. Các công cụ quản lý hosting hoặc các plugin WordPress [như WP Staging, Duplicator] thường có tính năng này.
+Lợi ích quan trọng cho quản trị viên và lập trình viên:
+* Thử nghiệm an toàn trước khi áp dụng thật: Thoải mái kiểm tra nâng cấp WordPress, đổi theme, cài plugin mới, chỉnh sửa mã nguồn hoặc tối ưu tốc độ trên môi trường giống hệt website thật.
+* Tránh tuyệt đối tình trạng lỗi trắng trang hay gián đoạn kinh doanh trên website chính thức đang phục vụ khách hàng.
 ```
 
 ---
@@ -6063,7 +6061,7 @@ Tính năng chính:
 
 WPTangToc OLS là một dự án mã nguồn mở, được xây dựng và duy trì hoàn toàn bằng đam mê của đội ngũ nhằm cung cấp một giải pháp quản trị Web Server mạnh mẽ, tối ưu nhất cho cộng đồng WordPress mà KHÔNG thu bất kỳ khoản phí bản quyền nào.
 
-Tuy nhiên, "Bánh mì trên bàn không phải là miễn phí". Việc phát triển tính năng mới, duy trì máy chủ cập nhật mã nguồn và hỗ trợ cộng đồng liên tục đòi hỏi rất nhiều thời gian và công sức. 
+Tuy nhiên, "Bánh mì trên bàn không phải là miễn phí". Việc phát triển tính năng mới, duy trì máy chủ cập nhật mã nguồn và hỗ trợ cộng đồng liên tục đòi hỏi rất nhiều thời gian và công sức.
 
 🚀 NẾU PHẦN MỀM NÀY GIÚP ÍCH CHO BẠN:
 Và bạn muốn thấy dự án WPTangToc OLS phát triển mạnh mẽ hơn nữa trong tương lai, hãy xem xét việc tài trợ (Donate) để tiếp thêm động lực cho đội ngũ phát triển.
@@ -6085,9 +6083,9 @@ Mọi sự ủng hộ của bạn (dù là một ly cafe hay những khoản tà
 Quản trị hệ thống (Sysadmin) và tối ưu hóa WordPress đôi khi là một hành trình đơn độc và đầy thử thách. Thay vì tự mình "mò mẫm" khi gặp lỗi quá tải máy chủ, cấu hình sai hay tụt hiệu năng, hãy tham gia ngay vào cộng đồng WPTangToc để nhận được sự hỗ trợ mạnh mẽ.
 
 🚀 LỢI ÍCH TUYỆT VỜI KHI THAM GIA CỘNG ĐỒNG:
- ➜ Hỗ trợ kỹ thuật (Q&A): Nơi bạn có thể đăng tải các lỗi VPS, vấn đề về OpenLiteSpeed hay cấu hình WordPress để được các chuyên gia và hàng ngàn thành viên giàu kinh nghiệm "bắt bệnh" và hướng dẫn xử lý triệt để.
- ➜ Cập nhật kiến thức độc quyền: Đón đọc các bài viết chuyên sâu về kỹ thuật Tuning (Tối ưu), bảo mật Server, các mẹo tăng tốc website và theo dõi trực tiếp các bản cập nhật tính năng mới nhất từ WPTangToc OLS.
- ➜ Chia sẻ tài nguyên & Giao lưu: Nơi anh em đam mê công nghệ cùng chia sẻ các đoạn Script hữu ích, cấu hình chuẩn, và kinh nghiệm thực chiến trên các dự án.
+➜ Hỗ trợ kỹ thuật (Q&A): Nơi bạn có thể đăng tải các lỗi VPS, vấn đề về OpenLiteSpeed hay cấu hình WordPress để được các chuyên gia và hàng ngàn thành viên giàu kinh nghiệm "bắt bệnh" và hướng dẫn xử lý triệt để.
+➜ Cập nhật kiến thức độc quyền: Đón đọc các bài viết chuyên sâu về kỹ thuật Tuning (Tối ưu), bảo mật Server, các mẹo tăng tốc website và theo dõi trực tiếp các bản cập nhật tính năng mới nhất từ WPTangToc OLS.
+➜ Chia sẻ tài nguyên & Giao lưu: Nơi anh em đam mê công nghệ cùng chia sẻ các đoạn Script hữu ích, cấu hình chuẩn, và kinh nghiệm thực chiến trên các dự án.
 
 🎯 ĐƯỜNG DẪN THAM GIA:
 Truy cập ngay: https://www.facebook.com/groups/wptangtoc/
@@ -6208,9 +6206,9 @@ OpenLiteSpeed (Bản mã nguồn mở) khác với LiteSpeed Enterprise (Bản t
 Công cụ này mang đến một giải pháp "Thời gian thực" (Realtime Event-Driven) độc quyền từ WPTangToc để khắc phục hoàn toàn điểm yếu này.
 
 💡 CƠ CHẾ HOẠT ĐỘNG THÔNG MINH:
- ➜ Biên dịch thời gian thực (Realtime Compile): Thay vì để OpenLiteSpeed tự đọc `.htaccess` một cách chậm chạp, hệ thống sẽ chạy một tiến trình giám sát ngầm. Ngay khi file `.htaccess` có bất kỳ sự thay đổi nào, hệ thống sẽ lập tức "Dịch" các quy tắc đó và nhúng thẳng vào lõi cấu hình VHost của OpenLiteSpeed.
- ➜ Sức mạnh Enterprise: Xóa bỏ hoàn toàn độ trễ đọc file, giúp website giảm thời gian phản hồi (TTFB) và chịu tải cực tốt, mang lại hiệu năng tương đương với bản LiteSpeed Enterprise đắt đỏ.
- ➜ Tự động 100% (Trong suốt với người dùng): Hệ thống hoạt động ngầm và hoàn toàn tự động. Bạn và các Plugin (như LiteSpeed Cache, Yoast, RankMath) cứ việc chỉnh sửa file `.htaccess` như bình thường, mọi việc đồng bộ cứ để WPTangToc OLS lo.
+➜ Biên dịch thời gian thực (Realtime Compile): Thay vì để OpenLiteSpeed tự đọc `.htaccess` một cách chậm chạp, hệ thống sẽ chạy một tiến trình giám sát ngầm. Ngay khi file `.htaccess` có bất kỳ sự thay đổi nào, hệ thống sẽ lập tức "Dịch" các quy tắc đó và nhúng thẳng vào lõi cấu hình VHost của OpenLiteSpeed.
+➜ Sức mạnh Enterprise: Xóa bỏ hoàn toàn độ trễ đọc file, giúp website giảm thời gian phản hồi (TTFB) và chịu tải cực tốt, mang lại hiệu năng tương đương với bản LiteSpeed Enterprise đắt đỏ.
+➜ Tự động 100% (Trong suốt với người dùng): Hệ thống hoạt động ngầm và hoàn toàn tự động. Bạn và các Plugin (như LiteSpeed Cache, Yoast, RankMath) cứ việc chỉnh sửa file `.htaccess` như bình thường, mọi việc đồng bộ cứ để WPTangToc OLS lo.
 ```
 
 ---
@@ -6283,12 +6281,12 @@ Proxy ngược có thể nén các phản hồi [như sử dụng Gzip hoặc Br
 - **Tệp nguồn:** `/etc/wptt/ip-scan-block`
 
 ```text
-Tính năng ngăn chặn truy trực tiếp http://IP địa chỉ ip của bạn
-🎯 Mục đích chính Tăng cường Bảo mật và tiết kiệm tài nguyên máy chủ
-Việc này thường hữu ích khi:
-* Chống Bot dò quét tự động: Rất nhiều bot độc hại hoạt động bằng cách quét toàn bộ các dải địa chỉ IP trên Internet để tìm kiếm các máy chủ có lỗ hổng bảo mật. Khi bạn chặn truy cập qua IP, máy chủ của bạn sẽ không phản hồi với một trang web cụ thể. Điều này khiến máy chủ của bạn trở nên vô hình trước các cuộc tấn công tự động ở mức độ cơ bản, làm giảm đáng kể bề mặt tấn công.
-* Ngăn chặn tấn công Host Header Injection: Đây là một kỹ thuật tấn công mà kẻ xấu gửi yêu cầu đến IP của bạn nhưng lại giả mạo thông tin tên miền [Host header]. Bằng cách thiết lập một quy tắc mặc định để từ chối tất cả các truy cập không có tên miền hợp lệ, bạn có thể vô hiệu hóa kiểu tấn công này.
-* Bảo vệ các trang web đang phát triển: Khi bạn đang xây dựng một trang web mới trên máy chủ nhưng chưa trỏ tên miền chính thức, việc chặn truy cập IP sẽ ngăn người ngoài xem hoặc truy cập vào trang web còn dang dở của bạn.
+Tính năng Chặn truy cập trực tiếp qua IP ngăn người dùng và bot mở website bằng địa chỉ http://IP hoặc https://IP của máy chủ thay vì truy cập qua tên miền hợp lệ.
+
+Mục đích chính và lợi ích bảo mật:
+* Chống bot dò quét tự động: Hàng loạt bot độc hại liên tục quét các dải IP công cộng để tìm lỗ hổng trên máy chủ web. Khi chặn truy cập trực tiếp qua IP, máy chủ sẽ từ chối phản hồi nội dung website, giúp ẩn mình tốt hơn và giảm đáng kể tải CPU/băng thông rác.
+* Ngăn chặn tấn công Host Header Injection: Vô hiệu hóa các yêu cầu gửi trực tiếp vào IP kèm tiêu đề tên miền [Host header] giả mạo nhờ quy tắc mặc định từ chối mọi tên miền không hợp lệ.
+* Bảo vệ các website đang phát triển và tránh trùng lặp nội dung SEO: Ngăn người lạ truy cập nhầm vào website chưa trỏ tên miền và tránh việc công cụ tìm kiếm lập chỉ mục địa chỉ IP thay vì tên miền chính thức.
 ```
 
 ---
@@ -6310,11 +6308,37 @@ Tính năng Factory Reset đóng vai trò là "Nút cứu mạng", giúp bạn X
 Tiến trình này CHỈ reset các file cấu hình hệ thống (`httpd_config.conf`, các file `vhost.conf`), hoàn toàn KHÔNG chạm vào dữ liệu Website (Mã nguồn PHP, Hình ảnh) hay Database (MariaDB) của bạn.
 
 🚀 QUY TRÌNH HOẠT ĐỘNG THÔNG MINH (5 BƯỚC AUTO-TUNE):
- ➜ Bước 1 - Phân tích phần cứng: Tự động đo lường số nhân CPU, dung lượng RAM và số lượng Website đang chạy để tính toán chính xác giới hạn tiến trình (Max Connections, lsphp_child).
- ➜ Bước 2 - Xây dựng lõi Httpd: Tạo mới hoàn toàn file `httpd_config.conf`, thiết lập lại các thông số bảo mật, gzip, và quản lý bộ nhớ đệm (Cache).
- ➜ Bước 3 - Tái tạo Virtual Hosts: Quét toàn bộ tên miền hợp lệ trên máy chủ và tự động tạo lại các file VHost `.conf` riêng biệt cho từng website.
- ➜ Bước 4 - Phục hồi SSL: Thu hồi và cấp phát lại các chứng chỉ bảo mật (SSL/TLS) nội bộ tự ký, sau đó ánh xạ lại các chứng chỉ Let's Encrypt (nếu có).
- ➜ Bước 5 - Chroot & Auto-Tune: Bật lại tính năng nhốt thư mục người dùng (Chroot Jail) để bảo mật SSH/SFTP. Đặc biệt, hệ thống tự động kích hoạt "Chế độ Ngủ đông" (Idle Mode) nếu phát hiện VPS có RAM thấp nhưng phải gánh quá nhiều Website.
+➜ Bước 1 - Phân tích phần cứng: Tự động đo lường số nhân CPU, dung lượng RAM và số lượng Website đang chạy để tính toán chính xác giới hạn tiến trình (Max Connections, lsphp_child).
+➜ Bước 2 - Xây dựng lõi Httpd: Tạo mới hoàn toàn file `httpd_config.conf`, thiết lập lại các thông số bảo mật, gzip, và quản lý bộ nhớ đệm (Cache).
+➜ Bước 3 - Tái tạo Virtual Hosts: Quét toàn bộ tên miền hợp lệ trên máy chủ và tự động tạo lại các file VHost `.conf` riêng biệt cho từng website.
+➜ Bước 4 - Phục hồi SSL: Thu hồi và cấp phát lại các chứng chỉ bảo mật (SSL/TLS) nội bộ tự ký, sau đó ánh xạ lại các chứng chỉ Let's Encrypt (nếu có).
+➜ Bước 5 - Chroot & Auto-Tune: Bật lại tính năng nhốt thư mục người dùng (Chroot Jail) để bảo mật SSH/SFTP. Đặc biệt, hệ thống tự động kích hoạt "Chế độ Ngủ đông" (Idle Mode) nếu phát hiện VPS có RAM thấp nhưng phải gánh quá nhiều Website.
+```
+
+---
+
+## Factory Reset Htaccess website (`wptt-htaccess-reset`)
+
+- **Danh mục:** Add ons
+- **Vị trí menu:** Menu chính › 35. Add ons › 13. Factory Reset Htaccess website  _(bấm lần lượt: 35 → 13)_
+- **Tệp nguồn:** `/etc/wptt/wptt-htaccess-reset`
+
+```text
+Tính năng Factory Reset .htaccess [Khôi phục cài đặt gốc cho tệp .htaccess] trong WPTangToc OLS là một công cụ giúp bạn đưa nội dung của tệp .htaccess trong thư mục gốc của một website [thường là website WordPress] trở về trạng thái mặc định, chuẩn của WordPress.
+
+Tệp .htaccess là gì?
+Mặc dù WPTangToc OLS quản lý OpenLiteSpeed [OLS], OLS vẫn có khả năng đọc và xử lý các chỉ thị trong tệp .htaccess để tương thích với các ứng dụng phổ biến như WordPress. Tệp này kiểm soát nhiều thứ, quan trọng nhất là cấu trúc đường dẫn tĩnh [permalinks] và các quy tắc bảo mật hoặc chuyển hướng do plugin thêm vào. Plugin Cache thêm vào...
+
+Mục đích chính
+Việc reset .htaccess về mặc định thường hữu ích khi:
+* Sửa lỗi 404 [Not Found]: Khi các trang con của website WordPress đột nhiên báo lỗi 404, nguyên nhân phổ biến là do tệp .htaccess bị lỗi hoặc thiếu quy tắc chuẩn.
+* Loại bỏ quy tắc xung đột: Các quy tắc tùy chỉnh hoặc do plugin thêm vào có thể gây xung đột, làm website hoạt động không đúng. Reset sẽ xóa bỏ chúng.
+* Khắc phục sự cố sau khi bị tấn công: Đôi khi, mã độc có thể được chèn vào tệp .htaccess. Việc reset về mặc định giúp loại bỏ các thay đổi trái phép này [nhưng bạn vẫn cần kiểm tra bảo mật toàn diện].
+* Chuẩn hóa cấu hình: Đưa .htaccess về trạng thái gốc của WordPress để đảm bảo các chức năng cơ bản hoạt động đúng.
+* Sửa lỗi lỗi 404 ngoài trừ trang chủ hãy sử dụng tính năng này.
+* Sửa lỗi website của bạn bị lỗi: download.php
+
+Tính năng Factory Reset .htaccess là một công cụ gỡ rối nhanh và hiệu quả cho nhiều vấn đề phổ biến của WordPress liên quan đến đường dẫn và các quy tắc trong .htaccess.
 ```
 
 ---
@@ -6330,10 +6354,10 @@ Tiến trình này CHỈ reset các file cấu hình hệ thống (`httpd_config
 Khu vực này tổng hợp các công cụ "Hạng nặng" dành cho Power User và các System Admin chuyên nghiệp để vận hành hệ thống một cách trơn tru nhất.
 
 🚀 CÁC NHÓM TÍNH NĂNG CHÍNH:
- ➜ Giám sát tự động (Monitor): Hệ thống Bot sẽ tự động kiểm tra và báo cáo qua Telegram khi SSL (Chứng chỉ bảo mật) hoặc Tên miền (Domain) của bạn sắp hết hạn, giúp bạn không bao giờ bị gián đoạn dịch vụ.
- ➜ Telegram Cloud Backup: Giải pháp sao lưu file Uploads và Database thế hệ mới, biến Telegram thành một ổ đĩa Cloud không giới hạn dung lượng để lưu trữ an toàn các bản sao lưu.
- ➜ Tối ưu hóa Sâu (Deep Optimization): Bật bộ nhớ đệm (Cache) cho file `.htaccess` giúp OpenLiteSpeed chịu tải ngang ngửa bản Enterprise, đồng thời cho phép tùy biến chữ ký `X-Powered-By` để ẩn giấu công nghệ máy chủ.
- ➜ Quản lý Mạng & Firewall: Cấu hình Proxy ngược, khôi phục lại IP thật của người dùng khi đi qua Cloudflare CDN, và ngăn chặn các Bot/Hacker truy cập trực tiếp vào máy chủ thông qua địa chỉ IP.
+➜ Giám sát tự động (Monitor): Hệ thống Bot sẽ tự động kiểm tra và báo cáo qua Telegram khi SSL (Chứng chỉ bảo mật) hoặc Tên miền (Domain) của bạn sắp hết hạn, giúp bạn không bao giờ bị gián đoạn dịch vụ.
+➜ Telegram Cloud Backup: Giải pháp sao lưu file Uploads và Database thế hệ mới, biến Telegram thành một ổ đĩa Cloud không giới hạn dung lượng để lưu trữ an toàn các bản sao lưu.
+➜ Tối ưu hóa Sâu (Deep Optimization): Bật bộ nhớ đệm (Cache) cho file `.htaccess` giúp OpenLiteSpeed chịu tải ngang ngửa bản Enterprise, đồng thời cho phép tùy biến chữ ký `X-Powered-By` để ẩn giấu công nghệ máy chủ.
+➜ Quản lý Mạng & Firewall: Cấu hình Proxy ngược, khôi phục lại IP thật của người dùng khi đi qua Cloudflare CDN, và ngăn chặn các Bot/Hacker truy cập trực tiếp vào máy chủ thông qua địa chỉ IP.
 
 💡 GHI CHÚ QUAN TRỌNG:
 Vì đây là các tính năng can thiệp rất sâu vào Core của máy chủ và hệ sinh thái bên thứ 3 (Telegram/Cloudflare), hãy đọc kỹ các hướng dẫn con bên trong từng tính năng trước khi kích hoạt.
@@ -6483,11 +6507,580 @@ Cấu hình thời gian tối đa [tuổi thọ] mà một website bị xóa đ�
 Tính năng này giúp bạn tạm thời đóng bảng điều khiển (Menu) của WPTangToc OLS để trở về môi trường dòng lệnh gốc của hệ điều hành Linux (Bash/Shell).
 
 🚀 ỨNG DỤNG THỰC TẾ:
- ➜ Quản trị nâng cao (Power User): Dành cho các quản trị viên cần thực thi các lệnh Linux thủ công nằm ngoài phạm vi hỗ trợ của Menu (ví dụ: `htop`, `ping`, `systemctl`, `grep`).
- ➜ Khắc phục sự cố linh hoạt: Mở không gian tự do để bạn trực tiếp can thiệp vào các file cấu hình, cài đặt thêm các gói phần mềm tùy chỉnh, hoặc phân tích Log hệ thống bằng các công cụ truyền thống.
+➜ Quản trị nâng cao (Power User): Dành cho các quản trị viên cần thực thi các lệnh Linux thủ công nằm ngoài phạm vi hỗ trợ của Menu (ví dụ: `htop`, `ping`, `systemctl`, `grep`).
+➜ Khắc phục sự cố linh hoạt: Mở không gian tự do để bạn trực tiếp can thiệp vào các file cấu hình, cài đặt thêm các gói phần mềm tùy chỉnh, hoặc phân tích Log hệ thống bằng các công cụ truyền thống.
 
 💡 CÁCH QUAY TRỞ LẠI MENU WPTANGTOC:
 Hệ thống đã được thiết lập sẵn các phím tắt (alias) thông minh. Bất cứ khi nào bạn làm việc xong ở môi trường dòng lệnh và muốn mở lại bảng điều khiển, chỉ cần gõ phím `1` rồi ấn Enter, hệ thống sẽ ngay lập tức đưa bạn trở lại Menu.
+```
+
+---
+
+## Quản lý Database (`wptt-db-main`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database  _(bấm lần lượt: 1)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-db-main`
+
+```text
+Menu Quản lý Database [User Panel] tổng hợp đầy đủ các tiện ích giúp bạn kiểm tra, sao lưu, khôi phục và tối ưu hóa cơ sở dữ liệu MariaDB thuộc website của mình.
+
+Các thao tác chính bạn có thể thực hiện:
+* Tra cứu & Kiểm tra: Xem thông tin tên Database/User/Mật khẩu, kiểm tra dung lượng chi tiết từng bảng [Tables] và mở giao diện dòng lệnh kết nối trực tiếp vào Database.
+* Sao lưu & Nhập dữ liệu: Xuất bản sao lưu tệp SQL an toàn trước khi chỉnh sửa lớn, hoặc nhập [import] tệp cơ sở dữ liệu mới vào website.
+* Bảo trì & Tối ưu: Chuyển đổi chuẩn lưu trữ [Storage Engine] phù hợp và xóa sạch toàn bộ bảng [Wipe Database] khi cần cài đặt lại website từ đầu.
+```
+
+---
+
+## Xóa toàn bộ dữ liệu Database (Wipe) (`wptt-wipe-database`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 3. Xóa toàn bộ dữ liệu Database (Wipe)  _(bấm lần lượt: 1 → 3)_
+- **Tệp nguồn:** `/etc/wptt-user/db/wptt-wipe-database`
+
+```text
+Tính năng Xóa sạch bảng Database [Wipe Database] dọn trống toàn bộ các bảng dữ liệu bên trong cơ sở dữ liệu của website nhưng vẫn giữ nguyên tên Database, tài khoản và mật khẩu kết nối hiện có.
+
+Khi nào nên sử dụng:
+* Trước khi bạn nhập [import] một tệp sao lưu SQL hoàn toàn mới để tránh xung đột dữ liệu hay sót lại các bảng rác của website cũ.
+* Khi muốn làm sạch cơ sở dữ liệu để cài đặt lại website từ đầu mà không phải tạo lại Database hay sửa thông tin kết nối.
+
+Cảnh báo quan trọng: Thao tác này sẽ xóa vĩnh viễn toàn bộ dữ liệu trong Database hiện tại; hãy chắc chắn bạn đã sao lưu trước khi xác nhận.
+```
+
+---
+
+## Kết nối Database với WordPress (wp-config.php) (`wptt-ket-noi`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 4. Kết nối Database với WordPress (wp-config.php)  _(bấm lần lượt: 1 → 4)_
+- **Tệp nguồn:** `/etc/wptt-user/db/wptt-ket-noi`
+
+```text
+Tính năng Kết nối trực tiếp vào Database [MariaDB CLI] mở ngay phiên dòng lệnh SQL đã tự động đăng nhập sẵn vào đúng cơ sở dữ liệu của website bạn chọn.
+
+Lợi ích cho quản trị viên và lập trình viên:
+* Không cần tra cứu lại tên Database, tài khoản hay mật khẩu để gõ lệnh đăng nhập thủ công.
+* Thuận tiện chạy trực tiếp các câu lệnh SQL kiểm tra bảng, tìm kiếm/thay thế dữ liệu, kiểm tra truy vấn chậm hoặc xử lý sự cố cơ sở dữ liệu nhanh hơn nhiều so với giao diện web phpMyAdmin.
+
+Lưu ý: Các lệnh SQL thực thi trực tiếp có hiệu lực ngay lập tức, hãy sao lưu Database trước khi chạy các lệnh chỉnh sửa hoặc xóa dữ liệu.
+```
+
+---
+
+## Thông tin tài khoản Database (`wptt-thongtin-db`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 5. Thông tin tài khoản Database  _(bấm lần lượt: 1 → 5)_
+- **Tệp nguồn:** `/etc/wptt-user/db/wptt-thongtin-db`
+
+```text
+Tính năng Xem thông tin Database hiển thị đầy đủ thông số kết nối cơ sở dữ liệu của website bạn chọn, bao gồm tên cơ sở dữ liệu [DB Name], tên tài khoản [DB User], mật khẩu [DB Password] và máy chủ kết nối.
+
+Khi nào cần dùng:
+* Khi bạn cần khai báo thông số kết nối trong tệp cấu hình wp-config.php, ứng dụng PHP tùy chỉnh hoặc khi đăng nhập vào phpMyAdmin / phần mềm quản trị Database bên ngoài.
+* Tra cứu nhanh chóng và chính xác tuyệt đối ngay trong User Panel mà không cần mở thủ công các tệp cấu hình.
+```
+
+---
+
+## Xem dung lượng Database (`wptt-dung-luong-database`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 6. Xem dung lượng Database  _(bấm lần lượt: 1 → 6)_
+- **Tệp nguồn:** `/etc/wptt-user/db/wptt-dung-luong-database`
+
+```text
+Tính năng Kiểm tra dung lượng Database [User Panel] giúp bạn xem tổng kích thước cơ sở dữ liệu của website đang chiếm dụng trên MariaDB cùng chi tiết dung lượng của từng bảng [Tables] bên trong.
+
+Lợi ích thực tế:
+* Phát hiện nhanh các bảng dữ liệu đang phình to bất thường [như wp_options, wp_postmeta, bảng log plugin hay bản nháp revisions] để chủ động dọn dẹp và tối ưu tốc độ truy vấn.
+* Tự động kết nối dựa trên cấu hình website của bạn mà không cần nhớ mật khẩu hay gõ câu lệnh SQL phức tạp.
+```
+
+---
+
+## Chuyển đổi Storage Engine Database (`chuyen-myisam`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 7. Chuyển đổi Storage Engine Database  _(bấm lần lượt: 1 → 7)_
+- **Tệp nguồn:** `/etc/wptt-user/db/chuyen-myisam`
+
+```text
+Tính năng Chuyển đổi Storage Engine [MyISAM / InnoDB] trong User Panel cho phép bạn chuyển đổi định dạng lưu trữ các bảng trong cơ sở dữ liệu MariaDB của website sang chuẩn hiện đại hơn [đặc biệt từ MyISAM cũ sang InnoDB].
+
+Lợi ích khi chuyển sang InnoDB:
+* Tăng mạnh hiệu suất khi có nhiều lượt truy cập đồng thời: InnoDB hỗ trợ khóa ở mức dòng [Row-Level Locking] thay vì khóa cả bảng như MyISAM, giúp giảm hẳn tình trạng nghẽn cổ chai trên website WordPress/WooCommerce.
+* Bảo vệ toàn vẹn dữ liệu tốt hơn: Hỗ trợ giao dịch [ACID Transactions] và tự động phục hồi sau sự cố tắt máy đột ngột, hạn chế tối đa lỗi hỏng bảng [crashed table].
+
+Khuyến nghị: Nên chạy sao lưu Database trước khi thực hiện chuyển đổi để luôn có bản dự phòng an toàn.
+```
+
+---
+
+## Xem lại thông tin tài khoản đăng nhập (File Manager) (`xem-lai-thong-tin-quan-ly-files`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** WPTANGTOC OLS ➜ QUẢN LÝ FILE MANAGER › 1. Xem lại thông tin tài khoản đăng nhập (File Manager)  _(bấm lần lượt: 1)_
+- **Tệp nguồn:** `/etc/wptt-user/trinh-quan-ly-files/xem-lai-thong-tin-quan-ly-files`
+
+```text
+Tính năng Xem lại thông tin đăng nhập File Manager hiển thị lại đầy đủ đường dẫn truy cập [URL], tên tài khoản và mật khẩu trình quản lý tệp tin trên nền web của bạn.
+
+Lợi ích khi sử dụng:
+* Giúp bạn tra cứu tức thì thông tin đăng nhập nếu lỡ quên mật khẩu hoặc cần mở File Manager trên máy tính mới để tải lên, giải nén và chỉnh sửa mã nguồn trực tiếp qua trình duyệt.
+* Lưu ý bảo mật: Hãy giữ kín thông tin này và không chia sẻ công khai để bảo vệ an toàn cho mã nguồn website của bạn.
+```
+
+---
+
+## Thay đổi PassWord (SSH/SFTP) (`wptt-passwd`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** WPTANGTOC OLS ➜ QUẢN LÝ SSH/SFTP › 1. Thay đổi PassWord (SSH/SFTP)  _(bấm lần lượt: 1)_
+- **Tệp nguồn:** `/etc/wptt-user/ssh/wptt-passwd`
+
+```text
+Tính năng Thay đổi mật khẩu SSH/SFTP [User Panel] cho phép bạn tự đổi mật khẩu đăng nhập cho tài khoản người dùng hiện tại một cách nhanh chóng và an toàn.
+
+Lợi ích bảo mật:
+* Cập nhật đồng bộ ngay lập tức cho cả kết nối SSH dòng lệnh lẫn kết nối truyền tải tệp tin SFTP [FileZilla, WinSCP, Cyberduck].
+* Nên thay đổi mật khẩu định kỳ hoặc ngay sau khi bàn giao/ngừng hợp tác với bên kỹ thuật ngoài; ưu tiên đặt mật khẩu mạnh kết hợp chữ hoa, chữ thường, chữ số và ký tự đặc biệt.
+```
+
+---
+
+## Sao lưu & Khôi phục (`wptt-backup-restore-main`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục  _(bấm lần lượt: 2)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-backup-restore-main`
+
+```text
+Menu Quản lý Sao lưu & Khôi phục [User Panel] tập trung toàn bộ công cụ giúp bạn bảo vệ và phục hồi dữ liệu website [cả mã nguồn lẫn cơ sở dữ liệu] ngay trong tài khoản người dùng của mình.
+
+Các tác vụ chính được hỗ trợ:
+* Sao lưu & Khôi phục thủ công: Nén toàn bộ website [Code & DB] hoặc chỉ xuất/nhập riêng tệp SQL Database, đồng thời dọn dẹp các bản sao lưu cũ trên ổ cứng cục bộ.
+* Tự động hóa sao lưu định kỳ: Hẹn giờ tự động tạo bản sao lưu để luôn có điểm khôi phục an toàn mà không cần thao tác tay.
+* Đồng bộ đám mây [Google Drive & OneDrive qua Rclone]: Tự động đẩy bản sao lưu ra ngoài máy chủ, tải về khi cần khôi phục và tự động xóa bản cũ hết hạn trên đám mây để tiết kiệm dung lượng.
+```
+
+---
+
+## Sao lưu Website (Code & DB) (`wptt-saoluu`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 1. Sao lưu Website (Code & DB)  _(bấm lần lượt: 2 → 1)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-saoluu`
+
+```text
+Tính năng Sao lưu Website [Code & DB] trong User Panel tạo ngay một bản sao lưu toàn vẹn gồm cả thư mục mã nguồn lẫn cơ sở dữ liệu [SQL] cho website của bạn theo thời điểm hiện tại.
+
+Khi nào nên chạy sao lưu thủ công:
+* Ngay trước khi bạn cập nhật WordPress, cài plugin/theme mới, chỉnh sửa giao diện hoặc thay đổi cấu hình quan trọng để luôn có điểm quay lui an toàn.
+* Trước khi chuyển website sang máy chủ khác hoặc bàn giao mã nguồn.
+* Tệp sao lưu được đóng gói gọn gàng với quyền bảo mật riêng tư [umask 077] và tự động đẩy lên đám mây nếu bạn đã cấu hình Rclone.
+```
+
+---
+
+## Khôi phục Website (Code & DB) (`wptt-khoiphuc`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 2. Khôi phục Website (Code & DB)  _(bấm lần lượt: 2 → 2)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-khoiphuc`
+
+```text
+Tính năng Khôi phục Website [Code & DB] trong User Panel giúp bạn phục hồi nguyên trạng toàn bộ mã nguồn và cơ sở dữ liệu của website từ một bản sao lưu cục bộ đã tạo trước đó chỉ trong vài phút.
+
+Lợi ích và cơ chế tự động:
+* Cứu hộ nhanh chóng khi website bị lỗi trắng trang, xung đột plugin/theme, chỉnh sửa nhầm giao diện hoặc bị nhiễm mã độc.
+* Tự động giải nén mã nguồn đúng vị trí, nhập lại cơ sở dữ liệu vào đúng Database của tên miền và dọn dẹp dữ liệu tạm gọn gàng.
+
+Lưu ý quan trọng: Quá trình khôi phục sẽ ghi đè dữ liệu hiện tại của website bằng phiên bản trong bản backup được chọn. Hãy kiểm tra kỹ ngày giờ bản sao lưu trước khi xác nhận thực hiện.
+```
+
+---
+
+## Sao lưu Database (Chỉ xuất SQL) (`wptt-saoluu-database`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 3. Sao lưu Database (Chỉ xuất SQL)  _(bấm lần lượt: 2 → 3)_
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 1. Sao lưu Database (Export)  _(bấm lần lượt: 1 → 1)_
+- **Tệp nguồn:** `/etc/wptt-user/db/wptt-saoluu-database`
+
+```text
+Tính năng Sao lưu Database [Chỉ xuất SQL] giúp bạn trích xuất nhanh toàn bộ cơ sở dữ liệu của website thành tệp sao lưu SQL cục bộ mà không cần nén kèm mã nguồn hay thư mục hình ảnh.
+
+Lợi ích thiết thực:
+* Thực thi cực nhanh và dung lượng nhẹ: Rất tiện lợi khi bạn cần sao lưu gấp trước khi chạy lệnh SQL, cập nhật dữ liệu, cài plugin mới hoặc tối ưu bảng dữ liệu.
+* Tệp xuất ra chuẩn định dạng MariaDB, dễ dàng tải về máy tính cá nhân hoặc dùng để khôi phục ngay bằng tính năng Nhập Database.
+```
+
+---
+
+## Khôi phục Database (Chỉ nhập SQL) (`wptt-nhapdatabase`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 4. Khôi phục Database (Chỉ nhập SQL)  _(bấm lần lượt: 2 → 4)_
+- **Vị trí menu:** Menu chính (User) › 1. Quản lý Database › 2. Khôi phục Database (Import)  _(bấm lần lượt: 1 → 2)_
+- **Tệp nguồn:** `/etc/wptt-user/db/wptt-nhapdatabase`
+
+```text
+Tính năng Nhập Database [Import SQL] trong User Panel giúp bạn nạp nhanh tệp cơ sở dữ liệu [.sql hoặc .sql.gz] vào đúng Database của website trực tiếp qua dòng lệnh MariaDB.
+
+Ưu điểm vượt trội so với nhập qua phpMyAdmin:
+* Không bị giới hạn dung lượng tệp tải lên [upload_max_filesize] và không bao giờ gặp lỗi hết thời gian chờ [timeout] khi nhập các cơ sở dữ liệu lớn hàng trăm MB đến hàng GB.
+* Tốc độ nhập dữ liệu cực nhanh và ổn định, tự động sử dụng đúng thông tin kết nối của tên miền bạn chọn.
+
+Lưu ý quan trọng: Dữ liệu mới sẽ ghi đè lên các bảng trùng tên hiện có trong Database; hãy sao lưu cơ sở dữ liệu hiện tại trước khi nhập nếu cần giữ lại dữ liệu cũ.
+```
+
+---
+
+## Xóa file Backup Local (`wptt-xoa-file-backup`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 5. Xóa file Backup Local  _(bấm lần lượt: 2 → 5)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-xoa-file-backup`
+
+```text
+Tính năng Xóa file Backup Local [User Panel] cho phép bạn xem danh sách và chủ động xóa các tệp sao lưu cũ đang lưu cục bộ trên máy chủ trong phạm vi tài khoản của mình.
+
+Khi nào cần dùng:
+* Giải phóng nhanh dung lượng ổ cứng khi tài khoản sắp chạm giới hạn lưu trữ.
+* Dọn dẹp các bản sao lưu tạm tạo trước khi nâng cấp hoặc các bản backup đã đồng bộ an toàn lên Google Drive / OneDrive và không còn cần giữ bản cục bộ.
+
+Lưu ý quan trọng: Tệp sao lưu đã xóa sẽ không thể khôi phục lại, hãy kiểm tra kỹ tên tệp và ngày tạo trước khi xác nhận.
+```
+
+---
+
+## Thiết lập tự động Sao lưu Website (`wptt-auto-backup`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 6. Thiết lập tự động Sao lưu Website  _(bấm lần lượt: 2 → 6)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-auto-backup`
+
+```text
+Tính năng Thiết lập tự động Sao lưu Website [User Panel] giúp bạn hẹn lịch chạy định kỳ [theo ngày, tuần hoặc khung giờ ít người truy cập] để tự động tạo bản sao lưu đầy đủ cả mã nguồn và cơ sở dữ liệu cho website của mình.
+
+Lợi ích thiết thực:
+* An tâm vận hành 24/7: Bạn luôn có sẵn bản dự phòng mới nhất mà không lo quên sao lưu thủ công trước khi phát sinh lỗi plugin, cập nhật hỏng hay sự cố ngoài ý muốn.
+* Tích hợp mượt mà với lưu trữ đám mây: Nếu bạn đã kết nối Google Drive hoặc OneDrive qua Rclone, bản sao lưu tạo ra sẽ tự động được đồng bộ lên đám mây an toàn.
+* Chủ động cài đặt chu kỳ phù hợp với tần suất đăng bài hoặc phát sinh đơn hàng trên website.
+```
+
+---
+
+## Gỡ bỏ thiết lập tự động Sao lưu (`wptt-tat-auto-backup`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 7. Gỡ bỏ thiết lập tự động Sao lưu  _(bấm lần lượt: 2 → 7)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-tat-auto-backup`
+
+```text
+Tính năng Gỡ bỏ thiết lập tự động Sao lưu [User Panel] giúp bạn tắt hoàn toàn lịch trình Cronjob tự động sao lưu website trong tài khoản của mình.
+
+Lợi ích và lưu ý khi sử dụng:
+* Dừng ngay các tác vụ sao lưu định kỳ khi website đang tạm ngừng hoạt động, đang trong giai đoạn bảo trì lớn hoặc khi bạn đã chuyển sang phương án sao lưu khác để tránh tốn dung lượng đĩa và CPU.
+* Chỉ gỡ bỏ lịch chạy tự động, hoàn toàn không xóa các bản sao lưu cũ đã tạo trước đó. Bạn có thể thiết lập lại lịch tự động bất cứ lúc nào.
+```
+
+---
+
+## Thiết lập Backup lưu trữ Google Drive (`wptt-rclone`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 8. Thiết lập Backup lưu trữ Google Drive  _(bấm lần lượt: 2 → 8)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-rclone`
+
+```text
+Tính năng Thiết lập Backup lưu trữ Google Drive [qua Rclone] giúp bạn kết nối tài khoản User Panel trực tiếp với Google Drive cá nhân để tự động đẩy bản sao lưu website ra ngoài máy chủ [Offsite Backup].
+
+Lợi ích bảo vệ dữ liệu vượt trội:
+* An toàn tuyệt đối ngay cả khi máy chủ gặp sự cố ổ cứng hoặc mất dữ liệu cục bộ, vì bản sao lưu của bạn luôn nằm độc lập trên hạ tầng đám mây Google Drive.
+* Tiết kiệm dung lượng đĩa VPS: Sau khi đồng bộ lên Google Drive, bạn không cần giữ quá nhiều bản sao lưu nặng ngay trên máy chủ.
+* Dễ dàng kết hợp cùng tính năng tự động sao lưu định kỳ và tự động xóa bản cũ hết hạn trên Cloud để vận hành hoàn toàn tự động.
+```
+
+---
+
+## Gỡ bỏ thiết lập Backup Google Drive (`wptt-huy-rclone`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 9. Gỡ bỏ thiết lập Backup Google Drive  _(bấm lần lượt: 2 → 9)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-huy-rclone`
+
+```text
+Tính năng Gỡ bỏ thiết lập kết nối lưu trữ đám mây [Rclone] cho phép bạn ngắt liên kết giữa tài khoản User Panel và Google Drive / OneDrive đã cấu hình trước đó.
+
+Những gì hệ thống sẽ xử lý:
+* Xóa cấu hình kết nối và dừng việc tự động đẩy bản sao lưu mới lên đám mây từ tài khoản của bạn.
+* An toàn với dữ liệu cũ: Thao tác này không xóa các bản sao lưu đã được tải lên Google Drive / OneDrive trước đó và không ảnh hưởng đến website đang chạy.
+
+Khi nào nên dùng: Khi bạn muốn đổi sang tài khoản đám mây khác, đổi mật khẩu/thu hồi quyền truy cập hoặc không còn nhu cầu lưu trữ dự phòng trên Cloud.
+```
+
+---
+
+## Tải (Download) file Backup từ Google Drive (`wptt-download-rclone`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 10. Tải (Download) file Backup từ Google Drive  _(bấm lần lượt: 2 → 10)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-download-rclone`
+
+```text
+Tính năng Tải file Backup từ đám mây [Google Drive / OneDrive] cho phép bạn kéo trực tiếp các bản sao lưu đã đồng bộ trước đó về thư mục backup cục bộ trong tài khoản của mình bằng Rclone.
+
+Lợi ích nổi bật:
+* Tốc độ truyền tải trực tiếp từ đám mây về máy chủ cực nhanh, không cần tải về máy tính cá nhân rồi upload ngược lại tốn thời gian và băng thông.
+* Sẵn sàng khôi phục ngay: Tệp sao lưu sau khi tải về được đặt đúng thư mục chuẩn của hệ thống để bạn có thể chọn và chạy tính năng Khôi phục Website ngay lập tức.
+* Cực kỳ hữu ích khi cần cứu hộ website gặp sự cố hoặc chuyển dữ liệu sang môi trường mới.
+```
+
+---
+
+## Xóa file Backup trên Google Drive (`wptt-xoa-file-backup-google-driver`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 11. Xóa file Backup trên Google Drive  _(bấm lần lượt: 2 → 11)_
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 12. Thiết lập xóa file Backup hết hạn trên Cloud  _(bấm lần lượt: 2 → 12)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-xoa-file-backup-google-driver`
+
+```text
+Tính năng Xóa file Backup trên đám mây [Google Drive / OneDrive] giúp bạn duyệt và xóa thủ công các tệp sao lưu không còn cần thiết trên Cloud ngay từ giao diện User Panel thông qua Rclone.
+
+Lợi ích khi sử dụng:
+* Chủ động giải phóng dung lượng Google Drive / OneDrive ngay lập tức mà không cần mở trình duyệt web để tìm từng thư mục backup.
+* Dọn dẹp đột xuất các bản sao lưu thử nghiệm hoặc bản sao lưu lỗi ngoài lịch tự động xóa định kỳ.
+
+Lưu ý quan trọng: Kiểm tra kỹ ngày giờ của bản backup trước khi xóa để đảm bảo luôn giữ lại ít nhất một bản dự phòng hoạt động tốt.
+```
+
+---
+
+## Thiết lập Backup lưu trữ OneDrive (`wptt-rclone-one-driver`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 2. Sao lưu & Khôi phục › 13. Thiết lập Backup lưu trữ OneDrive  _(bấm lần lượt: 2 → 13)_
+- **Tệp nguồn:** `/etc/wptt-user/backup-restore/wptt-rclone-one-driver`
+
+```text
+Tính năng Thiết lập Backup lưu trữ OneDrive [qua Rclone] cho phép bạn liên kết tài khoản User Panel với Microsoft OneDrive để lưu trữ các bản sao lưu website [mã nguồn và cơ sở dữ liệu] an toàn trên đám mây.
+
+Lợi ích khi sử dụng OneDrive làm kho dự phòng:
+* Tận dụng hiệu quả dung lượng lưu trữ lớn sẵn có từ tài khoản Microsoft 365 / OneDrive của bạn mà không tốn thêm chi phí mua ổ cứng VPS.
+* Bảo vệ dữ liệu theo chuẩn dự phòng ngoài máy chủ [Offsite Backup], sẵn sàng tải về khôi phục website bất cứ khi nào cần.
+* Hoạt động đồng bộ tự động cùng lịch sao lưu định kỳ ngay trong tài khoản người dùng của bạn.
+```
+
+---
+
+## Cài mới WordPress trắng (`wptt-install-wordpress2`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 3. Cài mới WordPress trắng  _(bấm lần lượt: 3)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-install-wordpress2`
+
+```text
+Tính năng Cài mới WordPress trắng [User Panel] giúp bạn thiết lập một website WordPress hoàn toàn mới, sạch sẽ và chuẩn cấu hình WPTangToc OLS chỉ trong vài giây mà không cần tải tệp hay cấu hình wp-config.php thủ công.
+
+Lợi ích và tự động hóa tích hợp:
+* Tự động tải mã nguồn WordPress phiên bản mới nhất, kết nối sẵn cơ sở dữ liệu hiện có của tên miền và khởi tạo tài khoản quản trị WP-Admin theo thông tin bạn nhập.
+* Cài đặt sạch sẽ chuẩn tối ưu cho OpenLiteSpeed, sẵn sàng đi vào vận hành ngay lập tức.
+
+Lưu ý quan trọng: Thao tác này sẽ xóa sạch mã nguồn cũ và dữ liệu hiện có trong cơ sở dữ liệu của tên miền được chọn để cài mới trắng hoàn toàn. Hãy sao lưu trước nếu website đang chứa dữ liệu quan trọng.
+```
+
+---
+
+## Preload Cache (`wptt-preload-cache2`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 4. Preload Cache  _(bấm lần lượt: 4)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-preload-cache2`
+
+```text
+Tính năng Preload Cache [User Panel] chủ động quét qua các trang trên website của bạn để tạo sẵn bộ nhớ đệm [LiteSpeed Cache] trước khi khách truy cập thực sự ghé thăm.
+
+Lợi ích thiết thực cho website:
+* Loại bỏ tình trạng tải chậm ở lượt truy cập đầu tiên [Cache Miss]: Ngay cả vị khách đầu tiên mở trang sau khi bạn xóa cache cũng được phục vụ tức thì từ bộ nhớ đệm [HIT Cache].
+* Giảm tải đột biến cho PHP và MariaDB, giữ tốc độ phản hồi [TTFB] luôn ổn định và hỗ trợ tích cực cho trải nghiệm người dùng lẫn điểm SEO.
+
+Khi nào nên dùng: Ngay sau khi bạn vừa xóa toàn bộ cache, cập nhật giao diện/plugin hoặc trước khi chạy chiến dịch quảng cáo đón lượng truy cập lớn.
+```
+
+---
+
+## Quản lý Logs (`wptt-menu-logs`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 5. Quản lý Logs  _(bấm lần lượt: 5)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-menu-logs`
+
+```text
+Menu Quản lý Logs [User Panel] giúp bạn đọc và theo dõi nhật ký truy cập [Access Log] của website ngay trong tài khoản người dùng để giám sát lưu lượng và phát hiện sớm các yêu cầu bất thường.
+
+Hai chế độ xem log linh hoạt:
+* Xem Access Log lịch sử: Kiểm tra lại các lượt truy cập đã diễn ra, mã trạng thái HTTP [200, 301, 404, 500], địa chỉ IP và đường dẫn được gọi nhiều nhất.
+* Xem Access Log thời gian thực [Realtime]: Theo dõi trực tiếp từng yêu cầu đang đổ vào website theo từng giây, cực kỳ hữu ích khi kiểm tra bot quét rác, kiểm thử cấu hình hoặc theo dõi lúc website bị chậm.
+```
+
+---
+
+## Xem Access Log Website (Nhật ký truy cập) (`wptt-xem-access-log-domain`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 5. Quản lý Logs › 1. Xem Access Log Website (Nhật ký truy cập)  _(bấm lần lượt: 5 → 1)_
+- **Tệp nguồn:** `/etc/wptt-user/logs/wptt-xem-access-log-domain`
+
+```text
+Tính năng Xem Access Log tên miền [User Panel] giúp bạn đọc lại nhật ký toàn bộ các yêu cầu HTTP/HTTPS đã gửi đến website của bạn, bao gồm địa chỉ IP khách truy cập, thời gian, đường dẫn URL, trình duyệt [User-Agent] và mã phản hồi HTTP.
+
+Lợi ích thiết thực:
+* Kiểm tra và phát hiện các đường dẫn bị lỗi 404, lỗi 500 hoặc các chuyển hướng 301/302 bất thường.
+* Nhận diện sớm các địa chỉ IP spam, bot quét lỗ hổng [như quét xmlrpc.php, wp-login.php] hoặc nguồn truy cập bất thường gây chậm website.
+```
+
+---
+
+## Xem realtime Access Log Website (Nhật ký truy cập) (`wptt-xem-access-log-domain-realtime`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 5. Quản lý Logs › 2. Xem realtime Access Log Website (Nhật ký truy cập)  _(bấm lần lượt: 5 → 2)_
+- **Tệp nguồn:** `/etc/wptt-user/logs/wptt-xem-access-log-domain-realtime`
+
+```text
+Tính năng Xem Access Log thời gian thực [Realtime - tail -f] hiển thị trực tiếp từng lượt truy cập đang đổ vào website của bạn theo từng giây ngay trên màn hình Terminal.
+
+Khi nào nên sử dụng:
+* Theo dõi trực tiếp lưu lượng truy cập khi website đột nhiên chậm hoặc nghi ngờ đang bị bot tấn công/spam liên tục để nhận diện ngay IP và URL đích.
+* Kiểm thử nhanh hoạt động của webhook, API, bộ chuyển hướng hoặc trạng thái phản hồi ngay lúc bạn đang thao tác trên trình duyệt.
+
+Mẹo: Nhấn tổ hợp phím Ctrl + C bất cứ lúc nào để dừng theo dõi và quay lại menu.
+```
+
+---
+
+## Quản lý Mã nguồn (`wptt-ma-nguon-main`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 6. Quản lý Mã nguồn  _(bấm lần lượt: 6)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-ma-nguon-main`
+
+```text
+Menu Quản lý Mã nguồn [User Panel] giúp bạn theo dõi dung lượng và dọn dẹp thư mục mã nguồn website [public_html] trong tài khoản của mình một cách trực quan và an toàn.
+
+Các tính năng chính:
+* Kiểm tra dung lượng mã nguồn: Đo lường nhanh dung lượng thực tế mà mã nguồn và thư mục ảnh/uploads của website đang chiếm dụng để chủ động kiểm soát hạn mức đĩa.
+* Xóa sạch mã nguồn website: Dọn trống hoàn toàn thư mục mã nguồn khi bạn muốn xây dựng lại website mới tinh hoặc chuyển sang bộ mã nguồn khác.
+
+Lưu ý: Hãy luôn tạo bản sao lưu trước khi thực hiện thao tác xóa mã nguồn để tránh mất dữ liệu quan trọng.
+```
+
+---
+
+## Kiểm tra dung lượng mã nguồn Website (`wptt-kiem-tra-dung-luong`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 6. Quản lý Mã nguồn › 1. Kiểm tra dung lượng mã nguồn Website  _(bấm lần lượt: 6 → 1)_
+- **Tệp nguồn:** `/etc/wptt-user/ma-nguon/wptt-kiem-tra-dung-luong`
+
+```text
+Tính năng Kiểm tra dung lượng mã nguồn [User Panel] đo lường chính xác dung lượng ổ cứng thực tế mà thư mục mã nguồn website của bạn đang sử dụng.
+
+Lợi ích khi theo dõi định kỳ:
+* Nhanh chóng phát hiện tình trạng phình to dung lượng do thư viện ảnh chưa tối ưu, tệp backup tạo từ plugin bên thứ ba hoặc tệp log lỗi tích tụ lâu ngày.
+* Giúp bạn chủ động lên kế hoạch dọn dẹp dữ liệu thừa và kiểm soát hạn mức dung lượng tài khoản trước khi bị đầy đĩa.
+```
+
+---
+
+## Xóa mã nguồn Website (Xóa sạch thư mục html) (`wptt-xoa-ma-nguon`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 6. Quản lý Mã nguồn › 2. Xóa mã nguồn Website (Xóa sạch thư mục html)  _(bấm lần lượt: 6 → 2)_
+- **Tệp nguồn:** `/etc/wptt-user/ma-nguon/wptt-xoa-ma-nguon`
+
+```text
+Tính năng Xóa mã nguồn website [User Panel] dọn sạch hoàn toàn toàn bộ tệp tin và thư mục bên trong thư mục chứa mã nguồn [public_html] của tên miền bạn chọn nhưng vẫn giữ nguyên cấu hình tên miền và cơ sở dữ liệu.
+
+Khi nào nên sử dụng:
+* Khi bạn muốn làm sạch hoàn toàn mã nguồn cũ để triển khai một bộ mã nguồn mới tinh hoặc khôi phục từ bản sao lưu sạch sau khi website bị nhiễm mã độc.
+
+Cảnh báo quan trọng: Dữ liệu mã nguồn sau khi xóa sẽ không thể hoàn tác. Hãy đảm bảo bạn đã sao lưu toàn bộ tệp tin và hình ảnh quan trọng trước khi thực hiện.
+```
+
+---
+
+## Quản lý Cache (`wptt-cache-main`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 7. Quản lý Cache  _(bấm lần lượt: 7)_
+- **Tệp nguồn:** `/etc/wptt-user/wptt-cache-main`
+
+```text
+Menu Quản lý Cache [User Panel] cung cấp các công cụ làm mới bộ nhớ đệm nhanh chóng cho website của bạn ngay khi cập nhật giao diện, bài viết hoặc sửa mã nguồn.
+
+Các công cụ chính trong menu:
+* Xóa toàn bộ Cache Website: Dọn sạch đồng loạt bộ nhớ đệm trang [LiteSpeed Page Cache], Object Cache và các lớp cache đang kích hoạt để trình duyệt lập tức hiển thị nội dung mới nhất.
+* Xóa OPcache PHP: Làm mới bộ nhớ đệm mã biên dịch PHP khi bạn vừa chỉnh sửa tệp tin .php trên mã nguồn nhưng thay đổi chưa có hiệu lực ngay.
+
+Lợi ích: Giúp bạn chủ động xử lý lỗi kẹt giao diện hoặc dữ liệu cũ chỉ trong vài giây mà không cần liên hệ quản trị viên máy chủ.
+```
+
+---
+
+## Xóa Cache website WordPress (`wptt-xoacache`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 7. Quản lý Cache › 1. Xóa Cache website WordPress  _(bấm lần lượt: 7 → 1)_
+- **Tệp nguồn:** `/etc/wptt-user/cache/wptt-xoacache`
+
+```text
+Tính năng Xóa toàn bộ Cache Website [User Panel] dọn sạch đồng loạt các lớp bộ nhớ đệm mà website của bạn đang sử dụng [bao gồm LiteSpeed Page Cache HTML, Object Cache và OPcache nếu có] chỉ bằng một thao tác duy nhất.
+
+Khi nào nên sử dụng:
+* Khi bạn vừa cập nhật nội dung, chỉnh sửa giao diện CSS/JS, thay đổi cài đặt theme/plugin nhưng trình duyệt vẫn hiển thị bản lưu cũ.
+* Khi website gặp lỗi hiển thị bất thường hoặc bị kẹt dữ liệu cũ sau quá trình cập nhật WordPress.
+
+Lưu ý: Lượt truy cập đầu tiên ngay sau khi xóa cache có thể chậm hơn một chút để máy chủ tái tạo lại bản lưu đệm mới nhất, sau đó tốc độ sẽ mượt mà trở lại.
+```
+
+---
+
+## Xoá Cache OPCACHE PHP (`wptt-xoacache-opcache`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 7. Quản lý Cache › 2. Xoá Cache OPCACHE PHP  _(bấm lần lượt: 7 → 2)_
+- **Tệp nguồn:** `/etc/wptt-user/cache/wptt-xoacache-opcache`
+
+```text
+Tính năng Xóa OPcache PHP [User Panel] giúp làm mới bộ nhớ đệm mã biên dịch PHP [PHP OPcache] cho website của bạn mà không cần khởi động lại máy chủ.
+
+Khi nào cần dùng tính năng này:
+* Khi bạn vừa chỉnh sửa trực tiếp các tệp mã nguồn .php [như functions.php, wp-config.php hoặc mã plugin/theme tùy biến] nhưng website vẫn chạy theo logic cũ do OPcache đang giữ bản biên dịch trong RAM.
+* Khi triển khai phiên bản mã nguồn mới và muốn đảm bảo PHP nạp ngay tệp tin mới nhất thay vì chờ hết thời gian tự động kiểm tra lại của OPcache.
+```
+
+---
+
+## Cấu hình Crontab (Hẹn giờ) (`cron-cau-hinh`)
+
+- **Danh mục:** Phân khu User (wptt-user)
+- **Vị trí menu:** Menu chính (User) › 8. Cấu hình Crontab (Hẹn giờ)  _(bấm lần lượt: 8)_
+- **Tệp nguồn:** `/etc/wptt-user/cron-cau-hinh`
+
+```text
+Tính năng Cấu hình Cron Job [Crontab] trong User Panel cho phép bạn tự thiết lập, chỉnh sửa hoặc gỡ bỏ các tác vụ chạy tự động theo lịch hẹn định kỳ [phút, giờ, ngày, tuần, tháng] dành riêng cho tài khoản của bạn.
+
+Ứng dụng thực tế rất hữu ích:
+* Tự động kích hoạt WP-Cron thật ở tầng hệ thống để website WordPress đăng bài hẹn giờ, gửi email và dọn rác đúng giờ mà không làm chậm lượt truy cập của khách.
+* Lập lịch tự động đồng bộ dữ liệu, chạy script dọn dẹp, quét giá hoặc gọi API định kỳ hoàn toàn không cần can thiệp thủ công.
+
+Lưu ý: Giao diện chỉnh sửa mở bằng trình soạn thảo Nano; hãy kiểm tra kỹ cú pháp lịch chạy [có thể tạo nhanh tại wptangtoc.com/crontab] trước khi lưu để tránh lệnh chạy sai chu kỳ.
 ```
 
 ---

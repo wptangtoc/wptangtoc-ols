@@ -1,3 +1,24 @@
+## 🚀 Phiên bản 8.4.2.6
+
+## WPTangToc OLS v8.4.2.6
+
+🚀 **Tính năng mới**
+- Bổ sung cơ chế bảo vệ cổng SSH tự động khi thực hiện thêm hoặc xóa website, giúp quản lý và cô lập an ninh mạng chặt chẽ hơn.
+- Nâng cấp và thắt chặt các lớp bảo mật mặc định trong bộ cài đặt trên hệ điều hành Ubuntu, tối ưu hóa độ an toàn cho máy chủ ngay từ bước khởi tạo.
+
+🛠️ **Tối ưu hệ thống & Tài liệu**
+- Cải tiến và chuẩn hóa hệ thống tài liệu hướng dẫn quản trị, giúp quản trị viên dễ dàng tra cứu và vận hành hệ thống hiệu quả.
+
+🐛 **Sửa lỗi**
+- Khắc phục lỗi thiếu thư mục `/run/sshd` trong quá trình kiểm tra cấu hình SSH và khôi phục hoạt động ổn định của `ssh.socket`.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.5
 
 ## 🚀 WPTangToc OLS v8.4.2.5
