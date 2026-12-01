@@ -8,9 +8,13 @@ umask 077 #nâng cao bảo mật cho file backup trừ quyền: chủ sở hữu
 
 function huong_dan() {
   cat <<'EOF'
-  Tính năng tải [download] file sao lưu từ hệ thống Telegram Bot về máy chủ của bạn.
-  Hệ thống sẽ tự động tìm kiếm, tải xuống và ghép nối các file bị phân mảnh [split parts]
-  trở thành một file hoàn chỉnh [Zip/SQL] để chuẩn bị cho quá trình khôi phục.
+  Tính năng Tải bản sao lưu từ Telegram [Restore Telegram] giúp bạn kéo trực tiếp các tệp tin sao lưu mã nguồn và cơ sở dữ liệu đã gửi lên Telegram Bot trước đó về lại máy chủ VPS để sẵn sàng khôi phục website.
+
+  Điểm mạnh và lợi ích chính:
+  * Tự động ghép nối file phân mảnh [Split Parts]: Do Telegram giới hạn kích thước mỗi tệp tin gửi lên, các bản backup lớn thường bị chia nhỏ thành nhiều phần. Công cụ này tự động tìm đủ các mảnh, tải về và ghép lại thành tệp nén hoàn chỉnh [Zip/Tar/SQL] mà bạn không cần ghép thủ công.
+  * Tiện lợi khi chuyển VPS hoặc cứu hộ khẩn cấp: Không cần tải bản backup về máy tính cá nhân rồi upload ngược lại lên server, tiết kiệm tối đa thời gian và băng thông mạng.
+
+  Lưu ý: Sau khi tải và ghép nối hoàn tất, tệp backup sẽ nằm sẵn trong thư mục sao lưu của hệ thống để bạn tiến hành bước khôi phục website.
 EOF
 }
 
