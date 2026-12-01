@@ -145,3 +145,68 @@ _collect_repo_scripts() {
   ubuntu_content="$(wptt_read_repo_file "wptangtoc-ols-ubuntu")"
   [[ "$ubuntu_content" == *"WPTT_SECURE_TMP"* ]]
 }
+
+@test "Enterprise 8. [Security] Cấm truyền mật khẩu DB trực tiếp qua tham số dòng lệnh (-p / --password=)" {
+  local hits=""
+  hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    '(^|[[:space:];|&])(mysql|mariadb|mysqldump)[[:space:]]+[^#\n]*(--password=|-p[^[:space:]"'\'';|&])' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$hits" ]]; then
+    printf '\n[LỖI BẢO MẬT - LỘ MẬT KHẨU DB QUA CLI]:\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 9. [Security] Cấm lệnh đệ quy 'rm/chown/chmod -R .../*' kèm '.*' gây leo ngược thư mục cha '..'" {
+  local hits=""
+  hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    '(rm|chown|chmod)[[:space:]]+-[a-zA-Z]*[rR][a-zA-Z]*[[:space:]]+[^#\n]*\*[[:space:]]+[^#\n]*\.\*' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$hits" ]]; then
+    printf '\n[LỖI AN TOÀN ĐỆ QUY .*]:\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 10. [CI & Runner Hygiene] Runner scripts sạch cú pháp/+x và ci.yml tuân thủ line-length<=180 + SHA Pinning" {
+  local runner
+  for runner in "$REPO_ROOT/tests/run-local-tests.sh" "$REPO_ROOT/tests/ci-run-tier2-bats.sh"; do
+    [[ -f "$runner" ]]
+    [[ -x "$runner" ]]
+    bash -n "$runner"
+  done
+
+  local ci_file="$REPO_ROOT/.github/workflows/ci.yml"
+  [[ -f "$ci_file" ]]
+
+  # Kiểm tra độ dài dòng <= 180 ký tự (khớp cấu hình yamllint trên CI)
+  local long_lines=""
+  long_lines="$(awk 'length($0) > 180 { printf "%s:%d (len=%d)\n", FILENAME, FNR, length($0) }' "$ci_file")"
+  if [[ -n "$long_lines" ]]; then
+    printf '\n[LỖI YAMLLINT - DÒNG > 180 KÝ TỰ]:\n%s\n' "$long_lines" >&3
+    return 1
+  fi
+
+  # Kiểm tra Action Pinning 40 ký tự SHA
+  local bad_uses=""
+  bad_uses="$(awk '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*/ {
+      line = $0
+      sub(/^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*/, "", line)
+      sub(/[[:space:]#].*$/, "", line)
+      if (line ~ /^\.\// || line ~ /^docker:\/\//) next
+      if (line !~ /@[0-9a-fA-F]{40}$/) {
+        printf "%s:%d: %s\n", FILENAME, FNR, line
+      }
+    }
+  ' "$ci_file")"
+  if [[ -n "$bad_uses" ]]; then
+    printf '\n[LỖI BẢO MẬT - ACTION CHƯA GHIM SHA 40 KÝ TỰ]:\n%s\n' "$bad_uses" >&3
+    return 1
+  fi
+}

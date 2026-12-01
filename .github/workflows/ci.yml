@@ -44,7 +44,9 @@ jobs:
           SHELLCHECK_OPTS: "-e SC1091 -e SC1090 -e SC2154 -e SC2102 -e SC2211 -e SC2034 -e SC2155"
         run: |
           set -Eeuo pipefail
-          sudo apt-get update && sudo apt-get install -y shellcheck
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
 
           mapfile -t FILES < <(
             find . -type d -name ".git" -prune -o -type f \
@@ -104,6 +106,44 @@ jobs:
           )
 
           if (( FAILED != 0 )); then exit 1; fi
+
+  # ============================================================
+  # JOB 1B: TIER 1 FAST GATE (HERMETIC UNIT, SECURITY & AUDIT)
+  # ============================================================
+  tier1-hermetic-tests:
+    name: Tier 1 Fast Gate (Hermetic BATS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Cài đặt BATS (Nhanh)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if ! command -v bats >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bats
+          fi
+
+      - name: 🧪 Chạy toàn bộ Tier 1 Hermetic BATS (Chặn lỗi sớm ~15s)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          t_start=$SECONDS
+          chmod +x ./tests/run-local-tests.sh ./tests/ci-run-tier2-bats.sh
+          ./tests/run-local-tests.sh --no-shellcheck
+          elapsed=$((SECONDS - t_start))
+          {
+            printf '### ⚡ Tier 1 Fast Gate (Hermetic BATS)\n\n'
+            printf -- '- Trạng thái: **✅ PASS 100%%**\n'
+            printf -- '- Thời gian thực thi: **%ds**\n' "$elapsed"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================
   # JOB 2: QUÉT BẢO MẬT & VỆ SINH REPOSITORY
@@ -222,7 +262,7 @@ jobs:
 
       - name: 📤 Upload SARIF lên GitHub Security
         if: always()
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066
+        uses: github/codeql-action/upload-sarif@3ea37a44b6e4e6847c46edae209410d258d548d1
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-filesystem'
@@ -240,6 +280,7 @@ jobs:
   # ============================================================
   integration-tests-ubuntu:
     name: Test Install Ubuntu (${{ matrix.os }})
+    needs: [code-quality, tier1-hermetic-tests]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -374,11 +415,14 @@ jobs:
             sudo chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
           }
 
-          curl -4 -fsSL --retry 3 --retry-delay 2 --max-time 30 -O https://wptangtoc.com/share/wptangtoc-ols
-
-          # 1. Chạy cài đặt thông qua bộ ngắt pipe
-          run_detached_pipe sudo env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
-            eatmydata bash wptangtoc-ols --auto
+          # 1. Chạy trực tiếp installer Ubuntu từ GitHub PR (copy sang /tmp để không ảnh hưởng workspace)
+          cp -f "$GITHUB_WORKSPACE/wptangtoc-ols-ubuntu" /tmp/wptangtoc-ols-ubuntu
+          chmod +x /tmp/wptangtoc-ols-ubuntu
+          (
+            cd /tmp
+            run_detached_pipe sudo env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
+              eatmydata bash /tmp/wptangtoc-ols-ubuntu --auto
+          )
 
           cd "$GITHUB_WORKSPACE"
           echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/..."
@@ -390,14 +434,10 @@ jobs:
           # 2. Vô hiệu hóa Menu TRƯỚC khi gọi wptt-thay-domain-chinh
           stub_wptt_menus
 
-          # 3. Lấy version an toàn (ép IPv4 + retry + fallback)
-          VER_VAL="$(curl -4 -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 2 \
-            https://wptangtoc.com/share/version-wptangtoc-ols.txt 2>/dev/null \
-            | head -n 1 | tr -d '\r\n' || true)"
-          if echo "$VER_VAL" | grep -q '\.'; then
-            printf '%s\n' "$VER_VAL" | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
-          elif [[ -s ./version-wptangtoc-ols.txt ]]; then
-            head -n 1 ./version-wptangtoc-ols.txt | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
+          # 3. Đọc version trực tiếp từ commit hiện tại trong repo
+          if [[ -s ./version-wptangtoc-ols.txt ]]; then
+            head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
+            printf '\n' | sudo tee -a /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
           elif [[ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]]; then
             printf '8.4.1.7\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
           fi
@@ -421,117 +461,14 @@ jobs:
           sudo cp /usr/local/bin/ionice /usr/local/bin/nice
           sudo chmod +x /usr/local/bin/ionice /usr/local/bin/nice
 
-      - name: 🧪 Chạy Kiểm thử BATS (Ổn định dịch vụ + Auto-Retry file lỗi)
+      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)
         shell: bash
         run: |
-          set -o pipefail
-
-          # 1. Gỡ giới hạn tần suất restart của systemd trên CI (chống lỗi start-limit-hit)
-          for svc in lsws lshttpd mariadb mysql redis redis-server keydb valkey fail2ban; do
-            sudo mkdir -p "/etc/systemd/system/${svc}.service.d"
-            printf '[Unit]\nStartLimitIntervalSec=0\n' \
-              | sudo tee "/etc/systemd/system/${svc}.service.d/99-ci-no-ratelimit.conf" >/dev/null
-          done
-          sudo systemctl daemon-reload
-
-          # 2. Chốt chờ dịch vụ thực sự sẵn sàng trước mỗi bài test (tối đa 30s)
-          wait_services_ready() {
-            local max_wait=30 i=0
-            sudo systemctl reset-failed lsws mariadb mysql fail2ban 2>/dev/null || true
-
-            if systemctl list-unit-files 2>/dev/null | grep -qE '^(mariadb|mysql)\.service'; then
-              if ! systemctl is-active --quiet mariadb 2>/dev/null && ! systemctl is-active --quiet mysql 2>/dev/null; then
-                sudo systemctl start mariadb 2>/dev/null || sudo systemctl start mysql 2>/dev/null || true
-              fi
-              i=0
-              while (( i < max_wait )); do
-                if sudo mariadb-admin ping --silent >/dev/null 2>&1 || sudo mysqladmin ping --silent >/dev/null 2>&1; then
-                  break
-                fi
-                sleep 1
-                i=$((i + 1))
-              done
-            fi
-
-            if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
-              if ! systemctl is-active --quiet lsws 2>/dev/null && ! pgrep -x openlitespeed >/dev/null 2>&1; then
-                sudo /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
-              fi
-              i=0
-              while (( i < max_wait )); do
-                if pgrep -x openlitespeed >/dev/null 2>&1 \
-                  && { ss -lnt 2>/dev/null | grep -qE '(:80\b)' || curl -s --max-time 2 -o /dev/null http://127.0.0.1; }; then
-                  break
-                fi
-                sleep 1
-                i=$((i + 1))
-              done
-            fi
-          }
-
-          if ! find tests -type f -name '*.bats' 2>/dev/null | grep -q .; then
-            echo "::error::Không tìm thấy file .bats nào trong thư mục tests/"
-            exit 1
-          fi
-
-          LOG_BATS="bats-test-${{ matrix.os }}.log"
-          : > "$LOG_BATS"
-          sudo cp /etc/wptt/core-functions /tmp/core-functions-master-backup.sh 2>/dev/null || true
-
-          BATS_ARGS=()
-          if bats --help 2>&1 | grep -q -- '--timing'; then
-            BATS_ARGS+=(--timing)
-          fi
-
-          FLAKY_FILES=()
-
-          for test_file in tests/*.bats; do
-            base_name="$(basename "$test_file")"
-            if [[ "$base_name" == 00-* ]]; then
-              max_attempts=1
-            else
-              max_attempts=3
-            fi
-
-            attempt=1
-            passed=0
-            while (( attempt <= max_attempts )); do
-              if (( attempt == 1 )); then
-                printf '\n=== ĐANG CHẠY BÀI TEST: %s ===\n' "$test_file" | tee -a "$LOG_BATS"
-              else
-                printf '\n⚠️  [RETRY %d/%d] Chạy lại bài test bị lỗi: %s\n' \
-                  "$((attempt - 1))" "$((max_attempts - 1))" "$test_file" | tee -a "$LOG_BATS"
-                sleep 5
-              fi
-
-              sudo cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-              wait_services_ready
-
-              # Không bọc eatmydata khi chạy bats để tránh cảnh báo LD_PRELOAD và giữ fsync thật
-              if sudo bats "${BATS_ARGS[@]}" "$test_file" 2>&1 | tee -a "$LOG_BATS"; then
-                passed=1
-                if (( attempt > 1 )); then
-                  FLAKY_FILES+=("${test_file} (qua ở lượt ${attempt}/${max_attempts})")
-                fi
-                break
-              fi
-              attempt=$((attempt + 1))
-            done
-
-            if (( passed == 0 )); then
-              printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a "$LOG_BATS"
-              sudo cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-              exit 1
-            fi
-
-            sleep 2
-          done
-
-          sudo cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-
-          if (( ${#FLAKY_FILES[@]} > 0 )); then
-            echo "::warning::Phát hiện ${#FLAKY_FILES[@]} file test phải retry mới xanh: ${FLAKY_FILES[*]}"
-          fi
+          chmod +x ./tests/ci-run-tier2-bats.sh
+          bash ./tests/ci-run-tier2-bats.sh \
+            --sudo \
+            --log "bats-test-${{ matrix.os }}.log" \
+            --label "Ubuntu (${{ matrix.os }})"
 
       - name: 📋 Copy log ra workspace
         if: always()
@@ -574,6 +511,7 @@ jobs:
   # ============================================================
   install-tests-almalinux-x86:
     name: Test Install AlmaLinux ${{ matrix.release }} (x86_64)
+    needs: [code-quality, tier1-hermetic-tests]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -660,7 +598,6 @@ jobs:
 
             dnf install -y epel-release sudo curl e2fsprogs
             dnf install -y bats
-            curl -4 -fsSL --retry 3 --retry-delay 2 --max-time 30 -O https://wptangtoc.com/share/wptangtoc-ols
 
             # 3. Khóa cứng lệnh reboot/shutdown/poweroff/halt
             CURRENT_STEP="mask-reboot"
@@ -693,7 +630,17 @@ jobs:
             ln -sf /usr/bin/dnf /usr/bin/yum
 
             CURRENT_STEP="install-wptangtoc"
-            bash wptangtoc-ols --auto </dev/null
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            if [ ! -f "$INSTALLER_SRC" ]; then
+              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
+              exit 1
+            fi
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            (
+              cd /tmp
+              bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+            )
 
             CURRENT_STEP="sync-commit-code"
             cd "$GITHUB_WORKSPACE"
@@ -709,13 +656,9 @@ jobs:
 
             # 6. Lấy version an toàn (ép IPv4 + retry + fallback)
             CURRENT_STEP="fetch-version"
-            VER_VAL="$(curl -4 -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 2 \
-              https://wptangtoc.com/share/version-wptangtoc-ols.txt 2>/dev/null \
-              | head -n 1 | tr -d '\r\n' || true)"
-            if echo "$VER_VAL" | grep -q '\.'; then
-              printf '%s\n' "$VER_VAL" > /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt > /etc/wptt/tmp/wptangtoc-ols-version-main
+            if [ -s ./version-wptangtoc-ols.txt ]; then
+              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
             elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
               printf '8.4.1.7\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
             fi
@@ -729,113 +672,21 @@ jobs:
             echo "::endgroup::"
 
             CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS (Ổn định dịch vụ + Auto-Retry file lỗi)"
-            LOG_BATS="$LOG_BATS" bash <<'EOF_BATS_RUNNER'
-            set -o pipefail
-
-            for svc in lsws lshttpd mariadb mysql redis redis-server keydb valkey fail2ban; do
-              mkdir -p "/etc/systemd/system/${svc}.service.d"
-              printf '[Unit]\nStartLimitIntervalSec=0\n' > "/etc/systemd/system/${svc}.service.d/99-ci-no-ratelimit.conf"
-            done
-            systemctl daemon-reload
-
-            wait_services_ready() {
-              local max_wait=30 i=0
-              systemctl reset-failed lsws mariadb mysql fail2ban 2>/dev/null || true
-
-              if systemctl list-unit-files 2>/dev/null | grep -qE '^(mariadb|mysql)\.service'; then
-                if ! systemctl is-active --quiet mariadb 2>/dev/null && ! systemctl is-active --quiet mysql 2>/dev/null; then
-                  systemctl start mariadb 2>/dev/null || systemctl start mysql 2>/dev/null || true
-                fi
-                i=0
-                while (( i < max_wait )); do
-                  if mariadb-admin ping --silent >/dev/null 2>&1 || mysqladmin ping --silent >/dev/null 2>&1; then
-                    break
-                  fi
-                  sleep 1
-                  i=$((i + 1))
-                done
-              fi
-
-              if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
-                if ! systemctl is-active --quiet lsws 2>/dev/null && ! pgrep -x openlitespeed >/dev/null 2>&1; then
-                  /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
-                fi
-                i=0
-                while (( i < max_wait )); do
-                  if pgrep -x openlitespeed >/dev/null 2>&1 \
-                    && { ss -lnt 2>/dev/null | grep -qE '(:80\b)' || curl -s --max-time 2 -o /dev/null http://127.0.0.1; }; then
-                    break
-                  fi
-                  sleep 1
-                  i=$((i + 1))
-                done
-              fi
-            }
-
-            if ! find tests -type f -name '*.bats' 2>/dev/null | grep -q .; then
-              echo "::error::Không tìm thấy file .bats nào trong thư mục tests/"
-              exit 1
-            fi
-
-            cp /etc/wptt/core-functions /tmp/core-functions-master-backup.sh 2>/dev/null || true
-            : > "$LOG_BATS"
-
-            BATS_ARGS=()
-            if bats --help 2>&1 | grep -q -- '--timing'; then
-              BATS_ARGS+=(--timing)
-            fi
-
-            FLAKY_FILES=()
-
-            for test_file in tests/*.bats; do
-              base_name="$(basename "$test_file")"
-              if [[ "$base_name" == 00-* ]]; then
-                max_attempts=1
-              else
-                max_attempts=3
-              fi
-
-              attempt=1
-              passed=0
-              while (( attempt <= max_attempts )); do
-                if (( attempt == 1 )); then
-                  printf '\n=== ĐANG CHẠY BÀI TEST: %s ===\n' "$test_file" | tee -a "$LOG_BATS"
-                else
-                  printf '\n⚠️  [RETRY %d/%d] Chạy lại bài test bị lỗi: %s\n' \
-                    "$((attempt - 1))" "$((max_attempts - 1))" "$test_file" | tee -a "$LOG_BATS"
-                  sleep 5
-                fi
-
-                cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-                wait_services_ready
-
-                if bats "${BATS_ARGS[@]}" "$test_file" 2>&1 | tee -a "$LOG_BATS"; then
-                  passed=1
-                  if (( attempt > 1 )); then
-                    FLAKY_FILES+=("${test_file} (qua ở lượt ${attempt}/${max_attempts})")
-                  fi
-                  break
-                fi
-                attempt=$((attempt + 1))
-              done
-
-              if (( passed == 0 )); then
-                printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a "$LOG_BATS"
-                cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-                exit 1
-              fi
-
-              sleep 2
-            done
-
-            cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-
-            if (( ${#FLAKY_FILES[@]} > 0 )); then
-              echo "::warning::Phát hiện ${#FLAKY_FILES[@]} file test phải retry mới xanh: ${FLAKY_FILES[*]}"
-            fi
-            EOF_BATS_RUNNER
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            chmod +x ./tests/ci-run-tier2-bats.sh
+            bash ./tests/ci-run-tier2-bats.sh \
+              --log "$LOG_BATS" \
+              --summary "${LOG_BATS%.log}.summary.md" \
+              --label "KVM ${{ matrix.release }} (${{ matrix.arch }})"
             echo "::endgroup::"
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          for sfile in ./bats-test-*.summary.md; do
+            [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
         if: always()
@@ -872,6 +723,7 @@ jobs:
   # ============================================================
   install-tests-almalinux-arm:
     name: Test Install AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})
+    needs: [code-quality, tier1-hermetic-tests]
     runs-on: ${{ matrix.runner }}
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     strategy:
@@ -953,7 +805,6 @@ jobs:
 
             dnf install -y epel-release sudo curl e2fsprogs
             dnf install -y bats
-            curl -4 -fsSL --retry 3 --retry-delay 2 --max-time 30 -O https://wptangtoc.com/share/wptangtoc-ols
 
             CURRENT_STEP="mask-reboot"
             systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
@@ -984,7 +835,17 @@ jobs:
             ln -sf /usr/bin/dnf /usr/bin/yum
 
             CURRENT_STEP="install-wptangtoc"
-            bash wptangtoc-ols --auto </dev/null
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            if [ ! -f "$INSTALLER_SRC" ]; then
+              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
+              exit 1
+            fi
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            (
+              cd /tmp
+              bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+            )
 
             CURRENT_STEP="sync-commit-code"
             cd "$GITHUB_WORKSPACE"
@@ -998,13 +859,9 @@ jobs:
             stub_wptt_menus
 
             CURRENT_STEP="fetch-version"
-            VER_VAL="$(curl -4 -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 2 \
-              https://wptangtoc.com/share/version-wptangtoc-ols.txt 2>/dev/null \
-              | head -n 1 | tr -d '\r\n' || true)"
-            if echo "$VER_VAL" | grep -q '\.'; then
-              printf '%s\n' "$VER_VAL" > /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt > /etc/wptt/tmp/wptangtoc-ols-version-main
+            if [ -s ./version-wptangtoc-ols.txt ]; then
+              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
             elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
               printf '8.4.1.7\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
             fi
@@ -1018,113 +875,21 @@ jobs:
             echo "::endgroup::"
 
             CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS (Ổn định dịch vụ + Auto-Retry file lỗi)"
-            LOG_BATS="$LOG_BATS" bash <<'EOF_BATS_RUNNER'
-            set -o pipefail
-
-            for svc in lsws lshttpd mariadb mysql redis redis-server keydb valkey fail2ban; do
-              mkdir -p "/etc/systemd/system/${svc}.service.d"
-              printf '[Unit]\nStartLimitIntervalSec=0\n' > "/etc/systemd/system/${svc}.service.d/99-ci-no-ratelimit.conf"
-            done
-            systemctl daemon-reload
-
-            wait_services_ready() {
-              local max_wait=30 i=0
-              systemctl reset-failed lsws mariadb mysql fail2ban 2>/dev/null || true
-
-              if systemctl list-unit-files 2>/dev/null | grep -qE '^(mariadb|mysql)\.service'; then
-                if ! systemctl is-active --quiet mariadb 2>/dev/null && ! systemctl is-active --quiet mysql 2>/dev/null; then
-                  systemctl start mariadb 2>/dev/null || systemctl start mysql 2>/dev/null || true
-                fi
-                i=0
-                while (( i < max_wait )); do
-                  if mariadb-admin ping --silent >/dev/null 2>&1 || mysqladmin ping --silent >/dev/null 2>&1; then
-                    break
-                  fi
-                  sleep 1
-                  i=$((i + 1))
-                done
-              fi
-
-              if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
-                if ! systemctl is-active --quiet lsws 2>/dev/null && ! pgrep -x openlitespeed >/dev/null 2>&1; then
-                  /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
-                fi
-                i=0
-                while (( i < max_wait )); do
-                  if pgrep -x openlitespeed >/dev/null 2>&1 \
-                    && { ss -lnt 2>/dev/null | grep -qE '(:80\b)' || curl -s --max-time 2 -o /dev/null http://127.0.0.1; }; then
-                    break
-                  fi
-                  sleep 1
-                  i=$((i + 1))
-                done
-              fi
-            }
-
-            if ! find tests -type f -name '*.bats' 2>/dev/null | grep -q .; then
-              echo "::error::Không tìm thấy file .bats nào trong thư mục tests/"
-              exit 1
-            fi
-
-            cp /etc/wptt/core-functions /tmp/core-functions-master-backup.sh 2>/dev/null || true
-            : > "$LOG_BATS"
-
-            BATS_ARGS=()
-            if bats --help 2>&1 | grep -q -- '--timing'; then
-              BATS_ARGS+=(--timing)
-            fi
-
-            FLAKY_FILES=()
-
-            for test_file in tests/*.bats; do
-              base_name="$(basename "$test_file")"
-              if [[ "$base_name" == 00-* ]]; then
-                max_attempts=1
-              else
-                max_attempts=3
-              fi
-
-              attempt=1
-              passed=0
-              while (( attempt <= max_attempts )); do
-                if (( attempt == 1 )); then
-                  printf '\n=== ĐANG CHẠY BÀI TEST: %s ===\n' "$test_file" | tee -a "$LOG_BATS"
-                else
-                  printf '\n⚠️  [RETRY %d/%d] Chạy lại bài test bị lỗi: %s\n' \
-                    "$((attempt - 1))" "$((max_attempts - 1))" "$test_file" | tee -a "$LOG_BATS"
-                  sleep 5
-                fi
-
-                cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-                wait_services_ready
-
-                if bats "${BATS_ARGS[@]}" "$test_file" 2>&1 | tee -a "$LOG_BATS"; then
-                  passed=1
-                  if (( attempt > 1 )); then
-                    FLAKY_FILES+=("${test_file} (qua ở lượt ${attempt}/${max_attempts})")
-                  fi
-                  break
-                fi
-                attempt=$((attempt + 1))
-              done
-
-              if (( passed == 0 )); then
-                printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a "$LOG_BATS"
-                cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-                exit 1
-              fi
-
-              sleep 2
-            done
-
-            cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-
-            if (( ${#FLAKY_FILES[@]} > 0 )); then
-              echo "::warning::Phát hiện ${#FLAKY_FILES[@]} file test phải retry mới xanh: ${FLAKY_FILES[*]}"
-            fi
-            EOF_BATS_RUNNER
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            chmod +x ./tests/ci-run-tier2-bats.sh
+            bash ./tests/ci-run-tier2-bats.sh \
+              --log "$LOG_BATS" \
+              --summary "${LOG_BATS%.log}.summary.md" \
+              --label "KVM ${{ matrix.release }} (${{ matrix.arch }})"
             echo "::endgroup::"
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          for sfile in ./bats-test-*.summary.md; do
+            [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
         if: always()
@@ -1161,6 +926,7 @@ jobs:
   # ============================================================
   install-tests-rockylinux:
     name: Test Install Rocky Linux ${{ matrix.release }} (${{ matrix.arch }})
+    needs: [code-quality, tier1-hermetic-tests]
     runs-on: ${{ matrix.runner }}
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     strategy:
@@ -1248,7 +1014,6 @@ jobs:
 
             dnf install -y epel-release sudo curl e2fsprogs
             dnf install -y bats
-            curl -4 -fsSL --retry 3 --retry-delay 2 --max-time 30 -O https://wptangtoc.com/share/wptangtoc-ols
 
             CURRENT_STEP="mask-reboot"
             systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
@@ -1279,7 +1044,17 @@ jobs:
             ln -sf /usr/bin/dnf /usr/bin/yum
 
             CURRENT_STEP="install-wptangtoc"
-            bash wptangtoc-ols --auto </dev/null
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            if [ ! -f "$INSTALLER_SRC" ]; then
+              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
+              exit 1
+            fi
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            (
+              cd /tmp
+              bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+            )
 
             CURRENT_STEP="sync-commit-code"
             cd "$GITHUB_WORKSPACE"
@@ -1293,13 +1068,9 @@ jobs:
             stub_wptt_menus
 
             CURRENT_STEP="fetch-version"
-            VER_VAL="$(curl -4 -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 2 \
-              https://wptangtoc.com/share/version-wptangtoc-ols.txt 2>/dev/null \
-              | head -n 1 | tr -d '\r\n' || true)"
-            if echo "$VER_VAL" | grep -q '\.'; then
-              printf '%s\n' "$VER_VAL" > /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt > /etc/wptt/tmp/wptangtoc-ols-version-main
+            if [ -s ./version-wptangtoc-ols.txt ]; then
+              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
             elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
               printf '8.4.1.7\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
             fi
@@ -1313,113 +1084,21 @@ jobs:
             echo "::endgroup::"
 
             CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS (Ổn định dịch vụ + Auto-Retry file lỗi)"
-            LOG_BATS="$LOG_BATS" bash <<'EOF_BATS_RUNNER'
-            set -o pipefail
-
-            for svc in lsws lshttpd mariadb mysql redis redis-server keydb valkey fail2ban; do
-              mkdir -p "/etc/systemd/system/${svc}.service.d"
-              printf '[Unit]\nStartLimitIntervalSec=0\n' > "/etc/systemd/system/${svc}.service.d/99-ci-no-ratelimit.conf"
-            done
-            systemctl daemon-reload
-
-            wait_services_ready() {
-              local max_wait=30 i=0
-              systemctl reset-failed lsws mariadb mysql fail2ban 2>/dev/null || true
-
-              if systemctl list-unit-files 2>/dev/null | grep -qE '^(mariadb|mysql)\.service'; then
-                if ! systemctl is-active --quiet mariadb 2>/dev/null && ! systemctl is-active --quiet mysql 2>/dev/null; then
-                  systemctl start mariadb 2>/dev/null || systemctl start mysql 2>/dev/null || true
-                fi
-                i=0
-                while (( i < max_wait )); do
-                  if mariadb-admin ping --silent >/dev/null 2>&1 || mysqladmin ping --silent >/dev/null 2>&1; then
-                    break
-                  fi
-                  sleep 1
-                  i=$((i + 1))
-                done
-              fi
-
-              if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
-                if ! systemctl is-active --quiet lsws 2>/dev/null && ! pgrep -x openlitespeed >/dev/null 2>&1; then
-                  /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
-                fi
-                i=0
-                while (( i < max_wait )); do
-                  if pgrep -x openlitespeed >/dev/null 2>&1 \
-                    && { ss -lnt 2>/dev/null | grep -qE '(:80\b)' || curl -s --max-time 2 -o /dev/null http://127.0.0.1; }; then
-                    break
-                  fi
-                  sleep 1
-                  i=$((i + 1))
-                done
-              fi
-            }
-
-            if ! find tests -type f -name '*.bats' 2>/dev/null | grep -q .; then
-              echo "::error::Không tìm thấy file .bats nào trong thư mục tests/"
-              exit 1
-            fi
-
-            cp /etc/wptt/core-functions /tmp/core-functions-master-backup.sh 2>/dev/null || true
-            : > "$LOG_BATS"
-
-            BATS_ARGS=()
-            if bats --help 2>&1 | grep -q -- '--timing'; then
-              BATS_ARGS+=(--timing)
-            fi
-
-            FLAKY_FILES=()
-
-            for test_file in tests/*.bats; do
-              base_name="$(basename "$test_file")"
-              if [[ "$base_name" == 00-* ]]; then
-                max_attempts=1
-              else
-                max_attempts=3
-              fi
-
-              attempt=1
-              passed=0
-              while (( attempt <= max_attempts )); do
-                if (( attempt == 1 )); then
-                  printf '\n=== ĐANG CHẠY BÀI TEST: %s ===\n' "$test_file" | tee -a "$LOG_BATS"
-                else
-                  printf '\n⚠️  [RETRY %d/%d] Chạy lại bài test bị lỗi: %s\n' \
-                    "$((attempt - 1))" "$((max_attempts - 1))" "$test_file" | tee -a "$LOG_BATS"
-                  sleep 5
-                fi
-
-                cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-                wait_services_ready
-
-                if bats "${BATS_ARGS[@]}" "$test_file" 2>&1 | tee -a "$LOG_BATS"; then
-                  passed=1
-                  if (( attempt > 1 )); then
-                    FLAKY_FILES+=("${test_file} (qua ở lượt ${attempt}/${max_attempts})")
-                  fi
-                  break
-                fi
-                attempt=$((attempt + 1))
-              done
-
-              if (( passed == 0 )); then
-                printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a "$LOG_BATS"
-                cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-                exit 1
-              fi
-
-              sleep 2
-            done
-
-            cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
-
-            if (( ${#FLAKY_FILES[@]} > 0 )); then
-              echo "::warning::Phát hiện ${#FLAKY_FILES[@]} file test phải retry mới xanh: ${FLAKY_FILES[*]}"
-            fi
-            EOF_BATS_RUNNER
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            chmod +x ./tests/ci-run-tier2-bats.sh
+            bash ./tests/ci-run-tier2-bats.sh \
+              --log "$LOG_BATS" \
+              --summary "${LOG_BATS%.log}.summary.md" \
+              --label "KVM ${{ matrix.release }} (${{ matrix.arch }})"
             echo "::endgroup::"
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          for sfile in ./bats-test-*.summary.md; do
+            [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
         if: always()

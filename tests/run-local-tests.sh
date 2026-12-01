@@ -38,8 +38,8 @@ Tùy chọn:
   -h, --help          Hiển thị hướng dẫn này
 
 Phân tầng kiểm thử:
-  - Tier 1 (Hermetic - Chạy trên máy cá nhân, ~3 giây): tests/19-*.bats .. tests/29-*.bats
-  - Tier 2 (Live VPS - Chạy trên CI GitHub Actions):    tests/00-*.bats .. tests/18-*.bats, tests/30-*.bats .. tests/99-*.bats
+  - Tier 1 (Hermetic - Chạy trên máy cá nhân, ~5 giây): tests/19-*.bats .. tests/29-*.bats, tests/31-*.bats .. tests/39-*.bats
+  - Tier 2 (Live VPS - Chạy trên CI GitHub Actions):    tests/00-*.bats .. tests/18-*.bats, tests/30-*.bats, tests/40-*.bats .. tests/99-*.bats
 EOF
 }
 
@@ -160,7 +160,11 @@ fi
 run_changed_shellcheck
 
 shopt -s nullglob
-tier1_tests=("$REPO_ROOT"/tests/19-*.bats "$REPO_ROOT"/tests/2[0-9]-*.bats)
+tier1_tests=(
+  "$REPO_ROOT"/tests/19-*.bats
+  "$REPO_ROOT"/tests/2[0-9]-*.bats
+  "$REPO_ROOT"/tests/3[1-9]-*.bats
+)
 shopt -u nullglob
 
 if ((${#tier1_tests[@]} == 0)); then
