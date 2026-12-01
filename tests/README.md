@@ -33,8 +33,8 @@ Các chế độ hữu ích khác:
 
 | Tầng | Dải đánh số | Môi trường chạy | Thời gian | Mục đích |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1 — Hermetic / Unit & Security** | `19-*.bats` → `29-*.bats` | Máy cá nhân (Linux/WSL/macOS) & CI | ~3 giây | Kiểm thử hàm lõi, cấu hình nguyên tử, chống Symlink/Injection, chống hồi quy (Regression) và kiểm định tĩnh chuẩn Enterprise. |
-| **Tier 2 — Live VPS Integration** | `00-*.bats` → `18-*.bats`, `30-*.bats` → `99-*.bats` | VPS sạch / GitHub Actions CI (Ubuntu + AlmaLinux) | 10–30 phút | Kiểm thử thực chiến với OpenLiteSpeed, LSPHP, MariaDB, WordPress, SSL Let's Encrypt, Backup/Restore, SSH, Monit, Auto-Update. |
+| **Tier 1 — Hermetic / Unit & Security** | `19-*.bats` → `29-*.bats`, `31-*.bats` → `39-*.bats` | Máy cá nhân (Linux/WSL/macOS) & CI Fast Gate | ~5 giây | Kiểm thử hàm lõi, cấu hình nguyên tử, chống Symlink/Injection, chống hồi quy (Regression) và kiểm định tĩnh chuẩn Enterprise. |
+| **Tier 2 — Live VPS Integration** | `00-*.bats` → `18-*.bats`, `30-*.bats`, `40-*.bats` → `99-*.bats` | VPS sạch / GitHub Actions CI (Ubuntu + AlmaLinux + Rocky) | 10–30 phút | Kiểm thử thực chiến với OpenLiteSpeed, LSPHP, MariaDB, WordPress, SSL Let's Encrypt, Backup/Restore, SSH, Monit, Auto-Update. |
 
 > **Khuyến nghị cho Pull Request:** Mọi tính năng mới hoặc bản vá lỗi nên đi kèm ít nhất 1 bài test **Tier 1** (cô lập trong `$TEST_TMP`, dùng mock thay cho dịch vụ thật) để vừa chạy tức thì trên máy cá nhân, vừa tự động chạy trên GitHub Actions.
 

@@ -1,0 +1,200 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Core Smart Reload & Service Auto-Healing Tests (Tier 1)
+# ==============================================================================
+# Kiểm thử cô lập (Hermetic) các hàm lõi trong tool-wptangtoc-ols/core-functions:
+#   - wptt_smart_reload_lsws (--sync, symlink defense, process storm firewall)
+#   - wptt_check_mariadb (fast-path, auto-healing, fail-safe --quiet)
+#   - wptt_check_lsws (fast-path, auto-healing, fail-safe --quiet)
+#   - wptt_get_ram_mb (đọc /proc/meminfo thuần Bash, không lệ thuộc free/bc)
+# ==============================================================================
+
+load 'helpers/wptt_test_helper'
+
+setup() {
+  wptt_test_init
+  mkdir -p "$TEST_TMP/run_parent" "$TEST_TMP/lsws/bin" "$TEST_TMP/log"
+
+  # Tạo bản core-functions cô lập trong $TEST_TMP (không chạm /etc/wptt hay /usr/local/lsws thật)
+  SANDBOX_CORE="$TEST_TMP/core-functions.sh"
+  wptt_read_repo_file "tool-wptangtoc-ols/core-functions" \
+    | sed \
+      -e "s|/etc/wptt/tmp/run|$TEST_TMP/run_parent/run|g" \
+      -e "s|/usr/local/lsws/bin/lswsctrl|$TEST_TMP/lsws/bin/lswsctrl|g" \
+      -e "s|/tmp/lshttpd/lshttpd.pid|$TEST_TMP/lshttpd.pid|g" \
+      -e "s|/var/log/wptangtoc-ols.log|$TEST_TMP/log/wptangtoc-ols.log|g" \
+      >"$SANDBOX_CORE"
+}
+
+teardown() {
+  wptt_test_cleanup
+}
+
+@test "Core 1. [Smart Reload --sync] Gọi lswsctrl reload thành công (0) và báo lỗi (1) khi binary thiếu/hỏng" {
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${TEST_TMP}/lswsctrl.calls"
+exit "${MOCK_LSWS_RC:-0}"
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  run bash -c '
+    source "$1"
+    MOCK_LSWS_RC=0 wptt_smart_reload_lsws --sync
+  ' _ "$SANDBOX_CORE"
+  wptt_assert_status 0
+  grep -qx "reload" "$TEST_TMP/lswsctrl.calls"
+
+  run bash -c '
+    source "$1"
+    MOCK_LSWS_RC=1 wptt_smart_reload_lsws --sync
+  ' _ "$SANDBOX_CORE"
+  wptt_assert_status 1
+
+  rm -f "$TEST_TMP/lsws/bin/lswsctrl"
+  run bash -c '
+    source "$1"
+    wptt_smart_reload_lsws --sync
+  ' _ "$SANDBOX_CORE"
+  wptt_assert_status 1
+}
+
+@test "Core 2. [Smart Reload Security] Tự gỡ Symlink độc hại ở run_dir và tái tạo thư mục quyền 700" {
+  local decoy_dir="$TEST_TMP/decoy_target"
+  mkdir -p "$decoy_dir"
+  ln -s "$decoy_dir" "$TEST_TMP/run_parent/run"
+
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  run bash -c '
+    source "$1"
+    wptt_smart_reload_lsws --sync
+  ' _ "$SANDBOX_CORE"
+  wptt_assert_status 0
+
+  [[ ! -L "$TEST_TMP/run_parent/run" ]]
+  [[ -d "$TEST_TMP/run_parent/run" ]]
+  wptt_assert_file_mode "$TEST_TMP/run_parent/run" "700"
+}
+
+@test "Core 3. [Smart Reload Storm Firewall] Khi worker đang sống chỉ xếp hàng pending và thoát tức thì, không treo FD 3" {
+  mkdir -p "$TEST_TMP/run_parent/run"
+  chmod 700 "$TEST_TMP/run_parent/run"
+
+  # Dùng chính PID của shell hiện tại (chắc chắn còn sống) làm worker_pid giả
+  run bash -c '
+    source "$1"
+    printf "%s\n" "$$" > "$2/lsws-reload.worker.pid"
+    wptt_smart_reload_lsws async
+    wptt_smart_reload_lsws async
+  ' _ "$SANDBOX_CORE" "$TEST_TMP/run_parent/run"
+  wptt_assert_status 0
+  [[ -f "$TEST_TMP/run_parent/run/lsws-reload.pending" ]]
+}
+
+@test "Core 4. [MariaDB Health] wptt_check_mariadb pass nhanh (Fast-Path) và tự cứu hộ (Auto-Healing) khi dịch vụ sập" {
+  # Mock sleep = 0ms để vòng lặp retry kết thúc tức thì
+  wptt_mock_bin "sleep" 'exit 0'
+
+  # Kịch bản A: Fast-Path (active + ping OK -> không cần gọi systemctl start)
+  wptt_mock_bin "systemctl" '
+    printf "%s\n" "$*" >> "'"$TEST_TMP"'/systemctl.log"
+    [[ "$1" == "is-active" ]] && exit 0
+    exit 0
+  '
+  wptt_mock_bin "mariadb-admin" 'exit 0'
+
+  run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_mariadb --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
+  wptt_assert_status 0
+  ! grep -q "^start " "$TEST_TMP/systemctl.log"
+
+  # Kịch bản B: Auto-Healing (lần đầu chết -> gọi systemctl start -> lần sau ping OK)
+  rm -f "$TEST_TMP/systemctl.log" "$TEST_TMP/db_healed"
+  wptt_mock_bin "systemctl" '
+    printf "%s\n" "$*" >> "'"$TEST_TMP"'/systemctl.log"
+    if [[ "$1" == "start" ]]; then
+      : > "'"$TEST_TMP"'/db_healed"
+      exit 0
+    fi
+    if [[ "$1" == "is-active" ]]; then
+      [[ -f "'"$TEST_TMP"'/db_healed" ]] && exit 0 || exit 3
+    fi
+    exit 0
+  '
+  wptt_mock_bin "mariadb-admin" '
+    [[ -f "'"$TEST_TMP"'/db_healed" ]] && exit 0 || exit 1
+  '
+
+  run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_mariadb --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
+  wptt_assert_status 0
+  grep -q "^start mariadb" "$TEST_TMP/systemctl.log"
+
+  # Kịch bản C: Fail-Safe (chết hoàn toàn sau 5 lần thử -> trả exit 1)
+  wptt_mock_bin "systemctl" '[[ "$1" == "is-active" ]] && exit 3; exit 1'
+  wptt_mock_bin "mariadb-admin" 'exit 1'
+
+  run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_mariadb --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
+  wptt_assert_status 1
+}
+
+@test "Core 5. [OLS Health] wptt_check_lsws pass nhanh (Fast-Path), tự cứu hộ (Auto-Healing) và Fail-Safe khi sập" {
+  wptt_mock_bin "sleep" 'exit 0'
+
+  # Kịch bản A: Fast-Path
+  wptt_mock_bin "systemctl" '[[ "$1" == "is-active" ]] && exit 0; exit 0'
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<'EOF'
+#!/usr/bin/env bash
+echo "litespeed is running with PID 1234."
+exit 0
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_lsws --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
+  wptt_assert_status 0
+
+  # Kịch bản B: Auto-Healing thành công sau khi start
+  rm -f "$TEST_TMP/lsws_healed"
+  wptt_mock_bin "systemctl" '
+    if [[ "$1" == "start" ]]; then
+      : > "'"$TEST_TMP"'/lsws_healed"
+      exit 0
+    fi
+    [[ -f "'"$TEST_TMP"'/lsws_healed" ]] && exit 0 || exit 3
+  '
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<EOF
+#!/usr/bin/env bash
+if [[ -f "$TEST_TMP/lsws_healed" ]]; then
+  echo "litespeed is running with PID 5678."
+  exit 0
+fi
+echo "litespeed is not running."
+exit 1
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_lsws --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
+  wptt_assert_status 0
+
+  # Kịch bản C: Fail-Safe (không thể khởi động -> trả exit 1)
+  wptt_mock_bin "systemctl" 'exit 3'
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<'EOF'
+#!/usr/bin/env bash
+echo "litespeed is not running."
+exit 1
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_lsws --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
+  wptt_assert_status 1
+}
+
+@test "Core 6. [Hardware Info] wptt_get_ram_mb trả về số nguyên dương hợp lệ (thuần Bash)" {
+  run bash -c 'source "$1"; wptt_get_ram_mb' _ "$SANDBOX_CORE"
+  wptt_assert_status 0
+  [[ "$output" =~ ^[0-9]+$ ]]
+  ((output >= 128))
+}
