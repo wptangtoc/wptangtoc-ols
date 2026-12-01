@@ -489,8 +489,10 @@ chown root:root /usr/local/lsws "/usr/local/lsws/$NAME"
 chmod 755 "/usr/local/lsws/$NAME"
 
 # CHROOT SSH
-sed -i -e "/^#begin-WPTT_JAIL_$USER/,/^#end-WPTT_JAIL_$USER$/d" /etc/ssh/sshd_config 2>/dev/null || true
-cat <<EOF >>/etc/ssh/sshd_config
+if [[ -f /etc/ssh/sshd_config ]] && tmp_sshd="$(wptt_atomic_begin /etc/ssh/sshd_config)"; then
+  sed -i -e "/^#begin-WPTT_JAIL_${USER}\$/,/^#end-WPTT_JAIL_${USER}\$/d" "$tmp_sshd" 2>/dev/null || true
+  cat <<EOF >>"$tmp_sshd"
+
 #begin-WPTT_JAIL_$USER
 Match User $USER
     ChrootDirectory /usr/local/lsws/$NAME
@@ -499,7 +501,13 @@ Match User $USER
     X11Forwarding no
 #end-WPTT_JAIL_$USER
 EOF
-systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
+  if sshd -t -f "$tmp_sshd" >/dev/null 2>&1 && wptt_atomic_commit_with_rollback "$tmp_sshd" /etc/ssh/sshd_config sshd -t; then
+    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+  else
+    /bin/rm -f -- "$tmp_sshd" 2>/dev/null || true
+    echo -e "\n${C_YELLOW}Cảnh báo: Cấu hình Chroot SSH cho $USER không hợp lệ (sshd -t lỗi), đã giữ nguyên /etc/ssh/sshd_config.${C_RESET}"
+  fi
+fi
 
 if [[ ! -f "/usr/local/lsws/$NAME/html/.htaccess" ]]; then
   echo '# BEGIN WordPress
@@ -579,8 +587,14 @@ EOF_SQL
 
   # 2. Xóa User Linux và gỡ Chroot SSH
   userdel -f "$USER" >/dev/null 2>&1
-  sed -i -e "/^#begin-WPTT_JAIL_$USER/,/^#end-WPTT_JAIL_$USER$/d" /etc/ssh/sshd_config 2>/dev/null || true
-  systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
+  if [[ -f /etc/ssh/sshd_config ]] && tmp_sshd="$(wptt_atomic_begin /etc/ssh/sshd_config)"; then
+    sed -i -e "/^#begin-WPTT_JAIL_${USER}\$/,/^#end-WPTT_JAIL_${USER}\$/d" "$tmp_sshd" 2>/dev/null || true
+    if sshd -t -f "$tmp_sshd" >/dev/null 2>&1 && wptt_atomic_commit_with_rollback "$tmp_sshd" /etc/ssh/sshd_config sshd -t; then
+      systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+    else
+      /bin/rm -f -- "$tmp_sshd" 2>/dev/null || true
+    fi
+  fi
 
   # 3. Dọn sạch SSL tự ký, thư mục Backup và các Shortcut (Symlink)
   rm -rf "/etc/wptt-ssl-tu-ky/${NAME:?}"
