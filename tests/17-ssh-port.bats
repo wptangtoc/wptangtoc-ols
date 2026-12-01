@@ -86,13 +86,56 @@ _snapshot_state() {
     semanage port -l 2>/dev/null | awk '/^ssh_port_t/' >"$dir/selinux.ssh_port_t" || true
   fi
 
-  # --- Lớp 3: tiến trình sshd đang chạy ---
+  # --- Lớp 3: tiến trình sshd & trạng thái ssh.socket (Ubuntu 24.04) ---
   _sshd_listen_ports >"$dir/sshd.listen" || true
+  if PATH="$ORIG_PATH" systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    touch "$dir/ssh.socket.active"
+  fi
+  if PATH="$ORIG_PATH" systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+    touch "$dir/ssh.socket.enabled"
+  fi
+  local ssh_unit
+  ssh_unit="$(_sshd_unit)" || ssh_unit=""
+  if [ -n "$ssh_unit" ] && PATH="$ORIG_PATH" systemctl is-enabled --quiet "$ssh_unit" 2>/dev/null; then
+    touch "$dir/ssh.service.enabled"
+  fi
 }
 
-# Đưa sshd đang chạy về đúng tập port ban đầu
+# Đưa sshd đang chạy về đúng tập port / trạng thái socket ban đầu
 _restore_sshd_service() {
   local dir="$1" want now unit i pid
+
+  # Đảm bảo thư mục phân tách đặc quyền tồn tại trước khi chạy sshd -t (Ubuntu/Debian)
+  mkdir -p /run/sshd 2>/dev/null || true
+  chmod 0755 /run/sshd 2>/dev/null || true
+
+  # Trường hợp Ubuntu 24.04 chạy socket activation (ssh.socket active, sshd không chạy standalone)
+  if [ -f "$dir/ssh.socket.active" ] && [ ! -s "$dir/sshd.listen" ]; then
+    now="$(_sshd_listen_ports | tr '\n' ' ')"
+    if [ -z "$now" ] && PATH="$ORIG_PATH" systemctl is-active --quiet ssh.socket 2>/dev/null; then
+      return 0
+    fi
+
+    unit="$(_sshd_unit)" || unit="ssh"
+    PATH="$ORIG_PATH" systemctl stop "$unit" >/dev/null 2>&1 || true
+    if [ ! -f "$dir/ssh.service.enabled" ]; then
+      PATH="$ORIG_PATH" systemctl disable "$unit" >/dev/null 2>&1 || true
+    fi
+    if [ -f "$dir/ssh.socket.enabled" ]; then
+      PATH="$ORIG_PATH" systemctl enable ssh.socket >/dev/null 2>&1 || true
+    fi
+    PATH="$ORIG_PATH" systemctl daemon-reload >/dev/null 2>&1 || true
+    PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 || true
+
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      now="$(_sshd_listen_ports | tr '\n' ' ')"
+      [ -z "$now" ] && return 0
+      sleep 1
+    done
+    echo "RÒ RỈ: sshd vẫn đang lắng nghe [${now}] sau khi khôi phục ssh.socket" >&2
+    return 1
+  fi
+
   [ -s "$dir/sshd.listen" ] || return 0
 
   want="$(tr '\n' ' ' <"$dir/sshd.listen")"
@@ -269,6 +312,14 @@ _assert_clean() {
       echo "RÒ RỈ: sshd đang lắng nghe [${now}] thay vì [${want}]" >&2
       rc=1
     fi
+  else
+    now="$(_sshd_listen_ports | tr '\n' ' ')"
+    for p in $TEST_PORTS; do
+      if printf '%s\n' "$now" | grep -qw "$p"; then
+        echo "RÒ RỈ: sshd vẫn đang lắng nghe trên port test $p (baseline không có)" >&2
+        rc=1
+      fi
+    done
   fi
   return $rc
 }
@@ -323,12 +374,16 @@ setup() {
   export TEST_BASELINE
   _snapshot_state "$TEST_BASELINE"
 
-  # 3. Đặt Port 22 làm mốc trong sshd_config và Nftables Set (nếu đang bật Nftables)
+  # 3. Đặt Port 22 làm mốc ở đầu sshd_config (tránh rơi vào block Match) và Nftables Set (nếu đang bật Nftables)
   sed -i '/^[[:space:]]*#\?[[:space:]]*Port[[:space:]]/d' "$SSHD_CONFIG"
   if [ -d "$SSHD_DROPIN" ]; then
     sed -i '/^[[:space:]]*Port[[:space:]]/d' "$SSHD_DROPIN"/*.conf 2>/dev/null || true
   fi
-  echo "Port 22" >>"$SSHD_CONFIG"
+  if [ -s "$SSHD_CONFIG" ]; then
+    sed -i '1i Port 22' "$SSHD_CONFIG"
+  else
+    echo "Port 22" >"$SSHD_CONFIG"
+  fi
 
   if [ -f "$TEST_BASELINE/nftables.active" ] && nft list set inet filter tcp_ports >/dev/null 2>&1; then
     nft add element inet filter tcp_ports "{ 22 }" >/dev/null 2>&1 || true
@@ -459,6 +514,11 @@ EOF
 
 @test "[Isolation] Sau test đổi Port, file + firewall (Nftables/Firewalld) + tiến trình sshd phải về trạng thái ban đầu" {
   run bash "$WPTT_SSH_SCRIPT" 22222 <<<"1"
+  if [ "$status" -ne 0 ]; then
+    echo -e "\n=== 🚨 DỮ LIỆU DEBUG (OUTPUT CỦA SCRIPT - TEST 9) ===" >&3
+    echo "$output" >&3
+    echo -e "=====================================================\n" >&3
+  fi
   [ "$status" -eq 0 ]
 
   _restore_state "$TEST_BASELINE"
