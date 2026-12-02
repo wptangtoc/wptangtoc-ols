@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.4.2.7
+
+## WPTangToc OLS 8.4.2.7
+
+🛠️ Tối ưu hệ thống & Sửa lỗi:
+- Cải tiến chi tiết thông báo mã lỗi và cơ chế điều hướng menu, giúp quản trị viên dễ dàng chẩn đoán và xử lý sự cố nhanh chóng hơn.
+- Tối ưu hóa cấu trúc mô-đun tải xuống dữ liệu, nâng cao độ ổn định và hiệu suất vận hành của hệ thống.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.6
 
 ## WPTangToc OLS v8.4.2.6
