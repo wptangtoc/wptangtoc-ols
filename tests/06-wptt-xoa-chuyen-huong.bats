@@ -131,24 +131,24 @@ ep_xac_nhan_tu_choi() {
   [[ "$output" =~ "chưa có domain nào được kích hoạt" ]]
 }
 
-@test "Exception: Chọn 0 để thoát -> exit 1, không xóa gì" {
+@test "Exception: Chọn 0 để thoát -> exit 0, không xóa gì" {
   tao_fixture_co_ma_nguon "$DOM_FULL"
 
   run bash -c "echo '0' | bash $SCRIPT_TEST"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
+  in_log_neu_loi 0
+  [ "$status" -eq 0 ]
   [ -f "$DIR_CH/.$DOM_FULL.conf" ]
   [ -f "/usr/local/lsws/$DOM_FULL/html/index.php" ]
 }
 
-@test "Exception: Nhập lựa chọn sai rồi thoát -> báo không hợp lệ, exit 1" {
+@test "Exception: Nhập lựa chọn sai rồi thoát -> báo không hợp lệ, exit 0" {
   tao_fixture_co_ma_nguon "$DOM_FULL"
 
   run bash -c "printf '9\nabc\n0\n' | bash $SCRIPT_TEST"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
+  in_log_neu_loi 0
+  [ "$status" -eq 0 ]
   [[ "$output" =~ "Lựa chọn không hợp lệ" ]]
   [ -f "$DIR_CH/.$DOM_FULL.conf" ]
 }
