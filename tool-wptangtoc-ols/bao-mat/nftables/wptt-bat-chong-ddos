@@ -4,47 +4,105 @@
 # @since: 2026
 # @description: Biên dịch và kích hoạt Anti-DDoS Golang (Netlink Hash O(1) - Tự mở khóa sau 8h)
 
-export LANG=en_US.UTF-8
-export LC_ALL=en_US.UTF-8
+set -uo pipefail
+export LANG="en_US.UTF-8"
+export LC_ALL="en_US.UTF-8"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 stty iutf8 2>/dev/null || true
 umask 077
 
 # shellcheck source=/dev/null
-if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null; fi
+if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null || true; fi
+if declare -F wptt_load_main_conf >/dev/null 2>&1 && [[ -f /etc/wptt/.wptt.conf ]]; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
 # shellcheck source=/dev/null
-if [[ -f /etc/wptt/.wptt.conf ]]; then wptt_load_main_conf 2>/dev/null; fi
-# shellcheck source=/dev/null
-if [[ -f /etc/wptt/echo-color ]]; then . /etc/wptt/echo-color 2>/dev/null; fi
+if [[ -f /etc/wptt/echo-color ]]; then . /etc/wptt/echo-color 2>/dev/null || true; fi
 
+C_RED="${C_RED:-}"
+C_GREEN="${C_GREEN:-}"
+C_RESET="${C_RESET:-}"
+
+readonly BIN_DEST="/usr/local/bin/wptt-anti-ddos"
+readonly UNIT_DEST="/etc/systemd/system/wptt-anti-ddos.service"
+readonly SRC_FILE="/etc/wptt/bao-mat/nftables/anti.go"
+
+route_flag="${1:-}"
 build_dir=""
 tmp_nft=""
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM HUP
+staged_bin=""
+tmp_unit=""
+
+_wptt_cleanup_tmp() {
   if [[ -n "${build_dir:-}" && -d "$build_dir" ]]; then
     case "$build_dir" in
       /etc/wptt/tmp/anti_ddos_build_*)
-        /bin/rm -rf -- "${build_dir:?}"
+        cd / 2>/dev/null || true
+        /bin/rm -rf -- "${build_dir:?}" 2>/dev/null || true
         ;;
     esac
+    build_dir=""
   fi
   if [[ -n "${tmp_nft:-}" && -f "$tmp_nft" ]]; then
     case "$tmp_nft" in
       /etc/wptt/tmp/nftables_save_*)
-        /bin/rm -f -- "${tmp_nft:?}"
+        /bin/rm -f -- "${tmp_nft:?}" 2>/dev/null || true
         ;;
     esac
+    tmp_nft=""
   fi
+  if [[ -n "${staged_bin:-}" && -f "$staged_bin" ]]; then
+    case "$staged_bin" in
+      /usr/local/bin/.wptt-anti-ddos.*)
+        /bin/rm -f -- "${staged_bin:?}" 2>/dev/null || true
+        ;;
+    esac
+    staged_bin=""
+  fi
+  if [[ -n "${tmp_unit:-}" && -f "$tmp_unit" ]]; then
+    case "$tmp_unit" in
+      /etc/systemd/system/.wptt-anti-ddos.service.*)
+        /bin/rm -f -- "${tmp_unit:?}" 2>/dev/null || true
+        ;;
+    esac
+    tmp_unit=""
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_cleanup_tmp
   exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
+_wptt_exit_menu() {
+  local code="${1:-0}"
+  local pause="${2:-enter}"
+  _wptt_cleanup_tmp
+  trap - EXIT INT TERM HUP
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    wptt_quay_ve_menu "$route_flag" "$code" "$pause"
+  fi
+  exit "$code"
+}
+
+_wptt_apply_selinux() {
+  local target="$1"
+  local mode=""
+  if command -v restorecon >/dev/null 2>&1 && command -v getenforce >/dev/null 2>&1; then
+    mode="$(getenforce 2>/dev/null || true)"
+    if [[ "$mode" == "Enforcing" || "$mode" == "Permissive" ]]; then
+      restorecon -F -- "$target" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 wptt_nft_save_persistent() {
-  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null
-  chmod 700 /etc/wptt/tmp 2>/dev/null
+  /bin/mkdir -p -m 700 -- /etc/wptt/tmp 2>/dev/null || return 1
   tmp_nft="$(mktemp -p /etc/wptt/tmp nftables_save_XXXXXX.conf)" || return 1
 
   {
@@ -55,10 +113,11 @@ wptt_nft_save_persistent() {
   } > "$tmp_nft"
 
   if nft -c -f "$tmp_nft" >/dev/null 2>&1; then
-    chmod 600 "$tmp_nft"
+    /bin/chmod 600 -- "$tmp_nft"
     /bin/mv -fT -- "$tmp_nft" /etc/nftables.conf
     tmp_nft=""
-    [[ -d /etc/sysconfig ]] && ln -sfn /etc/nftables.conf /etc/sysconfig/nftables.conf
+    _wptt_apply_selinux /etc/nftables.conf
+    [[ -d /etc/sysconfig ]] && /bin/ln -sfn /etc/nftables.conf /etc/sysconfig/nftables.conf
     return 0
   else
     /bin/rm -f -- "${tmp_nft:?}"
@@ -67,22 +126,21 @@ wptt_nft_save_persistent() {
   fi
 }
 
-route_flag="${1:-}"
 task_msg="Biên dịch Engine Golang Netlink O(1) và kích hoạt khiên chống DDoS"
 _runing "$task_msg"
 
 # 1. Kiểm tra kiến trúc Nftables
 if ! systemctl is-active --quiet nftables 2>/dev/null || ! nft list table inet blackblock >/dev/null 2>&1; then
   _runloi "$task_msg"
-  echo -e "\n${C_RED}❌ Lỗi: Máy chủ chưa kích hoạt kiến trúc Nftables của WPTangToc!${C_RESET}"
-  wptt_quay_ve_menu "$route_flag" 1 "enter"
+  printf '\n%b❌ Lỗi: Máy chủ chưa kích hoạt kiến trúc Nftables của WPTangToc!%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
 fi
 
 # 2. Tự động co giãn kích thước Set theo dung lượng RAM thực tế (Bảo vệ VPS 512MB)
 mem_total_kb=0
 if [[ -r /proc/meminfo ]]; then
   while IFS=': ' read -r key val _; do
-    if [[ "$key" == "MemTotal" ]]; then
+    if [[ "$key" == "MemTotal" && "${val:-}" =~ ^[0-9]+$ ]]; then
       mem_total_kb="$val"
       break
     fi
@@ -99,10 +157,10 @@ fi
 nft add set inet blackblock ddos_v4 "{ type ipv4_addr; size ${DDOS_SET_SIZE}; flags timeout; timeout 8h; comment \"Danh sach chan DDoS 8h IPv4\"; }" >/dev/null 2>&1 || true
 nft add set inet blackblock ddos_v6 "{ type ipv6_addr; size ${DDOS_SET_SIZE}; flags timeout; timeout 8h; comment \"Danh sach chan DDoS 8h IPv6\"; }" >/dev/null 2>&1 || true
 
-if ! nft list chain inet blackblock blackblock-chain-input 2>/dev/null | grep -q '@ddos_v4'; then
+if ! nft list chain inet blackblock blackblock-chain-input 2>/dev/null | grep -qF '@ddos_v4'; then
   nft add rule inet blackblock blackblock-chain-input ip saddr @ddos_v4 counter drop >/dev/null 2>&1 || true
 fi
-if ! nft list chain inet blackblock blackblock-chain-input 2>/dev/null | grep -q '@ddos_v6'; then
+if ! nft list chain inet blackblock blackblock-chain-input 2>/dev/null | grep -qF '@ddos_v6'; then
   nft add rule inet blackblock blackblock-chain-input ip6 saddr @ddos_v6 counter drop >/dev/null 2>&1 || true
 fi
 
@@ -111,74 +169,102 @@ wptt_nft_save_persistent || true
 # 4. Cài đặt trình biên dịch Golang nếu chưa có
 if ! command -v go >/dev/null 2>&1; then
   if command -v dnf >/dev/null 2>&1; then
-    dnf install -y golang >/dev/null 2>&1 || true
+    timeout 300 dnf install -y -q golang </dev/null >/dev/null 2>&1 || true
   elif command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y golang >/dev/null 2>&1 || true
+    timeout 300 env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq golang </dev/null >/dev/null 2>&1 || true
   fi
 fi
 
 if ! command -v go >/dev/null 2>&1; then
   _runloi "$task_msg"
-  echo -e "\n${C_RED}❌ Lỗi: Không thể cài đặt trình biên dịch Golang!${C_RESET}"
-  wptt_quay_ve_menu "$route_flag" 1 "enter"
+  printf '\n%b❌ Lỗi: Không thể cài đặt trình biên dịch Golang!%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
 fi
 
 # 5. Chuẩn bị thư mục Build an toàn
-src_file="/etc/wptt/bao-mat/nftables/anti.go"
-if [[ ! -f "$src_file" ]]; then
+if [[ ! -f "$SRC_FILE" ]]; then
   _runloi "$task_msg"
-  echo -e "\n${C_RED}❌ Lỗi: Không tìm thấy file mã nguồn $src_file!${C_RESET}"
-  wptt_quay_ve_menu "$route_flag" 1 "enter"
+  printf '\n%b❌ Lỗi: Không tìm thấy file mã nguồn %s!%b\n' "${C_RED}" "$SRC_FILE" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
 fi
 
-/bin/mkdir -p /etc/wptt/tmp 2>/dev/null
-chmod 700 /etc/wptt/tmp 2>/dev/null
+/bin/mkdir -p -m 700 -- /etc/wptt/tmp 2>/dev/null || true
 build_dir="$(mktemp -d -p /etc/wptt/tmp anti_ddos_build_XXXXXX)"
-/bin/cp -f -- "$src_file" "$build_dir/anti.go"
+if [[ -z "$build_dir" || ! -d "$build_dir" ]]; then
+  _runloi "$task_msg"
+  printf '\n%b❌ Lỗi: Không thể tạo thư mục build tạm!%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
+fi
+/bin/cp -f -- "$SRC_FILE" "$build_dir/anti.go"
 
-# Tự động nạp Public IPv4 & IPv6 của VPS vào Whitelist
-vps_ipv4="$(curl -4 -sfL --connect-timeout 3 --max-time 5 https://ipv4.icanhazip.com || curl -4 -sfL --connect-timeout 3 --max-time 5 https://checkip.amazonaws.com || true)"
-vps_ipv6="$(curl -6 -sfL --connect-timeout 3 --max-time 5 https://ipv6.icanhazip.com || true)"
+# Tự động nạp Public IPv4 & IPv6 hợp lệ của VPS vào Whitelist (chặn HTML rác làm hỏng code Go)
+vps_ipv4="$(curl -4 -sfL --connect-timeout 3 --max-time 5 https://ipv4.icanhazip.com 2>/dev/null || curl -4 -sfL --connect-timeout 3 --max-time 5 https://checkip.amazonaws.com 2>/dev/null || true)"
+vps_ipv6="$(curl -6 -sfL --connect-timeout 3 --max-time 5 https://ipv6.icanhazip.com 2>/dev/null || true)"
 vps_ipv4="${vps_ipv4//[[:space:]]/}"
 vps_ipv6="${vps_ipv6//[[:space:]]/}"
 
 inject_ips=""
-[[ -n "$vps_ipv4" ]] && inject_ips+="\"$vps_ipv4\": true,\n\t"
-[[ -n "$vps_ipv6" ]] && inject_ips+="\"$vps_ipv6\": true,\n\t"
+if [[ "$vps_ipv4" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  inject_ips+="\"${vps_ipv4}\": true,\n\t"
+fi
+if [[ "$vps_ipv6" =~ ^[0-9a-fA-F:]+$ && "$vps_ipv6" == *:* ]]; then
+  inject_ips+="\"${vps_ipv6}\": true,\n\t"
+fi
 
 if [[ -n "$inject_ips" ]]; then
   sed -i "s|// IP_VPS_HERE|${inject_ips}// IP_VPS_HERE|g" "$build_dir/anti.go"
 fi
 
 # Đảm bảo file error.log của OLS tồn tại
-/bin/mkdir -p /usr/local/lsws/logs 2>/dev/null
-[[ ! -f /usr/local/lsws/logs/error.log ]] && touch /usr/local/lsws/logs/error.log
+/bin/mkdir -p -- /usr/local/lsws/logs 2>/dev/null || true
+[[ ! -f /usr/local/lsws/logs/error.log ]] && /bin/touch -- /usr/local/lsws/logs/error.log
 
-# 6. Biên dịch Binary với độ ưu tiên I/O & CPU thấp (Nhường tài nguyên cho Web Server)
+# 6. Biên dịch Binary tĩnh (CGO_ENABLED=0) với độ ưu tiên I/O & CPU thấp
 if ! cd "$build_dir"; then
-  _runloi "Không thể truy cập thư mục biên dịch $build_dir"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _runloi "$task_msg"
+  printf '\n%b❌ Lỗi: Không thể truy cập thư mục biên dịch %s!%b\n' "${C_RED}" "$build_dir" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
 fi
 export GOPATH="$build_dir/gopath"
 export GOCACHE="$build_dir/gocache"
 
-nice -n 19 ionice -c3 go mod init wptt-anti-ddos >/dev/null 2>&1
-nice -n 19 ionice -c3 go get github.com/google/nftables@latest >/dev/null 2>&1 || \
-  nice -n 19 ionice -c3 go get github.com/google/nftables >/dev/null 2>&1
+timeout 60 nice -n 19 ionice -c3 go mod init wptt-anti-ddos >/dev/null 2>&1 || true
+timeout 180 nice -n 19 ionice -c3 go get github.com/google/nftables@latest >/dev/null 2>&1 || \
+  timeout 180 nice -n 19 ionice -c3 go get github.com/google/nftables >/dev/null 2>&1 || true
 
-if ! nice -n 19 ionice -c3 go build -ldflags="-s -w" -o wptt-anti-ddos anti.go >/dev/null 2>&1; then
+if ! timeout 300 env CGO_ENABLED=0 nice -n 19 ionice -c3 go build -ldflags="-s -w" -o wptt-anti-ddos anti.go >/dev/null 2>&1; then
   _runloi "$task_msg"
-  echo -e "\n${C_RED}❌ Lỗi: Biên dịch mã nguồn Golang thất bại. Vui lòng kiểm tra kết nối mạng!${C_RESET}"
-  wptt_quay_ve_menu "$route_flag" 1 "enter"
+  printf '\n%b❌ Lỗi: Biên dịch mã nguồn Golang thất bại. Vui lòng kiểm tra kết nối mạng!%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
 fi
 
-# 7. Cài đặt Binary nguyên tử và kích hoạt Systemd Service
-chmod 755 "$build_dir/wptt-anti-ddos"
-/bin/mv -fT -- "$build_dir/wptt-anti-ddos" /usr/local/bin/wptt-anti-ddos
+# 7. Cài đặt Binary nguyên tử (đúng SELinux context bin_t) và kích hoạt Systemd Service
+/bin/mkdir -p -m 755 -- /usr/local/bin
+staged_bin="$(mktemp -p /usr/local/bin .wptt-anti-ddos.XXXXXX)"
+if [[ -z "$staged_bin" ]] || ! /bin/cp -- "$build_dir/wptt-anti-ddos" "$staged_bin"; then
+  _runloi "$task_msg"
+  printf '\n%b❌ Lỗi: Không thể sao chép binary vào /usr/local/bin!%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
+fi
+
+/bin/chown root:root -- "$staged_bin"
+/bin/chmod 755 -- "$staged_bin"
+/bin/mv -fT -- "$staged_bin" "$BIN_DEST"
+staged_bin=""
+_wptt_apply_selinux "$BIN_DEST"
+
+cd / 2>/dev/null || true
 /bin/rm -rf -- "${build_dir:?}"
 build_dir=""
 
-cat > /etc/systemd/system/wptt-anti-ddos.service <<'EOF'
+tmp_unit="$(mktemp -p /etc/systemd/system .wptt-anti-ddos.service.XXXXXX)"
+if [[ -z "$tmp_unit" ]]; then
+  _runloi "$task_msg"
+  printf '\n%b❌ Lỗi: Không thể tạo file unit systemd tạm!%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
+fi
+
+cat > "$tmp_unit" <<'EOF'
 [Unit]
 Description=WPTangToc OLS Golang Anti-DDoS (Netlink Hash O(1) - 8h Timeout)
 After=network.target nftables.service lsws.service
@@ -197,17 +283,26 @@ MemoryMax=64M
 WantedBy=multi-user.target
 EOF
 
+/bin/chown root:root -- "$tmp_unit"
+/bin/chmod 644 -- "$tmp_unit"
+/bin/mv -fT -- "$tmp_unit" "$UNIT_DEST"
+tmp_unit=""
+_wptt_apply_selinux "$UNIT_DEST"
+
 systemctl daemon-reload >/dev/null 2>&1
 systemctl enable wptt-anti-ddos.service >/dev/null 2>&1
 systemctl restart wptt-anti-ddos.service >/dev/null 2>&1
+sleep 1
 
 if systemctl is-active --quiet wptt-anti-ddos.service; then
   _rundone "$task_msg"
-  wptt_logs "WARN" "Đã BẬT hệ thống chặn DDoS bằng Golang Netlink O(1) (Tự mở khóa sau 8h)."
-  echo -e "\n${C_GREEN}✔ Thành công! Khiên chống DDoS cấp Kernel (Khóa 8 giờ trên ddos_v4/v6) đã đi vào hoạt động.${C_RESET}"
-  wptt_quay_ve_menu "$route_flag" 0 "enter"
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "WARN" "Đã BẬT hệ thống chặn DDoS bằng Golang Netlink O(1) (Tự mở khóa sau 8h)."
+  fi
+  printf '\n%b✔ Thành công! Khiên chống DDoS cấp Kernel (Khóa 8 giờ trên ddos_v4/v6) đã đi vào hoạt động.%b\n' "${C_GREEN}" "${C_RESET}"
+  _wptt_exit_menu 0 "enter"
 else
   _runloi "$task_msg"
-  echo -e "\n${C_RED}❌ Lỗi: Service wptt-anti-ddos không thể khởi động. Kiểm tra bằng: journalctl -u wptt-anti-ddos${C_RESET}"
-  wptt_quay_ve_menu "$route_flag" 1 "enter"
+  printf '\n%b❌ Lỗi: Service wptt-anti-ddos không thể khởi động. Kiểm tra bằng: journalctl -u wptt-anti-ddos%b\n' "${C_RED}" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
 fi

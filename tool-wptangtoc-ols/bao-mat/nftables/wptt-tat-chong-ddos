@@ -4,39 +4,76 @@
 # @since: 2026
 # @description: Tắt và gỡ bỏ WPTangToc Anti-DDoS Golang (Bảo toàn danh sách chặn vĩnh viễn)
 
-export LANG=en_US.UTF-8
-export LC_ALL=en_US.UTF-8
+set -uo pipefail
+export LANG="en_US.UTF-8"
+export LC_ALL="en_US.UTF-8"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 stty iutf8 2>/dev/null || true
 umask 077
 
 # shellcheck source=/dev/null
-if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null; fi
+if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null || true; fi
+if declare -F wptt_load_main_conf >/dev/null 2>&1 && [[ -f /etc/wptt/.wptt.conf ]]; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
 # shellcheck source=/dev/null
-if [[ -f /etc/wptt/.wptt.conf ]]; then wptt_load_main_conf 2>/dev/null; fi
-# shellcheck source=/dev/null
-if [[ -f /etc/wptt/echo-color ]]; then . /etc/wptt/echo-color 2>/dev/null; fi
+if [[ -f /etc/wptt/echo-color ]]; then . /etc/wptt/echo-color 2>/dev/null || true; fi
 
+C_RED="${C_RED:-}"
+C_GREEN="${C_GREEN:-}"
+C_RESET="${C_RESET:-}"
+
+readonly BIN_DEST="/usr/local/bin/wptt-anti-ddos"
+readonly UNIT_DEST="/etc/systemd/system/wptt-anti-ddos.service"
+
+route_flag="${1:-}"
 tmp_nft=""
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM HUP
+
+_wptt_cleanup_tmp() {
   if [[ -n "${tmp_nft:-}" && -f "$tmp_nft" ]]; then
     case "$tmp_nft" in
       /etc/wptt/tmp/nftables_save_*)
-        /bin/rm -f -- "${tmp_nft:?}"
+        /bin/rm -f -- "${tmp_nft:?}" 2>/dev/null || true
         ;;
     esac
+    tmp_nft=""
   fi
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_cleanup_tmp
   exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
+_wptt_exit_menu() {
+  local code="${1:-0}"
+  local pause="${2:-enter}"
+  _wptt_cleanup_tmp
+  trap - EXIT INT TERM HUP
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    wptt_quay_ve_menu "$route_flag" "$code" "$pause"
+  fi
+  exit "$code"
+}
+
+_wptt_apply_selinux() {
+  local target="$1"
+  local mode=""
+  if command -v restorecon >/dev/null 2>&1 && command -v getenforce >/dev/null 2>&1; then
+    mode="$(getenforce 2>/dev/null || true)"
+    if [[ "$mode" == "Enforcing" || "$mode" == "Permissive" ]]; then
+      restorecon -F -- "$target" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 wptt_nft_save_persistent() {
-  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null
-  chmod 700 /etc/wptt/tmp 2>/dev/null
+  /bin/mkdir -p -m 700 -- /etc/wptt/tmp 2>/dev/null || return 1
   tmp_nft="$(mktemp -p /etc/wptt/tmp nftables_save_XXXXXX.conf)" || return 1
 
   {
@@ -47,10 +84,11 @@ wptt_nft_save_persistent() {
   } > "$tmp_nft"
 
   if nft -c -f "$tmp_nft" >/dev/null 2>&1; then
-    chmod 600 "$tmp_nft"
+    /bin/chmod 600 -- "$tmp_nft"
     /bin/mv -fT -- "$tmp_nft" /etc/nftables.conf
     tmp_nft=""
-    [[ -d /etc/sysconfig ]] && ln -sfn /etc/nftables.conf /etc/sysconfig/nftables.conf
+    _wptt_apply_selinux /etc/nftables.conf
+    [[ -d /etc/sysconfig ]] && /bin/ln -sfn /etc/nftables.conf /etc/sysconfig/nftables.conf
     return 0
   else
     /bin/rm -f -- "${tmp_nft:?}"
@@ -59,19 +97,27 @@ wptt_nft_save_persistent() {
   fi
 }
 
-route_flag="${1:-}"
 task_msg="Gỡ bỏ hệ thống quét Log chặn DDoS Golang"
 _runing "$task_msg"
 
-# 1. Dừng và gỡ bỏ Systemd Service
-if systemctl is-active --quiet wptt-anti-ddos.service 2>/dev/null || systemctl is-enabled --quiet wptt-anti-ddos.service 2>/dev/null; then
+# 1. Dừng, vô hiệu hóa và dọn sạch Systemd Service + Binary (Idempotent)
+if command -v systemctl >/dev/null 2>&1; then
   systemctl stop wptt-anti-ddos.service >/dev/null 2>&1 || true
   systemctl disable wptt-anti-ddos.service >/dev/null 2>&1 || true
 fi
 
-/bin/rm -f /etc/systemd/system/wptt-anti-ddos.service
-systemctl daemon-reload >/dev/null 2>&1 || true
-/bin/rm -f /usr/local/bin/wptt-anti-ddos
+/bin/rm -f -- "$UNIT_DEST" "$BIN_DEST" 2>/dev/null || true
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed wptt-anti-ddos.service >/dev/null 2>&1 || true
+fi
+
+if [[ -e "$UNIT_DEST" || -e "$BIN_DEST" ]]; then
+  _runloi "$task_msg"
+  printf '\n%b❌ Lỗi: Không thể xóa bỏ hoàn toàn service hoặc binary %s!%b\n' "${C_RED}" "$BIN_DEST" "${C_RESET}"
+  _wptt_exit_menu 1 "enter"
+fi
 
 # 2. Xóa Rule tham chiếu trước, sau đó xả và xóa Set ddos_v4 / ddos_v6
 if command -v nft >/dev/null 2>&1 && nft list table inet blackblock >/dev/null 2>&1; then
@@ -87,10 +133,16 @@ if command -v nft >/dev/null 2>&1 && nft list table inet blackblock >/dev/null 2
     fi
   done
 
-  wptt_nft_save_persistent || true
+  if ! wptt_nft_save_persistent; then
+    _runloi "$task_msg"
+    printf '\n%b❌ Lỗi: Đã gỡ service nhưng không thể lưu cấu hình Nftables xuống /etc/nftables.conf!%b\n' "${C_RED}" "${C_RESET}"
+    _wptt_exit_menu 1 "enter"
+  fi
 fi
 
 _rundone "$task_msg"
-wptt_logs "INFO" "Đã TẮT hệ thống quét Log OLS chặn DDoS bằng Golang."
-echo -e "\n${C_GREEN}✔ Đã tắt hệ thống Anti-DDoS và giải phóng bộ đệm ddos_v4/v6 thành công.${C_RESET}"
-wptt_quay_ve_menu "$route_flag" 0 "enter"
+if declare -F wptt_logs >/dev/null 2>&1; then
+  wptt_logs "INFO" "Đã TẮT hệ thống quét Log OLS chặn DDoS bằng Golang."
+fi
+printf '\n%b✔ Đã tắt hệ thống Anti-DDoS và giải phóng bộ đệm ddos_v4/v6 thành công.%b\n' "${C_GREEN}" "${C_RESET}"
+_wptt_exit_menu 0 "enter"
