@@ -1,0 +1,266 @@
+#!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @email: giatuan@wptangtoc.com
+# @description: Thư viện tải, xác thực (GPG + SHA256 + Fingerprint Pinning) và cài đặt Rclone dùng chung
+# @since: 2026
+
+# Hàm dọn dẹp thư mục tạm an toàn (allowlist đường dẫn)
+_wptt_rclone_cleanup_workdir() {
+  local work_dir="${1:-}"
+  if [[ -n "$work_dir" && -d "$work_dir" ]]; then
+    case "$work_dir" in
+      /etc/wptt/tmp/rclone-install-*)
+        /bin/rm -rf -- "${work_dir:?}" 2>/dev/null || true
+        ;;
+    esac
+  fi
+}
+
+# Hàm tải Rclone có hiển thị thanh tiến trình pv (nếu có) và tạm dừng spinner
+wptt_download_rclone_ux() {
+  local url="${1:-}"
+  local output_file="${2:-}"
+  local phienban="${3:-}"
+  local fsize dl_status
+
+  if [[ -z "$url" || -z "$output_file" ]]; then
+    return 1
+  fi
+
+  # Dùng tail -n 1 để luôn lấy Content-Length cuối cùng sau khi Redirect
+  fsize="$(curl -fsSIL --connect-timeout 5 --max-time 10 --proto '=https' --tlsv1.2 "$url" 2>/dev/null | grep -i '^content-length:' | tail -n 1 | awk '{print $2}' | tr -d '\r')"
+
+  declare -F _wptt_pause_spinner >/dev/null 2>&1 && _wptt_pause_spinner
+  if command -v pv >/dev/null 2>&1 && [[ "$fsize" =~ ^[0-9]+$ ]] && (( fsize > 0 )); then
+    curl -fsSL --connect-timeout 5 --max-time 600 --speed-limit 102400 --speed-time 8 --proto '=https' --tlsv1.2 "$url" \
+      | pv -s "$fsize" -N "Tải Rclone v${phienban}" -p -t -e -r -b -w 90 >"$output_file"
+    dl_status="${PIPESTATUS[0]}"
+    printf '\033[1A\033[2K\r'
+  else
+    curl -fsSL --connect-timeout 5 --max-time 600 --retry 2 --retry-delay 2 --proto '=https' --tlsv1.2 "$url" -o "$output_file"
+    dl_status=$?
+    printf '\033[1A\033[2K\r'
+  fi
+  declare -F _wptt_resume_spinner >/dev/null 2>&1 && _wptt_resume_spinner
+
+  return "$dl_status"
+}
+
+# Hàm cài đặt dependency còn thiếu cho quá trình tải & xác thực Rclone
+_wptt_rclone_ensure_deps() {
+  local cmd os_id="" os_id_like=""
+  local -a pkgs=()
+
+  if [[ -r /etc/os-release ]]; then
+    os_id="$(awk -F= '$1=="ID"{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null)"
+    os_id_like="$(awk -F= '$1=="ID_LIKE"{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null)"
+  fi
+
+  for cmd in curl gpg unzip; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      if [[ -f /etc/redhat-release || "$os_id_like" == *rhel* || "$os_id_like" == *fedora* ]]; then
+        pkgs=("$cmd")
+        [[ "$cmd" == "gpg" ]] && pkgs=("gnupg2")
+        if command -v dnf >/dev/null 2>&1; then
+          dnf install -y -q "${pkgs[@]}" >/dev/null 2>&1 || true
+        elif command -v yum >/dev/null 2>&1; then
+          yum install -y -q "${pkgs[@]}" >/dev/null 2>&1 || true
+        fi
+      elif [[ -f /etc/debian_version || "$os_id" == "ubuntu" || "$os_id" == "debian" || "$os_id_like" == *debian* ]]; then
+        pkgs=("$cmd")
+        # Ubuntu/Debian cần thêm gpg-agent và dirmngr cho gnupg
+        [[ "$cmd" == "gpg" ]] && pkgs=("gnupg" "gpg-agent" "dirmngr")
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}" >/dev/null 2>&1 || true
+      fi
+
+      if ! command -v "$cmd" >/dev/null 2>&1; then
+        _runloi "Lỗi: Không thể cài đặt công cụ bắt buộc ($cmd)."
+        return 1
+      fi
+    fi
+  done
+
+  return 0
+}
+
+# Hàm chính: Tải, xác thực GPG + SHA256 + Fingerprint Pinning và cài đặt Rclone (atomic)
+wptt_install_rclone() {
+  local phienban cpu_arch file_zip sha256_file
+  local rclone_gpg_fingerprint="FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA"
+  local rclone_gpg_dir="/etc/wptt/rclone"
+  local rclone_gpg_key="${rclone_gpg_dir}/rclone-release-key.asc"
+  local work_dir="" gpg_home="" file_zip_path="" sha256_path=""
+  local url_1 url_2 sha256_url url
+  local imported_fpr gpg_status_file sha256_line expected_sha256 actual_sha256
+  local rclone_archive_dir extract_dir tmp_bin
+  local success_download=0
+
+  _runing "Đang cài đặt và đồng bộ hóa công cụ Rclone..."
+
+  /bin/rm -rf -- /root/.config/rclone /usr/sbin/rclone /usr/bin/rclone
+  /bin/mkdir -p /root/.config/rclone /etc/wptt/tmp || {
+    _runloi "Không thể khởi tạo thư mục cấu hình hoặc thư mục tạm /etc/wptt/tmp"
+    return 1
+  }
+  /bin/chmod 700 /root/.config/rclone /etc/wptt/tmp
+
+  if ! _wptt_rclone_ensure_deps; then
+    return 1
+  fi
+
+  phienban="$(curl --fail --silent --connect-timeout 5 --max-time 10 --proto '=https' --tlsv1.2 https://downloads.rclone.org/version.txt 2>/dev/null | awk '{print $2}' | tr -d 'v\r')"
+  if [[ ! "$phienban" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    phienban="1.75.1"
+  fi
+
+  case "$(uname -m)" in
+    aarch64|arm64)
+      cpu_arch="linux-arm64"
+      ;;
+    x86_64|amd64)
+      cpu_arch="linux-amd64"
+      ;;
+    *)
+      _runloi "Kiến trúc CPU không được hỗ trợ ($(uname -m))."
+      return 1
+      ;;
+  esac
+
+  file_zip="rclone-v${phienban}-${cpu_arch}.zip"
+  sha256_file="SHA256SUMS"
+  rclone_archive_dir="rclone-v${phienban}-${cpu_arch}"
+
+  if ! /bin/mkdir -p "$rclone_gpg_dir" || ! /bin/chmod 700 "$rclone_gpg_dir"; then
+    _runloi "Không thể tạo thư mục lưu GPG key Rclone."
+    return 1
+  fi
+
+  work_dir="$(mktemp -d /etc/wptt/tmp/rclone-install-XXXXXX)" || {
+    _runloi "Không thể tạo thư mục tạm trong /etc/wptt/tmp."
+    return 1
+  }
+  /bin/chmod 700 "$work_dir"
+
+  gpg_home="${work_dir}/gpg"
+  extract_dir="${work_dir}/extract"
+  file_zip_path="${work_dir}/${file_zip}"
+  sha256_path="${work_dir}/${sha256_file}"
+  /bin/mkdir -m 700 "$gpg_home" "$extract_dir" || {
+    _wptt_rclone_cleanup_workdir "$work_dir"
+    _runloi "Không thể khởi tạo không gian xác thực tạm."
+    return 1
+  }
+
+  url_1="https://github.com/rclone/rclone/releases/download/v${phienban}/${file_zip}"
+  url_2="https://downloads.rclone.org/v${phienban}/${file_zip}"
+  sha256_url="https://downloads.rclone.org/v${phienban}/SHA256SUMS"
+
+  # Tải và xác thực Fingerprint Public Key
+  if [[ ! -s "$rclone_gpg_key" ]]; then
+    if ! curl -sfL --connect-timeout 10 --max-time 30 --proto '=https' --tlsv1.2 -o "${work_dir}/rclone-release-key.asc" "https://rclone.org/KEYS"; then
+      _wptt_rclone_cleanup_workdir "$work_dir"
+      _runloi "Không thể tải public key Rclone."
+      return 1
+    fi
+    /bin/chmod 600 "${work_dir}/rclone-release-key.asc"
+    /bin/mv -f -T -- "${work_dir}/rclone-release-key.asc" "$rclone_gpg_key" || {
+      _wptt_rclone_cleanup_workdir "$work_dir"
+      _runloi "Không thể lưu public key Rclone."
+      return 1
+    }
+  fi
+
+  if ! gpg --homedir "$gpg_home" --batch --quiet --import "$rclone_gpg_key" >/dev/null 2>&1; then
+    _wptt_rclone_cleanup_workdir "$work_dir"
+    _runloi "Lỗi import public key Rclone."
+    return 1
+  fi
+
+  imported_fpr="$(gpg --homedir "$gpg_home" --batch --with-colons --fingerprint 2>/dev/null | awk -F: '$1=="fpr"{print $10}' | grep -Fx -- "$rclone_gpg_fingerprint" | head -n 1)"
+  if [[ "$imported_fpr" != "$rclone_gpg_fingerprint" ]]; then
+    _wptt_rclone_cleanup_workdir "$work_dir"
+    _runloi "Fingerprint public key Rclone không khớp!"
+    return 1
+  fi
+
+  printf '\n'
+
+  for url in "$url_1" "$url_2"; do
+    /bin/rm -f -- "$file_zip_path" "$sha256_path"
+
+    _runing "Đang tải và xác thực bảo mật Rclone (GPG & SHA256)..."
+    if ! wptt_download_rclone_ux "$url" "$file_zip_path" "$phienban"; then
+      printf '\033[1A\033[2K\r'
+      continue
+    fi
+
+    if ! curl -fsSL --connect-timeout 5 --max-time 60 --retry 2 --retry-delay 2 --proto '=https' --tlsv1.2 "$sha256_url" -o "$sha256_path"; then
+      printf '\033[1A\033[2K\r'
+      continue
+    fi
+    /bin/chmod 600 "$sha256_path"
+
+    # GPG VERIFY
+    gpg_status_file="${gpg_home}/verify-status"
+    /bin/rm -f -- "$gpg_status_file"
+    if ! gpg --homedir "$gpg_home" --batch --status-fd 1 --verify "$sha256_path" >"$gpg_status_file" 2>/dev/null \
+      || ! grep -q '^\[GNUPG:\] GOODSIG ' "$gpg_status_file" \
+      || ! grep -q "^\[GNUPG:\] VALIDSIG ${rclone_gpg_fingerprint} " "$gpg_status_file"; then
+      printf '\033[1A\033[2K\r'
+      continue
+    fi
+
+    # SHA256 VERIFY
+    sha256_line="$(grep -F -- "$file_zip" "$sha256_path" | head -n 1)"
+    expected_sha256="$(printf '%s\n' "$sha256_line" | awk '{print $1}')"
+    actual_sha256="$(sha256sum "$file_zip_path" | awk '{print $1}')"
+
+    if [[ -z "$sha256_line" || ! "$expected_sha256" =~ ^[A-Fa-f0-9]{64}$ || "$actual_sha256" != "$expected_sha256" ]]; then
+      printf '\033[1A\033[2K\r'
+      continue
+    fi
+
+    # ZIP INTEGRITY
+    if ! unzip -t "$file_zip_path" >/dev/null 2>&1 \
+      || ! unzip -Z1 "$file_zip_path" 2>/dev/null | grep -Fx -- "${rclone_archive_dir}/rclone" >/dev/null; then
+      printf '\033[1A\033[2K\r'
+      continue
+    fi
+
+    printf '\033[1A\033[2K\r'
+    printf '\033[1A\033[2K\r'
+    success_download=1
+    break
+  done
+
+  if (( success_download == 0 )); then
+    _wptt_rclone_cleanup_workdir "$work_dir"
+    _runloi "Cài đặt Rclone"
+    printf '%bLỗi: Quá trình tải hoặc xác thực bảo mật Rclone thất bại.%b\n' "${C_RED:-}" "${C_RESET:-}"
+    return 1
+  fi
+
+  # ==============================================================================
+  # EXTRACT SAU KHI ĐÃ VERIFY VÀ CÀI ĐẶT (ATOMIC)
+  # ==============================================================================
+  if ! unzip -oq "$file_zip_path" -d "$extract_dir"; then
+    _wptt_rclone_cleanup_workdir "$work_dir"
+    _runloi "Lỗi giải nén."
+    return 1
+  fi
+
+  tmp_bin="/usr/sbin/.rclone.tmp.$$"
+  if ! install -o root -g root -m 0755 "${extract_dir}/${rclone_archive_dir}/rclone" "$tmp_bin" \
+    || ! /bin/mv -f -T -- "$tmp_bin" /usr/sbin/rclone; then
+    /bin/rm -f -- "$tmp_bin" 2>/dev/null || true
+    _wptt_rclone_cleanup_workdir "$work_dir"
+    _runloi "Không thể cài đặt Rclone."
+    return 1
+  fi
+
+  _wptt_rclone_cleanup_workdir "$work_dir"
+  _rundone "Cài đặt nền tảng Rclone ${phienban} thành công (GPG + SHA256 Verified)"
+  return 0
+}
