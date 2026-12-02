@@ -82,11 +82,14 @@ in_log_neu_loi() {
 # =================================================================
 
 @test "Integration: Chặn quét nếu Website không tồn tại" {
-  run bash "$SCRIPT_TEST" "domain-khong-ton-tai.com"
-  
-  in_log_neu_loi 0
-  [ "$status" -eq 0 ] # Kịch bản của bác dùng exit 0 khi không tìm thấy domain
-  [[ "$output" =~ "Không tìm thấy cấu hình website" ]]
+  run /bin/bash "$SCRIPT_TEST" "domain-khong-ton-tai.com"
+
+  if [ "$status" -ne 1 ]; then
+    echo "Kỳ vọng mã lỗi 1 nhưng nhận được: $status" >&2
+    echo "$output" >&2
+  fi
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Không tìm thấy cấu hình website"* ]]
 }
 
 # =================================================================
