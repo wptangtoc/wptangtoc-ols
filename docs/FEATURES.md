@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.7)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.8)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.7**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.8**.
 
 ---
 
@@ -4939,15 +4939,15 @@ Bạn không cần phải là một chuyên gia về Regex (Biểu thức chính
 - **Tệp nguồn:** `/etc/wptt/bao-mat/wptt-scan-virus`
 
 ```text
-YARA Engine
-Đây là hệ thống rà quét mã độc cực kỳ tối ưu và thông minh dành riêng cho WordPress.
-Lợi ích khi sử dụng công cụ này so với các kiểu quét truyền thống:
+  YARA Engine
+  Đây là hệ thống rà quét mã độc cực kỳ tối ưu và thông minh dành riêng cho WordPress.
+  Lợi ích khi sử dụng công cụ này so với các kiểu quét truyền thống:
 
-* Quét siêu nhanh và không tốn RAM: Vì không cần chạy ngầm bất cứ tiến trình nào như ClamAV nên máy chủ của bạn sẽ luôn nhẹ nhàng, không bao giờ lo bị sập VPS do tốn tài nguyên.
+- Quét siêu nhanh và không tốn RAM: Vì không cần chạy ngầm bất cứ tiến trình nào như ClamAV nên máy chủ của bạn sẽ luôn nhẹ nhàng, không bao giờ lo bị sập VPS do tốn tài nguyên.
 
-* Không bao giờ làm chậm website: Hệ thống được thiết lập để tự động hạ độ ưu tiên xuống mức thấp nhất, tức là chỉ tận dụng CPU và ổ cứng khi máy chủ đang rảnh rỗi.
+- Không bao giờ làm chậm website: Hệ thống được thiết lập để tự động hạ độ ưu tiên xuống mức thấp nhất, tức là chỉ tận dụng CPU và ổ cứng khi máy chủ đang rảnh rỗi.
 
-* Chính xác tuyệt đối và không báo nhầm: Nhờ kết hợp với WP-CLI để kiểm tra tính toàn vẹn của mã nguồn, hệ thống sẽ bỏ qua những file chuẩn sạch 100 phần trăm từ WordPress và chỉ tập trung vào các thư mục nghi ngờ hoặc file bị sửa đổi.
+- Chính xác tuyệt đối và không báo nhầm: Nhờ kết hợp với WP-CLI để kiểm tra tính toàn vẹn của mã nguồn, hệ thống sẽ bỏ qua những file chuẩn sạch 100 phần trăm từ WordPress và chỉ tập trung vào các thư mục nghi ngờ hoặc file bị sửa đổi.
 ```
 
 ---

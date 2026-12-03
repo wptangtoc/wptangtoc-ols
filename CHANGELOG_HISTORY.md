@@ -1,3 +1,17 @@
+## 🚀 Phiên bản 8.4.2.8
+
+## WPTangToc OLS v8.4.2.8
+
+🐛 Sửa lỗi
+- Khắc phục lỗi xử lý lệnh văn bản trong tính năng quét bảo mật YARA Core, giúp hệ thống kiểm tra và phát hiện mã độc vận hành ổn định, chính xác và không bị gián đoạn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.7
 
 ## WPTangToc OLS 8.4.2.7
