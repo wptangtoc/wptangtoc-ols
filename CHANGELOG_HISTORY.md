@@ -1,3 +1,24 @@
+## 🚀 Phiên bản 8.4.2.9
+
+### 🚀 Tính năng mới
+- Nâng cao độ ổn định và cải tiến tính năng nhân bản website, giúp quá trình sao chép diễn ra mượt mà, nhanh chóng và chính xác hơn.
+
+### 🛠️ Tối ưu hệ thống
+- Chuẩn hóa toàn diện thư viện quản lý tên miền, giúp hệ thống xử lý các tác vụ liên quan đến domain đồng bộ và hiệu quả hơn.
+- Cải tiến hiển thị định dạng UTF-8, nâng cao trải nghiệm quản trị qua giao diện dòng lệnh trực quan, rõ ràng hơn.
+
+### 🐛 Sửa lỗi
+- Nâng cấp cơ chế gọi biến an toàn hơn, tăng cường độ vững chắc và bảo mật cho mã nguồn hệ thống.
+- Chuẩn hóa hàm xử lý giúp ngắt sớm và ngăn chặn hiệu quả các nỗ lực tấn công SQL Injection vào cơ sở dữ liệu.
+- Cải tiến hệ thống quét virus và mã độc YARA, thu hẹp các điểm mù giúp phát hiện phần mềm độc hại chính xác và bảo vệ website toàn diện hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.8
 
 ## WPTangToc OLS v8.4.2.8
