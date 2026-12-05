@@ -6,6 +6,8 @@
 #                 Allow LSCache crawler
 #=======================================================
 
+. /etc/wptt-user/core-functions 2>/dev/null
+
 AGENTDESKTOP='User-Agent: lscache_runner'
 AGENTMOBILE='User-Agent: lscache_runner iPhone'
 SVALUE="0.1"
@@ -390,7 +392,7 @@ function validmap() {
   CURL_OUTPUT=$(${CURL_CMD} ${CURL_MAX_CONNECTION_TIMEOUT} ${SITEMAP} --connect-to "${domain_host}::127.0.0.1:443" --connect-to "${domain_host}::127.0.0.1:80" -A "WPTangToc OLS preload cache check" 2>/dev/null) || CURL_RETURN_CODE=$?
 
   if [ ${CURL_RETURN_CODE} -ne 0 ]; then
-    . /etc/wptt/.wptt.conf
+    wptt_load_main_conf 2>/dev/null
     if [[ $ngon_ngu = '' ]]; then
       ngon_ngu='vi'
     fi
@@ -408,7 +410,7 @@ function validmap() {
     HTTPCODE=$(echo "${CURL_OUTPUT}" | grep 'HTTP' | tail -1 | awk '{print $2}')
     if [ "${HTTPCODE}" != '200' ]; then
 
-      . /etc/wptt/.wptt.conf
+      wptt_load_main_conf 2>/dev/null
       if [[ $ngon_ngu = '' ]]; then
         ngon_ngu='vi'
       fi
