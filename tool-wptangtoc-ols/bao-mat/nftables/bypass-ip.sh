@@ -4,8 +4,6 @@
 # @since: 2026
 # @description: Bypass IP trên Nftables
 
-export LANG=en_US.UTF-8
-export LC_ALL=en_US.UTF-8
 stty iutf8 2>/dev/null || true
 
 # shellcheck source=/dev/null

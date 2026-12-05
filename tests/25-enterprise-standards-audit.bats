@@ -210,3 +210,29 @@ _collect_repo_scripts() {
     return 1
   fi
 }
+
+@test "Enterprise 11. [Locale Portability] Cấm ép cứng export LANG/LC_ALL=en_US.UTF-8 và anti-pattern 'export LC_ALL=... || export ...'" {
+  local hardcoded_hits="" broken_or_hits=""
+  local -a targets=(
+    "$REPO_ROOT/tool-wptangtoc-ols"
+    "$REPO_ROOT/tool-wptangtoc-ols-user"
+    "$REPO_ROOT/wptangtoc-ols"
+    "$REPO_ROOT/wptangtoc-ols-ubuntu"
+    "$REPO_ROOT/wptangtoc-ols-almalinux"
+    "$REPO_ROOT/wptangtoc-ols-almalinux-9"
+    "$REPO_ROOT/wptangtoc-ols-almalinux-10"
+  )
+
+  hardcoded_hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    '^[[:space:]]*export[[:space:]]+(LANG|LC_ALL|LC_CTYPE)=["'\'']?en_US\.UTF-8' \
+    "${targets[@]}" 2>/dev/null || true)"
+
+  broken_or_hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    '^[[:space:]]*export[[:space:]]+(LANG|LC_ALL)=[^#\n]*\|\|[[:space:]]*export[[:space:]]+(LANG|LC_ALL)=' \
+    "${targets[@]}" 2>/dev/null || true)"
+
+  if [[ -n "$hardcoded_hits" || -n "$broken_or_hits" ]]; then
+    printf '\n[LỖI LOCALE PORTABILITY]:\n%s\n%s\n' "$hardcoded_hits" "$broken_or_hits" >&3
+    return 1
+  fi
+}

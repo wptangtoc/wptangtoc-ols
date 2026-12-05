@@ -1,7 +1,10 @@
 #!/bin/bash
 # @description: Chặn IP thủ công bằng Nftables (Bản Enterprise)
 
-export LANG=en_US.UTF-8
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null || true
+fi
 
 # Hàm kiểm tra IP hợp lệ bằng Pure Bash (IPv4 & IPv6 & CIDR)
 wptt_validate_ip() {

@@ -505,8 +505,23 @@ while [[ -n "${1:-}" ]]; do
     ;;
   -e | --escape)
     ESCAPE='ON'
-    export LC_CTYPE=en_US.UTF-8
-    export LC_ALL=en_US.UTF-8
+    if declare -F wptt_init_locale >/dev/null 2>&1; then
+      wptt_init_locale
+    elif [[ -r /etc/wptt/core-functions ]]; then
+      # shellcheck source=/dev/null
+      . /etc/wptt/core-functions 2>/dev/null || true
+    else
+      _wptt_esc_loc=""
+      for _wptt_cand in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+        if [[ -z "$(LC_ALL="$_wptt_cand" "${BASH:-/bin/bash}" -c ':' 2>&1)" ]]; then
+          _wptt_esc_loc="$_wptt_cand"
+          break
+        fi
+      done
+      export LANG="${_wptt_esc_loc:-C}"
+      export LC_ALL="${_wptt_esc_loc:-C}"
+      unset LC_CTYPE _wptt_esc_loc _wptt_cand
+    fi
     ;;
   -v | --verbose)
     VERBOSE='ON'

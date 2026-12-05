@@ -4,8 +4,10 @@
 # @since: 2026
 # @description: Mở khóa IP thủ công đa tầng bằng Nftables (blackaction + ddos + synflood/httpflood)
 
-export LANG=en_US.UTF-8
-export LC_ALL=en_US.UTF-8
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null || true
+fi
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 077
 

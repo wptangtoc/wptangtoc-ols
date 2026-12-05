@@ -576,8 +576,9 @@ while [ ! -z "${1}" ]; do
     ;;
   -e | --escape)
     ESCAPE='ON'
-    export LC_CTYPE=en_US.UTF-8
-    export LC_ALL=en_US.UTF-8
+    if declare -F wptt_init_locale >/dev/null 2>&1; then
+      wptt_init_locale
+    fi
     ;;
   -v | --verbose)
     VERBOSE='ON'
