@@ -34,12 +34,18 @@ if [[ -f /etc/wptt/echo-color ]]; then . /etc/wptt/echo-color 2>/dev/null; fi
 
 TEMP_CNF_ROOT=""
 tmp_conf_httpd=""
+tmp_sshd=""
+tmp_dump_err=""
+tmp_imp_err=""
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
   [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]] && /bin/rm -f -- "${TEMP_CNF_ROOT:?}"
   [[ -n "${tmp_conf_httpd:-}" && -f "$tmp_conf_httpd" ]] && /bin/rm -f -- "${tmp_conf_httpd:?}"
+  [[ -n "${tmp_sshd:-}" && -f "$tmp_sshd" ]] && /bin/rm -f -- "${tmp_sshd:?}"
+  [[ -n "${tmp_dump_err:-}" && -f "$tmp_dump_err" ]] && /bin/rm -f -- "${tmp_dump_err:?}"
+  [[ -n "${tmp_imp_err:-}" && -f "$tmp_imp_err" ]] && /bin/rm -f -- "${tmp_imp_err:?}"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -129,14 +135,213 @@ if [[ "$NAME" == "$NAME2" ]]; then
 fi
 
 # ==============================================================================
-# 3. KIỂM TRA DỊCH VỤ & XỬ LÝ GHI ĐÈ
+# 3. KIỂM TRA DỊCH VỤ, DUNG LƯỢNG Ổ ĐĨA (PREFLIGHT) & XỬ LÝ GHI ĐÈ
 # ==============================================================================
 wptt_check_mariadb "$route_flag"
 wptt_check_lsws "$route_flag"
 
+_wptt_clone_fmt_kb() {
+  local kb="${1:-0}"
+  [[ "$kb" =~ ^[0-9]+$ ]] || kb=0
+  if ((kb >= 1048576)); then
+    local gb_int=$((kb / 1048576))
+    local gb_dec=$(((kb % 1048576) * 100 / 1048576))
+    printf '%d.%02d GB' "$gb_int" "$gb_dec"
+  else
+    local mb=$(((kb + 512) / 1024))
+    printf '%d MB' "$mb"
+  fi
+}
+
+_wptt_clone_du_kb() {
+  local target_path="$1"
+  [[ -d "$target_path" ]] || { printf '0\n'; return 0; }
+  local raw=""
+  if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then
+    raw="$(LC_ALL=C ionice -c 3 nice -n 19 du -sk -- "$target_path" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+  else
+    raw="$(LC_ALL=C du -sk -- "$target_path" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+  fi
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf '0\n'
+  fi
+}
+
+_wptt_clone_db_size_kb() {
+  local db_name="$1"
+  if [[ -z "$db_name" || ! "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || ! command -v mariadb >/dev/null 2>&1; then
+    printf '0\n'
+    return 0
+  fi
+
+  local root_pass="" cnf_tmp="" db_kb=""
+  root_pass="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || true)"
+  [[ -z "$root_pass" ]] && root_pass="${database_admin_password:-}"
+
+  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
+  chmod 700 /etc/wptt/tmp 2>/dev/null || true
+  umask 077
+  cnf_tmp="$(mktemp -p /etc/wptt/tmp wptt_dbsize_XXXXXX.cnf 2>/dev/null || mktemp /tmp/wptt_dbsize_XXXXXX.cnf 2>/dev/null || true)"
+  umask 022
+  if [[ -z "$cnf_tmp" ]]; then
+    printf '0\n'
+    return 0
+  fi
+
+  cat >"$cnf_tmp" <<EOF
+[client]
+user="${database_admin_username:-root}"
+password="${root_pass}"
+host=localhost
+EOF
+
+  db_kb="$(mariadb --defaults-extra-file="$cnf_tmp" --ssl-verify-server-cert=false -Nse \
+    "SELECT COALESCE(CEIL(SUM(data_length + index_length) / 1024), 0) FROM information_schema.TABLES WHERE table_schema = '${db_name}';" \
+    2>/dev/null || true)"
+  /bin/rm -f -- "${cnf_tmp:?}" 2>/dev/null || true
+
+  if [[ "$db_kb" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$db_kb"
+  else
+    printf '0\n'
+  fi
+}
+
+# Kiểm tra dung lượng ổ đĩa đích (df -Pk) so với dung lượng web nguồn (du -sk + DB)
+# Chạy TRƯỚC khi xóa web đích ghi đè và TRƯỚC khi tạo user/vhost/DB để tránh đầy 100% phân vùng /
+wptt_clone_preflight_disk_check() {
+  local src_domain="$1"
+  local dst_domain="$2"
+  local is_overwrite="${3:-0}"
+
+  local lsws_base="${WPTT_LSWS_DIR:-/usr/local/lsws}"
+  local vhost_base="${WPTT_VHOST_DIR:-/etc/wptt/vhost}"
+  local mysql_datadir="${WPTT_MYSQL_DATADIR:-/var/lib/mysql}"
+  local src_html="${lsws_base}/${src_domain}/html"
+  local dst_html="${lsws_base}/${dst_domain}/html"
+  local target_mount="$lsws_base"
+  [[ -d "$target_mount" ]] || target_mount="/"
+
+  local task_disk="Kiểm tra dung lượng ổ đĩa trước khi nhân bản ${src_domain}"
+  declare -F _runing >/dev/null 2>&1 && _runing "$task_disk"
+
+  if [[ ! -d "$src_html" ]]; then
+    declare -F _runloi >/dev/null 2>&1 && _runloi "$task_disk"
+    echo -e "\n${C_RED:-}❌ Lỗi: Không tìm thấy thư mục mã nguồn ${src_html}!${C_RESET:-}" >&2
+    return 1
+  fi
+
+  local src_files_kb=0 src_db_kb=0
+  src_files_kb="$(_wptt_clone_du_kb "$src_html")"
+
+  # Nếu không dùng SQLite -> đo thêm dung lượng MariaDB của web nguồn
+  local is_src_sqlite=0
+  if [[ -f "${src_html}/wp-content/db.php" ]] && grep -qi "sqlite" "${src_html}/wp-content/db.php" 2>/dev/null; then
+    is_src_sqlite=1
+  fi
+  if ((is_src_sqlite == 0)) && [[ -f "${vhost_base}/.${src_domain}.conf" ]]; then
+    local src_db_name=""
+    src_db_name="$(awk -F'=' '/^[[:space:]]*DB_Name_web=/ { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' "${vhost_base}/.${src_domain}.conf" 2>/dev/null || true)"
+    [[ -n "$src_db_name" ]] && src_db_kb="$(_wptt_clone_db_size_kb "$src_db_name")"
+  fi
+
+  local avail_kb=""
+  avail_kb="$(LC_ALL=C df -Pk "$target_mount" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ ! "$avail_kb" =~ ^[0-9]+$ ]]; then
+    declare -F _runloi >/dev/null 2>&1 && _runloi "$task_disk"
+    echo -e "\n${C_RED:-}❌ Lỗi: Không thể đo dung lượng trống của ổ đĩa đích (${target_mount})!${C_RESET:-}" >&2
+    return 1
+  fi
+
+  # Tính toán phần dung lượng sẽ được giải phóng nếu đang ghi đè web đích cùng phân vùng
+  local reclaim_files_kb=0 reclaim_db_kb=0
+  local target_dev="" dst_dev="" mysql_dev=""
+  target_dev="$(stat -c '%d' "$target_mount" 2>/dev/null || true)"
+  [[ -d "$mysql_datadir" ]] && mysql_dev="$(stat -c '%d' "$mysql_datadir" 2>/dev/null || true)"
+
+  if ((is_overwrite == 1)); then
+    if [[ -d "$dst_html" ]]; then
+      dst_dev="$(stat -c '%d' "$dst_html" 2>/dev/null || true)"
+      if [[ -n "$target_dev" && "$dst_dev" == "$target_dev" ]]; then
+        reclaim_files_kb="$(_wptt_clone_du_kb "$dst_html")"
+      fi
+    fi
+    if [[ -f "${vhost_base}/.${dst_domain}.conf" ]]; then
+      local dst_db_name=""
+      dst_db_name="$(awk -F'=' '/^[[:space:]]*DB_Name_web=/ { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' "${vhost_base}/.${dst_domain}.conf" 2>/dev/null || true)"
+      if [[ -n "$dst_db_name" ]]; then
+        reclaim_db_kb="$(_wptt_clone_db_size_kb "$dst_db_name")"
+      fi
+    fi
+  fi
+
+  local same_mysql_fs=1
+  if [[ -n "$target_dev" && -n "$mysql_dev" && "$mysql_dev" != "$target_dev" ]]; then
+    same_mysql_fs=0
+  fi
+
+  # Tính ngưỡng yêu cầu trên phân vùng Web: mã nguồn (+ DB nếu chung phân vùng) + 15% đệm + 512MB dự phòng OS/MariaDB
+  local web_need_kb=$src_files_kb
+  local web_reclaim_kb=$reclaim_files_kb
+  if ((same_mysql_fs == 1)); then
+    web_need_kb=$((src_files_kb + src_db_kb))
+    web_reclaim_kb=$((reclaim_files_kb + reclaim_db_kb))
+  fi
+
+  local safety_reserve_kb=524288 # 512MB đệm tối thiểu giữ sống MariaDB & OpenLiteSpeed
+  local required_kb=$((web_need_kb + (web_need_kb * 15 / 100) + safety_reserve_kb))
+  local effective_avail_kb=$((avail_kb + web_reclaim_kb))
+
+  if ((effective_avail_kb < required_kb)); then
+    local deficit_kb=$((required_kb - effective_avail_kb))
+    declare -F _runloi >/dev/null 2>&1 && _runloi "$task_disk"
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Hủy clone ${src_domain} -> ${dst_domain} do thiếu dung lượng đĩa: cần $(_wptt_clone_fmt_kb "$required_kb") (files=$(_wptt_clone_fmt_kb "$src_files_kb"), db=$(_wptt_clone_fmt_kb "$src_db_kb")), khả dụng $(_wptt_clone_fmt_kb "$effective_avail_kb")" 2>/dev/null || true
+
+    echo -e "\n${C_RED:-}🛡️ TỪ CHỐI NHÂN BẢN: KHÔNG ĐỦ DUNG LƯỢNG Ổ ĐĨA ĐÍCH (${target_mount})!${C_RESET:-}" >&2
+    echo -e "${C_YELLOW:-}Nhân bản lúc này sẽ làm đầy 100% ổ cứng, gây sập MariaDB và OpenLiteSpeed của toàn bộ website trên VPS.${C_RESET:-}" >&2
+    printf '  • Mã nguồn web nguồn   : %s\n' "$(_wptt_clone_fmt_kb "$src_files_kb")" >&2
+    if ((src_db_kb > 0)); then
+      printf '  • Database web nguồn   : %s\n' "$(_wptt_clone_fmt_kb "$src_db_kb")" >&2
+    fi
+    printf '  • Yêu cầu tối thiểu    : %s (gồm +15%% đệm & 512 MB dự phòng hệ thống)\n' "$(_wptt_clone_fmt_kb "$required_kb")" >&2
+    if ((web_reclaim_kb > 0)); then
+      printf '  • Ổ đĩa đích khả dụng  : %s (trống %s + thu hồi từ %s: %s)\n' \
+        "$(_wptt_clone_fmt_kb "$effective_avail_kb")" "$(_wptt_clone_fmt_kb "$avail_kb")" "$dst_domain" "$(_wptt_clone_fmt_kb "$web_reclaim_kb")" >&2
+    else
+      printf '  • Ổ đĩa đích còn trống : %s\n' "$(_wptt_clone_fmt_kb "$avail_kb")" >&2
+    fi
+    printf '  • Còn thiếu tối thiểu  : %s\n' "$(_wptt_clone_fmt_kb "$deficit_kb")" >&2
+    echo -e "${C_CYAN:-}Gợi ý: Dọn backup cũ, thùng rác ảo hoặc mở rộng ổ đĩa rồi thực hiện lại.${C_RESET:-}\n" >&2
+    return 1
+  fi
+
+  # Nếu /var/lib/mysql nằm trên phân vùng RIÊNG -> kiểm tra thêm dung lượng phân vùng Database
+  if ((same_mysql_fs == 0 && src_db_kb > 0)); then
+    local mysql_avail_kb=""
+    mysql_avail_kb="$(LC_ALL=C df -Pk "$mysql_datadir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    if [[ "$mysql_avail_kb" =~ ^[0-9]+$ ]]; then
+      local db_required_kb=$((src_db_kb + (src_db_kb * 20 / 100) + 262144))
+      local db_effective_avail_kb=$((mysql_avail_kb + reclaim_db_kb))
+      if ((db_effective_avail_kb < db_required_kb)); then
+        declare -F _runloi >/dev/null 2>&1 && _runloi "$task_disk"
+        declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Hủy clone ${src_domain} -> ${dst_domain} do thiếu dung lượng phân vùng MariaDB (${mysql_datadir}): cần $(_wptt_clone_fmt_kb "$db_required_kb"), khả dụng $(_wptt_clone_fmt_kb "$db_effective_avail_kb")" 2>/dev/null || true
+        echo -e "\n${C_RED:-}🛡️ TỪ CHỐI NHÂN BẢN: KHÔNG ĐỦ DUNG LƯỢNG PHÂN VÙNG DATABASE (${mysql_datadir})!${C_RESET:-}" >&2
+        printf '  • Database cần tối thiểu : %s\n' "$(_wptt_clone_fmt_kb "$db_required_kb")" >&2
+        printf '  • Phân vùng DB khả dụng  : %s\n\n' "$(_wptt_clone_fmt_kb "$db_effective_avail_kb")" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  declare -F _rundone >/dev/null 2>&1 && _rundone "$task_disk"
+  return 0
+}
+
 path2="/etc/wptt/vhost/.$NAME2.conf"
+xac_nhan_ghi_de=0
 if [[ -f "$path2" ]]; then
-  xac_nhan_ghi_de=0
   if [[ "$mode_arg" == "no-config" ]]; then
     xac_nhan_ghi_de=1
   else
@@ -151,15 +356,22 @@ if [[ -f "$path2" ]]; then
     fi
   fi
 
-  if ((xac_nhan_ghi_de == 1)); then
-    echo ""
-    if ! /bin/bash /etc/wptt/domain/wptt-xoa-website "$NAME2" 'nhan-ban' >/dev/null 2>&1; then
-      echo -e "${C_RED}❌ Lỗi: Không thể xóa website cũ ($NAME2) để ghi đè!${C_RESET}"
-      wptt_quay_ve_menu "$route_flag" 1 "enter"
-    fi
-  else
+  if ((xac_nhan_ghi_de == 0)); then
     echo -e "${C_YELLOW}Đã hủy thao tác nhân bản.${C_RESET}"
     wptt_quay_ve_menu "$route_flag" 0 "enter"
+  fi
+fi
+
+# Preflight Disk Space: chạy TRƯỚC khi xóa web đích ghi đè và TRƯỚC khi tạo user/vhost/DB
+if ! wptt_clone_preflight_disk_check "$NAME" "$NAME2" "$xac_nhan_ghi_de"; then
+  wptt_quay_ve_menu "$route_flag" 1 "enter"
+fi
+
+if [[ -f "$path2" ]] && ((xac_nhan_ghi_de == 1)); then
+  echo ""
+  if ! /bin/bash /etc/wptt/domain/wptt-xoa-website "$NAME2" 'nhan-ban' >/dev/null 2>&1; then
+    echo -e "${C_RED}❌ Lỗi: Không thể xóa website cũ ($NAME2) để ghi đè!${C_RESET}"
+    wptt_quay_ve_menu "$route_flag" 1 "enter"
   fi
 fi
 
@@ -277,8 +489,11 @@ usermod -L "$USER" >/dev/null 2>&1
 
 /bin/mkdir -p /etc/wptt/tmp
 chmod 700 /etc/wptt/tmp
-tmp_conf_httpd="$(mktemp -p "/etc/wptt/tmp" httpd_config.XXXXXX)"
-/bin/cp -fp "/usr/local/lsws/conf/httpd_config.conf" "$tmp_conf_httpd"
+if ! tmp_conf_httpd="$(wptt_atomic_begin /usr/local/lsws/conf/httpd_config.conf)"; then
+  _runloi "$task_init"
+  echo -e "\n${C_RED}❌ Lỗi: Không thể tạo file tạm atomic cho httpd_config.conf!${C_RESET}"
+  wptt_quay_ve_menu "$route_flag" 1 "enter"
+fi
 
 sed -i -e "/^virtualhost ${NAME2:?}[[:space:]]*{/,/^}/d" "$tmp_conf_httpd"
 cat >>"$tmp_conf_httpd" <<EOF
@@ -299,7 +514,11 @@ NAME2_ESC="${NAME2//./\\.}"
 sed -i -E "/^[[:space:]]*map[[:space:]]+${NAME2_ESC:?}[[:space:]]+(.*[[:space:],])?${NAME2_ESC:?}([[:space:],]|$)/d" "$tmp_conf_httpd"
 sed -i -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/a \  map                     '"$NAME2 $NAME2" "$tmp_conf_httpd"
 
-/bin/mv -fT "$tmp_conf_httpd" "/usr/local/lsws/conf/httpd_config.conf"
+if ! wptt_atomic_commit "$tmp_conf_httpd" "/usr/local/lsws/conf/httpd_config.conf"; then
+  _runloi "$task_init"
+  echo -e "\n${C_RED}❌ Lỗi: Không thể ghi nguyên tử /usr/local/lsws/conf/httpd_config.conf!${C_RESET}"
+  wptt_quay_ve_menu "$route_flag" 1 "enter"
+fi
 tmp_conf_httpd=""
 
 /bin/mkdir -p "/usr/local/lsws/conf/vhosts/$NAME2"
@@ -536,21 +755,42 @@ if [[ -f "/usr/local/lsws/$NAME/html/wp-content/db.php" ]] && grep -qi "sqlite" 
   IS_SQLITE_SOURCE=1
 fi
 
-# Clone Database bằng Direct Pipe Siêu tốc
+# Clone Database bằng Direct Pipe Siêu tốc (Kiểm tra đủ PIPESTATUS[0]+[1] và giữ stderr chẩn đoán)
 if ((IS_SQLITE_SOURCE == 0)) && [[ -n "${DB_Name_web:-}" ]]; then
+  if [[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    wptt_abort_db_injection "Tên Database nguồn chứa ký tự không hợp lệ!" "$route_flag"
+  fi
+
+  umask 077
+  tmp_dump_err="$(mktemp -p "/etc/wptt/tmp" wptt_dump_err.XXXXXX)"
+  tmp_imp_err="$(mktemp -p "/etc/wptt/tmp" wptt_imp_err.XXXXXX)"
+  umask 022
+
   (
-    echo "SET AUTOCOMMIT=0; SET UNIQUE_CHECKS=0; SET FOREIGN_KEY_CHECKS=0;"
-    mariadb-dump --defaults-extra-file="$TEMP_CNF_ROOT" --single-transaction --quick --routines --triggers "$DB_Name_web" --ssl-verify-server-cert=false 2>/dev/null || exit 1
-    echo "SET FOREIGN_KEY_CHECKS=1; SET UNIQUE_CHECKS=1; SET AUTOCOMMIT=1; COMMIT;"
-  ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$database" --ssl-verify-server-cert=false >/dev/null 2>&1
+    printf 'SET AUTOCOMMIT=0; SET UNIQUE_CHECKS=0; SET FOREIGN_KEY_CHECKS=0;\n'
+    mariadb-dump --defaults-extra-file="$TEMP_CNF_ROOT" --single-transaction --quick --routines --triggers "$DB_Name_web" --ssl-verify-server-cert=false 2>"$tmp_dump_err" || exit 1
+    printf 'SET FOREIGN_KEY_CHECKS=1; SET UNIQUE_CHECKS=1; SET AUTOCOMMIT=1; COMMIT;\n'
+  ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$database" --ssl-verify-server-cert=false >/dev/null 2>"$tmp_imp_err"
   pipe_rc=("${PIPESTATUS[@]}")
+
   if ((pipe_rc[0] != 0 || pipe_rc[1] != 0)); then
-    /bin/rm -f -- "${TEMP_CNF_ROOT:-}"
+    dump_err_msg="$(head -n 5 "$tmp_dump_err" 2>/dev/null || true)"
+    imp_err_msg="$(head -n 5 "$tmp_imp_err" 2>/dev/null || true)"
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Clone DB thất bại ($DB_Name_web -> $database): dump=${pipe_rc[0]} (${dump_err_msg}) | import=${pipe_rc[1]} (${imp_err_msg})" 2>/dev/null || true
+    /bin/rm -f -- "${tmp_dump_err:-}" "${tmp_imp_err:-}" "${TEMP_CNF_ROOT:-}"
+    tmp_dump_err=""
+    tmp_imp_err=""
     TEMP_CNF_ROOT=""
     _runloi "Nhân bản dữ liệu và đồng bộ cấu hình"
     echo -e "\n${C_RED}❌ Lỗi: Sao chép database thất bại (dump=${pipe_rc[0]}, import=${pipe_rc[1]})!${C_RESET}"
+    [[ -n "$dump_err_msg" ]] && printf '%bChi tiết dump  :%b %s\n' "${C_YELLOW:-}" "${C_RESET:-}" "$dump_err_msg" >&2
+    [[ -n "$imp_err_msg" ]] && printf '%bChi tiết import:%b %s\n' "${C_YELLOW:-}" "${C_RESET:-}" "$imp_err_msg" >&2
     wptt_quay_ve_menu "$route_flag" 1 "enter"
   fi
+
+  /bin/rm -f -- "${tmp_dump_err:-}" "${tmp_imp_err:-}"
+  tmp_dump_err=""
+  tmp_imp_err=""
 fi
 /bin/rm -f -- "${TEMP_CNF_ROOT:?}"
 TEMP_CNF_ROOT=""
@@ -558,16 +798,110 @@ TEMP_CNF_ROOT=""
 duong_dan_nguon_cu="/usr/local/lsws/$NAME/html"
 duong_dan_nguon_moi="/usr/local/lsws/$NAME2/html"
 
+# ==============================================================================
+# HÀM CÔ LẬP DROP-IN object-cache.php TRONG QUÁ TRÌNH CLONE (CHỐNG CHẠM REDIS WEB NGUỒN)
+# Lý do: --skip-plugins của WP-CLI KHÔNG bỏ qua wp-content/object-cache.php.
+# Phải tạm cất object-cache.php sang .wptt_bak ngay sau cp -a, chạy xong toàn bộ
+# wp search-replace (Mục 6) và cấp ACL/DB ID mới (Mục 7) rồi mới khôi phục & flush.
+# ==============================================================================
+OBJ_CACHE_STASHED=0
+OBJ_CACHE_ISOLATED=0
+OBJ_CACHE_SKIP_REASON=""
+
+wptt_clone_stash_object_cache() {
+  local target_root="$1"
+  local dropin="${target_root}/wp-content/object-cache.php"
+  local dropin_bak="${target_root}/wp-content/object-cache.php.wptt_bak"
+
+  OBJ_CACHE_STASHED=0
+  OBJ_CACHE_ISOLATED=0
+  OBJ_CACHE_SKIP_REASON=""
+
+  if [[ -f "$dropin" || -L "$dropin" ]]; then
+    if /bin/mv -f -- "$dropin" "$dropin_bak"; then
+      OBJ_CACHE_STASHED=1
+    fi
+  fi
+}
+
+wptt_clone_finalize_object_cache() {
+  local target_root="$1"
+  local target_user="$2"
+  local dropin="${target_root}/wp-content/object-cache.php"
+  local dropin_bak="${target_root}/wp-content/object-cache.php.wptt_bak"
+  local wp_cfg="${target_root}/wp-config.php"
+  local has_wp_redis_config=0
+  local has_redis_wp_cfg=0
+
+  if [[ -f "$wp_cfg" ]]; then
+    if grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_CONFIG['\"]" "$wp_cfg" 2>/dev/null; then
+      has_wp_redis_config=1
+    fi
+    if grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_(DATABASE|PASSWORD|CLIENT|PATH|HOST)['\"]|^[[:space:]]*[\$]redis_server[[:space:]]*=" "$wp_cfg" 2>/dev/null; then
+      has_redis_wp_cfg=1
+    fi
+  fi
+
+  if ((OBJ_CACHE_STASHED == 1)) && [[ -f "$dropin_bak" || -L "$dropin_bak" ]]; then
+    if ((has_wp_redis_config == 1)); then
+      # Object Cache Pro (WP_REDIS_CONFIG) chứa mảng cấu hình phức tạp của web nguồn:
+      # Giữ nguyên object-cache.php.wptt_bak và TUYỆT ĐỐI không chạy wp cache flush
+      # để không xóa trắng Redis DB của website nguồn.
+      OBJ_CACHE_SKIP_REASON="Website nguồn dùng Object Cache Pro (WP_REDIS_CONFIG). Đã tạm giữ object-cache.php.wptt_bak trên ${NAME2:-web đích} để bảo vệ Redis DB web nguồn; hãy cập nhật database/password/prefix trong wp-config.php rồi đổi tên lại thành object-cache.php."
+      declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Tạm giữ object-cache.php.wptt_bak cho ${NAME2:-target} để bảo vệ Redis DB của web nguồn (WP_REDIS_CONFIG)" 2>/dev/null || true
+      return 0
+    fi
+
+    if ((OBJ_CACHE_ISOLATED == 1)); then
+      # Đã cấp phát ACL + DB ID mới và đồng bộ thành công vào plugin/wp-config -> An toàn khôi phục & flush
+      /bin/mv -f -- "$dropin_bak" "$dropin"
+      chown -h "${target_user}:${target_user}" "$dropin" 2>/dev/null || true
+      timeout 20 /sbin/runuser -u "$target_user" -- "${PHP_EXEC[@]}" /usr/local/bin/wp cache flush --path="$target_root" "${WP_CLI_USER_FLAGS[@]}" >/dev/null 2>&1 || true
+      if [[ -d "${target_root}/wp-content/plugins/litespeed-cache" ]]; then
+        timeout 15 /sbin/runuser -u "$target_user" -- "${PHP_EXEC[@]}" /usr/local/bin/wp litespeed-purge all --path="$target_root" --quiet >/dev/null 2>&1 || true
+      fi
+      return 0
+    fi
+
+    if ((has_redis_wp_cfg == 1)) || grep -qiE "redis|valkey|keydb|predis|phpredis|relay" "$dropin_bak" 2>/dev/null; then
+      # Drop-in dùng Redis/Valkey/KeyDB nhưng chưa cô lập được ACL/DB ID riêng:
+      # Giữ vô hiệu hóa để tránh xung đột hoặc xóa nhầm Redis DB của web nguồn.
+      OBJ_CACHE_SKIP_REASON="Chưa cô lập được Redis ACL/DB ID riêng cho ${NAME2:-web đích}; đã tạm giữ object-cache.php.wptt_bak để bảo vệ Redis DB của website nguồn."
+      declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Tạm giữ object-cache.php.wptt_bak cho ${NAME2:-target} do chưa cô lập được Redis DB ID riêng" 2>/dev/null || true
+      return 0
+    fi
+
+    # Drop-in không dùng Redis (VD: Memcached/APCu/file-based) đã có WP_CACHE_KEY_SALT riêng:
+    # Khôi phục lại file nhưng không chạy wp cache flush toàn cục (tránh xả nhầm Memcached dùng chung).
+    /bin/mv -f -- "$dropin_bak" "$dropin"
+    chown -h "${target_user}:${target_user}" "$dropin" 2>/dev/null || true
+    return 0
+  fi
+
+  # Không có Drop-in object-cache.php (WordPress dùng in-memory cache thuần) -> flush an toàn
+  timeout 20 /sbin/runuser -u "$target_user" -- "${PHP_EXEC[@]}" /usr/local/bin/wp cache flush --path="$target_root" "${WP_CLI_USER_FLAGS[@]}" >/dev/null 2>&1 || true
+  if ((OBJ_CACHE_ISOLATED == 1)) && [[ -d "${target_root}/wp-content/plugins/litespeed-cache" ]]; then
+    timeout 15 /sbin/runuser -u "$target_user" -- "${PHP_EXEC[@]}" /usr/local/bin/wp litespeed-purge all --path="$target_root" --quiet >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
 # Clone File bằng `cp -a` (Giữ nguyên phân quyền, chủ sở hữu của file cũ, nhanh hơn find -exec)
 /bin/cp -a "$duong_dan_nguon_cu/." "$duong_dan_nguon_moi/"
 
-# Xóa cache rác & sửa quyền Root thư mục mới
-/bin/rm -rf -- "$duong_dan_nguon_moi/wp-content/cache" "$duong_dan_nguon_moi/wp-content/.litespeed_conf.dat" 2>/dev/null
+# Tạm cất Drop-in object-cache.php NGAY SAU cp -a trước khi chạy bất kỳ lệnh WP-CLI nào
+wptt_clone_stash_object_cache "$duong_dan_nguon_moi"
+
+# Xóa cache rác, file cấu hình object-cache cũ của LiteSpeed & sửa quyền Root thư mục mới
+/bin/rm -rf -- "$duong_dan_nguon_moi/wp-content/cache" "$duong_dan_nguon_moi/wp-content/.litespeed_conf.dat" "$duong_dan_nguon_moi/wp-content/.object-cache.ini" 2>/dev/null
 ((IS_SQLITE_SOURCE == 0)) && /bin/rm -f -- "$duong_dan_nguon_moi/wp-content/db.php" 2>/dev/null
 
 if command -v lsattr >/dev/null 2>&1 && [[ -f "$duong_dan_nguon_moi/wp-config.php" ]]; then
   chattr -i -R "$duong_dan_nguon_moi" 2>/dev/null || true
 fi
+
+# Gỡ mọi bit SUID/SGID (4000/2000) nếu tồn tại trong mã nguồn nhân bản
+find "$duong_dan_nguon_moi" -type f \( -perm -4000 -o -perm -2000 \) -print0 2>/dev/null | xargs -0 -r chmod ugo-s 2>/dev/null || true
 
 chown -Rh "$USER:$USER" "$duong_dan_nguon_moi"
 
@@ -799,45 +1133,46 @@ if [[ -n "${REDIS_MASTER_PASS:-}" ]]; then
         } >>"$vhost_target"
 
         # Tự động cập nhật thông tin tài khoản ACL & DB ID mới vào LiteSpeed Cache của website nhân bản
+        # (Chạy khi object-cache.php vẫn đang tạm cất ở .wptt_bak nên không chạm Redis DB web nguồn)
         if [[ -d "$duong_dan_nguon_moi/wp-content/plugins/litespeed-cache" ]]; then
           WP_EXEC_CACHE=(timeout 15 /sbin/runuser -u "$USER" -- "${PHP_EXEC[@]}" /usr/local/bin/wp)
-          "${WP_EXEC_CACHE[@]}" litespeed-option set object-host "$socket_path" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 || true
-          "${WP_EXEC_CACHE[@]}" litespeed-option set object-port "0" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 || true
-          "${WP_EXEC_CACHE[@]}" litespeed-option set object-user "$redis_acl_user" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 || true
-          "${WP_EXEC_CACHE[@]}" litespeed-option set object-pswd "$raw_redis_pass" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 || true
-          "${WP_EXEC_CACHE[@]}" litespeed-option set object-db_id "$redis_db_id" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 || true
-          "${WP_EXEC_CACHE[@]}" litespeed-purge all --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 || true
+          if "${WP_EXEC_CACHE[@]}" litespeed-option set object-host "$socket_path" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 &&
+             "${WP_EXEC_CACHE[@]}" litespeed-option set object-port "0" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 &&
+             "${WP_EXEC_CACHE[@]}" litespeed-option set object-user "$redis_acl_user" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 &&
+             "${WP_EXEC_CACHE[@]}" litespeed-option set object-pswd "$raw_redis_pass" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1 &&
+             "${WP_EXEC_CACHE[@]}" litespeed-option set object-db_id "$redis_db_id" --path="$duong_dan_nguon_moi" --quiet >/dev/null 2>&1; then
+            OBJ_CACHE_ISOLATED=1
+          fi
         fi
 
-##### tương thích plugin redis-cache của Till Krüss và wp redis
-# Đồng bộ DB ID & ACL mới vào wp-config.php nếu web nguồn dùng redis-cache và wp redis
-wp_cfg_clone="$duong_dan_nguon_moi/wp-config.php"
-if [[ -f "$wp_cfg_clone" ]]; then
-  WP_EXEC_CFG=(timeout 15 /sbin/runuser -u "$USER" -- "${PHP_EXEC[@]}" /usr/local/bin/wp)
+        # Đồng bộ DB ID & ACL mới vào wp-config.php nếu web nguồn dùng redis-cache (Free) hoặc Pantheon wp-redis
+        wp_cfg_clone="$duong_dan_nguon_moi/wp-config.php"
+        if [[ -f "$wp_cfg_clone" ]]; then
+          WP_EXEC_CFG=(timeout 15 /sbin/runuser -u "$USER" -- "${PHP_EXEC[@]}" /usr/local/bin/wp)
 
-  # 1. Nếu web nguồn dùng redis-cache (bản Free)
-  if grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_(DATABASE|PASSWORD|CLIENT|PATH)['\"]" "$wp_cfg_clone" \
-    && ! grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_CONFIG['\"]" "$wp_cfg_clone"; then
-    "${WP_EXEC_CFG[@]}" config set WP_REDIS_DATABASE "$redis_db_id" --raw --type=constant --path="$duong_dan_nguon_moi" --quiet --skip-plugins --skip-themes >/dev/null 2>&1 || true
-    "${WP_EXEC_CFG[@]}" config set WP_REDIS_PASSWORD --prompt --raw --type=constant --path="$duong_dan_nguon_moi" --quiet --skip-plugins --skip-themes <<<"array( '${redis_acl_user}', '${raw_redis_pass}' )" >/dev/null 2>&1 || true
-  fi
+          # 1. Nếu web nguồn dùng redis-cache (bản Free, không phải Object Cache Pro WP_REDIS_CONFIG)
+          if grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_(DATABASE|PASSWORD|CLIENT|PATH)['\"]" "$wp_cfg_clone" \
+            && ! grep -Eq "^[[:space:]]*define\([[:space:]]*['\"]WP_REDIS_CONFIG['\"]" "$wp_cfg_clone"; then
+            if "${WP_EXEC_CFG[@]}" config set WP_REDIS_DATABASE "$redis_db_id" --raw --type=constant --path="$duong_dan_nguon_moi" --quiet --skip-plugins --skip-themes >/dev/null 2>&1 &&
+               "${WP_EXEC_CFG[@]}" config set WP_REDIS_PASSWORD --prompt --raw --type=constant --path="$duong_dan_nguon_moi" --quiet --skip-plugins --skip-themes <<<"array( '${redis_acl_user}', '${raw_redis_pass}' )" >/dev/null 2>&1; then
+              OBJ_CACHE_ISOLATED=1
+            fi
+          fi
 
-	# 2. Nếu web nguồn dùng Pantheon wp-redis (xử lý gọn cả $redis_server 1 dòng lẫn nhiều dòng)
-  if grep -Eq '^[[:space:]]*[$]redis_server[[:space:]]*=' "$wp_cfg_clone"; then
-    "${WP_EXEC_CFG[@]}" config set redis_server --prompt --raw --type=variable --path="$duong_dan_nguon_moi" --quiet --skip-plugins --skip-themes <<<"array( 'host' => '${socket_path}', 'port' => null, 'database' => ${redis_db_id}, 'auth' => array( '${redis_acl_user}', '${raw_redis_pass}' ) )" >/dev/null 2>&1 || true
-  fi
-
-fi
-
-##### tương thích plugin wp redis
-
-
+          # 2. Nếu web nguồn dùng Pantheon wp-redis (xử lý gọn cả $redis_server 1 dòng lẫn nhiều dòng)
+          if grep -Eq '^[[:space:]]*[$]redis_server[[:space:]]*=' "$wp_cfg_clone"; then
+            if "${WP_EXEC_CFG[@]}" config set redis_server --prompt --raw --type=variable --path="$duong_dan_nguon_moi" --quiet --skip-plugins --skip-themes <<<"array( 'host' => '${socket_path}', 'port' => null, 'database' => ${redis_db_id}, 'auth' => array( '${redis_acl_user}', '${raw_redis_pass}' ) )" >/dev/null 2>&1; then
+              OBJ_CACHE_ISOLATED=1
+            fi
+          fi
+        fi
       fi
     fi
   fi
 fi
 
-timeout 20 "${PHP_EXEC[@]}" /usr/local/bin/wp cache flush --path="$duong_dan_nguon_moi" "${WP_CLI_FLAGS[@]}" >/dev/null 2>&1 || true
+# Khôi phục object-cache.php (chỉ khi đã cô lập an toàn) và chạy wp cache flush trên DB mới
+wptt_clone_finalize_object_cache "$duong_dan_nguon_moi" "$USER"
 
 if [[ -f "/etc/letsencrypt/live/$NAME2/cert.pem" ]]; then
   sed -i -e '/^vhssl /,/^}$/d' "/usr/local/lsws/conf/vhosts/$NAME2/$NAME2.conf"
@@ -863,8 +1198,11 @@ else
   /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 3>&-
 fi
 
-sed -i -e "/^#begin-WPTT_JAIL_$USER/,/^#end-WPTT_JAIL_$USER$/d" /etc/ssh/sshd_config 2>/dev/null
-cat >>/etc/ssh/sshd_config <<EOF
+# CHROOT SSH (Cập nhật nguyên tử + kiểm tra sshd -t trước khi ghi đè giống wptt-themwebsite)
+if [[ -f /etc/ssh/sshd_config ]] && tmp_sshd="$(wptt_atomic_begin /etc/ssh/sshd_config)"; then
+  sed -i -e "/^#begin-WPTT_JAIL_${USER}\$/,/^#end-WPTT_JAIL_${USER}\$/d" "$tmp_sshd" 2>/dev/null || true
+  cat <<EOF >>"$tmp_sshd"
+
 #begin-WPTT_JAIL_$USER
 Match User $USER
     ChrootDirectory /usr/local/lsws/$NAME2
@@ -873,11 +1211,15 @@ Match User $USER
     X11Forwarding no
 #end-WPTT_JAIL_$USER
 EOF
-
-if sshd -t >/dev/null 2>&1; then
-  systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
-else
-  sed -i -e "/^#begin-WPTT_JAIL_$USER/,/^#end-WPTT_JAIL_$USER$/d" /etc/ssh/sshd_config 2>/dev/null
+  if sshd -t -f "$tmp_sshd" >/dev/null 2>&1 && wptt_atomic_commit_with_rollback "$tmp_sshd" /etc/ssh/sshd_config sshd -t; then
+    tmp_sshd=""
+    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+  else
+    /bin/rm -f -- "$tmp_sshd" 2>/dev/null || true
+    tmp_sshd=""
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Cấu hình Chroot SSH cho $USER không hợp lệ (sshd -t lỗi), đã giữ nguyên /etc/ssh/sshd_config" 2>/dev/null || true
+    echo -e "\n${C_YELLOW}Cảnh báo: Cấu hình Chroot SSH cho $USER không hợp lệ (sshd -t lỗi), đã giữ nguyên /etc/ssh/sshd_config.${C_RESET}"
+  fi
 fi
 
 _rundone "$task_final"
@@ -899,6 +1241,9 @@ print_border_mid "$C_GREEN"
 left_text "RAM sử dụng   : ${ram_info:-Đang cập nhật}" 2 "$C_GREEN"
 left_text "Disk sử dụng  : ${disk_info:-Đang cập nhật}" 2 "$C_GREEN"
 print_border_bot "$C_GREEN"
+if [[ -n "${OBJ_CACHE_SKIP_REASON:-}" ]]; then
+  echo -e "\n${C_YELLOW}⚠️  LƯU Ý OBJECT CACHE:${C_RESET} ${OBJ_CACHE_SKIP_REASON}"
+fi
 echo ""
 
 wptt_quay_ve_menu "$route_flag" 0 "enter"

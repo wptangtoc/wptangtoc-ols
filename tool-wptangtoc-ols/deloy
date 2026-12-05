@@ -1,120 +1,625 @@
 #!/bin/bash
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
+# @since: 2026
+# @description: Auto Mass Deploy - Triển khai nhân bản website hàng loạt chuẩn Enterprise (Chống đầy ổ cứng 2 tầng)
+#
+# Cách dùng:
+#   /etc/wptt/deloy [--dry-run] <domain-nguon> <domain-dich-1> [domain-dich-2 ...]
 
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf 2>/dev/null
-. /etc/wptt/echo-color 2>/dev/null
+set -Eeuo pipefail
+umask 022
 
-clear
-print_border_top
-center_text "${C_YELLOW}AUTO MASS DEPLOY - TRIỂN KHAI WEBSITE HÀNG LOẠT${C_RESET}"
-print_border_bot
-echo ""
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+stty iutf8 2>/dev/null || true
 
-wptt_check_mariadb "${1:-}"  #nếu mariadb nếu sập thì stop không cho chạy
-
-if [[ $# -lt 2 ]]; then
-  echo -e "${C_RED}Lỗi: Bạn phải nhập ít nhất 1 Website Nguồn và 1 Website Đích!${C_RESET}"
-  exit 1
+# shellcheck source=/dev/null
+[[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null || true
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
 fi
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
+[[ -f "/etc/wptt/lang/${ngon_ngu}.sh" ]] && . "/etc/wptt/lang/${ngon_ngu}.sh" 2>/dev/null || true
+# shellcheck source=/dev/null
+[[ -f /etc/wptt/echo-color ]] && . /etc/wptt/echo-color 2>/dev/null || true
 
-SOURCE_DOMAIN=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+# ==============================================================================
+# 1. BIẾN TRẠNG THÁI, TRAP DỌN DẸP & BẮT LỖI ENTERPRISE
+# ==============================================================================
+DRY_RUN=0
+SOURCE_DOMAIN=""
+SOURCE_TEMP_CREATED=0
+DEPLOY_DISK_ABORT=0
+CURRENT_TASK=""
+TMP_DBSIZE_CNF=""
 
-# Hàm check chuẩn Regex Domain
-check_domain_valid() {
-  local domain=$1
-  if [[ "$domain" =~ ^[a-z0-9]+([a-z0-9.-]*[a-z0-9]+)?\.[a-z]{2,}$ ]]; then
-    return 0 # Hợp lệ
+# Ngưỡng bảo vệ ổ cứng (tránh đầy 100% làm sập MariaDB & OpenLiteSpeed toàn VPS)
+readonly SAFETY_RESERVE_KB=1048576       # Luôn giữ lại tối thiểu 1 GB đệm cho OS/MariaDB/OLS
+readonly DB_SEPARATE_RESERVE_KB=524288   # Đệm 512 MB nếu /var/lib/mysql nằm phân vùng riêng
+readonly MAX_DISK_USE_PCT=95             # Dừng ngay lập tức nếu phân vùng đạt >= 95%
+readonly MIN_FREE_INODES=20000           # Dừng ngay nếu sắp cạn Inodes
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP ERR
+
+  if [[ -n "${TMP_DBSIZE_CNF:-}" && -f "$TMP_DBSIZE_CNF" ]]; then
+    case "$TMP_DBSIZE_CNF" in
+      /etc/wptt/tmp/wptt_deloy_* | /tmp/wptt_deloy_*)
+        /bin/rm -f -- "${TMP_DBSIZE_CNF:?}" 2>/dev/null || true
+        ;;
+    esac
+  fi
+
+  # Đóng dòng _runing đang mở nếu thoát đột ngột (Ctrl+C / lỗi bất ngờ)
+  if ((rc != 0)) && [[ -n "${CURRENT_TASK:-}" ]]; then
+    declare -F _runloi >/dev/null 2>&1 && _runloi "$CURRENT_TASK" || true
+    CURRENT_TASK=""
+  fi
+
+  # Dọn website nguồn tạm khi không phải Website_chinh
+  if ((DRY_RUN == 0 && SOURCE_TEMP_CREATED == 1)) && [[ -n "${SOURCE_DOMAIN:-}" && "${Website_chinh:-}" != "$SOURCE_DOMAIN" ]]; then
+    if [[ -d "/usr/local/lsws/${SOURCE_DOMAIN}/html" && -f /etc/wptt/domain/wptt-xoa-website ]]; then
+      /bin/bash /etc/wptt/domain/wptt-xoa-website "$SOURCE_DOMAIN" 'nhan-ban' >/dev/null 2>&1 || true
+    fi
+  fi
+
+  exit "$rc"
+}
+
+on_error() {
+  local rc="$1" line_no="$2" cmd="$3"
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Mass Deploy gặp lỗi dòng ${line_no} (mã ${rc}): ${cmd}" 2>/dev/null || true
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+
+# ==============================================================================
+# 2. CÁC HÀM TIỆN ÍCH THUẦN BASH & ĐO DUNG LƯỢNG Ổ ĐĨA CHỐNG ĐẦY 100%
+# ==============================================================================
+_deloy_usage() {
+  cat <<'EOF'
+Cách dùng:
+  /etc/wptt/deloy [--dry-run] <domain-nguon> <domain-dich-1> [domain-dich-2 ...]
+
+Tùy chọn:
+  --dry-run   Kiểm tra danh sách domain và mô phỏng kế hoạch deploy, không ghi đè dữ liệu
+  -h, --help  Hiển thị hướng dẫn
+EOF
+}
+
+_deloy_fmt_kb() {
+  local kb="${1:-0}"
+  [[ "$kb" =~ ^[0-9]+$ ]] || kb=0
+  if ((kb >= 1048576)); then
+    local gb_int=$((kb / 1048576))
+    local gb_dec=$(((kb % 1048576) * 100 / 1048576))
+    printf '%d.%02d GB' "$gb_int" "$gb_dec"
   else
-    return 1 # Không hợp lệ
+    local mb=$(((kb + 512) / 1024))
+    printf '%d MB' "$mb"
   fi
 }
 
-if ! check_domain_valid "$SOURCE_DOMAIN"; then
-  echo -e "${C_RED}Lỗi: Tên miền NGUỒN ($SOURCE_DOMAIN) sai định dạng!${C_RESET}"
+_deloy_normalize_domain() {
+  local d="${1:-}"
+  d="${d//$'\r'/}"
+  d="${d//[[:space:]]/}"
+  d="${d,,}"
+  [[ "$d" == *"://"* ]] && d="${d#*://}"
+  d="${d%%/*}"
+  [[ "$d" == www.* ]] && d="${d#www.}"
+  printf '%s' "$d"
+}
+
+_deloy_validate_domain() {
+  local d="${1:-}"
+  if declare -F wptt_kha_dung_de_xoa_xac_thuc >/dev/null 2>&1; then
+    wptt_kha_dung_de_xoa_xac_thuc "$d"
+    return $?
+  fi
+  [[ -n "$d" && "$d" != -* && "$d" != *..* && "$d" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.([a-z]{2,}|xn--[a-z0-9]([a-z0-9-]*[a-z0-9])?)$ ]]
+}
+
+_deloy_du_kb() {
+  local target_path="$1"
+  [[ -d "$target_path" ]] || { printf '0\n'; return 0; }
+  local raw=""
+  if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then
+    raw="$(LC_ALL=C ionice -c 3 nice -n 19 du -sk -- "$target_path" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+  else
+    raw="$(LC_ALL=C du -sk -- "$target_path" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+  fi
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf '0\n'
+  fi
+}
+
+_deloy_db_size_kb() {
+  local db_name="$1"
+  if [[ -z "$db_name" || ! "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || ! command -v mariadb >/dev/null 2>&1; then
+    printf '0\n'
+    return 0
+  fi
+
+  local root_pass="" db_kb=""
+  if declare -F wptt_giai_ma >/dev/null 2>&1; then
+    root_pass="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || true)"
+  fi
+  [[ -z "$root_pass" ]] && root_pass="${database_admin_password:-}"
+
+  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
+  chmod 700 /etc/wptt/tmp 2>/dev/null || true
+  umask 077
+  TMP_DBSIZE_CNF="$(mktemp -p /etc/wptt/tmp wptt_deloy_dbsize_XXXXXX.cnf 2>/dev/null || mktemp /tmp/wptt_deloy_dbsize_XXXXXX.cnf 2>/dev/null || true)"
+  umask 022
+  if [[ -z "$TMP_DBSIZE_CNF" ]]; then
+    printf '0\n'
+    return 0
+  fi
+
+  cat >"$TMP_DBSIZE_CNF" <<EOF
+[client]
+user="${database_admin_username:-root}"
+password="${root_pass}"
+host=localhost
+EOF
+
+  db_kb="$(mariadb --defaults-extra-file="$TMP_DBSIZE_CNF" --ssl-verify-server-cert=false -Nse \
+    "SELECT COALESCE(CEIL(SUM(data_length + index_length) / 1024), 0) FROM information_schema.TABLES WHERE table_schema = '${db_name}';" \
+    2>/dev/null || true)"
+  /bin/rm -f -- "${TMP_DBSIZE_CNF:?}" 2>/dev/null || true
+  TMP_DBSIZE_CNF=""
+
+  if [[ "$db_kb" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$db_kb"
+  else
+    printf '0\n'
+  fi
+}
+
+_deloy_get_vhost_db_name() {
+  local dom="$1"
+  local vconf="/etc/wptt/vhost/.${dom}.conf"
+  [[ -f "$vconf" ]] || { printf '\n'; return 0; }
+  awk -F'=' '/^[[:space:]]*DB_Name_web=/ { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }' "$vconf" 2>/dev/null || true
+}
+
+# Đọc thông số ổ đĩa (avail_kb | use_pct | free_inodes) bằng POSIX df
+_deloy_disk_stats() {
+  local mount_path="$1"
+  [[ -d "$mount_path" ]] || mount_path="/"
+
+  local df_line="" avail_kb="" use_pct="" free_inodes=""
+  df_line="$(LC_ALL=C df -Pk "$mount_path" 2>/dev/null | awk 'NR==2 {print $4, $5}' || true)"
+  avail_kb="${df_line%% *}"
+  use_pct="${df_line##* }"
+  use_pct="${use_pct%%%}"
+
+  free_inodes="$(LC_ALL=C df -Pi "$mount_path" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  [[ "$avail_kb" =~ ^[0-9]+$ ]] || avail_kb=0
+  [[ "$use_pct" =~ ^[0-9]+$ ]] || use_pct=100
+  [[ "$free_inodes" =~ ^[0-9]+$ ]] || free_inodes=999999
+
+  printf '%s %s %s\n' "$avail_kb" "$use_pct" "$free_inodes"
+}
+
+# Chốt chặn ổ đĩa tức thời (gọi cả trước khi kéo nguồn lẫn trước mỗi web đích trong vòng lặp)
+_deloy_assert_disk_safe() {
+  local need_web_kb="$1"
+  local need_db_kb="$2"
+  local context_label="$3"
+  local reclaim_web_kb="${4:-0}"
+  local reclaim_db_kb="${5:-0}"
+
+  local web_mount="/usr/local/lsws"
+  [[ -d "$web_mount" ]] || web_mount="/"
+  local mysql_dir="/var/lib/mysql"
+
+  local web_dev="" mysql_dev="" same_mysql_fs=1
+  web_dev="$(stat -c '%d' "$web_mount" 2>/dev/null || true)"
+  [[ -d "$mysql_dir" ]] && mysql_dev="$(stat -c '%d' "$mysql_dir" 2>/dev/null || true)"
+  if [[ -n "$web_dev" && -n "$mysql_dev" && "$mysql_dev" != "$web_dev" ]]; then
+    same_mysql_fs=0
+  fi
+
+  local avail_kb=0 use_pct=100 free_inodes=0
+  read -r avail_kb use_pct free_inodes < <(_deloy_disk_stats "$web_mount")
+
+  if ((use_pct >= MAX_DISK_USE_PCT)); then
+    DEPLOY_DISK_ABORT=1
+    printf '\n%b🛑 DỪNG KHẨN CẤP [%s]: Phân vùng %s đã đầy %d%% (ngưỡng chặn >= %d%%)!%b\n' \
+      "${C_RED:-}" "$context_label" "$web_mount" "$use_pct" "$MAX_DISK_USE_PCT" "${C_RESET:-}" >&2
+    printf '%bCòn trống: %s. Đã dừng ngay để bảo vệ MariaDB và OpenLiteSpeed của toàn máy chủ.%b\n' \
+      "${C_YELLOW:-}" "$(_deloy_fmt_kb "$avail_kb")" "${C_RESET:-}" >&2
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Mass Deploy DỪNG KHẨN CẤP (${context_label}): phân vùng ${web_mount} đã đầy ${use_pct}% (trống $(_deloy_fmt_kb "$avail_kb"))" 2>/dev/null || true
+    return 1
+  fi
+
+  if ((free_inodes < MIN_FREE_INODES)); then
+    DEPLOY_DISK_ABORT=1
+    printf '\n%b🛑 DỪNG KHẨN CẤP [%s]: Sắp cạn kiệt Inodes trên %s (chỉ còn %s inodes trống)!%b\n' \
+      "${C_RED:-}" "$context_label" "$web_mount" "$free_inodes" "${C_RESET:-}" >&2
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Mass Deploy DỪNG KHẨN CẤP (${context_label}): chỉ còn ${free_inodes} inodes trên ${web_mount}" 2>/dev/null || true
+    return 1
+  fi
+
+  local total_need_kb=$need_web_kb
+  local total_reclaim_kb=$reclaim_web_kb
+  if ((same_mysql_fs == 1)); then
+    total_need_kb=$((need_web_kb + need_db_kb))
+    total_reclaim_kb=$((reclaim_web_kb + reclaim_db_kb))
+  fi
+
+  local required_kb=$((total_need_kb + (total_need_kb * 15 / 100) + SAFETY_RESERVE_KB))
+  local effective_avail_kb=$((avail_kb + total_reclaim_kb))
+
+  if ((effective_avail_kb < required_kb)); then
+    local deficit_kb=$((required_kb - effective_avail_kb))
+    DEPLOY_DISK_ABORT=1
+    printf '\n%b🛑 DỪNG KHẨN CẤP [%s]: KHÔNG ĐỦ DUNG LƯỢNG Ổ CỨNG TRÊN %s!%b\n' \
+      "${C_RED:-}" "$context_label" "$web_mount" "${C_RESET:-}" >&2
+    printf '  • Dung lượng cần (+15%% đệm + 1 GB dự phòng): %s\n' "$(_deloy_fmt_kb "$required_kb")" >&2
+    printf '  • Dung lượng khả dụng hiện tại             : %s\n' "$(_deloy_fmt_kb "$effective_avail_kb")" >&2
+    printf '  • Còn thiếu tối thiểu                      : %s\n' "$(_deloy_fmt_kb "$deficit_kb")" >&2
+    printf '%bĐã dừng tiến trình Mass Deploy ngay lập tức để tránh làm đầy 100%% ổ đĩa gây sập VPS.%b\n' \
+      "${C_YELLOW:-}" "${C_RESET:-}" >&2
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Mass Deploy DỪNG KHẨN CẤP (${context_label}): thiếu đĩa trên ${web_mount} (cần $(_deloy_fmt_kb "$required_kb"), khả dụng $(_deloy_fmt_kb "$effective_avail_kb"))" 2>/dev/null || true
+    return 1
+  fi
+
+  # Kiểm tra thêm phân vùng riêng của MariaDB nếu /var/lib/mysql khác phân vùng Web
+  if ((same_mysql_fs == 0 && need_db_kb > 0)); then
+    local db_avail_kb=0 db_use_pct=100 db_free_inodes=0
+    read -r db_avail_kb db_use_pct db_free_inodes < <(_deloy_disk_stats "$mysql_dir")
+    local db_required_kb=$((need_db_kb + (need_db_kb * 20 / 100) + DB_SEPARATE_RESERVE_KB))
+    local db_effective_kb=$((db_avail_kb + reclaim_db_kb))
+    if ((db_use_pct >= MAX_DISK_USE_PCT || db_free_inodes < MIN_FREE_INODES || db_effective_kb < db_required_kb)); then
+      DEPLOY_DISK_ABORT=1
+      printf '\n%b🛑 DỪNG KHẨN CẤP [%s]: KHÔNG ĐỦ DUNG LƯỢNG / INODES PHÂN VÙNG DATABASE (%s)!%b\n' \
+        "${C_RED:-}" "$context_label" "$mysql_dir" "${C_RESET:-}" >&2
+      printf '  • Phân vùng DB đã dùng : %d%% (trống %s, inodes trống %s)\n' "$db_use_pct" "$(_deloy_fmt_kb "$db_avail_kb")" "$db_free_inodes" >&2
+      printf '  • Database cần tối thiểu: %s\n' "$(_deloy_fmt_kb "$db_required_kb")" >&2
+      declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Mass Deploy DỪNG KHẨN CẤP (${context_label}): phân vùng DB ${mysql_dir} đầy ${db_use_pct}%, inodes=${db_free_inodes} (cần $(_deloy_fmt_kb "$db_required_kb"), khả dụng $(_deloy_fmt_kb "$db_effective_kb"))" 2>/dev/null || true
+      return 1
+    fi
+  fi
+
+  return 0
+}
+
+# ==============================================================================
+# 3. PHÂN TÍCH THAM SỐ & PREFLIGHT HỆ THỐNG
+# ==============================================================================
+declare -a RAW_ARGS=()
+while (($# > 0)); do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h | --help)
+      _deloy_usage
+      exit 0
+      ;;
+    --)
+      shift
+      while (($# > 0)); do
+        RAW_ARGS+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      printf '%b❌ Lỗi: Tùy chọn không hợp lệ: %s%b\n' "${C_RED:-}" "$1" "${C_RESET:-}" >&2
+      _deloy_usage >&2
+      exit 2
+      ;;
+    *)
+      RAW_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if ((${#RAW_ARGS[@]} < 2)); then
+  printf '%b❌ Lỗi: Bạn phải nhập ít nhất 1 Website Nguồn và 1 Website Đích!%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  _deloy_usage >&2
+  exit 2
+fi
+
+if declare -F wptt_check_is_root >/dev/null 2>&1; then
+  if ! wptt_check_is_root; then
+    printf '%b❌ Lỗi: Bạn phải chạy tính năng Mass Deploy bằng quyền Root!%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+    exit 1
+  fi
+elif [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+  printf '%b❌ Lỗi: Bạn phải chạy tính năng Mass Deploy bằng quyền Root!%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
   exit 1
 fi
 
-_runing "Đang chuẩn bị Website Nguồn: $SOURCE_DOMAIN ..."
+[[ -t 1 ]] && clear 2>/dev/null || true
+print_border_top "${C_CYAN:-}"
+center_text "${C_YELLOW:-}AUTO MASS DEPLOY - TRIỂN KHAI WEBSITE HÀNG LOẠT (ENTERPRISE)${C_RESET:-}" "${C_CYAN:-}"
+print_border_bot "${C_CYAN:-}"
+echo ""
 
-if [[ -d "/usr/local/lsws/$SOURCE_DOMAIN/html" ]]; then
-  # Xóa web cũ nếu tồn tại
-  if [[ "$Website_chinh" != "$SOURCE_DOMAIN" ]];then #website chính thì không đuợc xoá mã nguồn, tuơng thích cần deloy là website chính
-  (/etc/wptt/domain/wptt-xoa-website "$SOURCE_DOMAIN" 'nhan-ban' >/dev/null 2>&1)
+# Kiểm tra dịch vụ lõi trước khi chạm hệ thống
+declare -F wptt_check_mariadb >/dev/null 2>&1 && wptt_check_mariadb
+declare -F wptt_check_lsws >/dev/null 2>&1 && wptt_check_lsws
+
+# Validate domain nguồn
+SOURCE_DOMAIN="$(_deloy_normalize_domain "${RAW_ARGS[0]}")"
+if ! _deloy_validate_domain "$SOURCE_DOMAIN"; then
+  printf '%b❌ Lỗi: Tên miền NGUỒN (%s) sai định dạng hoặc chứa ký tự không hợp lệ!%b\n' \
+    "${C_RED:-}" "$SOURCE_DOMAIN" "${C_RESET:-}" >&2
+  exit 2
+fi
+
+# Validate & lọc trùng danh sách domain đích
+declare -a VALID_TARGETS=()
+declare -a SKIPPED_TARGETS=()
+declare -A SEEN_TARGETS=()
+raw_target=""
+norm_target=""
+for raw_target in "${RAW_ARGS[@]:1}"; do
+  norm_target="$(_deloy_normalize_domain "$raw_target")"
+  if ! _deloy_validate_domain "$norm_target"; then
+    SKIPPED_TARGETS+=("${raw_target} (sai định dạng)")
+    continue
+  fi
+  if [[ "$norm_target" == "$SOURCE_DOMAIN" ]]; then
+    SKIPPED_TARGETS+=("${norm_target} (trùng domain nguồn)")
+    continue
+  fi
+  if [[ -n "${SEEN_TARGETS[$norm_target]:-}" ]]; then
+    continue
+  fi
+  SEEN_TARGETS["$norm_target"]=1
+  VALID_TARGETS+=("$norm_target")
+done
+
+if ((${#VALID_TARGETS[@]} == 0)); then
+  printf '%b❌ Lỗi: Không có tên miền ĐÍCH nào hợp lệ để triển khai!%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  exit 2
+fi
+
+# Kiểm tra tồn tại các script phụ thuộc
+for dep_script in \
+  /etc/wptt/domain/wptt-themwebsite \
+  /etc/wptt/domain/wptt-xoa-website \
+  /etc/wptt/chuyen-web/wptt-chuyen-website \
+  /etc/wptt/wptt-sao-chep-website; do
+  if [[ ! -f "$dep_script" ]]; then
+    printf '%b❌ Lỗi: Thiếu module bắt buộc %s!%b\n' "${C_RED:-}" "$dep_script" "${C_RESET:-}" >&2
+    exit 1
+  fi
+done
+
+# Kiểm tra ổ đĩa tầng 0 trước khi kéo website nguồn (đảm bảo tối thiểu 1GB trống & < 95%)
+if ! _deloy_assert_disk_safe 0 0 "Preflight trước khi kéo nguồn ${SOURCE_DOMAIN}"; then
+  exit 1
+fi
+
+if ((DRY_RUN == 1)); then
+  echo -e "${C_YELLOW}[DRY-RUN] Chế độ chạy thử — KHÔNG thay đổi bất kỳ dữ liệu nào trên máy chủ:${C_RESET}"
+  printf '  • Website nguồn        : %s\n' "$SOURCE_DOMAIN"
+  printf '  • Số website đích hợp lệ: %d (%s)\n' "${#VALID_TARGETS[@]}" "${VALID_TARGETS[*]}"
+  if ((${#SKIPPED_TARGETS[@]} > 0)); then
+    printf '  • Bỏ qua (%d)           : %s\n' "${#SKIPPED_TARGETS[@]}" "${SKIPPED_TARGETS[*]}"
+  fi
+  read -r dry_avail dry_pct dry_inodes < <(_deloy_disk_stats "/usr/local/lsws")
+  printf '  • Ổ đĩa /usr/local/lsws: trống %s (đã dùng %d%%, inodes trống %s)\n' \
+    "$(_deloy_fmt_kb "$dry_avail")" "$dry_pct" "$dry_inodes"
+  exit 0
+fi
+
+# ==============================================================================
+# 4. BƯỚC 1: KHỞI TẠO & KÉO WEBSITE NGUỒN
+# ==============================================================================
+CURRENT_TASK="Khởi tạo và kéo dữ liệu Website Nguồn (${SOURCE_DOMAIN})"
+_runing "$CURRENT_TASK"
+declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Bắt đầu Mass Deploy từ ${SOURCE_DOMAIN} ra ${#VALID_TARGETS[@]} website đích" 2>/dev/null || true
+
+if [[ -d "/usr/local/lsws/${SOURCE_DOMAIN}/html" ]]; then
+  if [[ "${Website_chinh:-}" != "$SOURCE_DOMAIN" ]]; then
+    if ! /bin/bash /etc/wptt/domain/wptt-xoa-website "$SOURCE_DOMAIN" 'nhan-ban' >/dev/null 2>&1; then
+      _runloi "$CURRENT_TASK"
+      CURRENT_TASK=""
+      printf '%b❌ Lỗi: Không thể dọn bản cũ của Website Nguồn (%s)!%b\n' "${C_RED:-}" "$SOURCE_DOMAIN" "${C_RESET:-}" >&2
+      exit 1
+    fi
   fi
 fi
 
-if [[ ! -d "/usr/local/lsws/$SOURCE_DOMAIN/html" ]]; then
-(/etc/wptt/domain/wptt-themwebsite "$SOURCE_DOMAIN" >/dev/null 2>&1)
+if [[ ! -d "/usr/local/lsws/${SOURCE_DOMAIN}/html" ]]; then
+  if ! /bin/bash /etc/wptt/domain/wptt-themwebsite "$SOURCE_DOMAIN" >/dev/null 2>&1; then
+    _runloi "$CURRENT_TASK"
+    CURRENT_TASK=""
+    printf '%b❌ Lỗi: Không thể khởi tạo Virtual Host cho Website Nguồn (%s)!%b\n' "${C_RED:-}" "$SOURCE_DOMAIN" "${C_RESET:-}" >&2
+    exit 1
+  fi
+  SOURCE_TEMP_CREATED=1
 fi
 
-(/etc/wptt/chuyen-web/wptt-chuyen-website "$SOURCE_DOMAIN" 1 >/dev/null 2>&1)
-
-if [[ ! -f /usr/local/lsws/$SOURCE_DOMAIN/html/wp-load.php ]];then
-	echo "Chuyển website $SOURCE_DOMAIN thất bại"
-	echo "Phải ngừng deloy, vui lòng thử lại sau"
-	exit;
+if ! /bin/bash /etc/wptt/chuyen-web/wptt-chuyen-website "$SOURCE_DOMAIN" 1 >/dev/null 2>&1; then
+  _runloi "$CURRENT_TASK"
+  CURRENT_TASK=""
+  printf '%b❌ Lỗi: Quá trình kéo dữ liệu Website Nguồn (%s) thất bại! Đã ngừng deploy.%b\n' "${C_RED:-}" "$SOURCE_DOMAIN" "${C_RESET:-}" >&2
+  exit 1
 fi
 
-# Dọn dẹp rác tạm
-rm -f /usr/local/lsws/*/html/wptt
-_rundone "Khởi tạo Website Nguồn ($SOURCE_DOMAIN) thành công!"
+if [[ ! -f "/usr/local/lsws/${SOURCE_DOMAIN}/html/wp-load.php" ]]; then
+  _runloi "$CURRENT_TASK"
+  CURRENT_TASK=""
+  printf '%b❌ Lỗi: Chuyển website %s thất bại (không thấy wp-load.php). Ngừng deploy!%b\n' "${C_RED:-}" "$SOURCE_DOMAIN" "${C_RESET:-}" >&2
+  exit 1
+fi
+
+# Chỉ dọn file tạm `wptt` trong đúng thư mục của Website Nguồn (không dùng wildcard *)
+/bin/rm -f -- "/usr/local/lsws/${SOURCE_DOMAIN:?}/html/wptt" 2>/dev/null || true
+
+_rundone "$CURRENT_TASK"
+CURRENT_TASK=""
 echo ""
 
 # ==============================================================================
-# BƯỚC 2: VÒNG LẶP TRIỂN KHAI HÀNG LOẠT (MASS CLONING)
+# 5. PREFLIGHT DUNG LƯỢNG TỔNG CHO TOÀN BỘ ĐỢT MASS DEPLOY (LỚP BẢO VỆ 1)
 # ==============================================================================
-# Dùng lệnh shift để đẩy đối số $1 (Nguồn) ra khỏi danh sách.
-# Các đối số còn lại ($@) bây giờ chỉ toàn là Website Đích.
-shift 1
+CURRENT_TASK="Đo dung lượng Website Nguồn & kiểm tra sức chứa ổ đĩa cho ${#VALID_TARGETS[@]} web đích"
+_runing "$CURRENT_TASK"
 
-TOTAL_TARGETS=$#
+SRC_FILES_KB="$(_deloy_du_kb "/usr/local/lsws/${SOURCE_DOMAIN}/html")"
+SRC_DB_KB=0
+if [[ ! -f "/usr/local/lsws/${SOURCE_DOMAIN}/html/wp-content/db.php" ]] || ! grep -qi "sqlite" "/usr/local/lsws/${SOURCE_DOMAIN}/html/wp-content/db.php" 2>/dev/null; then
+  src_db_name="$(_deloy_get_vhost_db_name "$SOURCE_DOMAIN")"
+  [[ -n "$src_db_name" ]] && SRC_DB_KB="$(_deloy_db_size_kb "$src_db_name")"
+fi
+
+TOTAL_TARGETS="${#VALID_TARGETS[@]}"
+EST_TOTAL_WEB_KB=$((SRC_FILES_KB * TOTAL_TARGETS))
+EST_TOTAL_DB_KB=$((SRC_DB_KB * TOTAL_TARGETS))
+
+# Cộng phần dung lượng sẽ thu hồi từ các web đích đã tồn tại (ghi đè)
+TOTAL_RECLAIM_WEB_KB=0
+TOTAL_RECLAIM_DB_KB=0
+for td in "${VALID_TARGETS[@]}"; do
+  if [[ -d "/usr/local/lsws/${td}/html" ]]; then
+    td_files_kb="$(_deloy_du_kb "/usr/local/lsws/${td}/html")"
+    TOTAL_RECLAIM_WEB_KB=$((TOTAL_RECLAIM_WEB_KB + td_files_kb))
+    td_db_name="$(_deloy_get_vhost_db_name "$td")"
+    if [[ -n "$td_db_name" ]]; then
+      td_db_kb="$(_deloy_db_size_kb "$td_db_name")"
+      TOTAL_RECLAIM_DB_KB=$((TOTAL_RECLAIM_DB_KB + td_db_kb))
+    fi
+  fi
+done
+
+if ! _deloy_assert_disk_safe "$EST_TOTAL_WEB_KB" "$EST_TOTAL_DB_KB" \
+  "Tổng ${TOTAL_TARGETS} web đích (mỗi web ~$(_deloy_fmt_kb $((SRC_FILES_KB + SRC_DB_KB))))" \
+  "$TOTAL_RECLAIM_WEB_KB" "$TOTAL_RECLAIM_DB_KB"; then
+  _runloi "$CURRENT_TASK"
+  CURRENT_TASK=""
+  exit 1
+fi
+
+_rundone "$CURRENT_TASK"
+CURRENT_TASK=""
+echo ""
+
+# ==============================================================================
+# 6. BƯỚC 2: VÒNG LẶP TRIỂN KHAI HÀNG LOẠT (KÈM GIÁM SÁT Ổ CỨNG TỪNG WEB - LỚP 2)
+# ==============================================================================
 CURRENT=0
 SUCCESS_COUNT=0
+FAIL_COUNT=0
+declare -a FAILED_LIST=()
 
-echo -e "${C_CYAN}Bắt đầu tiến trình Clone dữ liệu ra $TOTAL_TARGETS website đích...${C_RESET}"
-print_border_mid
+echo -e "${C_CYAN:-}Bắt đầu nhân bản ${SOURCE_DOMAIN} (~$(_deloy_fmt_kb $((SRC_FILES_KB + SRC_DB_KB)))/web) ra ${TOTAL_TARGETS} website đích...${C_RESET:-}"
+print_border_mid "${C_CYAN:-}"
 
-for TARGET_DOMAIN in "$@"; do
-  ((CURRENT++))
-  TARGET_DOMAIN=$(echo "$TARGET_DOMAIN" | tr '[:upper:]' '[:lower:]')
-  
-  echo -e "${C_YELLOW}[Tiến độ $CURRENT/$TOTAL_TARGETS]${C_RESET} Đang xử lý: ${C_BOLD_WHITE}$TARGET_DOMAIN${C_RESET}"
+for TARGET_DOMAIN in "${VALID_TARGETS[@]}"; do
+  CURRENT=$((CURRENT + 1))
+  echo -e "${C_YELLOW:-}[Tiến độ ${CURRENT}/${TOTAL_TARGETS}]${C_RESET:-} Đang xử lý: ${C_BOLD_WHITE:-}${TARGET_DOMAIN}${C_RESET:-}"
 
-  # 1. Kiểm duyệt Domain Đích
-  if ! check_domain_valid "$TARGET_DOMAIN"; then
-    echo -e "   ➜ ${C_RED}Bỏ qua: Tên miền sai định dạng.${C_RESET}"
-    continue
+  # Lớp bảo vệ 2: Đo lại ổ đĩa THỰC TẾ ngay trước mỗi web đích -> nếu hết/gần đầy đĩa thì STOP BÁO LUÔN
+  target_reclaim_web_kb=0
+  target_reclaim_db_kb=0
+  if [[ -d "/usr/local/lsws/${TARGET_DOMAIN}/html" ]]; then
+    target_reclaim_web_kb="$(_deloy_du_kb "/usr/local/lsws/${TARGET_DOMAIN}/html")"
+    target_db_name="$(_deloy_get_vhost_db_name "$TARGET_DOMAIN")"
+    [[ -n "$target_db_name" ]] && target_reclaim_db_kb="$(_deloy_db_size_kb "$target_db_name")"
   fi
 
-  # Lưu ý: Chặn output rác để màn hình Terminal giữ độ sạch sẽ
-  echo "Nhân bản: $SOURCE_DOMAIN sang $TARGET_DOMAIN"
-  (/etc/wptt/wptt-sao-chep-website "$SOURCE_DOMAIN" "$TARGET_DOMAIN" "no-config")
-  
-  # 3. Kiểm tra kết quả (check xem thư mục web đích đã được đẻ ra chưa)
-  if [[ -d "/usr/local/lsws/$TARGET_DOMAIN/html" ]]; then
-    echo -e "   ➜ ${C_GREEN}Thành công! Đã lên sóng.$TARGET_DOMAIN${C_RESET}"
-    ((SUCCESS_COUNT++))
+  if ! _deloy_assert_disk_safe "$SRC_FILES_KB" "$SRC_DB_KB" \
+    "Website ${CURRENT}/${TOTAL_TARGETS}: ${TARGET_DOMAIN}" \
+    "$target_reclaim_web_kb" "$target_reclaim_db_kb"; then
+    FAILED_LIST+=("${TARGET_DOMAIN} (Dừng do hết dung lượng ổ đĩa)")
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    break
+  fi
+
+  echo "   ➜ Nhân bản: ${SOURCE_DOMAIN} -> ${TARGET_DOMAIN}"
+  clone_rc=0
+  /bin/bash /etc/wptt/wptt-sao-chep-website "$SOURCE_DOMAIN" "$TARGET_DOMAIN" "no-config" || clone_rc=$?
+
+  if ((clone_rc == 0)) && [[ -f "/usr/local/lsws/${TARGET_DOMAIN}/html/wp-config.php" && -f "/etc/wptt/vhost/.${TARGET_DOMAIN}.conf" ]]; then
+    echo -e "   ➜ ${C_GREEN:-}Thành công! Đã lên sóng: ${TARGET_DOMAIN}${C_RESET:-}"
+    SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
   else
-    echo -e "   ➜ ${C_RED}Thất bại trong quá trình Clone!${C_RESET}"
-  fi
+    echo -e "   ➜ ${C_RED:-}Thất bại khi nhân bản ${TARGET_DOMAIN} (mã lỗi: ${clone_rc})!${C_RESET:-}" >&2
+    FAILED_LIST+=("${TARGET_DOMAIN} (lỗi clone rc=${clone_rc})")
+    FAIL_COUNT=$((FAIL_COUNT + 1))
 
+    # Kiểm tra ngay sau lỗi clone xem nguyên nhân có phải do ổ đĩa vừa chạm trần không -> nếu đúng STOP NGAY
+    read -r post_avail post_pct post_inodes < <(_deloy_disk_stats "/usr/local/lsws")
+    if ((post_pct >= MAX_DISK_USE_PCT || post_avail < SAFETY_RESERVE_KB || post_inodes < MIN_FREE_INODES)); then
+      DEPLOY_DISK_ABORT=1
+      printf '\n%b🛑 PHÁT HIỆN Ổ CỨNG CHẠM NGƯỠNG NGUY HIỂM (%d%% đã dùng, trống %s)! DỪNG NGAY MASS DEPLOY.%b\n' \
+        "${C_RED:-}" "$post_pct" "$(_deloy_fmt_kb "$post_avail")" "${C_RESET:-}" >&2
+      declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Mass Deploy dừng khẩn cấp sau lỗi ${TARGET_DOMAIN}: ổ đĩa đầy ${post_pct}% (trống $(_deloy_fmt_kb "$post_avail"))" 2>/dev/null || true
+      break
+    fi
+  fi
 done
 
 echo ""
-if [[ "$Website_chinh" != "$SOURCE_DOMAIN" ]];then #tuơng thích truờng hợp website deloy lại là website chính
-(/etc/wptt/domain/wptt-xoa-website "$SOURCE_DOMAIN" 'nhan-ban' >/dev/null 2>&1)
+
+# ==============================================================================
+# 7. DỌN WEBSITE NGUỒN TẠM, RELOAD OLS & BÁO CÁO TỔNG KẾT
+# ==============================================================================
+if ((SOURCE_TEMP_CREATED == 1)) && [[ "${Website_chinh:-}" != "$SOURCE_DOMAIN" ]]; then
+  /bin/bash /etc/wptt/domain/wptt-xoa-website "$SOURCE_DOMAIN" 'nhan-ban' >/dev/null 2>&1 || true
+  SOURCE_TEMP_CREATED=0
 fi
 
-print_border_top
-center_text "${C_YELLOW}BÁO CÁO MASS DEPLOY HOÀN TẤT${C_RESET}"
-print_border_bot
-left_text "Website Nguồn : $SOURCE_DOMAIN" 2
-left_text "Triển khai    : $SUCCESS_COUNT / $TOTAL_TARGETS thành công" 2
-print_spacer
+if ((SUCCESS_COUNT > 0)); then
+  if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
+  else
+    /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  fi
+fi
 
+read -r final_avail final_pct _ < <(_deloy_disk_stats "/usr/local/lsws")
 
-wptt_smart_reload_lsws >/dev/null 2>&1
+if ((DEPLOY_DISK_ABORT == 1)); then
+  report_color="${C_RED:-}"
+  report_title="MASS DEPLOY ĐÃ DỪNG KHẨN CẤP DO HẾT Ổ CỨNG"
+elif ((FAIL_COUNT > 0)); then
+  report_color="${C_YELLOW:-}"
+  report_title="BÁO CÁO MASS DEPLOY (HOÀN TẤT CÓ CẢNH BÁO)"
+else
+  report_color="${C_GREEN:-}"
+  report_title="BÁO CÁO MASS DEPLOY HOÀN TẤT"
+fi
 
+print_border_top "$report_color"
+center_text "${C_BOLD_WHITE:-}${report_title}${C_RESET:-}" "$report_color"
+print_border_mid "$report_color"
+left_text "Website Nguồn  : ${SOURCE_DOMAIN}" 2 "$report_color"
+left_text "Triển khai     : ${SUCCESS_COUNT} / ${TOTAL_TARGETS} thành công (Lỗi: ${FAIL_COUNT})" 2 "$report_color"
+left_text "Ổ đĩa còn trống: $(_deloy_fmt_kb "$final_avail") (đã dùng ${final_pct}%)" 2 "$report_color"
+if ((${#SKIPPED_TARGETS[@]} > 0)); then
+  left_text "Bỏ qua đầu vào : ${#SKIPPED_TARGETS[@]} domain không hợp lệ/trùng nguồn" 2 "$report_color"
+fi
+print_border_bot "$report_color"
 
+if ((${#FAILED_LIST[@]} > 0)); then
+  echo -e "\n${C_RED:-}Danh sách website thất bại / bị dừng:${C_RESET:-}" >&2
+  for fail_item in "${FAILED_LIST[@]}"; do
+    printf '  • %s\n' "$fail_item" >&2
+  done
+fi
+
+declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Hoàn tất Mass Deploy từ ${SOURCE_DOMAIN}: ${SUCCESS_COUNT}/${TOTAL_TARGETS} thành công, ${FAIL_COUNT} lỗi (disk_abort=${DEPLOY_DISK_ABORT})" 2>/dev/null || true
+
+if ((DEPLOY_DISK_ABORT == 1 || FAIL_COUNT > 0)); then
+  exit 1
+fi
+exit 0
