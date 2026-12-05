@@ -147,16 +147,10 @@ echo -e "${C_CYAN}╰───────────────────�
 _runing "Đang kết xuất Cơ sở dữ liệu (Database)..."
 
 #Nguy cơ Local SQL Injection
-wptt_abort_db_injection() {
-  _runloi "$1"
-  sleep 2
-  [[ "$2" == "98" ]] && exec /etc/wptt/wptt-backup-restore-main 1
-  return 2>/dev/null || exit 1
-}
 
 # 2. Thực thi kiểm tra 3 lớp bằng toán tử ngắn mạch (&&)
-[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
-[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
+[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1" "nowait"
+[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1" "nowait"
 
 #end nguy cơ local sql Injection
 

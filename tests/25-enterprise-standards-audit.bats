@@ -236,3 +236,15 @@ _collect_repo_scripts() {
     return 1
   fi
 }
+
+@test "Enterprise 12. [DRY Core] Cấm khai báo trùng wptt_abort_db_injection() ngoài core-functions" {
+  local dup_hits=""
+  dup_hits="$(grep -RInE '^[[:space:]]*(function[[:space:]]+)?wptt_abort_db_injection[[:space:]]*\(\)' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null \
+    | grep -vE '/core-functions:[0-9]+:' || true)"
+
+  if [[ -n "$dup_hits" ]]; then
+    printf '\n[LỖI KHAI BÁO TRÙNG wptt_abort_db_injection()]:\n%s\n' "$dup_hits" >&3
+    return 1
+  fi
+}

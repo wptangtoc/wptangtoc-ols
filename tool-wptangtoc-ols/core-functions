@@ -898,9 +898,15 @@ wptt_quay_ve_menu() {
 
     local target_menu="${WPTT_CURRENT_MENU:-}"
 
-    # 1. Fallback: Nếu chưa có WPTT_CURRENT_MENU, tự động suy luận từ thư mục chứa script
+    # 1. Fallback: Nếu chưa có WPTT_CURRENT_MENU, tự động suy luận từ thư mục chứa script gọi
     if [[ -z "$target_menu" || ! -f "$target_menu" ]]; then
-      local caller_script="${BASH_SOURCE[1]:-$0}"
+      local caller_script="$0" _bs=""
+      for _bs in "${BASH_SOURCE[@]:1}"; do
+        if [[ -n "$_bs" && "$_bs" != "${BASH_SOURCE[0]}" ]]; then
+          caller_script="$_bs"
+          break
+        fi
+      done
       local parent_dir="${caller_script%/*}"
       local folder_name="${parent_dir##*/}"
 
@@ -1030,6 +1036,67 @@ wptt_quay_ve_menu() {
   fi
   exit "$exit_code"
   # return "$exit_code" 2>/dev/null || exit "$exit_code"
+}
+
+# ==============================================================================
+# HÀM CHẶN LỖI SQL INJECTION / VALIDATE DATABASE DÙNG CHUNG (CENTRALIZED ABORT)
+# Cách dùng:
+#   wptt_abort_db_injection "Thông báo lỗi" "${1:-}" [mode]
+#   - $1: Thông báo lỗi hiển thị qua _runloi
+#   - $2: Cờ điều hướng menu ("${1:-}" hoặc tự lấy ${MENU_ROUTE:-})
+#   - $3 (tùy chọn):
+#       "enter"  (mặc định) -> chờ Enter rồi quay về menu qua wptt_quay_ve_menu
+#       "nowait"            -> thoát / về menu ngay không chờ Enter
+#       "return"            -> báo lỗi và return 1 (dùng trong vòng lặp || continue)
+# ==============================================================================
+wptt_abort_db_injection() {
+  local err_msg="${1:-Phát hiện dữ liệu Database không hợp lệ!}"
+  local route_arg="${2:-${MENU_ROUTE:-}}"
+  local mode="${3:-enter}"
+
+  if declare -F _runloi >/dev/null 2>&1; then
+    _runloi "$err_msg"
+  else
+    printf '\033[1;31m[LỖI] %s\033[0m\n' "$err_msg" >&2
+  fi
+
+  # Chế độ return: dành cho script xử lý nhiều website trong vòng lặp (|| continue)
+  if [[ "$mode" == "return" ]]; then
+    return 1
+  fi
+
+  # Hook dọn dẹp riêng nếu script có khai báo (VD: wptt-nhapdatabase)
+  if declare -F wptt_nhapdb_cleanup >/dev/null 2>&1; then
+    wptt_nhapdb_cleanup 1
+  fi
+
+  # Tự động dọn file credential tạm an toàn (chỉ trong vùng cho phép)
+  local cnf_path=""
+  for cnf_path in "${TEMP_CNF_ROOT:-}" "${TEMP_CNF:-}"; do
+    if [[ -n "$cnf_path" && -f "$cnf_path" ]]; then
+      case "$cnf_path" in
+        /etc/wptt/tmp/* | /tmp/*)
+          /bin/rm -f -- "$cnf_path" 2>/dev/null || true
+          ;;
+      esac
+    fi
+  done
+
+  # Nếu script có hàm thoát menu riêng kèm nhả flock (VD: wptt-saoluu-luy-tien-tung-phan, wptt-chuyen-website)
+  if declare -F thoat_ve_menu >/dev/null 2>&1; then
+    if [[ "$mode" == "nowait" ]]; then
+      thoat_ve_menu 1
+    else
+      thoat_ve_menu 1 "enter"
+    fi
+    return 1
+  fi
+
+  if [[ "$mode" == "nowait" ]]; then
+    wptt_quay_ve_menu "$route_arg" 1
+  else
+    wptt_quay_ve_menu "$route_arg" 1 "enter"
+  fi
 }
 
 # ==============================================================================

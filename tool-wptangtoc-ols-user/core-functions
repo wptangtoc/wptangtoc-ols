@@ -411,3 +411,70 @@ wptt_load_main_conf() {
     : "${ngon_ngu:=vi}"
     return 0
 }
+
+# ==============================================================================
+# HÀM CHẶN LỖI SQL INJECTION / VALIDATE DATABASE DÙNG CHUNG (USER PANEL)
+# Cách dùng: wptt_abort_db_injection "Thông báo lỗi" "${1:-}" [target_menu]
+#   - Dọn an toàn file tạm TEMP_CNF / LOCK_FILE trước khi exec/exit
+#   - Nếu $2 == "98" hoặc WPTT_MENU_BACK có giá trị -> exec về menu User tương ứng
+#   - Nếu không (chạy CLI / cron) -> exit 1
+# ==============================================================================
+wptt_abort_db_injection() {
+    local err_msg="${1:-Phát hiện dữ liệu Database không hợp lệ!}"
+    local route_arg="${2:-}"
+    local target_menu="${3:-}"
+
+    if declare -F _runloi >/dev/null 2>&1; then
+        _runloi "$err_msg"
+    else
+        printf '\033[1;31m[LỖI] %s\033[0m\n' "$err_msg" >&2
+    fi
+
+    # Dọn file tạm & lock trước khi exec (trap EXIT không chạy sau exec)
+    local tmp_f=""
+    for tmp_f in "${TEMP_CNF:-}" "${LOCK_FILE:-}"; do
+        if [[ -n "$tmp_f" && -f "$tmp_f" ]]; then
+            case "$tmp_f" in
+                /usr/local/lsws/*/wptt_tmp/* | /tmp/*)
+                    /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+                    ;;
+            esac
+        fi
+    done
+
+    if [[ -t 1 && -z "${BATS_TEST_FILENAME:-}" ]]; then
+        sleep 2
+    fi
+
+    if [[ "$route_arg" == "98" ]]; then
+        if [[ -z "$target_menu" ]]; then
+            local caller_script="$0" _bs=""
+            for _bs in "${BASH_SOURCE[@]:1}"; do
+                if [[ -n "$_bs" && "$_bs" != "${BASH_SOURCE[0]}" ]]; then
+                    caller_script="$_bs"
+                    break
+                fi
+            done
+            local folder_name="${caller_script%/*}"
+            folder_name="${folder_name##*/}"
+            case "$folder_name" in
+                backup-restore) target_menu="/etc/wptt-user/wptt-backup-restore-main" ;;
+                db) target_menu="/etc/wptt-user/wptt-db-main" ;;
+                *) target_menu="${WPTT_MENU_BACK:-/etc/wptt-user/wptangtoc-user}" ;;
+            esac
+        fi
+        if [[ -n "$target_menu" && -f "$target_menu" ]]; then
+            trap - EXIT INT TERM HUP ERR
+            exec "$target_menu" 1
+        fi
+    elif [[ -n "${WPTT_MENU_BACK:-}" ]]; then
+        local -a back_cmd=()
+        read -r -a back_cmd <<<"$WPTT_MENU_BACK"
+        if [[ -n "${back_cmd[0]:-}" && -f "${back_cmd[0]}" ]]; then
+            trap - EXIT INT TERM HUP ERR
+            exec "${back_cmd[@]}"
+        fi
+    fi
+
+    exit 1
+}
