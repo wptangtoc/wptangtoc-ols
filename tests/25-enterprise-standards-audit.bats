@@ -248,3 +248,22 @@ _collect_repo_scripts() {
     return 1
   fi
 }
+
+@test "Enterprise 13. [DRY Tenmien] Không tồn tại hoặc tham chiếu tới 3 file tenmien cũ đã hợp nhất" {
+  local obsolete="" ref_hits="" f=""
+  for f in \
+    "$REPO_ROOT/tool-wptangtoc-ols/tenmien-them-lua-chon-tat-ca-website" \
+    "$REPO_ROOT/tool-wptangtoc-ols/tenmien-only-website-by-wordpress" \
+    "$REPO_ROOT/tool-wptangtoc-ols/tenmien-them-lua-chon-tat-ca-website-by-wordpress"; do
+    [[ -e "$f" ]] && obsolete+="$f"$'\n'
+  done
+
+  ref_hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    'tenmien-them-lua-chon-tat-ca-website|tenmien-only-website-by-wordpress' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null || true)"
+
+  if [[ -n "$obsolete" || -n "$ref_hits" ]]; then
+    printf '\n[LỖI FILE TENMIEN CŨ]:\n%s\n%s\n' "$obsolete" "$ref_hits" >&3
+    return 1
+  fi
+}

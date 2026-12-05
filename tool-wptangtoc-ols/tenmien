@@ -1,28 +1,106 @@
 #!/bin/bash
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
+# @description: Thư viện bảng chọn tên miền hợp nhất (hỗ trợ --all, --wp-only, --wp-all, 0-Subshell Render)
 # @since: 2026
+#
+# Cách dùng:
+#   . /etc/wptt/tenmien             # Mặc định: tất cả website (không có mục Đồng loạt)
+#   . /etc/wptt/tenmien --all       # Tất cả website + mục "Tất cả website" (Đồng loạt)
+#   . /etc/wptt/tenmien --wp-only   # Chỉ lọc website WordPress
+#   . /etc/wptt/tenmien --wp-all    # Chỉ lọc website WordPress + mục "Tất cả website" (Đồng loạt)
+#   lua_chon_NAME "mô tả hành động"
+# Hoặc gọi trực tiếp cờ trên hàm:
+#   lua_chon_NAME --wp-all "xóa cache"
 
 # Chỉ nạp thư viện nếu tiến trình cha chưa nạp (Chống nạp chồng tốn I/O)
 if ! declare -F wptt_smart_reload_lsws &>/dev/null; then
-  . /etc/wptt/core-functions 2>/dev/null
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null || true
 fi
 
 if [[ -z "${ngon_ngu:-}" || -z "${tai_ma_nguon_wordpress:-}" ]]; then
-  # shellcheck source=/dev/null
-  wptt_load_main_conf 2>/dev/null
+  if declare -F wptt_load_main_conf &>/dev/null; then
+    wptt_load_main_conf 2>/dev/null || true
+  fi
   [[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
   # shellcheck source=/dev/null
-  . "/etc/wptt/lang/$ngon_ngu.sh" 2>/dev/null
+  [[ -r "/etc/wptt/lang/$ngon_ngu.sh" ]] && . "/etc/wptt/lang/$ngon_ngu.sh" 2>/dev/null || true
 fi
 
 if ! declare -F _runing &>/dev/null; then
   # shellcheck source=/dev/null
-  . /etc/wptt/echo-color 2>/dev/null
+  [[ -r /etc/wptt/echo-color ]] && . /etc/wptt/echo-color 2>/dev/null || true
 fi
 
+# Ghi nhận chế độ chọn tên miền khi file được source (bỏ qua tham số không phải cờ từ script cha như 98/99)
+_WPTT_TENMIEN_MODE="default"
+for _wptt_tm_arg in "$@"; do
+  case "$_wptt_tm_arg" in
+    --all) _WPTT_TENMIEN_MODE="all" ;;
+    --wp-only) _WPTT_TENMIEN_MODE="wp-only" ;;
+    --wp-all) _WPTT_TENMIEN_MODE="wp-all" ;;
+    --default) _WPTT_TENMIEN_MODE="default" ;;
+  esac
+done
+unset _wptt_tm_arg
+
+# Hàm đếm số ký tự UTF-8 thuần Bash (0 Subshell, tương thích cả máy chủ thiếu Locale)
+_wptt_utf8_len() {
+  local str="$1"
+  local test_char="Đ"
+  if ((${#test_char} == 1)); then
+    REPLY_LEN=${#str}
+  else
+    # Nếu môi trường bị ép LC_ALL=C khiến 1 ký tự UTF-8 bị tính thành nhiều byte:
+    # Loại bỏ các byte nối tiếp UTF-8 (0x80..0xBF) để đếm chính xác số ký tự hiển thị
+    local stripped=""
+    LC_ALL=C stripped="${str//[$'\x80'-$'\xbf']/}"
+    REPLY_LEN=${#stripped}
+  fi
+}
+
 function lua_chon_NAME() {
+  local mode="${_WPTT_TENMIEN_MODE:-default}"
+  while (($# > 0)); do
+    case "$1" in
+      --all)
+        mode="all"
+        shift
+        ;;
+      --wp-only)
+        mode="wp-only"
+        shift
+        ;;
+      --wp-all)
+        mode="wp-all"
+        shift
+        ;;
+      --default)
+        mode="default"
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
   local action_desc="${1:-}"
+  local wp_only=0 include_all=0
+  case "$mode" in
+    all) include_all=1 ;;
+    wp-only) wp_only=1 ;;
+    wp-all)
+      wp_only=1
+      include_all=1
+      ;;
+  esac
+
   unset NAME
 
   # Nếu chạy tự động trên CI/CD mà không truyền dữ liệu qua Pipe (stdin là TTY) thì thoát ngay
@@ -38,14 +116,20 @@ function lua_chon_NAME() {
     wptt_flush_stdin
   fi
 
-  local selects=()
+  local -a selects=()
   local i=1
   local box_inner_width="${box_inner_width:-78}"
-  local filepath domain valid_domain PROMPT_TEXT
+  local vhost_dir="${WPTT_VHOST_DIR:-/etc/wptt/vhost}"
+  local lsws_dir="${WPTT_LSWS_DIR:-/usr/local/lsws}"
+  local filepath="" domain="" valid_domain="" PROMPT_TEXT=""
+  local REPLY_LEN=0
+
+  # Biến toàn cục xuất ra cho các script gọi (dùng để hiển thị tiến độ [ $tien_do / $tong_so_web ])
+  tong_so_web=0
 
   # 1. Quét file siêu tốc trên RAM (0 Subshell)
   shopt -s nullglob
-  for filepath in /etc/wptt/vhost/.*.conf; do
+  for filepath in "$vhost_dir"/.*.conf; do
     [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
 
     domain="${filepath##*/}"
@@ -53,43 +137,51 @@ function lua_chon_NAME() {
     domain="${domain#.}"
 
     if [[ "$domain" == ?*.?* && "$domain" != *..* ]]; then
+      if ((wp_only == 1)); then
+        [[ -f "$lsws_dir/$domain/html/wp-load.php" && -f "$lsws_dir/$domain/html/wp-config.php" ]] || continue
+      fi
       selects+=("$domain")
     fi
   done
   shopt -u nullglob
 
-  # 2. Kiểm tra nếu VPS chưa có website nào
+  # 2. Kiểm tra nếu VPS chưa có website phù hợp
   if ((${#selects[@]} == 0)); then
-    clear
-    echo -e "\n${C_RED}Lỗi: ${khong_co_domain_nao_ton_tai_tren_he_thong:-Không có tên miền nào tồn tại trên hệ thống}${C_RESET}"
+    [[ -t 1 ]] && clear 2>/dev/null || true
+    echo -e "\n${C_RED:-}Lỗi: ${khong_co_domain_nao_ton_tai_tren_he_thong:-Không có tên miền nào tồn tại trên hệ thống}${C_RESET:-}"
     exit 1
   fi
 
-  # 3. Sắp xếp mảng chuẩn Version (Tự nhiên) chỉ khi có từ 2 tên miền trở lên
+  # 3. Sắp xếp mảng chuẩn Version (Tự nhiên) và gắn mục "Tất cả website" nếu bật --all / --wp-all
   if ((${#selects[@]} > 1)); then
-    mapfile -t selects < <(printf "%s\n" "${selects[@]}" | sort -uV)
+    mapfile -t selects < <(printf '%s\n' "${selects[@]}" | sort -uV)
+  fi
+  tong_so_web=${#selects[@]}
+
+  if ((include_all == 1 && tong_so_web > 1)); then
+    selects+=("Tất cả website")
   fi
 
   # ============================================================================
   # 4. RENDER KHỐI BO CONG (0 SUBSHELL - THUẦN BUILT-IN BASH)
   # ============================================================================
-  echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+  echo -e "${C_CYAN:-}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET:-}"
 
   if [[ -n "$action_desc" ]]; then
     local title_text="${lua_chon_website_ban_muon:-Nhập lựa chọn website của bạn muốn} $action_desc:"
-    local clean_title="$title_text"
-    # Khử mã màu ANSI (nếu có) bằng Regex thuần Bash thay vì gọi echo | sed
+    local clean_title="${title_text//[$'\r\n']/}"
     while [[ "$clean_title" =~ $'\x1B'\[[0-9\;]*[a-zA-Z] ]]; do
       clean_title="${clean_title//"${BASH_REMATCH[0]}"/}"
     done
 
-    local len=${#clean_title}
+    _wptt_utf8_len "$clean_title"
+    local len=$REPLY_LEN
     local pad_r=$((box_inner_width - len - 2))
     ((pad_r < 0)) && pad_r=0
 
     local pad_r_str=""
     printf -v pad_r_str '%*s' "$pad_r" ""
-    echo -e "${C_CYAN}│${C_RESET}  ${C_YELLOW}${title_text}${C_RESET}${pad_r_str}${C_CYAN}│${C_RESET}"
+    echo -e "${C_CYAN:-}│${C_RESET:-}  ${C_YELLOW:-}${title_text}${C_RESET:-}${pad_r_str}${C_CYAN:-}│${C_RESET:-}"
 
     local line_len=$((len + 3))
     ((line_len > box_inner_width)) && line_len=$box_inner_width
@@ -101,27 +193,40 @@ function lua_chon_NAME() {
     short_line="${short_line// /─}"
     printf -v pad_line_str '%*s' "$pad_line_r" ""
 
-    echo -e "${C_CYAN}├${short_line}${pad_line_str}│${C_RESET}"
+    echo -e "${C_CYAN:-}├${short_line}${pad_line_str}│${C_RESET:-}"
   fi
 
-  # Vòng lặp in danh sách tên miền vào trong khung (0 Subshell cho mọi số lượng domain)
-  local item_text clean_text len pad pad_str
+  # Vòng lặp in danh sách tên miền vào trong khung (0 Subshell)
+  local item_text="" clean_text="" action_str="" len=0 pad=0 pad_str=""
   for domain in "${selects[@]}"; do
-    printf -v item_text "  ${C_CYAN}%3d)${C_RESET} ${C_BOLD_WHITE}%s${C_RESET}" "$i" "$domain"
-    printf -v clean_text "  %3d) %s" "$i" "$domain"
+    if [[ "$domain" == "Tất cả website" ]]; then
+      echo -e "${C_CYAN:-}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET:-}"
 
-    len=${#clean_text}
+      action_str="Thao tác đồng loạt trên toàn bộ hệ thống"
+      [[ -n "$action_desc" ]] && action_str="$action_desc toàn bộ hệ thống"
+
+      printf -v item_text "  ${C_RED:-}%3d)${C_RESET:-} [${C_RED:-}ĐỒNG LOẠT${C_RESET:-}] %s" "$i" "$action_str"
+      printf -v clean_text "  %3d) [ĐỒNG LOẠT] %s" "$i" "$action_str"
+
+      _wptt_utf8_len "$clean_text"
+      len=$REPLY_LEN
+    else
+      printf -v item_text "  ${C_CYAN:-}%3d)${C_RESET:-} ${C_BOLD_WHITE:-}%s${C_RESET:-}" "$i" "$domain"
+      printf -v clean_text "  %3d) %s" "$i" "$domain"
+      len=${#clean_text}
+    fi
+
     pad=$((box_inner_width - len))
     ((pad < 0)) && pad=0
     printf -v pad_str '%*s' "$pad" ""
 
-    echo -e "${C_CYAN}│${C_RESET}${item_text}${pad_str}${C_CYAN}│${C_RESET}"
-    ((i++))
+    echo -e "${C_CYAN:-}│${C_RESET:-}${item_text}${pad_str}${C_CYAN:-}│${C_RESET:-}"
+    i=$((i + 1))
   done
-  echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+  echo -e "${C_CYAN:-}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET:-}"
 
   # ============================================================================
-  # 5. TỐI ƯU UX DÒNG NHẮC LỆNH (PROMPT)
+  # 5. TỐI ƯU UX DÒNG NHẮC LỆNH (PROMPT) THÔNG MINH
   # ============================================================================
   local fzf_installed=false
   if command -v fzf &>/dev/null; then
@@ -129,7 +234,7 @@ function lua_chon_NAME() {
   fi
 
   local prompt_quick_select=""
-  if [[ "$fzf_installed" == true && ${#selects[@]} -gt 1 ]]; then
+  if [[ "$fzf_installed" == true && $tong_so_web -gt 1 ]]; then
     prompt_quick_select=" [00=${chon_nhanh:-Chọn nhanh}]"
   fi
 
@@ -138,19 +243,17 @@ function lua_chon_NAME() {
   # ============================================================================
   # 6. ĐỘNG CƠ NHẬN PHÍM AN TOÀN
   # ============================================================================
-  # Bật lại màn hình nhập liệu trước khi gọi prompt
-  if [[ -t 0 ]]; then stty echo 2>/dev/null; fi
+  if [[ -t 0 ]]; then stty echo 2>/dev/null || true; fi
 
   while true; do
-    echo -en "${C_CYAN}${PROMPT_TEXT}${C_RESET}"
+    echo -en "${C_CYAN:-}${PROMPT_TEXT}${C_RESET:-}"
 
-    # Dọn dẹp lại một lần nữa phòng hờ ai đó spam phím bằng macro trong lúc bật echo
     if declare -F wptt_flush_stdin >/dev/null 2>&1; then
       wptt_flush_stdin
     fi
 
     if ! read -r REPLY; then
-      echo -e "\n${C_RED}⚠️ Đã mất kết nối Terminal (EOF). Tự động thoát Menu để bảo vệ hệ thống...${C_RESET}"
+      echo -e "\n${C_RED:-}⚠️ Đã mất kết nối Terminal (EOF). Tự động thoát Menu để bảo vệ hệ thống...${C_RESET:-}"
       exit 1
     fi
 
@@ -158,63 +261,67 @@ function lua_chon_NAME() {
     REPLY="${REPLY,,}"
 
     case "$REPLY" in
-    0)
-      echo -e "\n${C_GREEN}Đang thoát...${C_RESET}"
-      NAME="0"
-      return 0
-      ;;
-
-    00)
-      if [[ "$fzf_installed" == true && ${#selects[@]} -gt 1 ]]; then
-        local fzf_height=$((${#selects[@]} + 4))
-        ((fzf_height > 40)) && fzf_height=40
-        local fzf_prompt="${nhap_lua_chon_website_cua_ban:-Tìm kiếm website} (Mũi tên di chuyển, Enter chọn, ESC hủy): "
-        local selected_name=""
-        local fzf_exit_status=0
-
-        selected_name=$(printf '%s\n' "${selects[@]}" | nl -w 3 -s ': ' | fzf --prompt="$fzf_prompt" --height="$fzf_height" --border=rounded --color=border:red --cycle --reverse) || fzf_exit_status=$?
-        selected_name="${selected_name#*: }"
-
-        if ((fzf_exit_status == 0)) && [[ -n "$selected_name" ]]; then
-          NAME="$selected_name"
-          return 0
-        else
-          echo -e "\n${C_YELLOW}Đã hủy chọn. ${vui_long_chon_lai:-Vui lòng chọn lại.}${C_RESET}"
-          continue
-        fi
-      else
-        echo -e "\n${C_RED}Lỗi: ${lua_chon_khong_hop_le:-Lựa chọn không hợp lệ} '00'. Tính năng chọn nhanh không khả dụng lúc này.${C_RESET}"
-        continue
-      fi
-      ;;
-
-    *)
-      # Dùng 10#$REPLY để ép hệ thập phân, chống lỗi Octal khi người dùng nhập 08, 09
-      if [[ "$REPLY" =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#selects[@]})); then
-        local action_index=$((10#$REPLY - 1))
-        NAME="${selects[$action_index]}"
+      0)
+        echo -e "\n${C_GREEN:-}Đang thoát...${C_RESET:-}"
+        NAME="0"
         return 0
-      elif [[ "$REPLY" == ?*.?* && "$REPLY" != "." ]]; then
-        local found=false
-        for valid_domain in "${selects[@]}"; do
-          if [[ "$valid_domain" == "$REPLY" ]]; then
-            NAME="$valid_domain"
-            found=true
-            break
-          fi
-        done
+        ;;
 
-        if [[ "$found" == true ]]; then
-          return 0
+      00)
+        if [[ "$fzf_installed" == true && $tong_so_web -gt 1 ]]; then
+          local fzf_height=$((tong_so_web + 4))
+          ((fzf_height > 40)) && fzf_height=40
+          local fzf_prompt="${nhap_lua_chon_website_cua_ban:-Tìm kiếm website} (Mũi tên di chuyển, Enter chọn, ESC hủy): "
+          local selected_name=""
+          local fzf_exit_status=0
+
+          selected_name=$(printf '%s\n' "${selects[@]:0:tong_so_web}" | nl -w 3 -s ': ' | fzf --prompt="$fzf_prompt" --height="$fzf_height" --border=rounded --color=border:red --cycle --reverse) || fzf_exit_status=$?
+          selected_name="${selected_name#*: }"
+
+          if ((fzf_exit_status == 0)) && [[ -n "$selected_name" ]]; then
+            NAME="$selected_name"
+            return 0
+          else
+            echo -e "\n${C_YELLOW:-}Đã hủy chọn. ${vui_long_chon_lai:-Vui lòng chọn lại.}${C_RESET:-}"
+            continue
+          fi
         else
-          echo -e "\n${C_RED}Lỗi: Tên miền '$REPLY' không tồn tại trên hệ thống.${C_RESET}"
+          echo -e "\n${C_RED:-}Lỗi: ${lua_chon_khong_hop_le:-Lựa chọn không hợp lệ} '00'. Tính năng chọn nhanh không khả dụng lúc này.${C_RESET:-}"
           continue
         fi
-      else
-        echo -e "\n${C_RED}${lua_chon_khong_hop_le:-Lựa chọn không hợp lệ}: '$REPLY'. ${vui_long_chon_lai:-Vui lòng chọn lại.}${C_RESET}"
-        continue
-      fi
-      ;;
+        ;;
+
+      *)
+        # Dùng 10#$REPLY để ép hệ thập phân, chống lỗi Octal khi người dùng nhập 08, 09
+        if [[ "$REPLY" =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#selects[@]})); then
+          local action_index=$((10#$REPLY - 1))
+          NAME="${selects[$action_index]}"
+          return 0
+        elif ((include_all == 1)) && [[ "$REPLY" == "tatcawebsite" || "$REPLY" == "tấtcảwebsite" || "$REPLY" == "all" ]]; then
+          NAME="Tất cả website"
+          return 0
+        elif [[ "$REPLY" == ?*.?* && "$REPLY" != "." ]]; then
+          local found=false
+          for valid_domain in "${selects[@]:0:tong_so_web}"; do
+            if [[ "$valid_domain" == "$REPLY" ]]; then
+              # shellcheck disable=SC2034 # Biến toàn cục xuất kết quả tên miền đã chọn cho script gọi
+              NAME="$valid_domain"
+              found=true
+              break
+            fi
+          done
+
+          if [[ "$found" == true ]]; then
+            return 0
+          else
+            echo -e "\n${C_RED:-}Lỗi: Tên miền '$REPLY' không tồn tại trên hệ thống.${C_RESET:-}"
+            continue
+          fi
+        else
+          echo -e "\n${C_RED:-}${lua_chon_khong_hop_le:-Lựa chọn không hợp lệ}: '$REPLY'. ${vui_long_chon_lai:-Vui lòng chọn lại.}${C_RESET:-}"
+          continue
+        fi
+        ;;
     esac
   done
 }

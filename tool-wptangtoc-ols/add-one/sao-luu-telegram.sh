@@ -18,7 +18,7 @@ NAME=$1
 # MENU CHỌN DOMAIN NẾU CHẠY ĐỘC LẬP
 # ==============================================================================
 if [[ -z "$NAME" ]]; then
-  . /etc/wptt/tenmien-them-lua-chon-tat-ca-website
+  . /etc/wptt/tenmien --all
   echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   center_text "${C_YELLOW}BACKUP & RESTORE ➜ Chọn website sao lưu lên Telegram:${C_RESET}"
   echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
