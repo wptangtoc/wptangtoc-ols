@@ -267,3 +267,150 @@ _collect_repo_scripts() {
     return 1
   fi
 }
+
+@test "Enterprise 14. [Security - Config Loader] Cấm source trực tiếp .wptt.conf và /etc/wptt/vhost/* (phải dùng wptt_load_main_conf / wptt_load_vhost_conf)" {
+  local hits=""
+  hits="$(grep -RInE --exclude='*.md' --exclude='*.txt' \
+    '(^|[[:space:];|&{])(\.|source)[[:space:]]+["'\'']?(/etc/wptt/\.wptt\.conf|/etc/wptt/vhost/[^[:space:]#;|&]+)' \
+    "$REPO_ROOT/tool-wptangtoc-ols" "$REPO_ROOT/tool-wptangtoc-ols-user" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$hits" ]]; then
+    printf '\n[LỖI BẢO MẬT - SOURCE TRỰC TIẾP FILE CẤU HÌNH (HÃY DÙNG wptt_load_main_conf / wptt_load_vhost_conf)]:\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 15. [UI Audit] Đồng bộ tuyệt đối tham số _runing/_rundone/_runloi và không bỏ sót _runing chưa đóng cuối file" {
+  command -v python3 >/dev/null 2>&1 || skip "Cần python3 để chạy bộ phân tích UI Audit"
+
+  run python3 - "$REPO_ROOT" <<'PY'
+import os, re, sys
+
+repo = sys.argv[1]
+roots = [os.path.join(repo, "tool-wptangtoc-ols"), os.path.join(repo, "tool-wptangtoc-ols-user")]
+skip_ext = ('.zip', '.sig', '.png', '.jpg', '.gif', '.php', '.py', '.md', '.txt', '.json', '.conf', '.ini', '.service', '.timer')
+
+def parse_run_call(line):
+    m = re.match(r'^([ \t]*)(_runing|_rundone|_runloi)[ \t]+(.+?)\s*$', line)
+    if not m:
+        return None
+    cmd, rest = m.group(2), m.group(3)
+    if rest.startswith('()'):
+        return None
+    in_s = in_d = esc = False
+    cut = len(rest)
+    for i, ch in enumerate(rest):
+        if esc:
+            esc = False; continue
+        if ch == '\\' and not in_s:
+            esc = True; continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == '#' and not in_s and not in_d and (i == 0 or rest[i - 1] in ' \t'):
+            cut = i; break
+    args = rest[:cut].strip()
+    in_s = in_d = esc = False
+    for i, ch in enumerate(args):
+        if esc:
+            esc = False; continue
+        if ch == '\\' and not in_s:
+            esc = True; continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif not in_s and not in_d and (args[i:i + 2] in ('&&', '||') or ch == ';'):
+            return None
+    return (cmd, args)
+
+errors = []
+for r in roots:
+    for dp, _, fns in os.walk(r):
+        for fn in sorted(fns):
+            p = os.path.join(dp, fn)
+            if not os.path.isfile(p) or fn in ('echo-color', 'core-functions') or fn.endswith(skip_ext):
+                continue
+            lines = open(p, encoding='utf-8', errors='ignore').readlines()
+            if '_runing ' not in ''.join(lines):
+                continue
+            rel = os.path.relpath(p, repo)
+            active = None
+            active_ind = None
+            closed_in_branch = False
+            last_r = 0
+            last_c = 0
+            for idx, line in enumerate(lines, 1):
+                s = line.strip()
+                if not s or s.startswith('#'):
+                    continue
+                ind = len(line.expandtabs(2)) - len(line.expandtabs(2).lstrip(' '))
+                if re.match(r'^(function\s+[A-Za-z_][A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9_-]*\s*\(\)\s*\{)', s):
+                    active = active_ind = None
+                    closed_in_branch = False
+                if closed_in_branch and active_ind is not None and re.match(r'^(fi|done|esac)\b', s) and ind <= active_ind:
+                    active = active_ind = None
+                    closed_in_branch = False
+                if re.match(r'^_runing\s+', s):
+                    last_r = idx
+                elif re.search(r'(^|[;&|]\s*)(_rundone|_runloi)\b', s):
+                    last_c = idx
+                pr = parse_run_call(line)
+                if not pr:
+                    continue
+                cmd, args = pr
+                if cmd == '_runing':
+                    active, active_ind, closed_in_branch = args, ind, False
+                elif cmd == '_rundone':
+                    if active is not None and args != active:
+                        errors.append(f"[MISMATCH _rundone] {rel}:{idx} | _runing={active} != _rundone={args}")
+                    if active_ind is not None:
+                        if ind <= active_ind:
+                            active = active_ind = None
+                            closed_in_branch = False
+                        else:
+                            closed_in_branch = True
+                elif cmd == '_runloi':
+                    if active is not None and args != active:
+                        errors.append(f"[MISMATCH _runloi] {rel}:{idx} | _runing={active} != _runloi={args}")
+                    if active_ind is not None and ind <= active_ind:
+                        active = active_ind = None
+                        closed_in_branch = False
+            if last_r > last_c:
+                errors.append(f"[UNCLOSED _runing AT EOF] {rel}:{last_r}")
+
+if errors:
+    print("\n".join(errors[:40]))
+    sys.exit(1)
+PY
+
+  if [[ "$status" -ne 0 ]]; then
+    printf '\n[LỖI UI AUDIT _runing/_rundone/_runloi]:\n%s\n' "$output" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 16. [UI Fail-Safe] wptt_quay_ve_menu tự đóng _runing đang mở bằng _runloi khi thoát mã lỗi" {
+  run bash -c '
+    . "$1/tool-wptangtoc-ols/core-functions"
+    _runloi() { printf "AUTO_RUNLOI:%s|%s\n" "$1" "${2:-}"; WPTT_LAST_RUN_MSG=""; }
+    WPTT_LAST_RUN_MSG="Tác vụ kiểm thử UI"
+    WPTT_LAST_RUN_SUB="example.com"
+    wptt_quay_ve_menu "" 1
+  ' _ "$REPO_ROOT"
+  [[ "$status" -eq 1 ]]
+  [[ "$output" == *"AUTO_RUNLOI:Tác vụ kiểm thử UI|example.com"* ]]
+
+  run bash -c '
+    . "$1/tool-wptangtoc-ols/core-functions"
+    _runloi() { printf "SHOULD_NOT_CALL\n"; }
+    _wptt_stop_spinner() { printf "STOPPED_SPINNER\n"; }
+    WPTT_LAST_RUN_MSG="Tác vụ thành công"
+    wptt_quay_ve_menu "" 0
+  ' _ "$REPO_ROOT"
+  [[ "$status" -eq 0 ]]
+  [[ "$output" == *"STOPPED_SPINNER"* ]]
+  [[ "$output" != *"SHOULD_NOT_CALL"* ]]
+}
