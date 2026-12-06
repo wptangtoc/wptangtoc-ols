@@ -85,7 +85,7 @@
     <summary><i>🛡️ Dành cho Sysadmin: Mã SHA256 kiểm tra toàn vẹn file (Click để xem)</i></summary>
     <br>
     <blockquote>
-        <code>wptangtoc-ols: <!-- SHA256_START -->1e30b8571dd5bd2f056ca4825eebeab6934da0a8e6e060d0863509e99e1b033e<!-- SHA256_END --></code>
+        <code>wptangtoc-ols: <!-- SHA256_START -->acce16226534776c8d7ea546ef61d1b703d2f0d0e09a5bb65671770223edb3b9<!-- SHA256_END --></code>
     </blockquote>
 </details>
 <hr>
