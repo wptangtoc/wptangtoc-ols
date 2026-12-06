@@ -45,6 +45,64 @@ fi
   wptt_quay_ve_menu "${1:-}" 0
 }
 
+_wptt_audit_ssl_chain() {
+  local domain="$1"
+  local vhost_conf="/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf"
+  WPTT_SSL_LEAF_ALGO=""
+  WPTT_SSL_ISSUER=""
+  WPTT_SSL_CA_P256=0
+  WPTT_SSL_HAS_LOCAL_CA=0
+
+  [[ -r "$vhost_conf" ]] || return 1
+  local cert_file="" chain_file=""
+  cert_file=$(awk '/^[[:space:]]*certFile[[:space:]]+/ {print $2; exit}' "$vhost_conf" 2>/dev/null || true)
+  chain_file=$(awk '/^[[:space:]]*CACertFile[[:space:]]+/ {print $2; exit}' "$vhost_conf" 2>/dev/null || true)
+
+  # Bỏ qua SSL tự ký nội bộ
+  if [[ -z "$cert_file" || "$cert_file" == *"/etc/wptt-ssl-tu-ky/"* || ! -r "$cert_file" ]]; then
+    return 1
+  fi
+  if [[ -z "$chain_file" || ! -r "$chain_file" ]]; then
+    local cert_dir="${cert_file%/*}"
+    if [[ -r "${cert_dir}/chain.pem" ]]; then
+      chain_file="${cert_dir}/chain.pem"
+    elif [[ -r "${cert_dir}/ca-bundle" ]]; then
+      chain_file="${cert_dir}/ca-bundle"
+    fi
+  fi
+
+  WPTT_SSL_HAS_LOCAL_CA=1
+  local leaf_txt=""
+  leaf_txt=$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null || true)
+  if grep -qiE 'ASN1 OID:[[:space:]]*secp384r1|NIST CURVE:[[:space:]]*P-384' <<<"$leaf_txt"; then
+    WPTT_SSL_LEAF_ALGO="ECDSA P-384"
+  elif grep -qiE 'ASN1 OID:[[:space:]]*prime256v1|NIST CURVE:[[:space:]]*P-256' <<<"$leaf_txt"; then
+    WPTT_SSL_LEAF_ALGO="ECDSA P-256"
+  elif grep -qiE 'ASN1 OID:[[:space:]]*secp521r1|NIST CURVE:[[:space:]]*P-521' <<<"$leaf_txt"; then
+    WPTT_SSL_LEAF_ALGO="ECDSA P-521"
+  else
+    local rsa_bits=""
+    rsa_bits=$(grep -oE 'Public-Key:[[:space:]]*\([0-9]+ bit\)' <<<"$leaf_txt" | grep -oE '[0-9]+' | head -n 1 || true)
+    if [[ -n "$rsa_bits" ]]; then
+      WPTT_SSL_LEAF_ALGO="RSA ${rsa_bits}-bit"
+    else
+      WPTT_SSL_LEAF_ALGO="Không xác định"
+    fi
+  fi
+
+  WPTT_SSL_ISSUER=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed -n 's/.*O[[:space:]]*=[[:space:]]*\([^,\/]*\).*/\1/p' | head -n 1 || true)
+  [[ -z "$WPTT_SSL_ISSUER" ]] && WPTT_SSL_ISSUER="Không xác định"
+
+  if [[ -n "$chain_file" && -r "$chain_file" ]]; then
+    if openssl crl2pkcs7 -nocrl -certfile "$chain_file" 2>/dev/null \
+      | openssl pkcs7 -print_certs -text -noout 2>/dev/null \
+      | grep -qiE 'ASN1 OID:[[:space:]]*prime256v1|NIST CURVE:[[:space:]]*P-256'; then
+      WPTT_SSL_CA_P256=1
+    fi
+  fi
+  return 0
+}
+
 if [[ "$NAME" == 'Tất cả website' ]]; then
   echo ""
   echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -67,7 +125,12 @@ if [[ "$NAME" == 'Tất cả website' ]]; then
       if [[ "$domain" == ?*.?* && -d "$path_html" ]]; then
         domain_padded=$(printf "%-30s" "$domain")
         if /bin/bash /etc/wptt/ssl/check-ssl-cert-con-kha-dung "$domain" >/dev/null 2>&1; then
-          left_text "▪ ${C_BOLD_WHITE}${domain_padded}${C_RESET} : ${C_GREEN}Khả dụng${C_RESET}" 2
+          _wptt_audit_ssl_chain "$domain" || true
+          if ((WPTT_SSL_CA_P256 == 1)); then
+            left_text "▪ ${C_BOLD_WHITE}${domain_padded}${C_RESET} : ${C_YELLOW}Khả dụng (Cảnh báo: CA P-256 - Chrome 2027)${C_RESET}" 2
+          else
+            left_text "▪ ${C_BOLD_WHITE}${domain_padded}${C_RESET} : ${C_GREEN}Khả dụng${C_RESET}" 2
+          fi
         else
           left_text "▪ ${C_BOLD_WHITE}${domain_padded}${C_RESET} : ${C_RED}Lỗi / Hết hạn${C_RESET}" 2
         fi
@@ -102,6 +165,16 @@ left_text "Website kiểm tra : ${C_YELLOW}$NAME${C_RESET}" 2
 
 if /bin/bash /etc/wptt/ssl/check-ssl-cert-con-kha-dung "$NAME" >/dev/null 2>&1; then
   left_text "Trạng thái chung : ${C_GREEN}Chứng chỉ đang Khả dụng và Hợp lệ${C_RESET}" 2
+  if _wptt_audit_ssl_chain "$NAME"; then
+    left_text "Nhà phát hành CA : ${C_CYAN}${WPTT_SSL_ISSUER}${C_RESET}" 2
+    left_text "Thuật toán khóa  : ${C_CYAN}${WPTT_SSL_LEAF_ALGO}${C_RESET}" 2
+    if ((WPTT_SSL_CA_P256 == 1)); then
+      left_text "Chuẩn Chrome 2027: ${C_RED}CẢNH BÁO: Chuỗi CA dùng ECDSA P-256!${C_RESET}" 2
+      left_text "Khuyến nghị      : ${C_YELLOW}Chrome chặn từ 15/03/2027 — hãy cấp lại SSL P-384/RSA.${C_RESET}" 2
+    else
+      left_text "Chuẩn Chrome 2027: ${C_GREEN}Đạt chuẩn (Chuỗi CA không dùng ECDSA P-256)${C_RESET}" 2
+    fi
+  fi
 else
   left_text "Trạng thái chung : ${C_RED}❌ Chứng chỉ Không Khả dụng, Hết hạn hoặc Lỗi${C_RESET}" 2
 fi

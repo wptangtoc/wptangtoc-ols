@@ -1000,11 +1000,16 @@ EOF
     --force-renewal
   )
 
-  # Nếu www.$NAME đã được trỏ đúng DNS, ưu tiên xin cấp gộp cả www trước; nếu chưa trỏ thì chỉ xin $NAME
+  # Ưu tiên chuẩn CNSA 1.0 (tương thích Chrome 15/03/2027+):
+  # 1) ECDSA P-384 (secp384r1) -> 2) RSA 3072 (né chuỗi Intermediate ECDSA P-256 cũ của ZeroSSL/Sectigo) -> 3) RSA 2048 fallback
   if ((HAS_VALID_WWW_DNS == 1)); then
-    if "$certbot_bin" "${cb_common_args[@]}" --key-type ecdsa --elliptic-curve secp256r1 -d "$NAME" -d "www.$NAME" >/dev/null 2>&1; then
+    if "$certbot_bin" "${cb_common_args[@]}" --key-type ecdsa --elliptic-curve secp384r1 -d "$NAME" -d "www.$NAME" >/dev/null 2>&1; then
       issue_ok=1
-    elif "$certbot_bin" "${cb_common_args[@]}" --key-type ecdsa --elliptic-curve secp256r1 -d "$NAME" >/dev/null 2>&1; then
+    elif "$certbot_bin" "${cb_common_args[@]}" --key-type ecdsa --elliptic-curve secp384r1 -d "$NAME" >/dev/null 2>&1; then
+      issue_ok=1
+    elif "$certbot_bin" "${cb_common_args[@]}" --key-type rsa --rsa-key-size 3072 -d "$NAME" -d "www.$NAME" >/dev/null 2>&1; then
+      issue_ok=1
+    elif "$certbot_bin" "${cb_common_args[@]}" --key-type rsa --rsa-key-size 3072 -d "$NAME" >/dev/null 2>&1; then
       issue_ok=1
     elif "$certbot_bin" "${cb_common_args[@]}" --key-type rsa --rsa-key-size 2048 -d "$NAME" -d "www.$NAME" >/dev/null 2>&1; then
       issue_ok=1
@@ -1012,7 +1017,9 @@ EOF
       issue_ok=1
     fi
   else
-    if "$certbot_bin" "${cb_common_args[@]}" --key-type ecdsa --elliptic-curve secp256r1 -d "$NAME" >/dev/null 2>&1; then
+    if "$certbot_bin" "${cb_common_args[@]}" --key-type ecdsa --elliptic-curve secp384r1 -d "$NAME" >/dev/null 2>&1; then
+      issue_ok=1
+    elif "$certbot_bin" "${cb_common_args[@]}" --key-type rsa --rsa-key-size 3072 -d "$NAME" >/dev/null 2>&1; then
       issue_ok=1
     elif "$certbot_bin" "${cb_common_args[@]}" --key-type rsa --rsa-key-size 2048 -d "$NAME" >/dev/null 2>&1; then
       issue_ok=1
@@ -1077,6 +1084,16 @@ EOF
     fi
   fi
 
+  # Hậu kiểm chuỗi chứng chỉ CA xem có Intermediate/Root dùng ECDSA P-256 (Chrome ngừng tin tưởng từ 15/03/2027)
+  ca_p256_warn=0
+  if [[ -r "$ca_file" ]]; then
+    if openssl crl2pkcs7 -nocrl -certfile "$ca_file" 2>/dev/null \
+      | openssl pkcs7 -print_certs -text -noout 2>/dev/null \
+      | grep -qiE 'ASN1 OID:[[:space:]]*prime256v1|NIST CURVE:[[:space:]]*P-256'; then
+      ca_p256_warn=1
+    fi
+  fi
+
   wptt_logs "INFO" "Kích hoạt thành công SSL Tự động hóa ($ca_provider_label - Certbot ACME EAB) cho $NAME"
 
   echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -1090,6 +1107,11 @@ EOF
   left_text "Định danh      : ${C_CYAN}${paid_cert_name}${C_RESET}" 2
   left_text "Tự động tái cấp: ${C_GREEN}Đồng bộ gia hạn tự động SSL của WPTangToc OLS${C_RESET}" 2
   left_text "Đường dẫn SSL  : ${C_YELLOW}$ssl_dir/${C_RESET}" 2
+  if ((ca_p256_warn == 1)); then
+    left_text "${C_YELLOW}Cảnh báo CA    : Chuỗi CA dùng ECDSA P-256 (Chrome chặn từ 15/03/2027)!${C_RESET}" 2
+  else
+    left_text "Chuẩn Chrome   : ${C_GREEN}Tương thích mốc 15/03/2027 (CA không dùng ECDSA P-256)${C_RESET}" 2
+  fi
   echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
   wptt_quay_ve_menu "$route_arg" 0 "enter"
@@ -1109,9 +1131,10 @@ fi
 
 if [[ "$dongy2" == "y" ]]; then
   echo -e "\n${C_CYAN}Chọn thuật toán mã hóa cho chứng chỉ SSL:${C_RESET}"
-  echo -e " [1] ${C_GREEN}RSA 2048-bit${C_RESET} (Khuyên dùng - Tương thích 100% mọi nhà cung cấp)"
-  echo -e " [2] ${C_YELLOW}RSA 4096-bit${C_RESET} (Bảo mật cao nhất - Tiêu tốn CPU máy chủ hơn)"
-  echo -e " [3] ${C_CYAN}ECDSA P-256${C_RESET}  (Hiệu năng tối đa - Siêu nhẹ, tốc độ tốt nhất)"
+  echo -e " [1] ${C_GREEN}RSA 2048-bit${C_RESET} (Tương thích 100% mọi nhà cung cấp)"
+  echo -e " [2] ${C_YELLOW}RSA 4096-bit${C_RESET} (Bảo mật cao - Chuẩn CNSA 1.0, tiêu tốn CPU hơn)"
+  echo -e " [3] ${C_GREEN}ECDSA P-384${C_RESET}  (Khuyên dùng cho ECC - Chuẩn CNSA 1.0 / Chrome 2027+)"
+  echo -e " [4] ${C_CYAN}ECDSA P-256${C_RESET}  (Tương thích cũ - Lưu ý chuỗi CA không được dùng P-256)"
   echo ""
 
   ssl_algo_choice=""
@@ -1121,7 +1144,8 @@ if [[ "$dongy2" == "y" ]]; then
 
   case "$ssl_algo_choice" in
   2) algo_name="RSA 4096-bit" ;;
-  3) algo_name="ECDSA P-256" ;;
+  3) algo_name="ECDSA P-384" ;;
+  4) algo_name="ECDSA P-256" ;;
   *) algo_name="RSA 2048-bit" ;;
   esac
 
@@ -1140,6 +1164,11 @@ if [[ "$dongy2" == "y" ]]; then
       -addext "subjectAltName=DNS:$NAME,DNS:www.$NAME" >/dev/null 2>&1 || true
     ;;
   3)
+    openssl ecparam -name secp384r1 -genkey -noout -out "$key_file" >/dev/null 2>&1 || true
+    openssl req -new -key "$key_file" -out "$csr_file" -subj "$subj_string" \
+      -addext "subjectAltName=DNS:$NAME,DNS:www.$NAME" >/dev/null 2>&1 || true
+    ;;
+  4)
     openssl ecparam -name prime256v1 -genkey -noout -out "$key_file" >/dev/null 2>&1 || true
     openssl req -new -key "$key_file" -out "$csr_file" -subj "$subj_string" \
       -addext "subjectAltName=DNS:$NAME,DNS:www.$NAME" >/dev/null 2>&1 || true
