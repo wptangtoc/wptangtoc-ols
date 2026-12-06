@@ -27,16 +27,12 @@ if ! declare -F wptt_smart_reload_lsws &>/dev/null; then
   . /etc/wptt/core-functions 2>/dev/null || true
 fi
 
-if [[ -z "${ngon_ngu:-}" || -z "${tai_ma_nguon_wordpress:-}" ]]; then
+if [[ -z "${ngon_ngu:-}" ]]; then
   if declare -F wptt_load_main_conf &>/dev/null; then
     wptt_load_main_conf 2>/dev/null || true
   fi
   if [[ -z "${ngon_ngu:-}" ]]; then
     ngon_ngu='vi'
-  fi
-  # shellcheck source=/dev/null
-  if [[ -r "/etc/wptt/lang/${ngon_ngu}.sh" ]]; then
-    . "/etc/wptt/lang/${ngon_ngu}.sh" 2>/dev/null || true
   fi
 fi
 
@@ -106,6 +102,11 @@ else
   TEXT_BACK="Quay lại Menu Chính"
   ROUTE_BACK="/usr/bin/wptangtoc"
 fi
+TEXT_PROMPT_LABEL="Lựa chọn của bạn:"
+TEXT_FOOT_ENTER="Nhập số"
+TEXT_FOOT_SEARCH="Tìm kiếm"
+WPTT_PROMPT_LBL_W="$(printf '%s' "$TEXT_PROMPT_LABEL" | wc -L 2>/dev/null || printf '%s' "${#TEXT_PROMPT_LABEL}")"
+[[ "$WPTT_PROMPT_LBL_W" =~ ^[0-9]+$ ]] || WPTT_PROMPT_LBL_W=${#TEXT_PROMPT_LABEL}
 
 _get_cli_menu_num() {
   if [[ -n "${cli_menu_num:-}" ]]; then
@@ -630,28 +631,62 @@ _strip_ansi() {
   REPLY_PLAIN="${s//${esc}\[*([0-9;?])[@-~]/}"
 }
 
+# Tính độ rộng cột hiển thị thực (0-subshell; ký tự CJK/Fullwidth = 2 cột)
+_menu_disp_width() {
+  local s="$1"
+  if [[ "$s" != *[$'\u2e80'-$'\u9fff'$'\uac00'-$'\ud7af'$'\uf900'-$'\ufaff'$'\uff00'-$'\uff60'$'\u3000'-$'\u303f']* ]]; then
+    REPLY_W=${#s}
+    return 0
+  fi
+  local wide_only="${s//[^$'\u2e80'-$'\u9fff'$'\uac00'-$'\ud7af'$'\uf900'-$'\ufaff'$'\uff00'-$'\uff60'$'\u3000'-$'\u303f']/}"
+  REPLY_W=$(( ${#s} + ${#wide_only} ))
+}
+
+# Cắt chuỗi theo đúng độ rộng hiển thị tối đa (tránh tràn cột với chữ CJK)
+_menu_trunc_width() {
+  local s="$1" max_w="$2"
+  local REPLY_W=0
+  _menu_disp_width "$s"
+  if ((REPLY_W <= max_w)); then
+    REPLY_TRUNC="$s"
+    return 0
+  fi
+  local target_w=$((max_w - 2))
+  local out="" ch="" ch_w=0 cur_w=0 i=0 n=${#s}
+  for ((i = 0; i < n; i++)); do
+    ch="${s:i:1}"
+    if [[ "$ch" == [$'\u2e80'-$'\u9fff'$'\uac00'-$'\ud7af'$'\uf900'-$'\ufaff'$'\uff00'-$'\uff60'$'\u3000'-$'\u303f'] ]]; then
+      ch_w=2
+    else
+      ch_w=1
+    fi
+    if ((cur_w + ch_w > target_w)); then
+      break
+    fi
+    out+="$ch"
+    cur_w=$((cur_w + ch_w))
+  done
+  REPLY_TRUNC="${out}.."
+}
+
 print_row() {
   local l_num="$1" l_text="$2" r_num="$3" r_text="$4"
   local c1_plain="" c1_color="" c2_plain="" c2_color=""
   local num_fmt="" pad_l=0 pad_r=0 cell_pad=""
   local idx_l=0 idx_r=0
-  local REPLY_PLAIN=""
+  local REPLY_PLAIN="" REPLY_W=0 REPLY_TRUNC=""
 
   if [[ -n "$l_text" ]]; then
     _strip_ansi "$l_text"
     l_text="$REPLY_PLAIN"
     if [[ -z "$l_num" ]]; then
-      c1_plain="  ▶ ${l_text}"
-      if ((${#c1_plain} > 36)); then
-        c1_plain="${c1_plain:0:34}.."
-      fi
+      _menu_trunc_width "  ▶ ${l_text}" 36
+      c1_plain="$REPLY_TRUNC"
       c1_color="  ${C_AAA_YELLOW}▶ ${C_AAA_WHITE}${c1_plain:4}${C_RESET}"
     else
       printf -v num_fmt "%2s" "$l_num"
-      c1_plain="  [${num_fmt}] ${l_text}"
-      if ((${#c1_plain} > 36)); then
-        c1_plain="${c1_plain:0:34}.."
-      fi
+      _menu_trunc_width "  [${num_fmt}] ${l_text}" 36
+      c1_plain="$REPLY_TRUNC"
       c1_color="  ${C_GREEN}[${num_fmt}]${C_RESET} ${C_CYAN}${c1_plain:7}${C_RESET}"
     fi
   fi
@@ -660,24 +695,22 @@ print_row() {
     _strip_ansi "$r_text"
     r_text="$REPLY_PLAIN"
     if [[ -z "$r_num" ]]; then
-      c2_plain="  ▶ ${r_text}"
-      if ((${#c2_plain} > 36)); then
-        c2_plain="${c2_plain:0:34}.."
-      fi
+      _menu_trunc_width "  ▶ ${r_text}" 36
+      c2_plain="$REPLY_TRUNC"
       c2_color="  ${C_AAA_YELLOW}▶ ${C_AAA_WHITE}${c2_plain:4}${C_RESET}"
     else
       printf -v num_fmt "%2s" "$r_num"
-      c2_plain="  [${num_fmt}] ${r_text}"
-      if ((${#c2_plain} > 36)); then
-        c2_plain="${c2_plain:0:34}.."
-      fi
+      _menu_trunc_width "  [${num_fmt}] ${r_text}" 36
+      c2_plain="$REPLY_TRUNC"
       c2_color="  ${C_GREEN}[${num_fmt}]${C_RESET} ${C_CYAN}${c2_plain:7}${C_RESET}"
     fi
   fi
 
-  pad_l=$((37 - ${#c1_plain}))
+  _menu_disp_width "$c1_plain"
+  pad_l=$((37 - REPLY_W))
   if ((pad_l < 0)); then pad_l=0; fi
-  pad_r=$((37 - ${#c2_plain}))
+  _menu_disp_width "$c2_plain"
+  pad_r=$((37 - REPLY_W))
   if ((pad_r < 0)); then pad_r=0; fi
 
   if [[ -n "$l_num" && "$l_num" =~ ^[0-9]+$ && "${#l_num}" -le 6 ]]; then
@@ -723,17 +756,17 @@ print_full_row() {
   local index="$1"
   local text="$2"
   local box_inner_width=78
-  local REPLY_PLAIN=""
+  local REPLY_PLAIN="" REPLY_W=0 REPLY_TRUNC=""
   local clean_len=0 pad=0 pad_str="" formatted_index=""
 
   _strip_ansi "$text"
 
   if [[ -z "$index" ]]; then
     local title_txt="${REPLY_PLAIN^^}"
-    if ((${#title_txt} > 72)); then
-      title_txt="${title_txt:0:70}.."
-    fi
-    clean_len=$((5 + ${#title_txt}))
+    _menu_trunc_width "$title_txt" 72
+    title_txt="$REPLY_TRUNC"
+    _menu_disp_width "$title_txt"
+    clean_len=$((5 + REPLY_W))
     pad=$((box_inner_width - clean_len))
     if ((pad < 0)); then pad=0; fi
     printf -v pad_str '%*s' "$pad" ""
@@ -747,10 +780,10 @@ print_full_row() {
     printf -v formatted_index "%2s" "$index"
     local row_txt="$REPLY_PLAIN"
     local max_txt=$((box_inner_width - 6 - ${#formatted_index}))
-    if ((${#row_txt} > max_txt)); then
-      row_txt="${row_txt:0:$((max_txt - 2))}.."
-    fi
-    clean_len=$((3 + ${#formatted_index} + 3 + ${#row_txt}))
+    _menu_trunc_width "$row_txt" "$max_txt"
+    row_txt="$REPLY_TRUNC"
+    _menu_disp_width "$row_txt"
+    clean_len=$((3 + ${#formatted_index} + 3 + REPLY_W))
     pad=$((box_inner_width - clean_len))
     if ((pad < 0)); then pad=0; fi
     printf -v pad_str '%*s' "$pad" ""
@@ -788,9 +821,10 @@ print_header() {
   if [[ "$text" == *'\e'* ]]; then
     text="${text//\\e/$esc}"
   fi
-  local REPLY_PLAIN=""
+  local REPLY_PLAIN="" REPLY_W=0
   _strip_ansi "$text"
-  local len=${#REPLY_PLAIN}
+  _menu_disp_width "$REPLY_PLAIN"
+  local len=$REPLY_W
   local p_left=$(((78 - len) / 2))
   if ((p_left < 0)); then p_left=0; fi
   local p_right=$((78 - len - p_left))
@@ -982,9 +1016,9 @@ _wptt_update_live_prompt() {
 
   local left_border_col=$(( ${#MARGIN} + 1 ))
   local right_border_col=$(( ${#MARGIN} + 80 ))
-  local input_cursor_col=$(( ${#MARGIN} + 26 + len_b ))
+  local input_cursor_col=$(( ${#MARGIN} + 9 + WPTT_PROMPT_LBL_W + len_b ))
 
-  out_seq+=$'\033[2K\033['"${left_border_col}G${C_CYAN}│${C_RESET}  ${C_AAA_GREEN}>>${C_RESET} ${C_AAA_WHITE}Lựa chọn của bạn:${C_RESET} ${box_color}[${C_AAA_YELLOW}${box_val}${box_color}]${C_RESET} ${status_text}"$'\033['"${right_border_col}G${C_CYAN}│${C_RESET}"
+  out_seq+=$'\033[2K\033['"${left_border_col}G${C_CYAN}│${C_RESET}  ${C_AAA_GREEN}>>${C_RESET} ${C_AAA_WHITE}${TEXT_PROMPT_LABEL}${C_RESET} ${box_color}[${C_AAA_YELLOW}${box_val}${box_color}]${C_RESET} ${status_text}"$'\033['"${right_border_col}G${C_CYAN}│${C_RESET}"
   out_seq+=$'\033['"${input_cursor_col}G"$'\033[?25h'
 
   printf '%s' "$out_seq" 2>/dev/null || return 1
@@ -1711,10 +1745,11 @@ while ((_wptt_menu_loop_guard < WPTT_MAX_MENU_LOOPS)); do
   printf '%s%s├──────────────────────────────────────────────────────────────────────────────┤%s\n' "$MARGIN" "$C_CYAN" "$C_RESET"
   WPTT_RENDER_LINE=$((WPTT_RENDER_LINE + 1))
 
-  plain_foot=" Nhập số (1-${total_valid_opts}) | [00] Tìm kiếm | [0] ${TEXT_BACK} "
-  color_foot=" ${C_AAA_WHITE}Nhập số (1-${total_valid_opts})${C_RESET} │ ${C_AAA_GREEN}[00] Tìm kiếm${C_RESET} │ ${C_AAA_RED}[0] ${TEXT_BACK}${C_RESET} "
+  plain_foot=" ${TEXT_FOOT_ENTER} (1-${total_valid_opts}) | [00] ${TEXT_FOOT_SEARCH} | [0] ${TEXT_BACK} "
+  color_foot=" ${C_AAA_WHITE}${TEXT_FOOT_ENTER} (1-${total_valid_opts})${C_RESET} │ ${C_AAA_GREEN}[00] ${TEXT_FOOT_SEARCH}${C_RESET} │ ${C_AAA_RED}[0] ${TEXT_BACK}${C_RESET} "
 
-  len_foot=${#plain_foot}
+  len_foot="$(printf '%s' "$plain_foot" | wc -L 2>/dev/null || printf '%s' "${#plain_foot}")"
+  [[ "$len_foot" =~ ^[0-9]+$ ]] || len_foot=${#plain_foot}
   p_l=$(((78 - len_foot) / 2))
   if ((p_l < 0)); then p_l=0; fi
   p_r=$((78 - len_foot - p_l))
@@ -1726,16 +1761,18 @@ while ((_wptt_menu_loop_guard < WPTT_MAX_MENU_LOOPS)); do
   WPTT_RENDER_LINE=$((WPTT_RENDER_LINE + 1))
 
   PROMPT_ROW_IDX=$WPTT_RENDER_LINE
-  printf '%s%s│%s  %s>>%s %sLựa chọn của bạn:%s %-55s%s│%s\n' \
+  prompt_pad_w=$((72 - WPTT_PROMPT_LBL_W))
+  ((prompt_pad_w < 0)) && prompt_pad_w=0
+  printf '%s%s│%s  %s>>%s %s%s%s %-*s%s│%s\n' \
     "$MARGIN" "$C_CYAN" "$C_RESET" \
     "$C_AAA_GREEN" "$C_RESET" \
-    "$C_AAA_WHITE" "$C_RESET" "" \
+    "$C_AAA_WHITE" "$TEXT_PROMPT_LABEL" "$C_RESET" "$prompt_pad_w" "" \
     "$C_CYAN" "$C_RESET"
   WPTT_RENDER_LINE=$((WPTT_RENDER_LINE + 1))
   printf '%s%s╰──────────────────────────────────────────────────────────────────────────────╯%s\n' "$MARGIN" "$C_CYAN" "$C_RESET"
 
   margin_len=${#MARGIN}
-  cursor_col=$((margin_len + 26))
+  cursor_col=$((margin_len + 9 + WPTT_PROMPT_LBL_W))
   if _wptt_is_interactive_tty; then
     printf '\033[2A\033[%dG' "$cursor_col"
     WPTT_ON_PROMPT_LINE=1

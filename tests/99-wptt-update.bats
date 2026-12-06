@@ -11,7 +11,22 @@ export WPTT_ALLOW_REAL_UPDATE="${WPTT_ALLOW_REAL_UPDATE:-1}"
 # =================================================================
 # KHỞI TẠO & DỌN DẸP MÔI TRƯỜNG BẢO ĐẢM AN TOÀN DATA
 # =================================================================
+dong_bo_ma_nguon_repo() {
+  local repo_dir="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
+  if [[ -d "$repo_dir" ]]; then
+    # Luôn chạy đúng wptt-update/echo-color/core-functions của commit đang test
+    # (tránh bị 98-wptt-chuyen-branch.bats hoặc lượt chạy Update thật trước đó ghi đè bằng bản release cũ).
+    # Dùng cp -f không -p để giữ nguyên quyền thực thi hiện có của file đích (không làm sai lệch test kiểm tra +x).
+    cp -f -- "$repo_dir/wptt-update" /etc/wptt/wptt-update 2>/dev/null || true
+    cp -f -- "$repo_dir/echo-color" /etc/wptt/echo-color 2>/dev/null || true
+    cp -f -- "$repo_dir/core-functions" /etc/wptt/core-functions 2>/dev/null || true
+  fi
+}
+
 setup() {
+  # 0. ĐỒNG BỘ MÃ NGUỒN COMMIT HIỆN TẠI TRƯỚC KHI BACKUP/MOCK
+  dong_bo_ma_nguon_repo
+
   # 1. SAO LƯU FILE GỐC (Bảo vệ dữ liệu thật)
   cp /etc/wptt/.wptt.conf /tmp/wptt.conf.bak 2>/dev/null || true
   cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
@@ -28,6 +43,18 @@ teardown() {
   cat /tmp/wptt.conf.bak > /etc/wptt/.wptt.conf 2>/dev/null || true
   cat /tmp/core-functions.bak > /etc/wptt/core-functions 2>/dev/null || true
   mv /tmp/wptt-status2.bak /etc/wptt/wptt-status2 2>/dev/null || true
+}
+
+teardown_file() {
+  local repo_dir="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
+  if [[ -d "$repo_dir" ]]; then
+    cp -rf -- "$repo_dir/." /etc/wptt/ 2>/dev/null || true
+    chmod 700 /etc/wptt/tmp 2>/dev/null || true
+    if [[ -f /etc/wptt/.wptt.conf ]]; then
+      chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+    fi
+  fi
+  rm -f -- /tmp/wptt.conf.bak /tmp/core-functions.bak /tmp/wptt-status2.bak 2>/dev/null || true
 }
 
 # --- HÀM GỠ LỖI TRỰC QUAN ---
@@ -194,7 +221,10 @@ EOF
   [ "$STATUS_UPDATE" -eq 0 ]
   [[ "$OUT_UPDATE" =~ "Xác thực chữ ký GPG hợp lệ. Bản cập nhật chính hãng an toàn" ]]
   [[ "$OUT_UPDATE" =~ "Tiến hành cập nhật WPTangToc OLS lên phiên bản" ]]
-  printf '%s\n' "$OUT_UPDATE" | grep -qE '✔.*Tiến hành cập nhật WPTangToc OLS lên phiên bản'
+  if ! printf '%s\n' "$OUT_UPDATE" | grep -qE '✔.*Tiến hành cập nhật WPTangToc OLS lên phiên bản'; then
+    echo -e "\n[LỖI OUTPUT] Không tìm thấy dòng hoàn tất đồng bộ _rundone:\n$OUT_UPDATE" >&3
+    false
+  fi
   
   # Đánh giá kết quả Zero-Downtime
   if [[ "$http_sau" == "000" || "$http_sau" == "503" ]]; then

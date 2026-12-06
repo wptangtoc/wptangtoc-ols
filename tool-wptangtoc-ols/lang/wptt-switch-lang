@@ -1,0 +1,159 @@
+#!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @email: giatuan@wptangtoc.com
+# @description: Chuyển đổi ngôn ngữ 100% cục bộ (Offline Local Pack trong /etc/wptt/lang/<lang>.pack.gz)
+
+{
+  set -Eo pipefail
+
+  PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  export PATH
+
+  function huong_dan() {
+    cat <<'EOF'
+  Tính năng Chuyển đổi Ngôn ngữ (wptt-switch-lang) cho phép đổi toàn bộ giao diện quản trị WPTangToc OLS sang ngôn ngữ bạn chọn (vi, en, es, ...) 100% cục bộ không cần tải lại từ mạng.
+
+  Cách hoạt động:
+  * Lưu khóa ngon_ngu nguyên tử (Atomic Edit) vào /etc/wptt/.wptt.conf.
+  * Áp dụng hoặc hoàn tác gói ngôn ngữ cục bộ (/etc/wptt/lang/<lang>.pack.gz) đi kèm sẵn trong bộ cài WPTangToc OLS đã xác thực GPG.
+  * Xóa và nạp lại bộ nhớ đệm tìm kiếm nhanh (search-wptangtoc) theo ngôn ngữ mới.
+EOF
+  }
+
+  WPTT_BASE_DIR="${WPTT_BASE_DIR:-/etc/wptt}"
+  WPTT_USER_DIR="${WPTT_USER_DIR:-/etc/wptt-user}"
+  WPTT_BIN_DIR="${WPTT_BIN_DIR:-/usr/bin}"
+  WPTT_CONF_FILE="${WPTT_CONF_FILE:-${WPTT_BASE_DIR}/.wptt.conf}"
+
+  # shellcheck source=/dev/null
+  [[ -f "${WPTT_BASE_DIR}/core-functions" ]] && . "${WPTT_BASE_DIR}/core-functions"
+  # shellcheck source=/dev/null
+  [[ -f "${WPTT_BASE_DIR}/echo-color" ]] && . "${WPTT_BASE_DIR}/echo-color"
+
+  TARGET_LANG="${1:-}"
+  ROUTE_ARG="${2:-}"
+
+  # 1. Validate input bằng whitelist nghiêm ngặt
+  if [[ ! "$TARGET_LANG" =~ ^[a-z]{2,5}$ ]]; then
+    printf '%b❌ Lỗi: Mã ngôn ngữ không hợp lệ (%s). Chỉ chấp nhận 2-5 chữ cái thường (VD: vi, en, es).%b\n' \
+      "${C_RED:-}" "$TARGET_LANG" "${C_RESET:-}" >&2
+    if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+      wptt_quay_ve_menu "$ROUTE_ARG" 2 "enter"
+    fi
+    exit 2
+  fi
+
+  if [[ ! -f "$WPTT_CONF_FILE" || ! -w "$WPTT_CONF_FILE" ]]; then
+    printf '%b❌ Lỗi: Không tìm thấy hoặc không có quyền ghi tệp cấu hình %s.%b\n' \
+      "${C_RED:-}" "$WPTT_CONF_FILE" "${C_RESET:-}" >&2
+    if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+      wptt_quay_ve_menu "$ROUTE_ARG" 1 "enter"
+    fi
+    exit 1
+  fi
+
+  # Đọc trạng thái ngôn ngữ trước khi chuyển đổi
+  prev_conf_lang=""
+  prev_khong_dau=""
+  if [[ -r "$WPTT_CONF_FILE" ]]; then
+    prev_conf_lang="$(awk -F= '/^ngon_ngu=/{v=$2} END{gsub(/["'\''[:space:]]/, "", v); print v}' "$WPTT_CONF_FILE" 2>/dev/null || true)"
+    prev_khong_dau="$(awk -F= '/^khong_dau_vi_ngon_ngu=/{v=$2} END{gsub(/["'\''[:space:]]/, "", v); print v}' "$WPTT_CONF_FILE" 2>/dev/null || true)"
+  fi
+  prev_applied=""
+  if [[ -f "${WPTT_BASE_DIR}/lang/.applied_lang" ]]; then
+    IFS= read -r prev_applied <"${WPTT_BASE_DIR}/lang/.applied_lang" 2>/dev/null || true
+  fi
+  if [[ -z "$prev_applied" && -n "$prev_conf_lang" && "$prev_conf_lang" != "vi" ]]; then
+    prev_applied="$prev_conf_lang"
+  fi
+
+  TASK_MSG="Chuyển đổi ngôn ngữ WPTangToc OLS sang (${TARGET_LANG})"
+  if declare -F _runing >/dev/null 2>&1; then
+    _runing "$TASK_MSG"
+  fi
+
+  # 2. Lưu cấu hình nguyên tử vào .wptt.conf
+  if declare -F wptt_atomic_edit_config >/dev/null 2>&1; then
+    if ! wptt_atomic_edit_config "$WPTT_CONF_FILE" "ngon_ngu=${TARGET_LANG}" "secure"; then
+      declare -F _runloi >/dev/null 2>&1 && _runloi "$TASK_MSG"
+      printf '%b❌ Không thể cập nhật ngon_ngu vào %s.%b\n' "${C_RED:-}" "$WPTT_CONF_FILE" "${C_RESET:-}" >&2
+      declare -F wptt_quay_ve_menu >/dev/null 2>&1 && wptt_quay_ve_menu "$ROUTE_ARG" 1 "enter"
+      exit 1
+    fi
+    wptt_atomic_edit_config "$WPTT_CONF_FILE" "khong_dau_vi_ngon_ngu=" "delete" >/dev/null 2>&1 || true
+  else
+    declare -F _runloi >/dev/null 2>&1 && _runloi "$TASK_MSG"
+    printf '%b❌ Thiếu hàm wptt_atomic_edit_config trong core-functions.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+    exit 1
+  fi
+
+  # 3. Nếu trước đó đang bật chế độ Tiếng Việt không dấu (đã chạy sed khử dấu), khôi phục bản gốc sạch
+  if [[ "$prev_khong_dau" == "1" && "${WPTT_SKIP_KHONG_DAU_RESTORE:-0}" != "1" && -x "${WPTT_BASE_DIR}/wptt-update2" ]]; then
+    /bin/bash "${WPTT_BASE_DIR}/wptt-update2" >/dev/null 2>&1 || true
+    prev_applied=""
+  fi
+
+  # 4. Áp / hoàn tác gói ngôn ngữ cục bộ 100% offline từ /etc/wptt/lang/<lang>.pack.gz
+  pack_applied=0
+  apply_bin="${WPTT_BASE_DIR}/lang/wptt-apply-lang"
+
+  if [[ -f "$apply_bin" ]]; then
+    # Bước 4a: Nếu đang dùng gói ngôn ngữ khác (VD: en -> vi hoặc en -> es), hoàn tác về gốc vi trước
+    if [[ -n "$prev_applied" && "$prev_applied" != "vi" && "$prev_applied" != "$TARGET_LANG" ]]; then
+      if [[ -f "${WPTT_BASE_DIR}/lang/${prev_applied}.pack.gz" ]]; then
+        WPTT_BASE_DIR="$WPTT_BASE_DIR" WPTT_USER_DIR="$WPTT_USER_DIR" WPTT_BIN_DIR="$WPTT_BIN_DIR" \
+          /bin/bash "$apply_bin" reverse "$prev_applied" >/dev/null 2>&1 || true
+      fi
+    fi
+
+    # Bước 4b: Nếu ngôn ngữ đích != vi và có sẵn pack cục bộ -> áp trực tiếp offline
+    if [[ "$TARGET_LANG" != "vi" && -f "${WPTT_BASE_DIR}/lang/${TARGET_LANG}.pack.gz" ]]; then
+      if WPTT_BASE_DIR="$WPTT_BASE_DIR" WPTT_USER_DIR="$WPTT_USER_DIR" WPTT_BIN_DIR="$WPTT_BIN_DIR" \
+        /bin/bash "$apply_bin" apply "$TARGET_LANG" >/dev/null 2>&1; then
+        pack_applied=1
+      else
+        declare -F _runloi >/dev/null 2>&1 && _runloi "$TASK_MSG"
+        printf '%b❌ Không thể áp dụng gói ngôn ngữ cục bộ (%s).%b\n' "${C_RED:-}" "$TARGET_LANG" "${C_RESET:-}" >&2
+        declare -F wptt_quay_ve_menu >/dev/null 2>&1 && wptt_quay_ve_menu "$ROUTE_ARG" 1 "enter"
+        exit 1
+      fi
+    elif [[ "$TARGET_LANG" == "vi" ]]; then
+      /bin/rm -f -- "${WPTT_BASE_DIR}/lang/.applied_lang" 2>/dev/null || true
+    fi
+  fi
+
+  # 5. Làm mới cache tìm kiếm để search-wptangtoc hiển thị đúng ngôn ngữ mới
+  /bin/rm -f -- "${WPTT_BASE_DIR}/tmp"/wptt_search_*.tsv "${WPTT_BASE_DIR}/tmp"/wptt_search_*.idx 2>/dev/null || true
+  if [[ -x "${WPTT_BASE_DIR}/search-wptangtoc" && "${CI:-}" != "true" && -z "${BATS_TEST_FILENAME:-}" ]]; then
+    (
+      nohup setsid "${WPTT_BASE_DIR}/search-wptangtoc" --preload-cache </dev/null >/dev/null 2>&1 &
+    ) 2>/dev/null || true
+  fi
+
+  if declare -F _rundone >/dev/null 2>&1; then
+    _rundone "$TASK_MSG"
+  fi
+
+  if ((pack_applied == 1)); then
+    printf '%b✔ Đã chuyển đổi toàn bộ giao diện sang (%s) từ gói cục bộ trong /etc/wptt/lang/.%b\n' \
+      "${C_GREEN:-}" "$TARGET_LANG" "${C_RESET:-}"
+  elif [[ "$TARGET_LANG" == "vi" ]]; then
+    printf '%b✔ Đã khôi phục giao diện Tiếng Việt (vi) đầy đủ.%b\n' "${C_GREEN:-}" "${C_RESET:-}"
+  else
+    printf '%bℹ️  Chưa có gói ngôn ngữ cục bộ %s/lang/%s.pack.gz; giữ nguyên giao diện hiện tại.%b\n' \
+      "${C_YELLOW:-}" "$WPTT_BASE_DIR" "$TARGET_LANG" "${C_RESET:-}"
+  fi
+
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "INFO" "Chuyển ngôn ngữ WPTangToc OLS sang ${TARGET_LANG} (pack_applied=${pack_applied})" || true
+  fi
+
+  if [[ "${ROUTE_ARG}" == "97" || "${ROUTE_ARG}" == "98" || "${ROUTE_ARG}" == "99" ]]; then
+    declare -F wptt_quay_ve_menu >/dev/null 2>&1 && wptt_quay_ve_menu "$ROUTE_ARG" 0
+  elif [[ "${CI:-}" != "true" && -z "${BATS_TEST_FILENAME:-}" && -x /usr/bin/wptangtoc ]]; then
+    exec /usr/bin/wptangtoc 1
+  fi
+
+  exit 0
+}

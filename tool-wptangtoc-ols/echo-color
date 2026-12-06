@@ -8,10 +8,9 @@ if [[ -f /etc/wptt/.wptt.conf ]]; then
   wptt_load_main_conf
 fi
 
-if [[ -z "$ngon_ngu" ]]; then # Tối ưu: Dùng -z kiểm tra biến rỗng an toàn hơn
+if [[ -z "${ngon_ngu:-}" ]]; then
   ngon_ngu='vi'
 fi
-. "/etc/wptt/lang/$ngon_ngu.sh"
 
 # Tối ưu: Giữ lại $PATH gốc của hệ thống bằng cách nối thêm ($PATH ở cuối)
 export PATH="/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -128,6 +127,18 @@ _wptt_strip_ansi() {
     guard=$((guard + 1))
   done
   WPTT_CLEAN_STR="$str"
+  return 0
+}
+
+# 4b. Tính độ rộng hiển thị thực trên terminal (hỗ trợ chuẩn ký tự CJK/Fullwidth rộng 2 cột, 0-subshell).
+_wptt_disp_width() {
+  local s="$1"
+  if [[ "$s" != *[$'\u2e80'-$'\u9fff'$'\uac00'-$'\ud7af'$'\uf900'-$'\ufaff'$'\uff00'-$'\uff60'$'\u3000'-$'\u303f']* ]]; then
+    WPTT_DISP_W=${#s}
+    return 0
+  fi
+  local wide_only="${s//[^$'\u2e80'-$'\u9fff'$'\uac00'-$'\ud7af'$'\uf900'-$'\ufaff'$'\uff00'-$'\uff60'$'\u3000'-$'\u303f']/}"
+  WPTT_DISP_W=$(( ${#s} + ${#wide_only} ))
   return 0
 }
 
@@ -290,6 +301,18 @@ _wptt_trim_trailing_connector() {
     " of"
     " on"
     " to"
+    " 为网站"
+    " 为域名"
+    " 网站"
+    " 域名"
+    " 为"
+    " para el sitio web"
+    " para el dominio"
+    " del sitio web"
+    " del dominio"
+    " para"
+    " del"
+    " en"
   )
   local conn=""
   for conn in "${connectors[@]}"; do
@@ -409,8 +432,11 @@ _wptt_build_aligned_line() {
   raw_msg="${raw_msg//$'\n'/ }"
   raw_msg="${raw_msg//$'\r'/}"
 
-  local msg_len=${#clean_msg}
-  local right_len=${#right_plain}
+  local WPTT_DISP_W=0
+  _wptt_disp_width "$clean_msg"
+  local msg_len=$WPTT_DISP_W
+  _wptt_disp_width "$right_plain"
+  local right_len=$WPTT_DISP_W
   local pad_len=$((total_width - 8 - msg_len - right_len))
 
   if ((pad_len < 2)); then
@@ -461,7 +487,7 @@ function _runing {
   WPTT_LAST_RUN_MSG="$msg"
   WPTT_LAST_RUN_SUB="$sub_target"
 
-  local label_run="${dang_tien_hanh:-Đang tiến hành}"
+  local label_run="Đang tiến hành"
   local start_ts="$WPTT_RUN_START_TS"
   local parent_pid="${BASHPID:-$$}"
 
@@ -672,7 +698,7 @@ function _rundone {
   local sub="${2:-$WPTT_LAST_RUN_SUB}"
   [[ -z "$msg" ]] && msg="Hoàn tất tác vụ"
 
-  _wptt_emit_final $'\033[1;32m' '✔' "${hoan_tat:-Hoàn tất}" "$msg" "$sub"
+  _wptt_emit_final $'\033[1;32m' '✔' "Hoàn tất" "$msg" "$sub"
 
   if declare -F wptt_logs >/dev/null 2>&1; then
     wptt_logs "SUCCESS" "$msg${sub:+ ($sub)} (${WPTT_ELAPSED}s)" || true
@@ -691,7 +717,7 @@ function _runloi {
   local sub="${2:-$WPTT_LAST_RUN_SUB}"
   [[ -z "$msg" ]] && msg="Xảy ra sự cố khi thực thi"
 
-  _wptt_emit_final $'\033[1;31m' '✖' "${dang_xay_ra_su_co:-Xảy ra sự cố}" "$msg" "$sub"
+  _wptt_emit_final $'\033[1;31m' '✖' "Xảy ra sự cố" "$msg" "$sub"
 
   if declare -F wptt_logs >/dev/null 2>&1; then
     wptt_logs "ERROR" "$msg${sub:+ ($sub)} (${WPTT_ELAPSED}s)" || true
@@ -754,9 +780,12 @@ box_inner_width=78
 # ==============================================================================
 center_text() {
   local text="$1"
-  # Tẩy sạch ký tự mã màu ANSI để đếm chiều dài cho chuẩn
-  local clean_text=$(echo -e "$text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
-  local text_len=${#clean_text}
+  # Tẩy sạch ký tự mã màu ANSI để đếm chiều dài cho chuẩn (hỗ trợ CJK 2 cột)
+  local clean_text
+  clean_text=$(echo -e "$text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
+  local WPTT_DISP_W=0
+  _wptt_disp_width "$clean_text"
+  local text_len=$WPTT_DISP_W
 
   if ((text_len >= box_inner_width)); then
     printf "${C_CYAN}│${C_RESET} %b ${C_CYAN}│${C_RESET}\n" "$text"
@@ -777,11 +806,12 @@ left_text() {
   local text="$1"
   local indent=${2:-2} # Thụt lề trái mặc định là 2 dấu cách (có thể truyền tham số thứ 2 để đổi)
 
-  # Tẩy sạch ký tự mã màu ANSI để đếm chiều dài
-  local clean_text=$(echo -e "$text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
-
-  # Đếm độ dài chuẩn xác 100% cho tiếng Việt (tránh lỗi lệch viền phải)
-  local text_len=$(echo -n "$clean_text" | awk '{print length($0)}')
+  # Tẩy sạch ký tự mã màu ANSI để đếm độ rộng hiển thị chuẩn (hỗ trợ VI/EN/CN/ES)
+  local clean_text
+  clean_text=$(echo -e "$text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
+  local WPTT_DISP_W=0
+  _wptt_disp_width "$clean_text"
+  local text_len=$WPTT_DISP_W
 
   # Nếu chữ quá dài so với khung (chống lỗi tính toán âm)
   if ((text_len + indent >= box_inner_width)); then
@@ -818,11 +848,15 @@ print_full_row() {
   local index="$1"
   local text="$2"
   local box_inner_width=78
+  local WPTT_DISP_W=0
 
   if [[ -z "$index" ]]; then
     # --- TIÊU ĐỀ NHÓM (Căn lề chuẩn 3 khoảng trắng khớp với 2 cột) ---
     local raw_title="   ▶ ${text}"
-    local clean_len=$(echo -en "$raw_title" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g" | wc -m)
+    local clean_title
+    clean_title=$(echo -en "$raw_title" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
+    _wptt_disp_width "$clean_title"
+    local clean_len=$WPTT_DISP_W
     local pad=$((box_inner_width - clean_len))
     [[ $pad -lt 0 ]] && pad=0
 
@@ -830,9 +864,13 @@ print_full_row() {
     echo -e "${MARGIN}${C_CYAN}│${C_RESET}   ${C_YELLOW}▶${C_RESET} ${C_BOLD_WHITE}${text^^}${C_RESET}$(printf '%*s' "$pad" "")${C_CYAN}│${C_RESET}"
   else
     # --- DÒNG TÍNH NĂNG (Căn lề chuẩn 3 khoảng trắng) ---
-    local formatted_index=$(printf "%2s" "$index")
+    local formatted_index
+    formatted_index=$(printf "%2s" "$index")
     local raw_text="   [${formatted_index}] ${text}"
-    local clean_len=$(echo -en "$raw_text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g" | wc -m)
+    local clean_row
+    clean_row=$(echo -en "$raw_text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
+    _wptt_disp_width "$clean_row"
+    local clean_len=$WPTT_DISP_W
     local pad=$((box_inner_width - clean_len))
     [[ $pad -lt 0 ]] && pad=0
 

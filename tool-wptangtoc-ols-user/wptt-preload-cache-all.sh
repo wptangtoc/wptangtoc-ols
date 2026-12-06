@@ -396,11 +396,10 @@ function validmap() {
     if [[ $ngon_ngu = '' ]]; then
       ngon_ngu='vi'
     fi
-    . /etc/wptt/lang/$ngon_ngu.sh
 
     echo "Kết nối không thành công với không có code mã nào được trả về - ${CURL_RETURN_CODE}, exit"
     echo "========================================================================="
-    echo " Preload cache $da_xay_ra_loi_vui_long_thu_lai_sau	                       "
+    echo " Preload cache Đã có lỗi xảy ra, vui lòng thử lại sau	                       "
     echo "========================================================================="
     wptangtoc 1
 
@@ -414,11 +413,10 @@ function validmap() {
       if [[ $ngon_ngu = '' ]]; then
         ngon_ngu='vi'
       fi
-      . /etc/wptt/lang/$ngon_ngu.sh
 
       echo "Kết nối không thành công do mã trả về khác 200 HTTP - ${HTTPCODE}, exit"
       echo "========================================================================="
-      echo " Preload cache $da_xay_ra_loi_vui_long_thu_lai_sau	                       "
+      echo " Preload cache Đã có lỗi xảy ra, vui lòng thử lại sau	                       "
       echo "========================================================================="
       wptangtoc 1
       exit 1

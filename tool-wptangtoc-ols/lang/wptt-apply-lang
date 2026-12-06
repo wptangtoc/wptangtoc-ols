@@ -1,0 +1,245 @@
+#!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @email: giatuan@wptangtoc.com
+# @description: Áp / hoàn tác gói ngôn ngữ cục bộ (/etc/wptt/lang/<lang>.pack.gz) 100% offline, nguyên tử, lũy đẳng.
+
+{
+  set -Eeuo pipefail
+
+  PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  export PATH
+
+  ACTION="${1:-}"
+  TARGET_LANG="${2:-}"
+
+  if [[ "$ACTION" != "apply" && "$ACTION" != "reverse" ]]; then
+    printf 'Cách dùng: %s <apply|reverse> <lang>\n' "$0" >&2
+    exit 2
+  fi
+
+  if [[ ! "$TARGET_LANG" =~ ^[a-z]{2,5}$ || "$TARGET_LANG" == "vi" ]]; then
+    printf 'Lỗi: Mã ngôn ngữ không hợp lệ cho gói pack (%s).\n' "$TARGET_LANG" >&2
+    exit 2
+  fi
+
+  WPTT_BASE_DIR="${WPTT_BASE_DIR:-/etc/wptt}"
+  WPTT_USER_DIR="${WPTT_USER_DIR:-/etc/wptt-user}"
+  WPTT_BIN_DIR="${WPTT_BIN_DIR:-/usr/bin}"
+  PACK_FILE="${WPTT_BASE_DIR}/lang/${TARGET_LANG}.pack.gz"
+  MARKER_FILE="${WPTT_BASE_DIR}/lang/.applied_lang"
+  TMP_TAG=".wptt_lang_$$"
+  TMP_LIST_FILE=""
+
+  cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    if [[ -n "$TMP_LIST_FILE" && -f "$TMP_LIST_FILE" ]]; then
+      local _t _p
+      while IFS=$'\t' read -r _t _p; do
+        if [[ -n "${_p:-}" && -f "$_p" && "$_p" == *"${TMP_TAG}" ]]; then
+          /bin/rm -f -- "$_p" 2>/dev/null || true
+        fi
+      done <"$TMP_LIST_FILE"
+      /bin/rm -f -- "$TMP_LIST_FILE" 2>/dev/null || true
+    fi
+    exit "$rc"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+
+  if [[ ! -f "$PACK_FILE" || ! -r "$PACK_FILE" ]]; then
+    printf 'Không tìm thấy gói ngôn ngữ cục bộ: %s\n' "$PACK_FILE" >&2
+    exit 1
+  fi
+
+  if ! command -v gzip >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
+    printf 'Thiếu công cụ hệ thống (gzip hoặc awk) để áp gói ngôn ngữ.\n' >&2
+    exit 1
+  fi
+
+  mkdir -p "${WPTT_BASE_DIR}/tmp" 2>/dev/null || true
+  TMP_LIST_FILE="$(mktemp "${WPTT_BASE_DIR}/tmp/lang_apply_XXXXXX" 2>/dev/null || mktemp "/tmp/wptt_lang_apply_XXXXXX")"
+
+  gzip -dc -- "$PACK_FILE" | awk \
+    -v mode="$ACTION" \
+    -v base_dir="$WPTT_BASE_DIR" \
+    -v user_dir="$WPTT_USER_DIR" \
+    -v bin_dir="$WPTT_BIN_DIR" \
+    -v tmp_tag="$TMP_TAG" '
+    function is_safe_rel(rel) {
+      if (rel == "" || substr(rel, 1, 1) == "/") return 0
+      if (index(rel, "..") > 0) return 0
+      if (index(rel, "\n") > 0 || index(rel, "\r") > 0) return 0
+      return 1
+    }
+
+    function apply_one_target(target,    rc, fline, lno, i, total, changed, tmp, buf) {
+      if (target == "") return
+      # Kiểm tra file tồn tại và đọc được bằng getline đầu tiên
+      rc = (getline fline < target)
+      if (rc < 0) return
+      total = 0
+      changed = 0
+      if (rc > 0) {
+        total = 1
+        lno = 1
+        if (mode == "apply") {
+          if ((lno in orig_map) && fline == orig_map[lno]) {
+            fline = new_map[lno]
+            changed++
+          }
+        } else {
+          if ((lno in new_map) && fline == new_map[lno]) {
+            fline = orig_map[lno]
+            changed++
+          }
+        }
+        buf[total] = fline
+        while ((rc = (getline fline < target)) > 0) {
+          total++
+          lno = total
+          if (mode == "apply") {
+            if ((lno in orig_map) && fline == orig_map[lno]) {
+              fline = new_map[lno]
+              changed++
+            }
+          } else {
+            if ((lno in new_map) && fline == new_map[lno]) {
+              fline = orig_map[lno]
+              changed++
+            }
+          }
+          buf[total] = fline
+        }
+      }
+      close(target)
+
+      if (changed == 0) return
+
+      tmp = target tmp_tag
+      for (i = 1; i <= total; i++) {
+        print buf[i] > tmp
+      }
+      close(tmp)
+      printf "%s\t%s\n", target, tmp
+    }
+
+    function flush_file(    rel, subp) {
+      if (cur_rel == "" || rule_count == 0) {
+        delete orig_map
+        delete new_map
+        cur_rel = ""
+        rule_count = 0
+        return
+      }
+      rel = cur_rel
+      if (is_safe_rel(rel)) {
+        if (rel == "tool-wptangtoc-ols/wptangtoc") {
+          apply_one_target(bin_dir "/wptangtoc")
+          apply_one_target(base_dir "/wptangtoc")
+        } else if (rel == "tool-wptangtoc-ols/wptt") {
+          apply_one_target(bin_dir "/wptt")
+          apply_one_target(base_dir "/wptt")
+        } else if (rel == "tool-wptangtoc-ols/tai-nguyen-server/wtop") {
+          apply_one_target(base_dir "/tai-nguyen-server/wtop")
+          apply_one_target(bin_dir "/wtop")
+        } else if (rel == "tool-wptangtoc-ols-user/wptangtoc-user") {
+          apply_one_target(user_dir "/wptangtoc-user")
+          apply_one_target(bin_dir "/wptangtoc-user")
+        } else if (index(rel, "tool-wptangtoc-ols/") == 1) {
+          subp = substr(rel, length("tool-wptangtoc-ols/") + 1)
+          apply_one_target(base_dir "/" subp)
+        } else if (index(rel, "tool-wptangtoc-ols-user/") == 1) {
+          subp = substr(rel, length("tool-wptangtoc-ols-user/") + 1)
+          apply_one_target(user_dir "/" subp)
+        }
+      }
+      delete orig_map
+      delete new_map
+      cur_rel = ""
+      rule_count = 0
+    }
+
+    BEGIN {
+      cur_rel = ""
+      rule_count = 0
+    }
+
+    /^#/ || /^$/ { next }
+
+    {
+      t1 = index($0, "\t")
+      if (t1 <= 1) next
+      tag = substr($0, 1, t1 - 1)
+      rest = substr($0, t1 + 1)
+
+      if (tag == "F") {
+        flush_file()
+        cur_rel = rest
+        next
+      }
+
+      if (tag == "O" || tag == "N") {
+        t2 = index(rest, "\t")
+        if (t2 <= 1) next
+        ln = substr(rest, 1, t2 - 1) + 0
+        txt = substr(rest, t2 + 1)
+        if (ln > 0) {
+          if (tag == "O") {
+            orig_map[ln] = txt
+          } else {
+            new_map[ln] = txt
+            rule_count++
+          }
+        }
+      }
+    }
+
+    END {
+      flush_file()
+    }
+  ' >"$TMP_LIST_FILE"
+
+  has_chcon=0
+  command -v chcon >/dev/null 2>&1 && has_chcon=1
+
+  updated_count=0
+  while IFS=$'\t' read -r target tmp_file; do
+    [[ -z "${target:-}" || -z "${tmp_file:-}" ]] && continue
+    if [[ -L "$target" || ! -f "$target" || ! -f "$tmp_file" ]]; then
+      if [[ -f "$tmp_file" && "$tmp_file" == *"${TMP_TAG}" ]]; then
+        /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+      fi
+      continue
+    fi
+    chmod --reference="$target" -- "$tmp_file" 2>/dev/null || true
+    chown --reference="$target" -- "$tmp_file" 2>/dev/null || true
+    if ((has_chcon == 1)); then
+      chcon --reference="$target" -- "$tmp_file" 2>/dev/null || true
+    fi
+    /bin/mv -f -- "$tmp_file" "$target"
+    updated_count=$((updated_count + 1))
+  done <"$TMP_LIST_FILE"
+
+  if [[ "$ACTION" == "apply" ]]; then
+    (
+      umask 077
+      marker_tmp="${MARKER_FILE}${TMP_TAG}"
+      printf '%s\n' "$TARGET_LANG" >"$marker_tmp"
+      /bin/mv -f -- "$marker_tmp" "$MARKER_FILE"
+    )
+  elif [[ "$ACTION" == "reverse" ]]; then
+    if [[ -f "$MARKER_FILE" ]]; then
+      cur_marker=""
+      IFS= read -r cur_marker <"$MARKER_FILE" 2>/dev/null || true
+      if [[ "$cur_marker" == "$TARGET_LANG" ]]; then
+        /bin/rm -f -- "$MARKER_FILE" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  printf 'WPTT_APPLY_LANG_OK action=%s lang=%s updated=%d\n' "$ACTION" "$TARGET_LANG" "$updated_count"
+  exit 0
+}
