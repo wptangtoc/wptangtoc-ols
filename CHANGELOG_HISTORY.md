@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.4.3
+
+### 🚀 Tính năng mới
+- Bổ sung hỗ trợ hệ thống đa ngôn ngữ giao diện bao gồm Tiếng Anh, Tiếng Trung và Tiếng Tây Ban Nha, mang lại sự thuận tiện tối đa cho quản trị viên toàn cầu.
+
+### 🛠️ Tối ưu hệ thống
+- Đồng bộ hóa giao diện và trải nghiệm người dùng (UX) cho các trạng thái hoạt động, lỗi và hoàn thành, giúp theo dõi tiến trình xử lý trực quan, rõ ràng và chuyên nghiệp hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.2.9
 
 ### 🚀 Tính năng mới

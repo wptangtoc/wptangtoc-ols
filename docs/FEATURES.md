@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.2.9)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.4.3)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.2.9**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.4.3**.
 
 ---
 
@@ -6093,10 +6093,10 @@ Truy cập ngay: https://www.facebook.com/groups/wptangtoc/
 
 ---
 
-## Change Language To EngLish (`lang-main`)
+## Quản lý Ngôn ngữ (Language) (`lang-main`)
 
-- **Danh mục:** Change Language To EngLish
-- **Vị trí menu:** Menu chính › 33. Change Language To EngLish  _(bấm lần lượt: 33)_
+- **Danh mục:** Quản lý Ngôn ngữ (Language)
+- **Vị trí menu:** Menu chính › 33. Quản lý Ngôn ngữ (Language)  _(bấm lần lượt: 33)_
 - **Tệp nguồn:** `/etc/wptt/lang-main`
 
 ```text
