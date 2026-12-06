@@ -8,6 +8,7 @@
     <a href="https://github.com/wptangtoc/wptangtoc-ols/releases"><img src="https://img.shields.io/github/v/release/wptangtoc/wptangtoc-ols?label=stable&color=007ec6" alt="Stable Version"></a>
     <a href="https://github.com/wptangtoc/wptangtoc-ols?tab=GPL-3.0-1-ov-file"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3"></a>
     <img src="https://img.shields.io/badge/Architecture-x86__64%20%7C%20ARM-success.svg" alt="Architecture">
+    <img src="https://img.shields.io/badge/Languages-VI%20%7C%20EN%20%7C%20CN%20%7C%20ES-orange.svg" alt="Languages">
     </p>
 </div>
 
@@ -60,7 +61,22 @@
 <p>Tuyệt chiêu dành cho các Sysadmin muốn triển khai hạ tầng hàng loạt (Mass Deployment) qua Ansible, Cloud-Init, hãng VPS đóng thành template hay Snapshots để nhân bản rất nhanh chóng và tiện lợi hoặc đơn giản là bạn "lười" bấm phím. Chỉ cần thêm cờ <code>--auto</code>, phần mềm sẽ <b>tự động bỏ qua mọi câu hỏi</b>, áp dụng ngay cấu hình mặc định an toàn, ổn định và nhanh nhất do tác giả định chuẩn (PHP 8.3, MariaDB Stable LTS 10.11, Port SSH mặc định).</p>
 <pre><code>curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols --auto</code></pre>
 <p><i>Link dự phòng từ GitHub:</i></p>
-<pre>curl -sO https://wptangtoc.github.io/wptangtoc-ols/wptangtoc-ols && bash wptangtoc-ols --auto</pre>
+<pre><code>curl -sO https://wptangtoc.github.io/wptangtoc-ols/wptangtoc-ols && bash wptangtoc-ols --auto</code></pre>
+
+<h3>Cách 3: 🌐 Cài đặt Đa ngôn ngữ (Multi-Language: <code>--en</code> / <code>--cn</code> / <code>--es</code>)</h3>
+<p>WPTangToc OLS hỗ trợ cài đặt và vận hành trọn vẹn đa ngôn ngữ ngay từ bước khởi chạy đầu tiên của Bootstrapper cho đến toàn bộ hệ thống menu quản trị sau khi cài xong. Nếu không truyền cờ ngôn ngữ, hệ thống sẽ mặc định dùng <b>Tiếng Việt</b>.</p>
+<ul>
+    <li><b>🇬🇧 Tiếng Anh (English — <code>--en</code>):</b>
+        <pre><code>curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols --en</code></pre>
+    </li>
+    <li><b>🇨🇳 Tiếng Trung Giản Thể (简体中文 — <code>--cn</code>):</b>
+        <pre><code>curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols --cn</code></pre>
+    </li>
+    <li><b>🇪🇸 Tiếng Tây Ban Nha (Español — <code>--es</code>):</b>
+        <pre><code>curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols --es</code></pre>
+    </li>
+</ul>
+<p><i>💡 Có thể kết hợp trực tiếp với chế độ cài đặt không chạm <code>--auto</code> (ví dụ: <code>bash wptangtoc-ols --en --auto</code>, <code>bash wptangtoc-ols --cn --auto</code>, <code>bash wptangtoc-ols --es --auto</code>) hoặc chuyển đổi qua lại giữa <b>Tiếng Việt / English / 简体中文 / Español</b> bất kỳ lúc nào (100% offline) trong menu <b>Quản lý Ngôn ngữ</b> sau khi cài đặt.</i></p>
 <hr>
 
 
@@ -90,6 +106,7 @@
     <li><b>An toàn Dữ liệu & Tự động hóa:</b> Tự động sao lưu định kỳ. và đẩy thẳng lên Cloud (Amazon S3, Cloudflare R2, Google Drive, OneDrive, Telegram...).</li>
     <li><b>Giám sát & Tự phục hồi:</b> Cảnh báo đăng nhập lạ qua Telegram. Giám sát tài nguyên máy chủ (wtop) thời gian thực và tự động Restart các dịch vụ nếu phát hiện tình trạng treo, đảm bảo Uptime tối đa.</li>
     <li><b>Tương thích .htaccess Apache toàn diện</b> Tự động áp dụng thay đổi tức thì</li>
+    <li><b>Hỗ trợ Đa ngôn ngữ toàn diện (VI / EN / CN / ES):</b> Cài đặt ngay bằng cờ <code>--en</code>, <code>--cn</code>, <code>--es</code> (mặc định Tiếng Việt) và chuyển đổi ngôn ngữ 100% offline, giữ nguyên ngôn ngữ tự động sau mỗi lần cập nhật.</li>
     <li><b>Còn nhiều tính năng khác đợi bạn trải nghiệm...</b></li>
 </ul>
 
