@@ -21,7 +21,6 @@ EOF
 . /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UI Xác nhận
 wptt_load_main_conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. "/etc/wptt/lang/$ngon_ngu.sh" 2>/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
 export box_inner_width=78
@@ -54,7 +53,7 @@ if ! curl -I -s -m 3 "$TG_BASE_URL" >/dev/null 2>&1; then
 fi
 
 echo ""
-_runing "Đang kết nối đến máy chủ WPTangToc để lấy danh sách file..."
+_runing "Kết nối đến máy chủ WPTangToc để lấy danh sách file"
 log_file=$(mktemp -p /dev/shm)
 selects=()
 
@@ -63,13 +62,14 @@ curl --tlsv1.3 -X POST -s "https://hub.wptangtoc.com/restore" -H "Content-Type: 
 danh_sach=$(cat "$log_file" | cut -f2 -d ' ' | sed 's/\.part_[0-9]\+$//' | grep "^${NAME}_" | uniq | head -n 100)
 
 if [[ -z "$danh_sach" ]]; then
-  _runloi "Truy xuất danh sách thất bại"
+  _runloi "Kết nối đến máy chủ WPTangToc để lấy danh sách file"
+  echo -e "${C_RED:-}Truy xuất danh sách thất bại${C_RESET:-}"
   echo -e "${C_YELLOW}Không tìm thấy bản sao lưu nào cho domain $NAME trên Telegram!${C_RESET}"
   rm -f "${log_file:?}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-_rundone "Đã lấy danh sách file thành công!"
+_rundone "Kết nối đến máy chủ WPTangToc để lấy danh sách file"
 echo ""
 
 while IFS= read -r line; do selects+=("$line"); done <<<"$danh_sach"

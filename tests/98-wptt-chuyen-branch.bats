@@ -11,7 +11,22 @@ export WPTT_ALLOW_REAL_UPDATE="${WPTT_ALLOW_REAL_UPDATE:-1}"
 # =================================================================
 # KHỞI TẠO & DỌN DẸP MÔI TRƯỜNG BẢO ĐẢM AN TOÀN DATA
 # =================================================================
+dong_bo_ma_nguon_repo() {
+  local repo_dir="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
+  if [[ -d "$repo_dir" ]]; then
+    # Đảm bảo mỗi bài test chạy đúng mã nguồn của commit đang kiểm thử
+    # (tránh bị file zip của nhánh beta/main từ lượt test trước ghi đè).
+    # Dùng cp -f không -p để giữ nguyên quyền thực thi của file đích.
+    cp -f -- "$repo_dir/wptt-update2" /etc/wptt/wptt-update2 2>/dev/null || true
+    cp -f -- "$repo_dir/echo-color" /etc/wptt/echo-color 2>/dev/null || true
+    cp -f -- "$repo_dir/core-functions" /etc/wptt/core-functions 2>/dev/null || true
+  fi
+}
+
 setup() {
+  # 0. ĐỒNG BỘ MÃ NGUỒN COMMIT HIỆN TẠI TRƯỚC KHI BACKUP/MOCK
+  dong_bo_ma_nguon_repo
+
   # 1. SAO LƯU CẤU HÌNH GỐC (Bảo vệ biến môi trường hiện tại)
   cp /etc/wptt/.wptt.conf /tmp/wptt.conf.bak 2>/dev/null || true
   cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
@@ -35,6 +50,19 @@ teardown() {
   cat /tmp/core-functions.bak > /etc/wptt/core-functions 2>/dev/null || true
   mv /tmp/wptt-status2.bak /etc/wptt/wptt-status2 2>/dev/null || true
   mv /tmp/wptt-update-main.bak /etc/wptt/wptt-update-main 2>/dev/null || true
+}
+
+teardown_file() {
+  # Khôi phục toàn bộ mã nguồn PR vào /etc/wptt/ để không làm lệch phiên bản cho các bài test sau (vd: 99-wptt-update.bats)
+  local repo_dir="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
+  if [[ -d "$repo_dir" ]]; then
+    cp -rf -- "$repo_dir/." /etc/wptt/ 2>/dev/null || true
+    chmod 700 /etc/wptt/tmp 2>/dev/null || true
+    if [[ -f /etc/wptt/.wptt.conf ]]; then
+      chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+    fi
+  fi
+  rm -f -- /tmp/wptt.conf.bak /tmp/core-functions.bak /tmp/wptt-status2.bak /tmp/wptt-update-main.bak 2>/dev/null || true
 }
 
 # --- HÀM GỠ LỖI TRỰC QUAN ---

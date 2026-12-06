@@ -19,12 +19,11 @@ EOF
 . /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UI Xác nhận
 wptt_load_main_conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. "/etc/wptt/lang/$ngon_ngu.sh" 2>/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
 clear
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_YELLOW}${bao_mat} ➜ Chống DDoS qua công cụ Tìm kiếm (Search Query)${C_RESET}"
+center_text "${C_YELLOW}Bảo mật ➜ Chống DDoS qua công cụ Tìm kiếm (Search Query)${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
 # ==============================================================================
@@ -57,7 +56,7 @@ if [[ $is_ddos_search_active -eq 0 ]]; then
     # ---------------------------------------------------------
     # BƯỚC 1: CÀI ĐẶT THƯ VIỆN
     # ---------------------------------------------------------
-    _runing "Đang kiểm tra và cài đặt thư viện phụ thuộc fail2ban (ipset, inotify)..."
+    _runing "Kiểm tra và cài đặt thư viện phụ thuộc fail2ban (ipset, inotify)"
 		/bin/bash /etc/wptt/fail2ban/install-failban >/dev/null 2>&1
     if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
       dpkg -s python3-pyinotify ipset >/dev/null 2>&1 || {
@@ -70,12 +69,46 @@ if [[ $is_ddos_search_active -eq 0 ]]; then
         dnf install -y python3-inotify ipset >/dev/null 2>&1
       }
     fi
-    _rundone "Thư viện nền tảng đã sẵn sàng"
+    _rundone "Kiểm tra và cài đặt thư viện phụ thuộc fail2ban (ipset, inotify)"
 
     # ---------------------------------------------------------
     # BƯỚC 2: KIỂM TRA CLOUDFLARE VÀ CẤU HÌNH LOG VHOST
     # ---------------------------------------------------------
-    _runing "Đang quét các Website và thiết lập nhật ký truy cập (Access Log)..."
+    if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' -print -quit 2>/dev/null) ]] && ! grep -q '103.21.244.0' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
+      TASK_CF_CHECK="Kiểm tra Cloudflare CDN trên các website"
+      _runing "$TASK_CF_CHECK"
+      cf_detected_domain=""
+      for filepath in /etc/wptt/vhost/.*.conf; do
+        [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+        NAME="${filepath##*/}"
+        NAME="${NAME%.conf}"
+        NAME="${NAME#.}"
+        [[ "$NAME" != ?*.?* ]] && continue
+        TRACE_OUTPUT=$(curl -Is --connect-timeout 5 --max-time 10 "https://$NAME/cdn-cgi/trace" 2>/dev/null)
+        if grep -Eqi 'cloudflare|cf-ray' <<< "$TRACE_OUTPUT"; then
+          cf_detected_domain="$NAME"
+          break
+        fi
+      done
+      _rundone "$TASK_CF_CHECK"
+
+      if [[ -n "$cf_detected_domain" ]]; then
+        echo -e "\n\033[1;31m[CẢNH BÁO] Phát hiện $cf_detected_domain dùng Cloudflare CDN nhưng chưa bật Real IP!\033[0m"
+        echo "Vui lòng bật tính năng Hiện thị IP Log Real bypass Cloudflare CDN trước khi dùng chức năng này để tránh chặn nhầm IP."
+        if ! wptt_xac_nhan "Bạn có muốn kích hoạt tính năng Cloudflare Real IP không?" "Tính năng này để xác định đúng địa chi ip client" "Khi dùng cloudflare cdn (ĐÁM MÂY CAM)" "Đồng ý kích hoạt" "Hủy thao tác"; then
+          wptt_quay_ve_menu "${1:-}" 0
+        else
+          _runing "Kích hoạt Cloudflare show real IP"
+          if (/bin/bash /etc/wptt/cloudflare-cdn-ip-show-real >/dev/null 2>&1); then
+            _rundone "Kích hoạt Cloudflare show real IP"
+          else
+            _runloi "Kích hoạt Cloudflare show real IP"
+          fi
+        fi
+      fi
+    fi
+
+    _runing "Quét các Website và thiết lập nhật ký truy cập (Access Log)"
     if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' -print -quit 2>/dev/null) ]]; then
 	for filepath in /etc/wptt/vhost/.*.conf; do
 		[[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
@@ -88,24 +121,6 @@ if [[ $is_ddos_search_active -eq 0 ]]; then
 			continue
 		fi
 		if [ "$NAME" != "${NAME/./}" ] && [ "$NAME" != '.' ]; then
-		  # Kiểm tra Cloudflare CDN
-		  unset TRACE_OUTPUT
-		  TRACE_OUTPUT=$(curl -Is --connect-timeout 5 --max-time 10 "https://$NAME/cdn-cgi/trace" 2>/dev/null)
-		  if grep -Eqi 'cloudflare|cf-ray' <<< "$TRACE_OUTPUT"; then #check xem có đang sử dụng CDN cloudflare không
-			  if ! grep -q '103.21.244.0' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
-				  echo -en "\033[1A\033[2K\r" #xoá dùng runing ở trên
-				  echo -e "\n\033[1;31m[CẢNH BÁO] Phát hiện $NAME dùng Cloudflare CDN nhưng chưa bật Real IP!\033[0m"
-				  echo "Vui lòng bật tính năng Hiện thị IP Log Real bypass Cloudflare CDN trước khi dùng chức năng này để tránh chặn nhầm IP."
-				  if ! wptt_xac_nhan "Bạn có muốn kích hoạt tính năng Cloudflare Real IP không?" "Tính năng này để xác định đúng địa chi ip client" "Khi dùng cloudflare cdn (ĐÁM MÂY CAM)" "Đồng ý kích hoạt" "Hủy thao tác"; then
-					  wptt_quay_ve_menu "${1:-}" 0
-				  else
-					  _runing "Kích hoạt Cloudflare show real IP"
-						(/bin/bash /etc/wptt/cloudflare-cdn-ip-show-real >/dev/null 2>&1)
-					  _rundone "Kích hoạt Cloudflare show real IP"
-					  echo -en "\033[1A\033[2K\r" #xoá dùng runing ở trên
-				  fi
-			  fi
-		  fi
 
 
           # Tự động thêm Access Log nếu chưa có
@@ -140,12 +155,12 @@ EOF
         fi
       done
     fi
-    _rundone "Cấu hình Log cho các Vhost hoàn tất"
+    _rundone "Quét các Website và thiết lập nhật ký truy cập (Access Log)"
 
     # ---------------------------------------------------------
     # BƯỚC 3: CẤU HÌNH FAIL2BAN ENTERPRISE
     # ---------------------------------------------------------
-    _runing "Đang thiết lập luật Firewall và nạp quy tắc vào Fail2ban..."
+    _runing "Thiết lập luật Firewall và nạp quy tắc vào Fail2ban"
     rule_fail2ban_name="ddos-search-wptt"
 
     if [[ -f /etc/csf/csf.conf ]]; then
@@ -157,7 +172,7 @@ EOF
       action_thuc_thi_block="firewallcmd-ipset[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
            firewallcmd-ipset[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
     else
-      _runloi "Đang thiết lập luật Firewall và nạp quy tắc vào Fail2ban..."
+      _runloi "Thiết lập luật Firewall và nạp quy tắc vào Fail2ban"
       echo -e "\n${C_RED}Lỗi: Hệ thống không tìm thấy tường lửa hỗ trợ (CSF, Firewalld, Nftables).${C_RESET}"
       sleep 3
       wptt_quay_ve_menu "${1:-}" 1
@@ -183,7 +198,7 @@ EOF
 failregex = ^<HOST> .* "(GET|POST|HEAD) .*[\?&]s=.* HTTP\/.*" 200' >/etc/fail2ban/filter.d/ddos-search-wptangtoc.conf
 
     fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1
-    _rundone "Hệ thống bảo vệ DDoS Search đã đi vào hoạt động"
+    _rundone "Thiết lập luật Firewall và nạp quy tắc vào Fail2ban"
 
     # BẢNG BÁO CÁO THÀNH CÔNG
     echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -204,7 +219,7 @@ else
   if wptt_xac_nhan "Tính năng Chống DDoS Search đang chạy. Bạn có muốn TẮT không?" "Lưu ý: CPU máy chủ có thể bị quá tải nếu Web đang bị tấn công Search." "" "Đồng ý TẮT" "Hủy thao tác"; then
     echo ""
 
-    _runing "Đang gỡ bỏ cấu hình luật DDoS Search khỏi Fail2ban..."
+    _runing "Gỡ bỏ cấu hình luật DDoS Search khỏi Fail2ban"
     sed -i -e '/^#begin-ddos-search-wordpress/,/^#end-ddos-search-wordpress$/d' /etc/fail2ban/jail.local
     rm -f /etc/fail2ban/filter.d/ddos-search-wptangtoc.conf
 
@@ -212,7 +227,7 @@ else
 
 		/bin/bash /etc/wptt/fail2ban/remove-fail2ban >/dev/null 2>&1 #nếu không có ruleset nào còn tồn tại thì remove fail2ban cho tiết kiệm tài nguyên
 
-    _rundone "Gỡ bỏ cấu hình hoàn tất"
+    _rundone "Gỡ bỏ cấu hình luật DDoS Search khỏi Fail2ban"
 
     # BẢNG BÁO CÁO TẮT
     echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"

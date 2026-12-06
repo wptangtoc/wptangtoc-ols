@@ -144,7 +144,7 @@ center_text "BẮT ĐẦU SAO LƯU: ${C_YELLOW}$domain${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
 
 # 1. SAO LƯU DATABASE
-_runing "Đang kết xuất Cơ sở dữ liệu (Database)..."
+_runing "Kết xuất Cơ sở dữ liệu (Database)"
 
 #Nguy cơ Local SQL Injection
 
@@ -174,7 +174,7 @@ mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" | gzip >"$db_path"
 rm -rf "${TEMP_CNF:?}"
 
 if [[ -s "$db_path" ]]; then
-  _rundone "Sao lưu Database thành công"
+  _rundone "Kết xuất Cơ sở dữ liệu (Database)"
   file_size_sql=$(stat -c %s "$db_path")
   file_size_mb_sql=$(echo "scale=2; $file_size_sql/1024/1024" | bc)
 
@@ -189,31 +189,34 @@ if [[ -s "$db_path" ]]; then
 
       echo "  - Uploading phần $sql_part..."
       if ! telegram_uploads_backup "$sql_part_path" "$domain"; then
-        _runloi "Lỗi Upload! Hủy tiến trình để bảo vệ file."
+        _runloi "Kết xuất Cơ sở dữ liệu (Database)"
+        echo -e "${C_RED:-}Lỗi Upload! Hủy tiến trình để bảo vệ file.${C_RESET:-}"
         exit 1
       fi
       rm -f "${sql_part_path:?}"
     done
   else
     telegram_uploads_backup "$db_path" "$domain" || {
-      _runloi "Lỗi Upload Database!"
+      _runloi "Kết xuất Cơ sở dữ liệu (Database)"
+      echo -e "${C_RED:-}Lỗi Upload Database!${C_RESET:-}"
       exit 1
     }
   fi
 else
-  _runloi "Lỗi kết xuất Database!"
+  _runloi "Kết xuất Cơ sở dữ liệu (Database)"
+  echo -e "${C_RED:-}Lỗi kết xuất Database!${C_RESET:-}"
 fi
 rm -f "${db_path:?}"
 
 # 2. SAO LƯU MÃ NGUỒN (SOURCE CODE)
-_runing "Đang nén Mã nguồn (Source Code)..."
+_runing "Nén Mã nguồn (Source Code)"
 zip_path="/usr/local/backup-website/$domain/${domain}${timedate}.zip"
 
 # Vá lỗi SC2035: Dùng ./* thay cho * để tránh xung đột với tùy chọn của lệnh zip
 cd "$path" && zip -r -q "$zip_path" -x "wp-content/ai1wm-backups/*" -x "wp-content/cache/*" -x "wp-content/updraft/*" -x "error_log" -x "wp-content/debug.log" -x "wp-content/uploads/backupbuddy_backups/*" -x "wp-content/backups-dup-*/*" -- .
 
 if [[ -s "$zip_path" ]]; then
-  _rundone "Nén Mã nguồn thành công"
+  _rundone "Nén Mã nguồn (Source Code)"
   file_size=$(stat -c %s "$zip_path")
   file_size_mb=$(echo "scale=2; $file_size/1024/1024" | bc)
 
@@ -228,19 +231,22 @@ if [[ -s "$zip_path" ]]; then
 
       echo "  - Uploading phần $zip_part..."
       if ! telegram_uploads_backup "$zip_part_path" "$domain"; then
-        _runloi "Lỗi Upload! Hủy tiến trình để bảo vệ file."
+        _runloi "Nén Mã nguồn (Source Code)"
+        echo -e "${C_RED:-}Lỗi Upload! Hủy tiến trình để bảo vệ file.${C_RESET:-}"
         exit 1
       fi
       rm -f "${zip_part_path:?}"
     done
   else
     telegram_uploads_backup "$zip_path" "$domain" || {
-      _runloi "Lỗi Upload Mã nguồn!"
+      _runloi "Nén Mã nguồn (Source Code)"
+      echo -e "${C_RED:-}Lỗi Upload Mã nguồn!${C_RESET:-}"
       exit 1
     }
   fi
 else
-  _runloi "Lỗi nén Mã nguồn!"
+  _runloi "Nén Mã nguồn (Source Code)"
+  echo -e "${C_RED:-}Lỗi nén Mã nguồn!${C_RESET:-}"
 fi
 rm -f "${zip_path:?}"
 

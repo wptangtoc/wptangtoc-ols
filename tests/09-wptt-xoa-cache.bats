@@ -177,10 +177,10 @@ restore_wp_cli() {
   grep -q "plugin list" "$WP_MOCK_LOG"
   grep -q "litespeed-purge all" "$WP_MOCK_LOG"
 
-  # Hành vi 2: nhận diện LiteSpeed Cache từ Fallback và báo xóa vật lý
-  # (khớp đúng chuỗi script in ra: "... cache LiteSpeed Cache (Vật lý)")
+  # Hành vi 2: nhận diện LiteSpeed Cache từ Fallback và hoàn tất xóa cache vật lý
+  # (đồng bộ tham số _runing/_rundone: "... cache LiteSpeed Cache" -> "[✔] ... [Hoàn tất]")
   [[ "$output" =~ "LiteSpeed Cache" ]]
-  [[ "$output" =~ "Vật lý" ]]
+  printf '%s\n' "$output" | grep -qE '✔.*LiteSpeed Cache'
 
   # Hành vi 3: dữ liệu cũ biến mất nhưng thư mục lscache được tái tạo ngay (zero-downtime)
   [ ! -e "$lscache/test-data" ]
