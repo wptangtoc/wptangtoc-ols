@@ -193,7 +193,8 @@ EOF
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
   [[ "$OUT_UPDATE" =~ "Xác thực chữ ký GPG hợp lệ. Bản cập nhật chính hãng an toàn" ]]
-  [[ "$OUT_UPDATE" =~ "đã cập nhật Hệ thống" ]]
+  [[ "$OUT_UPDATE" =~ "Tiến hành cập nhật WPTangToc OLS lên phiên bản" ]]
+  printf '%s\n' "$OUT_UPDATE" | grep -qE '✔.*Tiến hành cập nhật WPTangToc OLS lên phiên bản'
   
   # Đánh giá kết quả Zero-Downtime
   if [[ "$http_sau" == "000" || "$http_sau" == "503" ]]; then
