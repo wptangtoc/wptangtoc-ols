@@ -5,6 +5,8 @@
 # định dạng màu/spinner của _runing/_rundone/_runloi.
 # =================================================================
 
+load 'helpers/wptt_test_helper'
+
 setup_file() {
   export CI="true"
   export TEST_DOMAIN="test-cache-ols.com"
@@ -177,10 +179,8 @@ restore_wp_cli() {
   grep -q "plugin list" "$WP_MOCK_LOG"
   grep -q "litespeed-purge all" "$WP_MOCK_LOG"
 
-  # Hành vi 2: nhận diện LiteSpeed Cache từ Fallback và hoàn tất xóa cache vật lý
-  # (đồng bộ tham số _runing/_rundone: "... cache LiteSpeed Cache" -> "[✔] ... [Hoàn tất]")
-  [[ "$output" =~ "LiteSpeed Cache" ]]
-  printf '%s\n' "$output" | grep -qE '✔.*LiteSpeed Cache'
+  # Hành vi 2: nhận diện LiteSpeed Cache từ Fallback và hoàn tất xóa cache vật lý qua _rundone
+  wptt_assert_rundone "Xoá cache LiteSpeed Cache"
 
   # Hành vi 3: dữ liệu cũ biến mất nhưng thư mục lscache được tái tạo ngay (zero-downtime)
   [ ! -e "$lscache/test-data" ]

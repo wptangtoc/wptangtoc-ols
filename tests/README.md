@@ -51,6 +51,7 @@ Các chế độ hữu ích khác:
    - `wptt_mock_bin "<cmd>" "<script>"`: giả lập `mariadb`, `curl`, `wp`, `lswsctrl`, `systemctl`... mà không đụng hệ thống.
    - `wptt_read_repo_file "<rel_path>"`: đọc file trong repo an toàn (tự fallback sang `git show HEAD:...` nếu CI installer tự xóa file cài đặt).
    - `wptt_assert_status`, `wptt_assert_output_contains`, `wptt_assert_output_not_contains`, `wptt_assert_file_mode`: bộ assertion rõ ràng, tự in log chi tiết ra FD 3 khi lỗi.
+   - `wptt_assert_rundone`, `wptt_assert_runloi`, `wptt_assert_not_rundone`, `wptt_assert_no_runloi`: kiểm định trực tiếp trạng thái hoàn tất / thất bại theo chuẩn UI `_rundone` / `_runloi` của `echo-color` (tự lọc ANSI và `\r`), **không cần thêm `echo` phụ trong script chỉ để chiều test**.
    - `wptt_require_live_vps`: tự động `skip` nếu bài test cần VPS thật mà đang chạy trên laptop.
 
 ---
@@ -61,7 +62,8 @@ Các chế độ hữu ích khác:
 2. **Chống treo File Descriptor 3 (FD 3 Hang):** BATS giữ FD 3 mở để ghi log. Nếu bài test khởi chạy tiến trình nền (`&`, `lswsctrl`, daemon), **bắt buộc đóng FD 3 bằng `3>&-`** để BATS không bị treo vô hạn.
 3. **Không đặt `trap` toàn cục trong helper:** Helper được `load` vào BATS sẽ ghi đè cơ chế `trap` nội bộ của BATS nếu đặt `trap EXIT/ERR` ở ngoài hàm.
 4. **Tính lũy đẳng & Cô lập:** Mọi file tạm chỉ tạo trong `$TEST_TMP`; không dựa vào thứ tự chạy giữa các `@test`; không để lọt đường dẫn máy cá nhân (`/home/...`).
-5. **Kiểm tra đủ 3 kịch bản:** Happy Path (đầu vào đúng), Error Path (đầu vào sai/độc hại/dịch vụ lỗi), và Idempotency/Security (chạy 2 lần không hỏng, quyền file secret `600`).
+5. **Ưu tiên kiểm tra `_rundone` / `_runloi` thay vì `echo` rời rạc:** Khi script thông báo trạng thái qua `_rundone` / `_runloi`, hãy dùng `wptt_assert_rundone "Tên tác vụ"` hoặc `wptt_assert_runloi "Tên tác vụ"`. Tuyệt đối không chèn thêm `echo` dư thừa vào script chỉ để BATS grep chữ.
+6. **Kiểm tra đủ 3 kịch bản:** Happy Path (đầu vào đúng), Error Path (đầu vào sai/độc hại/dịch vụ lỗi), và Idempotency/Security (chạy 2 lần không hỏng, quyền file secret `600`).
 
 ---
 

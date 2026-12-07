@@ -4,6 +4,8 @@
 # WPTangToc OLS - Update & Zero-Downtime Integration Tests
 # =================================================================
 
+load 'helpers/wptt_test_helper'
+
 export SCRIPT_GOC="/etc/wptt/wptt-update"
 export CI="true"
 export WPTT_ALLOW_REAL_UPDATE="${WPTT_ALLOW_REAL_UPDATE:-1}"
@@ -64,23 +66,6 @@ in_log_neu_loi() {
     echo -e "\n[LỖI TEST] Kịch bản không trả về mã $ma_ky_vong như kỳ vọng!" >&3
     echo "Mã trạng thái thực tế : $status" >&3
     echo -e "Nội dung in ra màn hình:\n$output" >&3
-  fi
-}
-
-kiem_tra_gpg_rundone() {
-  local raw_output="$1"
-  local esc=$'\033'
-  local clean_output
-  clean_output=$(printf '%s\n' "$raw_output" | tr '\r' '\n' | sed -E "s/${esc}\[[0-9;?]*[a-zA-Z]//g")
-
-  if printf '%s\n' "$clean_output" | grep -qE 'GPG AUTHENTICATION FAILED|✖.*Xác thực Chữ ký điện tử \(GPG Signature\)'; then
-    echo -e "\n[LỖI GPG] Phát hiện trạng thái xác thực GPG thất bại trong output:\n$clean_output" >&3
-    return 1
-  fi
-
-  if ! printf '%s\n' "$clean_output" | grep -qE '\[✔\][[:space:]]+Xác thực Chữ ký điện tử \(GPG Signature\).*\[Hoàn tất( \([^)]+\))?\]'; then
-    echo -e "\n[LỖI GPG] Không tìm thấy dòng hoàn tất _rundone cho bước xác thực GPG:\n$clean_output" >&3
-    return 1
   fi
 }
 
@@ -175,8 +160,8 @@ EOF
   # KIỂM ĐỊNH LỖI (Kỳ vọng trả về 1)
   in_log_neu_loi 1
   [ "$status" -eq 1 ]
-  
-  [[ "$output" =~ "GPG AUTHENTICATION FAILED" ]]
+  wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_not_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
 }
 
 @test "Update: Kiểm chứng Self-Healing (Khôi phục File) & Zero-Downtime" {
@@ -236,12 +221,9 @@ EOF
   output="$OUT_UPDATE"
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
-  kiem_tra_gpg_rundone "$OUT_UPDATE"
-  [[ "$OUT_UPDATE" =~ "Tiến hành cập nhật WPTangToc OLS lên phiên bản" ]]
-  if ! printf '%s\n' "$OUT_UPDATE" | grep -qE '✔.*Tiến hành cập nhật WPTangToc OLS lên phiên bản'; then
-    echo -e "\n[LỖI OUTPUT] Không tìm thấy dòng hoàn tất đồng bộ _rundone:\n$OUT_UPDATE" >&3
-    false
-  fi
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)" "$OUT_UPDATE"
+  wptt_assert_rundone "Tiến hành cập nhật WPTangToc OLS lên phiên bản" "$OUT_UPDATE"
+  wptt_assert_no_runloi "" "$OUT_UPDATE"
   
   # Đánh giá kết quả Zero-Downtime
   if [[ "$http_sau" == "000" || "$http_sau" == "503" ]]; then

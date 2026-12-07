@@ -1,5 +1,7 @@
 #!/usr/bin/env bats
 
+load 'helpers/wptt_test_helper'
+
 setup() {
   # BATS sẽ lấy thẳng file mã nguồn MỚI NHẤT mà bác vừa push lên nhánh để test
   export CI="true"
@@ -46,6 +48,7 @@ in_log_neu_loi() {
   in_log_neu_loi 0 # Kỳ vọng kịch bản lướt qua êm ru (mã 0)
 
   [ "$status" -eq 0 ]
+  wptt_assert_rundone "thêm domain vào hệ thống"
   [ -d "/usr/local/lsws/$DOMAIN" ]
 }
 
@@ -68,6 +71,7 @@ in_log_neu_loi() {
   
   in_log_neu_loi 0 # Kỳ vọng tạo website thành công (mã 0)
   [ "$status" -eq 0 ]
+  wptt_assert_rundone "thêm domain vào hệ thống"
   
   # 1. KIỂM CHỨNG FILE HỆ THỐNG: Webroot và File cấu hình phải tồn tại
   [ -f "/usr/local/lsws/conf/vhosts/$DOMAIN/$DOMAIN.conf" ]

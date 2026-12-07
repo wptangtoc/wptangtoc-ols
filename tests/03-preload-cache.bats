@@ -4,6 +4,8 @@
 # Đảm bảo logic quét sitemap động của WordPress, kích hoạt công cụ cache, chế độ Spider Crawl dự phòng và nghiệm thu CACHE HIT thực tế.
 #
 
+load 'helpers/wptt_test_helper'
+
 setup_file() {
   export TEST_DOMAIN="wptest-auto.com"
   export SCRIPT_GOC="/etc/wptt/wptt-preload-cache2"
@@ -45,7 +47,7 @@ in_log_neu_loi() {
   # Script bash chuẩn enterprise đã exit 1 -> Test cũng phải kỳ vọng 1
   in_log_neu_loi 1 
   [ "$status" -eq 1 ]
-  [[ "$output" =~ "không đúng định dạng" || -z "$output" ]] 
+  wptt_assert_runloi "Domain tên miền nhập không đúng định dạng"
 }
 
 @test "Preload Cache: Bắt lỗi Website không tồn tại" {
@@ -54,7 +56,7 @@ in_log_neu_loi() {
   # Script bash chuẩn enterprise đã exit 1 -> Test cũng phải kỳ vọng 1
   in_log_neu_loi 1
   [ "$status" -eq 1 ]
-  [[ "$output" =~ "không tồn tại trên hệ thống" ]]
+  wptt_assert_runloi "Tên miền không tồn tại trên hệ thống này"
 }
 
 # =================================================================
@@ -71,14 +73,14 @@ in_log_neu_loi() {
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
   
-  # 1. Nhận diện được wp-sitemap.xml tự động của WordPress Core
-  [[ "$output" =~ "Tìm thấy Sitemap" ]]
+  # 1. Nhận diện được wp-sitemap.xml tự động của WordPress Core qua _rundone
+  wptt_assert_rundone "Đang quét cấu trúc Sitemap..."
   
   # 2. Nhận diện được công nghệ LiteSpeed Cache (từ bài test số 03 để lại)
   [[ "$output" =~ "Xác nhận bạn đang sử dụng công nghệ" && "$output" =~ "LiteSpeed Cache" ]]
   
-  # 3. Hoàn tất tiến trình
-  [[ "$output" =~ "Preload cache thành công cho website: $TEST_DOMAIN" ]]
+  # 3. Hoàn tất tiến trình qua _rundone
+  wptt_assert_rundone "Preload cache thành công cho website: $TEST_DOMAIN"
 }
 
 @test "Preload Cache: Nghiệm thu CACHE HIT có sitemap.xml thực tế trên bài viết Hello World" {
@@ -148,14 +150,15 @@ in_log_neu_loi() {
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
   
-  # 1. Báo lỗi mất sitemap và tự động bật Spider Crawl
+  # 1. Báo lỗi mất sitemap qua _runloi và tự động bật Spider Crawl
+  wptt_assert_runloi "Đang quét cấu trúc Sitemap..."
   [[ "$output" =~ "Tự động kích hoạt chế độ Spider Crawl" ]]
   
   # 2. Bật quá trình WGET chạy ẩn
   [[ "$output" =~ "Cào liên kết chế độ mặc định" ]]
   
-  # UPDATE: Kiểm tra câu thông báo hoàn tất mới của script chuẩn
-  [[ "$output" =~ "Preload cache thành công cho website: $TEST_DOMAIN" ]]
+  # 3. Hoàn tất tiến trình qua _rundone
+  wptt_assert_rundone "Preload cache thành công cho website: $TEST_DOMAIN"
 }
 
 

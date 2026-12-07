@@ -1,5 +1,7 @@
 #!/usr/bin/env bats
 
+load 'helpers/wptt_test_helper'
+
 setup() {
   export CI="true"
   export SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
@@ -56,6 +58,7 @@ in_log_neu_loi() {
   
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
+  wptt_assert_rundone "Xoá website $TEST_DOMAIN trên hệ thống"
 
   # 3. KIỂM CHỨNG (ASSERT): Thư mục và File cấu hình phải bay màu
   [ ! -d "/usr/local/lsws/$TEST_DOMAIN" ]

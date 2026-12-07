@@ -135,3 +135,95 @@ wptt_assert_file_mode() {
     return 1
   fi
 }
+
+# ==============================================================================
+# ASSERTION CHUẨN UI WPTANGTOC OLS (_rundone / _runloi)
+# ------------------------------------------------------------------------------
+# Kiểm tra kết quả tác vụ dựa trên chuẩn hiển thị của /etc/wptt/echo-color
+# thay vì kiểm tra chuỗi `echo` rời rạc:
+#   - _rundone "Tác vụ" -> [✔] Tác vụ ...... [Hoàn tất] (hoặc [Hoàn tất (3s)])
+#   - _runloi  "Tác vụ" -> [✖] Tác vụ ...... [Xảy ra sự cố]
+#
+# Cách dùng trong file .bats:
+#   load 'helpers/wptt_test_helper'
+#   wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+#   wptt_assert_runloi  "Xác thực Chữ ký điện tử (GPG Signature)"
+#   wptt_assert_rundone "Tên tác vụ" "$OUT_CUSTOM"   # khi cần check biến riêng
+# ==============================================================================
+
+# Chuẩn hóa output UI: tách \r thành dòng riêng và lọc sạch mã màu ANSI
+_wptt_clean_ui_output() {
+  local raw="${1-${output:-}}"
+  local esc=$'\033'
+  printf '%s\n' "$raw" | tr '\r' '\n' | sed -E "s/${esc}\[[0-9;?]*[a-zA-Z]//g"
+}
+
+# Assertion: tác vụ phải hoàn tất chuẩn qua _rundone
+wptt_assert_rundone() {
+  local task="$1"
+  local raw="${2-${output:-}}"
+  local clean line
+  clean="$(_wptt_clean_ui_output "$raw")"
+
+  while IFS= read -r line; do
+    if [[ "$line" == *"[✔]"* && "$line" == *"$task"* && "$line" == *"[Hoàn tất"* ]]; then
+      return 0
+    fi
+  done <<<"$clean"
+
+  printf '\n[LỖI ASSERT _rundone] Không tìm thấy dòng hoàn tất cho tác vụ: %s\n' "$task" >&3
+  printf -- '--- OUTPUT ĐÃ LÀM SẠCH ---\n%s\n--------------------------\n' "$clean" >&3
+  return 1
+}
+
+# Assertion: tác vụ phải báo lỗi chuẩn qua _runloi
+wptt_assert_runloi() {
+  local task="$1"
+  local raw="${2-${output:-}}"
+  local clean line
+  clean="$(_wptt_clean_ui_output "$raw")"
+
+  while IFS= read -r line; do
+    if [[ "$line" == *"[✖]"* && "$line" == *"$task"* && "$line" == *"[Xảy ra sự cố"* ]]; then
+      return 0
+    fi
+  done <<<"$clean"
+
+  printf '\n[LỖI ASSERT _runloi] Không tìm thấy dòng báo lỗi cho tác vụ: %s\n' "$task" >&3
+  printf -- '--- OUTPUT ĐÃ LÀM SẠCH ---\n%s\n--------------------------\n' "$clean" >&3
+  return 1
+}
+
+# Assertion: đảm bảo tác vụ KHÔNG hoàn tất qua _rundone (ví dụ: bị bỏ qua hoặc chặn sớm)
+wptt_assert_not_rundone() {
+  local task="$1"
+  local raw="${2-${output:-}}"
+  local clean line
+  clean="$(_wptt_clean_ui_output "$raw")"
+
+  while IFS= read -r line; do
+    if [[ "$line" == *"[✔]"* && "$line" == *"$task"* && "$line" == *"[Hoàn tất"* ]]; then
+      printf '\n[LỖI ASSERT _rundone] Tác vụ KHÔNG ĐƯỢC phép hoàn tất nhưng lại xuất hiện: %s\n' "$line" >&3
+      return 1
+    fi
+  done <<<"$clean"
+  return 0
+}
+
+# Assertion: đảm bảo KHÔNG có _runloi nào (cho tác vụ chỉ định, hoặc toàn bộ nếu bỏ trống $1)
+wptt_assert_no_runloi() {
+  local task="${1:-}"
+  local raw="${2-${output:-}}"
+  local clean line
+  clean="$(_wptt_clean_ui_output "$raw")"
+
+  while IFS= read -r line; do
+    if [[ "$line" == *"[✖]"* && "$line" == *"[Xảy ra sự cố"* ]]; then
+      if [[ -z "$task" || "$line" == *"$task"* ]]; then
+        printf '\n[LỖI ASSERT _runloi] Phát hiện dòng báo lỗi không mong muốn: %s\n' "$line" >&3
+        return 1
+      fi
+    fi
+  done <<<"$clean"
+  return 0
+}

@@ -4,6 +4,8 @@
 # WPTangToc OLS - Switch Branch & Self-Healing Integration Tests
 # =================================================================
 
+load 'helpers/wptt_test_helper'
+
 export SCRIPT_GOC="/etc/wptt/wptt-update2"
 export CI="true"
 export WPTT_ALLOW_REAL_UPDATE="${WPTT_ALLOW_REAL_UPDATE:-1}"
@@ -75,23 +77,6 @@ in_log_neu_loi() {
   fi
 }
 
-kiem_tra_gpg_rundone() {
-  local raw_output="$1"
-  local esc=$'\033'
-  local clean_output
-  clean_output=$(printf '%s\n' "$raw_output" | tr '\r' '\n' | sed -E "s/${esc}\[[0-9;?]*[a-zA-Z]//g")
-
-  if printf '%s\n' "$clean_output" | grep -qE 'GPG AUTHENTICATION FAILED|✖.*Xác thực Chữ ký điện tử \(GPG Signature\)'; then
-    echo -e "\n[LỖI GPG] Phát hiện trạng thái xác thực GPG thất bại trong output:\n$clean_output" >&3
-    return 1
-  fi
-
-  if ! printf '%s\n' "$clean_output" | grep -qE '\[✔\][[:space:]]+Xác thực Chữ ký điện tử \(GPG Signature\).*\[Hoàn tất( \([^)]+\))?\]'; then
-    echo -e "\n[LỖI GPG] Không tìm thấy dòng hoàn tất _rundone cho bước xác thực GPG:\n$clean_output" >&3
-    return 1
-  fi
-}
-
 # =================================================================
 # CÁC BÀI TEST TÍCH HỢP
 # =================================================================
@@ -116,7 +101,8 @@ EOF
   # KIỂM ĐỊNH LỖI (Kỳ vọng trả về 1 vì status-fd 1 tóm được lỗi)
   in_log_neu_loi 1
   [ "$status" -eq 1 ]
-  [[ "$output" =~ "GPG AUTHENTICATION FAILED" ]]
+  wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_not_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
 }
 
 @test "Branch Switch: Đổi sang nhánh BETA (Kiểm chứng Self-Healing & Zero-Downtime)" {
@@ -170,7 +156,9 @@ EOF
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
   [[ "$OUT_UPDATE" =~ "THỬ NGHIỆM (Beta)" ]]
-  kiem_tra_gpg_rundone "$OUT_UPDATE"
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)" "$OUT_UPDATE"
+  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS" "$OUT_UPDATE"
+  wptt_assert_no_runloi "" "$OUT_UPDATE"
 }
 
 @test "Branch Switch: Đổi sang nhánh CHÍNH THỨC (Kiểm chứng Self-Healing & Gỡ cờ Beta)" {
@@ -217,7 +205,9 @@ EOF
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
   [[ "$OUT_UPDATE" =~ "ỔN ĐỊNH (Stable/Main)" ]]
-  kiem_tra_gpg_rundone "$OUT_UPDATE"
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)" "$OUT_UPDATE"
+  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS" "$OUT_UPDATE"
+  wptt_assert_no_runloi "" "$OUT_UPDATE"
 }
 
 @test "Reinstall: Cài lại nhánh hiện tại mà không đổi cấu hình" {
@@ -233,5 +223,7 @@ EOF
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
   [[ "$output" =~ "Cài đặt lại" ]]
-  kiem_tra_gpg_rundone "$output"
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
+  wptt_assert_no_runloi
 }
