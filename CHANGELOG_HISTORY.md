@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.4.3.0
+
+### 🚀 Tính năng mới
+- Cải tiến toàn diện hệ thống đa ngôn ngữ, mang lại trải nghiệm giao diện trực quan và mượt mà hơn cho quản trị viên toàn cầu.
+
+### 🛠️ Tối ưu hệ thống
+- Ưu tiên áp dụng tiêu chuẩn bảo mật mã hóa cao cấp CNSA 1.0, đảm bảo khả năng tương thích tuyệt đối và sẵn sàng cho các yêu cầu bảo mật mới nhất của trình duyệt Chrome từ 15/03/2027+.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.3
 
 ### 🚀 Tính năng mới
