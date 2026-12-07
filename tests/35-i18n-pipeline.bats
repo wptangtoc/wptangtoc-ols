@@ -350,3 +350,46 @@ SH
   cmp -s "$TEST_TMP/wptangtoc.orig" "$fake_bin/wptangtoc"
   [[ ! -e "$fake_wptt/lang/.applied_lang" ]]
 }
+
+@test "i18n 7. [Extractor Edge Cases] Trích xuất được Menu nhanh (không dấu), cờ fzf --prompt/--header, ((a > b)) && UI và inline && var=" {
+  require_i18n_tool
+  local fake_repo="$TEST_TMP/repo"
+  mkdir -p "$fake_repo/i18n" "$fake_repo/tool-wptangtoc-ols/demo"
+  cp "$I18N_TOOL_ROOT/i18n/config.json" "$fake_repo/i18n/config.json"
+
+  cat >"$fake_repo/tool-wptangtoc-ols/demo/ui-edge" <<'SH'
+#!/bin/bash
+local menu_str="${C_GREEN}[ENTER]${C_RESET} Menu | ${C_GREEN}[2]${C_RESET} Menu nhanh"
+((ram_percent > 85)) && buf_left_text "${C_RED} Cảnh báo: RAM đang quá tải!${C_RESET}" 2 "$C_CYAN"
+[[ -z "$msg" ]] && msg="Hoàn tất tác vụ"
+selected_line=$(
+  printf "%s\n" "${initial_lines[@]}" | fzf \
+    --prompt="🔍 Tìm kiếm tính năng WPTangToc OLS > " \
+    --header="Tìm thấy ${#initial_lines[@]} tính năng | Gõ để lọc | ↑/↓ Di chuyển | Enter Chọn | ESC Hủy"
+) || true
+local picked="$(printf '%s\n' "${selects[@]}" | fzf --prompt="Tìm website >> " --height=40%)"
+# --prompt="Comment không được trích xuất"
+SH
+
+  run python3 - "$I18N_TOOL_ROOT" "$fake_repo" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from tools.i18n.extractor import extract_file, load_i18n_config
+
+fake_repo = sys.argv[2]
+cfg = load_i18n_config(fake_repo)
+units = extract_file(fake_repo, "tool-wptangtoc-ols/demo/ui-edge", cfg)
+raws = [u.raw for u in units]
+
+assert any("Menu nhanh" in r for r in raws), f"Thiếu Menu nhanh: {raws}"
+assert any("Cảnh báo: RAM đang quá tải!" in r for r in raws), f"Thiếu cảnh báo sau ((a > b)): {raws}"
+assert any("Hoàn tất tác vụ" in r for r in raws), f"Thiếu inline && msg=: {raws}"
+assert any("Tìm kiếm tính năng WPTangToc OLS" in r for r in raws), f"Thiếu fzf --prompt đa dòng: {raws}"
+assert any("Di chuyển | Enter Chọn | ESC Hủy" in r for r in raws), f"Thiếu fzf --header đa dòng: {raws}"
+assert any("Tìm website >> " == r for r in raws), f"Thiếu fzf --prompt trong $(...): {raws}"
+assert not any("Comment không được trích xuất" in r for r in raws), f"Lỡ trích xuất comment: {raws}"
+print(f"EDGE_OK={len(units)}")
+PY
+  wptt_assert_status 0
+  wptt_assert_output_contains "EDGE_OK=6"
+}
