@@ -75,6 +75,23 @@ in_log_neu_loi() {
   fi
 }
 
+kiem_tra_gpg_rundone() {
+  local raw_output="$1"
+  local esc=$'\033'
+  local clean_output
+  clean_output=$(printf '%s\n' "$raw_output" | tr '\r' '\n' | sed -E "s/${esc}\[[0-9;?]*[a-zA-Z]//g")
+
+  if printf '%s\n' "$clean_output" | grep -qE 'GPG AUTHENTICATION FAILED|✖.*Xác thực Chữ ký điện tử \(GPG Signature\)'; then
+    echo -e "\n[LỖI GPG] Phát hiện trạng thái xác thực GPG thất bại trong output:\n$clean_output" >&3
+    return 1
+  fi
+
+  if ! printf '%s\n' "$clean_output" | grep -qE '\[✔\][[:space:]]+Xác thực Chữ ký điện tử \(GPG Signature\).*\[Hoàn tất( \([^)]+\))?\]'; then
+    echo -e "\n[LỖI GPG] Không tìm thấy dòng hoàn tất _rundone cho bước xác thực GPG:\n$clean_output" >&3
+    return 1
+  fi
+}
+
 # =================================================================
 # CÁC BÀI TEST TÍCH HỢP
 # =================================================================
@@ -153,7 +170,7 @@ EOF
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
   [[ "$OUT_UPDATE" =~ "THỬ NGHIỆM (Beta)" ]]
-  [[ "$OUT_UPDATE" =~ "Xác thực GPG thành công" ]]
+  kiem_tra_gpg_rundone "$OUT_UPDATE"
 }
 
 @test "Branch Switch: Đổi sang nhánh CHÍNH THỨC (Kiểm chứng Self-Healing & Gỡ cờ Beta)" {
@@ -200,7 +217,7 @@ EOF
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
   [[ "$OUT_UPDATE" =~ "ỔN ĐỊNH (Stable/Main)" ]]
-  [[ "$OUT_UPDATE" =~ "Xác thực GPG thành công" ]]
+  kiem_tra_gpg_rundone "$OUT_UPDATE"
 }
 
 @test "Reinstall: Cài lại nhánh hiện tại mà không đổi cấu hình" {
@@ -216,5 +233,5 @@ EOF
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
   [[ "$output" =~ "Cài đặt lại" ]]
-  [[ "$output" =~ "Xác thực GPG thành công" ]]
+  kiem_tra_gpg_rundone "$output"
 }
