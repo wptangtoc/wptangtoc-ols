@@ -1,0 +1,256 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Unit & Integration Tests cho lib/wptt-docter & wptt Auto-Help
+# ==============================================================================
+
+load 'helpers/wptt_test_helper'
+
+setup() {
+  wptt_test_init
+  export WPTT_CLI="$REPO_ROOT/tool-wptangtoc-ols/wptt"
+  export WPTT_DOCTOR_LIB="$REPO_ROOT/tool-wptangtoc-ols/lib/wptt-docter"
+  export WPTT_DOC_TMP_DIR="$TEST_TMP"
+}
+
+teardown() {
+  wptt_test_cleanup
+}
+
+@test "Doctor 1. [Syntax & Guard] lib/wptt-docter và wptt sạch cú pháp + chống nạp trùng" {
+  bash -n "$WPTT_DOCTOR_LIB"
+  bash -n "$WPTT_CLI"
+
+  if command -v shellcheck >/dev/null 2>&1; then
+    run shellcheck -x "$WPTT_DOCTOR_LIB"
+    wptt_assert_status 0
+  fi
+
+  run bash -c '
+    . "$1"
+    . "$1"
+    declare -F wptt_doctor_run >/dev/null && echo "LOADED_OK"
+  ' _ "$WPTT_DOCTOR_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "LOADED_OK"
+}
+
+@test "Doctor 2. [Validation] _wptt_doc_validate_domain chặn injection, path traversal và flag" {
+  run bash -c '
+    . "$1"
+    _wptt_doc_validate_domain "example.com" || exit 10
+    _wptt_doc_validate_domain "sub.api-01.example.co.uk" || exit 11
+    ! _wptt_doc_validate_domain "-rf" || exit 12
+    ! _wptt_doc_validate_domain "../etc/passwd" || exit 13
+    ! _wptt_doc_validate_domain "bad domain.com" || exit 14
+    ! _wptt_doc_validate_domain "site.com;id" || exit 15
+    ! _wptt_doc_validate_domain "localhost" || exit 16
+    echo "VALID_OK"
+  ' _ "$WPTT_DOCTOR_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "VALID_OK"
+}
+
+@test "Doctor 3. [Safe Parsers] Đọc KV, wp-config (nháy đơn/kép) và Redis DB ID (redis-cache + Pantheon)" {
+  local kv_file="$TEST_TMP/site.conf"
+  cat >"$kv_file" <<'EOF'
+# comment
+User_name_vhost="siteuser"
+DB_Name_web='wp_demo_db'
+DB_User_web=wp_demo_usr
+EOF
+
+  local wp1="$TEST_TMP/wp-config-1.php"
+  cat >"$wp1" <<'EOF'
+<?php
+define( "DB_NAME", "wp_double_quote" );
+define( 'DB_USER', 'wp_single_quote' );
+define( 'WP_REDIS_DATABASE', 7 );
+EOF
+
+  local wp2="$TEST_TMP/wp-config-2.php"
+  cat >"$wp2" <<'EOF'
+<?php
+$redis_server = array( 'host' => '/var/run/valkey/valkey.sock', 'port' => null, 'database' => 12 );
+EOF
+
+  ln -s "$kv_file" "$TEST_TMP/symlink.conf"
+
+  run bash -c '
+    . "$1"
+    u="$(_wptt_doc_read_kv "$2" User_name_vhost)"
+    d="$(_wptt_doc_read_kv "$2" DB_Name_web)"
+    ! _wptt_doc_read_kv "$3" User_name_vhost || exit 20
+    wp_d="$(_wptt_doc_read_wp_define "$4" DB_NAME)"
+    wp_u="$(_wptt_doc_read_wp_define "$4" DB_USER)"
+    r1="$(_wptt_doc_read_redis_db_from_wp "$4")"
+    r2="$(_wptt_doc_read_redis_db_from_wp "$5")"
+    printf "%s|%s|%s|%s|%s|%s\n" "$u" "$d" "$wp_d" "$wp_u" "$r1" "$r2"
+  ' _ "$WPTT_DOCTOR_LIB" "$kv_file" "$TEST_TMP/symlink.conf" "$wp1" "$wp2"
+  wptt_assert_status 0
+  wptt_assert_output_contains "siteuser|wp_demo_db|wp_double_quote|wp_single_quote|7|12"
+}
+
+@test "Doctor 4. [Sanitizer & Anon] Che toàn diện secret/token/password và ẩn danh domain nhất quán" {
+  local raw="$TEST_TMP/raw.txt"
+  local clean="$TEST_TMP/clean.txt"
+  local colored="$TEST_TMP/colored.txt"
+
+  printf '\033[1;31mHost: secret-shop.example.vn\033[0m\n' >"$raw"
+  cat >>"$raw" <<'EOF'
+DB_Password_web="SuperSecret123!"
+password='SingleQuotedPass'
+api_key: PlainTokenXYZ999
+requirepass MyRedisPass789
+encrypted=U2FsdGVkX1+AbCdEfGhIjKlMnOpQrStUvWxYz==
+tg=https://api.telegram.org/bot123456789:AAHfakeTokenValue1234567890/sendMessage
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig
+define( 'DB_PASSWORD', 'WpSecretPass!' );
+define( 'WP_REDIS_PASSWORD', array( 'u1', 'RedisAclPass!' ) );
+EOF
+
+  run bash -c '
+    . "$1"
+    DOC_TMP_DIR="$2"
+    DOC_TMP_FILES=()
+    _wptt_doc_sanitize_file "$3" "$4" 1 1 "secret-shop.example.vn"
+    _wptt_doc_sanitize_file "$3" "$5" 1 0 "secret-shop.example.vn"
+  ' _ "$WPTT_DOCTOR_LIB" "$TEST_TMP" "$raw" "$clean" "$colored"
+  wptt_assert_status 0
+
+  local out_clean
+  out_clean="$(cat "$clean")"
+  [[ "$out_clean" != *"SuperSecret123!"* ]]
+  [[ "$out_clean" != *"SingleQuotedPass"* ]]
+  [[ "$out_clean" != *"PlainTokenXYZ999"* ]]
+  [[ "$out_clean" != *"MyRedisPass789"* ]]
+  [[ "$out_clean" != *"U2FsdGVkX1"* ]]
+  [[ "$out_clean" != *"AAHfakeTokenValue"* ]]
+  [[ "$out_clean" != *"eyJhbGciOiJIUzI1NiJ9"* ]]
+  [[ "$out_clean" != *"WpSecretPass!"* ]]
+  [[ "$out_clean" != *"RedisAclPass!"* ]]
+  [[ "$out_clean" != *"secret-shop.example.vn"* ]]
+  [[ "$out_clean" == *"site-1.example"* ]]
+  [[ "$out_clean" != *$'\033'* ]]
+
+  # strip_ansi=0 vẫn giữ màu ANSI nhưng đã ẩn danh tên miền
+  local out_colored
+  out_colored="$(cat "$colored")"
+  [[ "$out_colored" == *$'\033'* ]]
+  [[ "$out_colored" != *"secret-shop.example.vn"* ]]
+  [[ "$out_colored" == *"site-1.example"* ]]
+}
+
+@test "Doctor 5. [SSL CA P-256] Phát hiện chính xác chuỗi CA ECDSA P-256 (Chrome 2027) vs P-384" {
+  command -v openssl >/dev/null 2>&1 || skip "Cần openssl để sinh chứng chỉ thử nghiệm"
+
+  # Tạo 1 leaf cert + 1 intermediate CA P-256 và 1 intermediate CA P-384
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$TEST_TMP/leaf.key" -out "$TEST_TMP/leaf.pem" -days 1 -subj "/CN=leaf.test" 2>/dev/null
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$TEST_TMP/ca256.key" -out "$TEST_TMP/ca256.pem" -days 1 -subj "/CN=ca256.test" 2>/dev/null
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes \
+    -keyout "$TEST_TMP/ca384.key" -out "$TEST_TMP/ca384.pem" -days 1 -subj "/CN=ca384.test" 2>/dev/null
+
+  cat "$TEST_TMP/leaf.pem" "$TEST_TMP/ca256.pem" >"$TEST_TMP/fullchain_p256.pem"
+  cat "$TEST_TMP/leaf.pem" "$TEST_TMP/ca384.pem" >"$TEST_TMP/fullchain_p384.pem"
+
+  run bash -c '
+    . "$1"
+    _wptt_doc_ssl_chain_has_p256_ca "$2" 0
+    rc_bad=$?
+    _wptt_doc_ssl_chain_has_p256_ca "$3" 0
+    rc_good=$?
+    printf "bad=%d good=%d\n" "$rc_bad" "$rc_good"
+  ' _ "$WPTT_DOCTOR_LIB" "$TEST_TMP/fullchain_p256.pem" "$TEST_TMP/fullchain_p384.pem"
+  wptt_assert_status 0
+  wptt_assert_output_contains "bad=1 good=0"
+}
+
+@test "Doctor 6. [CLI wptt doctor / docter] Hỗ trợ --help, kiểm lỗi tham số (exit 2), --anon và --export mode 600" {
+  run bash "$WPTT_CLI" docter --help
+  wptt_assert_status 0
+  wptt_assert_output_contains "wptt doctor"
+  wptt_assert_output_contains "--export"
+  wptt_assert_output_contains "--anon"
+
+  run bash "$WPTT_CLI" doctor --invalid-flag
+  wptt_assert_status 2
+
+  run bash "$WPTT_CLI" docter "../evil.com"
+  wptt_assert_status 2
+
+  # Chạy --anon --export với tên miền giả: phải ẩn danh ngay cả trên màn hình lẫn file export mode 600
+  run bash "$WPTT_CLI" docter -d "my-private-client.vn" --anon --export --no-color
+  [[ "$status" -eq 1 || "$status" -eq 2 ]]
+  [[ "$output" != *"my-private-client.vn"* ]]
+  wptt_assert_output_contains "site-1.example"
+  wptt_assert_output_contains "Đã xuất báo cáo bảo mật"
+
+  local exported=""
+  exported="$(find "$TEST_TMP" -maxdepth 1 -name 'wptt-doctor-report-*.txt' | head -n 1)"
+  [[ -f "$exported" ]]
+  wptt_assert_file_mode "$exported" "600"
+  ! grep -q "my-private-client.vn" "$exported"
+}
+
+@test "Auto-Help 7. [Overview & Discovery] wptt help tự động liệt kê toàn bộ lệnh, không sót lệnh chưa @doc" {
+  run bash "$WPTT_CLI" help
+  wptt_assert_status 0
+  wptt_assert_output_contains "wptt doctor"
+  wptt_assert_output_contains "(alias: docter)"
+  wptt_assert_output_contains "wptt status"
+  wptt_assert_output_contains "wptt wp-redis2"
+  wptt_assert_output_contains "wptt log"
+  # Toàn bộ lệnh đều đã được gắn @group chuẩn -> không xuất hiện nhóm fallback
+  [[ "$output" != *"LỆNH KHÁC (TỰ ĐỘNG PHÁT HIỆN)"* ]]
+}
+
+@test "Auto-Help 8. [Command Card, Search, List & Markdown] Tra cứu chi tiết, tìm từ khóa và xuất Markdown" {
+  run bash "$WPTT_CLI" help docter
+  wptt_assert_status 0
+  wptt_assert_output_contains "HƯỚNG DẪN LỆNH: wptt doctor"
+  wptt_assert_output_contains "Bí danh  : docter"
+
+  run bash "$WPTT_CLI" help redis
+  wptt_assert_status 0
+  wptt_assert_output_contains "wptt wp-redis2"
+  wptt_assert_output_contains "wptt rm-wp-redis"
+  [[ "$output" != *"wptt preload"* ]]
+
+  run bash "$WPTT_CLI" help --list
+  wptt_assert_status 0
+  wptt_assert_output_contains "doctor"
+  wptt_assert_output_contains "docter"
+
+  run bash "$WPTT_CLI" help --markdown
+  wptt_assert_status 0
+  wptt_assert_output_contains "# WPTangToc OLS CLI Reference"
+  wptt_assert_output_contains '| `wptt doctor` | `docter` |'
+}
+
+@test "Auto-Help 9. [Safety & Dispatcher] Chặn --help an toàn, gợi ý lỗi chính tả, chặn hàm nội bộ & an toàn khi source" {
+  # reboot-all --help phải in help và thoát 0, không thực thi reboot
+  run bash "$WPTT_CLI" reboot-all --help
+  wptt_assert_status 0
+  wptt_assert_output_contains "HƯỚNG DẪN LỆNH: wptt reboot-all"
+
+  # Gõ sai chính tả -> thoát 1 + gợi ý gần đúng
+  run bash "$WPTT_CLI" doctr
+  wptt_assert_status 1
+  wptt_assert_output_contains "Có phải bạn muốn gõ:"
+  wptt_assert_output_contains "wptt doctor"
+
+  # Chặn gọi trực tiếp hàm nội bộ _* và get_web_context
+  run bash "$WPTT_CLI" _wptt_auto_help
+  wptt_assert_status 1
+  run bash "$WPTT_CLI" get_web_context
+  wptt_assert_status 1
+
+  # Khi được source (như wrapper cd-src/cd-log/cdbk), không được thoát shell cha
+  run bash -c '
+    source "$1" cd-src --help >/dev/null
+    echo "PARENT_SHELL_ALIVE"
+  ' _ "$WPTT_CLI"
+  wptt_assert_status 0
+  wptt_assert_output_contains "PARENT_SHELL_ALIVE"
+}

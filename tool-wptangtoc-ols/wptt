@@ -4,60 +4,418 @@
 # @email: giatuan@wptangtoc.com
 # @since: 2026
 
-. /etc/wptt/echo-color 2>/dev/null
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf 2>/dev/null
+if [[ -r /etc/wptt/echo-color ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/echo-color 2>/dev/null
+elif [[ -r "${BASH_SOURCE[0]%/*}/echo-color" ]]; then
+  # shellcheck source=/dev/null
+  . "${BASH_SOURCE[0]%/*}/echo-color" 2>/dev/null
+fi
 
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+elif [[ -r "${BASH_SOURCE[0]%/*}/core-functions" ]]; then
+  # shellcheck source=/dev/null
+  . "${BASH_SOURCE[0]%/*}/core-functions" 2>/dev/null
+fi
+
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+
+# ==============================================================================
+# AUTO-HELP ENGINE — TỰ ĐỘNG SINH TÀI LIỆU CLI TỪ @CMD DOCBLOCK TRONG FILE NÀY
+# ==============================================================================
+# Quy ước docblock ngay phía trên mỗi hàm lệnh công khai:
+#   # @cmd: <tên-lệnh>
+#   # @alias: <bí-danh-1, bí-danh-2>     (tùy chọn)
+#   # @group: system|service|website|cache|wp|nav|backup|db
+#   # @usage: <cú-pháp-tham-số>          (tùy chọn)
+#   # @desc: <mô-tả-ngắn>
+#   # @opts:                             (tùy chọn, các dòng tiếp theo "#   ...")
+#   # @example: <vd1> | <vd2>            (tùy chọn)
+#   # @hidden: 1                         (ẩn hàm alias khỏi danh sách chính)
+# ==============================================================================
+_wptt_auto_help() {
+  local mode="${1:-overview}"
+  local query="${2:-}"
+  local self_file="${BASH_SOURCE[0]}"
+
+  local c_cyan="" c_yellow="" c_green="" c_white="" c_red="" c_dim="" c_reset=""
+  if [[ -t 1 && "$mode" != "list" && "$mode" != "markdown" && "$mode" != "suggest" ]]; then
+    c_cyan="${C_CYAN:-\033[1;36m}"
+    c_yellow="${C_YELLOW:-\033[1;33m}"
+    c_green="${C_GREEN:-\033[1;32m}"
+    c_white="${C_BOLD_WHITE:-\033[1;37m}"
+    c_red="${C_RED:-\033[1;31m}"
+    c_dim="\033[2m"
+    c_reset="${C_RESET:-\033[0m}"
+  fi
+
+  awk \
+    -v mode="$mode" \
+    -v query="$query" \
+    -v c_cyan="$c_cyan" \
+    -v c_yellow="$c_yellow" \
+    -v c_green="$c_green" \
+    -v c_white="$c_white" \
+    -v c_red="$c_red" \
+    -v c_dim="$c_dim" \
+    -v c_reset="$c_reset" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function reset_meta() {
+      m_cmd = ""; m_alias = ""; m_group = ""; m_usage = ""
+      m_desc = ""; m_opts = ""; m_example = ""; m_hidden = 0; in_opts = 0
+    }
+    function levenshtein(a, b,    la, lb, i, j, cost, d, prev, cur, tmp) {
+      la = length(a); lb = length(b)
+      if (la == 0) return lb
+      if (lb == 0) return la
+      for (j = 0; j <= lb; j++) prev[j] = j
+      for (i = 1; i <= la; i++) {
+        cur[0] = i
+        for (j = 1; j <= lb; j++) {
+          cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+          d = prev[j] + 1
+          if (cur[j - 1] + 1 < d) d = cur[j - 1] + 1
+          if (prev[j - 1] + cost < d) d = prev[j - 1] + cost
+          cur[j] = d
+        }
+        for (j = 0; j <= lb; j++) prev[j] = cur[j]
+      }
+      return prev[lb]
+    }
+    BEGIN {
+      n_cmds = 0
+      reset_meta()
+
+      g_order[1] = "system";  g_title["system"]  = "QUẢN LÝ & CHẨN ĐOÁN MÁY CHỦ"
+      g_order[2] = "service"; g_title["service"] = "QUẢN LÝ DỊCH VỤ (SERVICES)"
+      g_order[3] = "website"; g_title["website"] = "QUẢN LÝ WEBSITE, VHOST & SSL"
+      g_order[4] = "cache";   g_title["cache"]   = "TỐI ƯU HÓA & BỘ NHỚ ĐỆM (CACHE / REDIS)"
+      g_order[5] = "wp";      g_title["wp"]      = "TIỆN ÍCH WORDPRESS (LOGIN & DEBUG)"
+      g_order[6] = "nav";     g_title["nav"]     = "DI CHUYỂN NHANH THƯ MỤC (SHELL)"
+      g_order[7] = "backup";  g_title["backup"]  = "SAO LƯU & KHÔI PHỤC (BACKUP / RESTORE)"
+      g_order[8] = "db";      g_title["db"]      = "CƠ SỞ DỮ LIỆU (PHPMYADMIN)"
+      g_order[9] = "other";   g_title["other"]   = "LỆNH KHÁC (TỰ ĐỘNG PHÁT HIỆN)"
+      n_groups = 9
+    }
+    /^#[[:space:]]*@cmd:/ {
+      in_opts = 0; m_cmd = trim(substr($0, index($0, ":") + 1)); next
+    }
+    /^#[[:space:]]*@alias:/ {
+      in_opts = 0; m_alias = trim(substr($0, index($0, ":") + 1)); next
+    }
+    /^#[[:space:]]*@group:/ {
+      in_opts = 0; m_group = trim(substr($0, index($0, ":") + 1)); next
+    }
+    /^#[[:space:]]*@usage:/ {
+      in_opts = 0; m_usage = trim(substr($0, index($0, ":") + 1)); next
+    }
+    /^#[[:space:]]*@desc:/ {
+      in_opts = 0; m_desc = trim(substr($0, index($0, ":") + 1)); next
+    }
+    /^#[[:space:]]*@example:/ {
+      in_opts = 0; m_example = trim(substr($0, index($0, ":") + 1)); next
+    }
+    /^#[[:space:]]*@hidden:/ {
+      in_opts = 0; m_hidden = trim(substr($0, index($0, ":") + 1)) + 0; next
+    }
+    /^#[[:space:]]*@opts:/ {
+      in_opts = 1
+      rest = trim(substr($0, index($0, ":") + 1))
+      if (rest != "") m_opts = (m_opts ? m_opts "\n" rest : rest)
+      next
+    }
+    /^#[[:space:]]*===+/ {
+      reset_meta(); next
+    }
+    /^#/ {
+      if (in_opts) {
+        opt_line = $0
+        sub(/^#[[:space:]]?/, "", opt_line)
+        m_opts = (m_opts ? m_opts "\n" opt_line : opt_line)
+      }
+      next
+    }
+    /^[[:space:]]*$/ {
+      in_opts = 0; next
+    }
+    /^(function[[:space:]]+)?[a-zA-Z0-9_-]+[[:space:]]*\(\)/ {
+      fn = $0
+      sub(/^function[[:space:]]+/, "", fn)
+      sub(/[[:space:]]*\(\).*$/, "", fn)
+
+      # Bỏ qua hàm nội bộ (_*) và helper không phải lệnh CLI
+      if (substr(fn, 1, 1) == "_" || fn == "get_web_context" || m_hidden == 1) {
+        reset_meta(); next
+      }
+
+      cmd_name = (m_cmd != "") ? m_cmd : fn
+      if (!(cmd_name in seen_cmd)) {
+        seen_cmd[cmd_name] = 1
+        n_cmds++
+        cmd_list[n_cmds] = cmd_name
+        c_alias[cmd_name]   = m_alias
+        c_group[cmd_name]   = (m_group != "" && (m_group in g_title)) ? m_group : "other"
+        c_usage[cmd_name]   = m_usage
+        c_desc[cmd_name]    = (m_desc != "") ? m_desc : "(Chưa có mô tả)"
+        c_opts[cmd_name]    = m_opts
+        c_example[cmd_name] = m_example
+        alias_map[cmd_name] = cmd_name
+        if (m_alias != "") {
+          na = split(m_alias, a_arr, /,[[:space:]]*/)
+          for (k = 1; k <= na; k++) {
+            al = trim(a_arr[k])
+            if (al != "") alias_map[al] = cmd_name
+          }
+        }
+      }
+      reset_meta(); next
+    }
+    {
+      reset_meta()
+    }
+    function print_cmd_card(c,    ne, e_arr, k, no, o_arr) {
+      printf "%s╭──────────────────────────────────────────────────────────────────────────────╮%s\n", c_cyan, c_reset
+      printf "%s│%s  %sHƯỚNG DẪN LỆNH:%s %swptt %s%s\n", c_cyan, c_reset, c_yellow, c_reset, c_white, c, c_reset
+      printf "%s╰──────────────────────────────────────────────────────────────────────────────╯%s\n", c_cyan, c_reset
+      printf "  %sMô tả    :%s %s\n", c_white, c_reset, c_desc[c]
+      if (c_alias[c] != "") {
+        printf "  %sBí danh  :%s %s\n", c_white, c_reset, c_alias[c]
+      }
+      printf "  %sNhóm     :%s %s\n", c_white, c_reset, g_title[c_group[c]]
+      if (c_usage[c] != "") {
+        printf "  %sCú pháp  :%s %swptt %s %s%s\n", c_white, c_reset, c_green, c, c_usage[c], c_reset
+      } else {
+        printf "  %sCú pháp  :%s %swptt %s%s\n", c_white, c_reset, c_green, c, c_reset
+      }
+      if (c_opts[c] != "") {
+        printf "\n%sTùy chọn:%s\n", c_yellow, c_reset
+        no = split(c_opts[c], o_arr, "\n")
+        for (k = 1; k <= no; k++) {
+          printf "%s\n", o_arr[k]
+        }
+      }
+      if (c_example[c] != "") {
+        printf "\n%sVí dụ:%s\n", c_yellow, c_reset
+        ne = split(c_example[c], e_arr, /[[:space:]]*\|[[:space:]]*/)
+        for (k = 1; k <= ne; k++) {
+          printf "  %s$%s %s\n", c_cyan, c_reset, trim(e_arr[k])
+        }
+      }
+    }
+    END {
+      if (mode == "list") {
+        for (i = 1; i <= n_cmds; i++) {
+          c = cmd_list[i]
+          print c
+          if (c_alias[c] != "") {
+            na = split(c_alias[c], a_arr, /,[[:space:]]*/)
+            for (k = 1; k <= na; k++) {
+              al = trim(a_arr[k])
+              if (al != "") print al
+            }
+          }
+        }
+        exit 0
+      }
+
+      if (mode == "markdown") {
+        print "# WPTangToc OLS CLI Reference (`wptt`)"
+        print ""
+        print "> Tài liệu này được sinh tự động bằng lệnh `wptt help --markdown`."
+        print ""
+        for (g = 1; g <= n_groups; g++) {
+          gk = g_order[g]
+          cnt = 0
+          for (i = 1; i <= n_cmds; i++) if (c_group[cmd_list[i]] == gk) cnt++
+          if (cnt == 0) continue
+          printf "## %s\n\n", g_title[gk]
+          print "| Lệnh | Bí danh | Cú pháp | Mô tả |"
+          print "| :--- | :--- | :--- | :--- |"
+          for (i = 1; i <= n_cmds; i++) {
+            c = cmd_list[i]
+            if (c_group[c] != gk) continue
+            u = (c_usage[c] != "") ? ("`wptt " c " " c_usage[c] "`") : ("`wptt " c "`")
+            al = (c_alias[c] != "") ? ("`" c_alias[c] "`") : "—"
+            d_md = c_desc[c]
+            gsub(/\|/, "\\|", u)
+            gsub(/\|/, "\\|", al)
+            gsub(/\|/, "\\|", d_md)
+            printf "| `wptt %s` | %s | %s | %s |\n", c, al, u, d_md
+          }
+          print ""
+        }
+        exit 0
+      }
+
+      if (mode == "suggest") {
+        q = tolower(query)
+        best_n = 0
+        for (cand in alias_map) {
+          lc = tolower(cand)
+          d = levenshtein(q, lc)
+          sub_hit = (index(lc, q) > 0 || index(q, lc) > 0) ? 1 : 0
+          if (d <= 3 || sub_hit == 1) {
+            score = d * 10 - (sub_hit ? 15 : 0)
+            best_n++
+            s_name[best_n] = cand
+            s_score[best_n] = score
+          }
+        }
+        # Sắp xếp selection sort đơn giản (POSIX/mawk safe)
+        for (i = 1; i <= best_n; i++) {
+          min_j = i
+          for (j = i + 1; j <= best_n; j++) {
+            if (s_score[j] < s_score[min_j]) min_j = j
+          }
+          if (min_j != i) {
+            tn = s_name[i]; s_name[i] = s_name[min_j]; s_name[min_j] = tn
+            ts = s_score[i]; s_score[i] = s_score[min_j]; s_score[min_j] = ts
+          }
+        }
+        limit = (best_n < 3) ? best_n : 3
+        out = ""
+        for (i = 1; i <= limit; i++) {
+          out = (out ? out ", " : "") "wptt " s_name[i]
+        }
+        if (out != "") print out
+        exit 0
+      }
+
+      if (mode == "cmd" && query != "") {
+        if (query in alias_map) {
+          print_cmd_card(alias_map[query])
+          exit 0
+        }
+        # Không khớp tên lệnh chính xác -> tìm kiếm mờ theo từ khóa (tên lệnh, alias, nhóm, mô tả)
+        q = tolower(query)
+        found = 0
+        for (i = 1; i <= n_cmds; i++) {
+          c = cmd_list[i]
+          hay = tolower(c " " c_alias[c] " " c_group[c] " " c_desc[c])
+          if (index(hay, q) > 0) {
+            if (found == 0) {
+              printf "%sKết quả tìm kiếm lệnh cho từ khóa \"%s\":%s\n\n", c_yellow, query, c_reset
+            }
+            found++
+            al_str = (c_alias[c] != "") ? (" " c_dim "(alias: " c_alias[c] ")" c_reset) : ""
+            printf "  %s%-28s%s : %s%s\n", c_cyan, "wptt " c, c_reset, c_desc[c], al_str
+          }
+        }
+        if (found == 0) {
+          printf "%sKhông tìm thấy lệnh hoặc từ khóa nào khớp với \"%s\".%s\n", c_red, query, c_reset
+          printf "Gõ %swptt help%s để xem toàn bộ danh sách lệnh.\n", c_green, c_reset
+          exit 1
+        }
+        printf "\n%sMẹo: Gõ \"wptt help <tên-lệnh>\" hoặc \"wptt <tên-lệnh> --help\" để xem cờ chi tiết.%s\n", c_green, c_reset
+        exit 0
+      }
+
+      # Mặc định: mode == "overview"
+      printf "%s╭──────────────────────────────────────────────────────────────────────────────╮%s\n", c_cyan, c_reset
+      printf "%s│%s             %sHỆ THỐNG ĐIỀU KHIỂN DÒNG LỆNH — WPTANGTOC OLS CLI%s               %s│%s\n", c_cyan, c_reset, c_yellow, c_reset, c_cyan, c_reset
+      printf "%s╰──────────────────────────────────────────────────────────────────────────────╯%s\n", c_cyan, c_reset
+      printf "%sCú pháp chuẩn:%s %swptt <tên-lệnh> [tùy-chọn]%s\n", c_white, c_reset, c_green, c_reset
+      printf "Cờ phổ biến  : %s-d, --domain <domain>%s | %s-a, --all%s | %s-q, --quiet%s | %s-h, --help%s\n", c_cyan, c_reset, c_cyan, c_reset, c_cyan, c_reset, c_cyan, c_reset
+      printf "%s────────────────────────────────────────────────────────────────────────────────%s\n", c_cyan, c_reset
+
+      for (g = 1; g <= n_groups; g++) {
+        gk = g_order[g]
+        cnt = 0
+        for (i = 1; i <= n_cmds; i++) if (c_group[cmd_list[i]] == gk) cnt++
+        if (cnt == 0) continue
+
+        printf "\n%s[ %s ]%s\n", c_yellow, g_title[gk], c_reset
+        for (i = 1; i <= n_cmds; i++) {
+          c = cmd_list[i]
+          if (c_group[c] != gk) continue
+          al_str = (c_alias[c] != "") ? (" " c_dim "(alias: " c_alias[c] ")" c_reset) : ""
+          printf "  %s%-28s%s : %s%s\n", c_cyan, "wptt " c, c_reset, c_desc[c], al_str
+        }
+      }
+
+      printf "\n%s────────────────────────────────────────────────────────────────────────────────%s\n", c_cyan, c_reset
+      printf "%sTra cứu nhanh:%s\n", c_green, c_reset
+      printf "  • %swptt help <tên-lệnh>%s hoặc %swptt <tên-lệnh> --help%s : Xem chi tiết & ví dụ\n", c_cyan, c_reset, c_cyan, c_reset
+      printf "  • %swptt help <từ-khóa>%s                              : Tìm lệnh (vd: wptt help ssl)\n", c_cyan, c_reset
+      printf "  • %swptt help --list%s | %swptt help --markdown%s          : Xuất danh sách / tài liệu MD\n", c_cyan, c_reset, c_cyan, c_reset
+    }
+  ' "$self_file"
+}
+
+# @cmd: help
+# @group: system
+# @usage: [tên-lệnh | từ-khóa | --list | --markdown]
+# @desc: Hiển thị hướng dẫn tự động, tra cứu chi tiết lệnh hoặc tìm theo từ khóa
+# @opts:
+#   <tên-lệnh>    Xem thẻ hướng dẫn chi tiết, cờ và ví dụ của 1 lệnh cụ thể
+#   <từ-khóa>     Lọc danh sách lệnh khớp từ khóa (vd: ssl, redis, cache, backup)
+#   --list        In danh sách tên lệnh thuần văn bản (dùng cho autocomplete/script)
+#   --markdown    Xuất toàn bộ bảng tài liệu CLI định dạng Markdown
+# @example: wptt help | wptt help doctor | wptt help redis | wptt help --markdown
 function help() {
-  clear
-  echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_YELLOW}HỆ THỐNG ĐIỀU KHIỂN DÒNG LỆNH - WPTANGTOC OLS CLI${C_RESET}"
-  echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
-  echo -e "${C_BOLD_WHITE}Cú pháp chuẩn: ${C_GREEN}wptt [tên-lệnh] [tùy-chọn]${C_RESET}"
-  echo -e "Tùy chọn (Flags): ${C_CYAN}-d, --domain <tên-miền>${C_RESET} | ${C_CYAN}-a, --all${C_RESET} | ${C_CYAN}-q, --quiet${C_RESET} | ${C_CYAN}-f, --force${C_RESET}"
-  echo "-------------------------------------------------------------------------"
+  case "${1:-}" in
+    "" | -h | --help)
+      _wptt_auto_help "overview"
+      ;;
+    --list | --commands)
+      _wptt_auto_help "list"
+      ;;
+    --markdown | --md)
+      _wptt_auto_help "markdown"
+      ;;
+    *)
+      _wptt_auto_help "cmd" "$1"
+      ;;
+  esac
+}
 
-  echo -e "${C_YELLOW}[ QUẢN LÝ MÁY CHỦ ]${C_RESET}"
-  echo -e "  ${C_CYAN}wptt menu${C_RESET}               : Gọi Menu chính (Hoặc gõ số 1 / wptangtoc)"
-  echo -e "  ${C_CYAN}wptt update${C_RESET}             : Cập nhật WPTangToc OLS lên bản mới nhất"
-  echo -e "  ${C_CYAN}wptt top${C_RESET}                : Bảng giám sát tài nguyên Real-time (WTOP)"
-  echo -e "  ${C_CYAN}wptt cauhinh${C_RESET}            : Xem thông tin phần cứng & Webserver"
-  echo -e "  ${C_CYAN}wptt disk${C_RESET}               : Xem tình trạng ổ cứng & Inodes chi tiết"
-  echo -e "  ${C_CYAN}wptt ip${C_RESET}                 : Xem địa chỉ IP Public của VPS"
-  echo -e "  ${C_CYAN}wptt log${C_RESET}                : Xem nhanh 50 dòng Error Log mới nhất của Server"
-  echo -e "  ${C_CYAN}wptt don-rac${C_RESET}            : Xả bộ nhớ đệm (Clear RAM Cache) của Linux"
+# ==============================================================================
+# NẠP THƯ VIỆN WPTT DOCTOR (CHẨN ĐOÁN TỔNG LỰC VPS & WEBSITE)
+# ==============================================================================
+_wptt_load_doctor_lib() {
+  if declare -F wptt_doctor_run >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -r /etc/wptt/lib/wptt-docter ]]; then
+    # shellcheck source=/dev/null
+    . /etc/wptt/lib/wptt-docter
+    return 0
+  elif [[ -r "${BASH_SOURCE[0]%/*}/lib/wptt-docter" ]]; then
+    # shellcheck source=/dev/null
+    . "${BASH_SOURCE[0]%/*}/lib/wptt-docter"
+    return 0
+  fi
+  printf '%bLỖI: Không tìm thấy thư viện /etc/wptt/lib/wptt-docter!%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  return 1
+}
 
-  echo -e "\n${C_YELLOW}[ QUẢN LÝ DỊCH VỤ (SERVICES) ]${C_RESET}"
-  echo -e "  ${C_CYAN}wptt reboot-all${C_RESET}         : Khởi động lại TẤT CẢ các dịch vụ"
-  echo -e "  ${C_CYAN}wptt reboot-ls${C_RESET}          : Khởi động lại LiteSpeed Webserver"
-  echo -e "  ${C_CYAN}wptt reboot-db${C_RESET}          : Khởi động lại MariaDB"
+# @cmd: doctor
+# @alias: docter
+# @group: system
+# @usage: [domain] [-d <domain>] [--export] [--anon] [--no-color]
+# @desc: Chẩn đoán tổng lực VPS & Website (Read-only, phát hiện 503/SSL/DB/OOM/Firewall)
+# @opts:
+#   domain, -d, --domain <domain>  Soi chuyên sâu 1 website (vhost, LSPHP, DB, quyền, Redis, SSL, HTTP)
+#   --export                       Xuất báo cáo + 30 dòng log lỗi gần nhất (mode 600, tự che mật khẩu/token)
+#   --anon                         Ẩn danh nhất quán IP máy chủ và tên miền (cả màn hình lẫn file export)
+#   --no-color                     Tắt mã màu ANSI
+# @example: wptt doctor | wptt docter example.com | wptt doctor example.com --export --anon
+function doctor() {
+  _wptt_load_doctor_lib || return 1
+  wptt_doctor_run "$@"
+}
 
-  echo -e "\n${C_YELLOW}[ QUẢN LÝ WEBSITE & SSL ]${C_RESET}"
-  echo -e "  ${C_CYAN}wptt them-website${C_RESET}       : Thêm Website (-d domain.com)"
-  echo -e "  ${C_CYAN}wptt xoa-website${C_RESET}        : Xóa Website (-d domain.com)"
-  echo -e "  ${C_CYAN}wptt list-domain${C_RESET}        : Xem danh sách các tên miền đang chạy"
-  echo -e "  ${C_CYAN}wptt install-wordpress${C_RESET}  : Cài WP (-d domain.com [-f (bỏ qua xác nhận)])"
-  echo -e "  ${C_CYAN}wptt ssl${C_RESET}                : Cài SSL Let's Encrypt (-d domain.com)"
-  echo -e "  ${C_CYAN}wptt phan-quyen${C_RESET}         : Chmod/Chown (-d domain.com HOẶC -a toàn bộ)"
-  echo -e "  ${C_CYAN}wptt htaccess-reset${C_RESET}     : Khôi phục lại file .htaccess mặc định"
-
-  echo -e "\n${C_YELLOW}[ SAO LƯU & BẢO MẬT (BACKUP) ]${C_RESET}"
-  echo -e "  ${C_CYAN}wptt saoluu${C_RESET}             : Backup (-d domain.com HOẶC -a toàn bộ)"
-  echo -e "  ${C_CYAN}wptt khoiphuc${C_RESET}           : Phục hồi Website (-d domain.com)"
-
-  echo -e "\n${C_YELLOW}[ TỐI ƯU HÓA & CACHE (PERFORMANCE) ]${C_RESET}"
-  echo -e "  ${C_CYAN}wptt xoa-cache${C_RESET}          : Xóa Cache (-d domain.com HOẶC -a toàn bộ)"
-  echo -e "  ${C_CYAN}wptt nhap-lscache${C_RESET}       : Nhập cấu hình LSCache chuẩn WPTangToc (-d domain hoặc -a toàn bộ)"
-  echo -e "  ${C_CYAN}wptt wp-redis${C_RESET}           : Bật Redis cho WP (-d domain.com)"
-  echo -e "  ${C_CYAN}wptt wp-memcached${C_RESET}       : Bật Memcached cho WP (-d domain.com)"
-  echo -e "  ${C_CYAN}wptt preload${C_RESET}            : Preload (-d domain.com HOẶC -a toàn bộ)"
-
-  echo -e "\n${C_YELLOW}[ DATABASE (CƠ SỞ DỮ LIỆU) ]${C_RESET}"
-  echo -e "  ${C_CYAN}wptt phpmyadmin${C_RESET}         : Kích hoạt truy cập PhpMyAdmin"
-  echo -e "  ${C_CYAN}wptt xoa-phpmyadmin${C_RESET}     : Tắt truy cập PhpMyAdmin (Bảo mật)"
-  echo -e "  ${C_CYAN}wptt phpmyadmin-taikhoan${C_RESET}: Xem tài khoản đăng nhập PhpMyAdmin"
-  echo "-------------------------------------------------------------------------"
-  echo -e "${C_GREEN}Gõ 'wptt [lệnh] --help' để xem chi tiết cách dùng các cờ (flags).${C_RESET}"
+# @hidden: 1
+function docter() {
+  doctor "$@"
 }
 
 # ==============================================================================
@@ -82,9 +440,25 @@ get_web_context() {
 # ==============================================================================
 # HÀM MAP SANG SCRIPT LÕI
 # ==============================================================================
+# @cmd: menu
+# @group: system
+# @desc: Mở giao diện Menu chính WPTangToc OLS (tương đương gõ số 1 / wptangtoc)
+# @example: wptt menu
 function menu() { /usr/bin/wptangtoc 1; }
+
+# @cmd: cauhinh
+# @group: system
+# @desc: Xem thông tin cấu hình phần cứng, hệ điều hành & Webserver
+# @example: wptt cauhinh
 function cauhinh() { . /etc/wptt/wptt-kiemtra; }
 
+# @cmd: cdbk
+# @group: nav
+# @usage: [-d|--domain <domain>]
+# @desc: Di chuyển nhanh vào thư mục backup của website
+# @opts:
+#   -d, --domain <domain>   Truy cập thư mục backup của tên miền chỉ định
+# @example: wptt cdbk -d example.com | wptt cdbk example.com
 function cdbk() {
   local target_domain=""
 
@@ -121,6 +495,10 @@ function cdbk() {
   fi
 }
 
+# @cmd: login
+# @group: wp
+# @desc: Tạo link Magic Login vào wp-admin (dùng wp-cli-login-server, tự nhận thư mục hiện tại)
+# @example: cd /usr/local/lsws/example.com/html && wptt login
 function login() {
   get_web_context
   [[ -z "$name_web" ]] && {
@@ -130,6 +508,10 @@ function login() {
   . /etc/wptt/wordpress/login-wpadmin-magic "$name_web"
 }
 
+# @cmd: login2
+# @group: wp
+# @desc: Tạo link Magic Login vào wp-admin (dùng plugin DoLogin, tự nhận thư mục hiện tại)
+# @example: cd /usr/local/lsws/example.com/html && wptt login2
 function login2() {
   get_web_context
   [[ -z "$name_web" ]] && {
@@ -140,6 +522,10 @@ function login2() {
 }
 
 
+# @cmd: rm-login
+# @group: wp
+# @desc: Gỡ hoàn toàn plugin wp-cli-login-server khỏi website hiện tại
+# @example: cd /usr/local/lsws/example.com/html && wptt rm-login
 function rm-login() {
   get_web_context
   _runing "Xóa WP wp-cli-login-server"
@@ -161,6 +547,10 @@ function rm-login() {
 }
 
 
+# @cmd: rm-login2
+# @group: wp
+# @desc: Gỡ hoàn toàn plugin DoLogin và các bảng DB liên quan khỏi website hiện tại
+# @example: cd /usr/local/lsws/example.com/html && wptt rm-login2
 function rm-login2() {
   get_web_context
   _runing "Xóa WP dologin"
@@ -185,6 +575,10 @@ function rm-login2() {
   _rundone "Xóa WP dologin"
 }
 
+# @cmd: clear-cache
+# @group: cache
+# @desc: Xóa nhanh LSCache của website đang đứng (theo thư mục hiện tại)
+# @example: cd /usr/local/lsws/example.com/html && wptt clear-cache
 function clear-cache() {
   get_web_context
   [[ -z "$name_web" ]] && {
@@ -194,6 +588,13 @@ function clear-cache() {
   . /etc/wptt/cache/wptt-xoacache "$name_web"
 }
 
+# @cmd: cd-src
+# @group: nav
+# @usage: [-d|--domain <domain>]
+# @desc: Di chuyển nhanh vào thư mục mã nguồn (/usr/local/lsws/<domain>/html)
+# @opts:
+#   -d, --domain <domain>   Tên miền cần nhảy tới thư mục mã nguồn
+# @example: wptt cd-src -d example.com | wptt cd-src example.com
 function cd-src() {
   local target_domain=""
 
@@ -230,6 +631,13 @@ function cd-src() {
   fi
 }
 
+# @cmd: cd-log
+# @group: nav
+# @usage: [-d|--domain <domain>]
+# @desc: Di chuyển nhanh vào thư mục nhật ký log của website
+# @opts:
+#   -d, --domain <domain>   Tên miền cần nhảy tới thư mục log
+# @example: wptt cd-log -d example.com | wptt cd-log example.com
 function cd-log() {
   local target_domain=""
 
@@ -263,6 +671,13 @@ function cd-log() {
   fi
 }
 
+# @cmd: htaccess-chuyen-vhosts
+# @group: website
+# @usage: [-d|--domain <domain>]
+# @desc: Chuyển luật .htaccess sang vhosts để tối ưu tốc độ OpenLiteSpeed
+# @opts:
+#   -d, --domain <domain>   Tên miền mục tiêu (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt htaccess-chuyen-vhosts -d example.com
 function htaccess-chuyen-vhosts() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -286,6 +701,13 @@ function htaccess-chuyen-vhosts() {
   _rundone "Chuyển .htaccess sang vhosts website $name_web"
 }
 
+# @cmd: vhosts-chuyen-htaccess
+# @group: website
+# @usage: [-d|--domain <domain>]
+# @desc: Chuyển cấu hình rewrite từ vhosts quay về dùng .htaccess
+# @opts:
+#   -d, --domain <domain>   Tên miền mục tiêu (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt vhosts-chuyen-htaccess -d example.com
 function vhosts-chuyen-htaccess() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -309,15 +731,114 @@ function vhosts-chuyen-htaccess() {
   _rundone "Chuyển vhosts sang .htaccess website $name_web"
 }
 
+# @hidden: 1
 function update-wptangtoc() { . /etc/wptt/wptt-update; }
+
+# @cmd: update
+# @alias: update-wptangtoc
+# @group: system
+# @desc: Cập nhật WPTangToc OLS lên phiên bản mới nhất
+# @example: wptt update
 function update() { . /etc/wptt/wptt-update; }
+
+# @cmd: list-domain
+# @group: website
+# @desc: Xem danh sách toàn bộ tên miền đang chạy trên máy chủ
+# @example: wptt list-domain
 function list-domain() { . /etc/wptt/domain/wptt-list-domain; }
+
+# @cmd: htaccess-reset
+# @group: website
+# @desc: Khôi phục lại file .htaccess chuẩn mặc định của WordPress
+# @example: wptt htaccess-reset
 function htaccess-reset() { . /etc/wptt/wptt-htaccess-reset; }
+
+# @cmd: phpmyadmin
+# @group: db
+# @desc: Kích hoạt cổng truy cập PhpMyAdmin tạm thời
+# @example: wptt phpmyadmin
 function phpmyadmin() { . /etc/wptt/phpmyadmin/wptt-mo-phpmyadmin; }
+
+# @cmd: phpmyadmin-taikhoan
+# @group: db
+# @desc: Hiển thị thông tin tài khoản và đường dẫn đăng nhập PhpMyAdmin
+# @example: wptt phpmyadmin-taikhoan
 function phpmyadmin-taikhoan() { . /etc/wptt/phpmyadmin/wptt-thongtin-phpmyadmin; }
+
+# @cmd: xoa-phpmyadmin
+# @group: db
+# @desc: Tắt & gỡ truy cập PhpMyAdmin để tăng cường bảo mật
+# @example: wptt xoa-phpmyadmin
 function xoa-phpmyadmin() { . /etc/wptt/phpmyadmin/wptt-xoa-phpmyadmin; }
+
+# @cmd: monitor
+# @alias: top
+# @group: system
+# @desc: Bảng giám sát tài nguyên CPU/RAM/Network theo thời gian thực (WTOP)
+# @example: wptt monitor | wptt top
 function monitor() { /usr/bin/wtop; }
 
+# @hidden: 1
+function top() { monitor "$@"; }
+
+# @cmd: log
+# @group: system
+# @usage: [-d|--domain <domain>] [-n <số-dòng>]
+# @desc: Xem nhanh các dòng Error Log mới nhất của OpenLiteSpeed hoặc 1 website
+# @opts:
+#   -d, --domain <domain>   Xem error.log riêng của 1 website (mặc định xem log OLS toàn VPS)
+#   -n, --lines <số>        Số dòng cuối cần xem (mặc định: 50, tối đa: 500)
+# @example: wptt log | wptt log -d example.com -n 100
+function log() {
+  local target_domain="" lines=50
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -d | --domain)
+        target_domain="${2:-}"
+        shift
+        ;;
+      -n | --lines)
+        lines="${2:-50}"
+        shift
+        ;;
+      *)
+        if [[ "$1" == *.* && -z "$target_domain" ]]; then
+          target_domain="$1"
+        else
+          echo -e "${C_RED}LỖI: Tham số không hợp lệ '$1'${C_RESET}"
+          return 2
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  if ! [[ "$lines" =~ ^[0-9]+$ ]] || ((lines < 1 || lines > 500)); then
+    echo -e "${C_RED}LỖI: Số dòng (-n) phải từ 1 đến 500.${C_RESET}"
+    return 2
+  fi
+
+  local log_file="/usr/local/lsws/logs/error.log"
+  if [[ -n "$target_domain" ]]; then
+    if [[ "$target_domain" == *".."* || "$target_domain" == *"/"* || ! "$target_domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+      echo -e "${C_RED}LỖI: Tên miền không hợp lệ '$target_domain'${C_RESET}"
+      return 2
+    fi
+    log_file="/usr/local/lsws/${target_domain}/logs/error.log"
+  fi
+
+  if [[ ! -r "$log_file" ]]; then
+    echo -e "${C_YELLOW}Không tìm thấy hoặc không đọc được file log: ${log_file}${C_RESET}"
+    return 1
+  fi
+  echo -e "${C_CYAN}━━━ ${lines} dòng cuối: ${log_file} ━━━${C_RESET}"
+  tail -n "$lines" -- "$log_file"
+}
+
+# @cmd: ip
+# @group: system
+# @desc: Xem địa chỉ IPv4 Public hiện tại của máy chủ VPS
+# @example: wptt ip
 function ip() {
   local ip_addr=$(curl -4 -skf --connect-timeout 3 --max-time 5 https://ipv4.icanhazip.com || curl -4 -skf --connect-timeout 3 --max-time 5 https://checkip.amazonaws.com)
   if [[ -n "$ip_addr" ]]; then
@@ -330,6 +851,10 @@ function ip() {
 # ==============================================================================
 # NHÓM QUẢN LÝ DỊCH VỤ (SERVICES)
 # ==============================================================================
+# @cmd: reboot-ls
+# @group: service
+# @desc: Tải lại / khởi động lại OpenLiteSpeed Webserver (graceful smart reload)
+# @example: wptt reboot-ls
 function reboot-ls() {
   _runing "Khởi động lại LiteSpeed"
   . /etc/wptt/core-functions 2>/dev/null
@@ -337,12 +862,20 @@ function reboot-ls() {
   _rundone "Khởi động lại LiteSpeed"
 }
 
+# @cmd: reboot-db
+# @group: service
+# @desc: Khởi động lại dịch vụ cơ sở dữ liệu MariaDB
+# @example: wptt reboot-db
 function reboot-db() {
   _runing "Khởi động lại Maria Database"
   systemctl restart mariadb.service
   _rundone "Khởi động lại Maria Database"
 }
 
+# @cmd: reboot-all
+# @group: service
+# @desc: Khởi động lại đồng loạt OpenLiteSpeed, MariaDB, SSH và Fail2ban
+# @example: wptt reboot-all
 function reboot-all() {
   _runing "Khởi động lại toàn bộ dịch vụ"
   /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
@@ -352,6 +885,10 @@ function reboot-all() {
   _rundone "Khởi động lại toàn bộ dịch vụ"
 }
 
+# @cmd: don-rac
+# @group: system
+# @desc: Giải phóng bộ nhớ đệm RAM Cache (pagecache, dentries, inodes) của Linux
+# @example: wptt don-rac
 function don-rac() {
   _runing "Giải phóng bộ nhớ đệm (RAM Cache)"
   sync
@@ -363,6 +900,10 @@ function don-rac() {
   _rundone "Giải phóng bộ nhớ đệm (RAM Cache)"
 }
 
+# @cmd: disk
+# @group: system
+# @desc: Báo cáo chi tiết dung lượng ổ cứng, Inodes, Logs, Thùng rác ảo & từng website
+# @example: wptt disk
 function disk() {
   . /etc/wptt/echo-color 2>/dev/null
   . /etc/wptt/core-functions 2>/dev/null
@@ -495,6 +1036,15 @@ function disk() {
 # NHÓM MODULE CÓ CLI FLAGS PARSING (LÕI TỰ ĐỘNG HÓA)
 # ==============================================================================
 
+# @cmd: saoluu
+# @group: backup
+# @usage: [-d|--domain <domain> | -a|--all] [-q|--quiet]
+# @desc: Sao lưu mã nguồn & database của 1 website hoặc toàn bộ máy chủ
+# @opts:
+#   -d, --domain <domain>   Sao lưu một website cụ thể
+#   -a, --all               Sao lưu toàn bộ website trên máy chủ
+#   -q, --quiet             Chạy im lặng (dùng cho Cron / Ansible / CI)
+# @example: wptt saoluu -d example.com | wptt saoluu --all -q
 function saoluu() {
   local target_domain=""
   local is_all=0
@@ -538,6 +1088,15 @@ function saoluu() {
   fi
 }
 
+# @cmd: preload
+# @group: cache
+# @usage: [-d|--domain <domain> | -a|--all] [-q|--quiet]
+# @desc: Làm nóng bộ đệm LSCache (Preload sitemap) cho 1 website hoặc toàn VPS
+# @opts:
+#   -d, --domain <domain>   Preload cache cho một website cụ thể
+#   -a, --all               Preload toàn bộ website trên máy chủ
+#   -q, --quiet             Chạy im lặng (Cron / CI)
+# @example: wptt preload -d example.com | wptt preload --all
 function preload() {
   local target_domain=""
   local is_all=0
@@ -581,6 +1140,15 @@ function preload() {
   fi
 }
 
+# @cmd: nhap-lscache
+# @group: cache
+# @usage: [-d|--domain <domain> | -a|--all] [-q|--quiet]
+# @desc: Nhập cấu hình LiteSpeed Cache chuẩn WPTangToc cho WordPress
+# @opts:
+#   -d, --domain <domain>   Tên miền cần nhập cấu hình LSCache
+#   -a, --all               Nhập cấu hình LSCache cho toàn bộ website WordPress
+#   -q, --quiet             Chạy im lặng (ẩn log output)
+# @example: wptt nhap-lscache -d example.com | wptt nhap-lscache --all
 function nhap-lscache() {
   local target_domain=""
   local is_all=0
@@ -632,6 +1200,14 @@ function nhap-lscache() {
   fi
 }
 
+# @cmd: xoa-cache
+# @group: cache
+# @usage: [-d|--domain <domain> | -a|--all] [-q|--quiet]
+# @desc: Xóa toàn bộ LSCache của 1 website hoặc tất cả website trên máy chủ
+# @opts:
+#   -d, --domain <domain>   Xóa cache riêng lẻ cho 1 website
+#   -a, --all               Xóa cache toàn bộ máy chủ
+# @example: wptt xoa-cache -d example.com | wptt xoa-cache --all
 function xoa-cache() {
   local target_domain=""
   local is_all=0
@@ -672,6 +1248,15 @@ function xoa-cache() {
   fi
 }
 
+# @cmd: phan-quyen
+# @group: website
+# @usage: [-d|--domain <domain> | -a|--all] [-q|--quiet]
+# @desc: Khôi phục chuẩn phân quyền (chmod/chown) cho 1 website hoặc toàn VPS
+# @opts:
+#   -d, --domain <domain>   Phân quyền cho 1 website
+#   -a, --all               Phân quyền toàn bộ website trên máy chủ
+#   -q, --quiet             Chạy im lặng (ẩn log output)
+# @example: wptt phan-quyen -d example.com | wptt phan-quyen --all
 function phan-quyen() {
   local target_domain=""
   local is_all=0
@@ -723,6 +1308,14 @@ function phan-quyen() {
   fi
 }
 
+# @cmd: them-website
+# @group: website
+# @usage: -d|--domain <domain> [-q|--quiet]
+# @desc: Khởi tạo website mới (vhost OLS, user cô lập, database & thư mục nguồn)
+# @opts:
+#   -d, --domain <domain>   Tên miền cần thêm
+#   -q, --quiet             Chạy ngầm (Ansible / CI)
+# @example: wptt them-website -d example.com
 function them-website() {
   local target_domain=""
   local is_quiet=0 # BẮT BUỘC KHAI BÁO (Tránh rò rỉ biến toàn cục)
@@ -765,6 +1358,14 @@ function them-website() {
   fi
 }
 
+# @cmd: xoa-website
+# @group: website
+# @usage: -d|--domain <domain> [-q|--quiet]
+# @desc: Xóa website (vhost, mã nguồn, database) khỏi máy chủ
+# @opts:
+#   -d, --domain <domain>   Tên miền cần xóa
+#   -q, --quiet             Xóa không hỏi xác nhận (dùng cho tự động hóa)
+# @example: wptt xoa-website -d example.com
 function xoa-website() {
   local target_domain=""
   local is_quiet=0
@@ -777,7 +1378,7 @@ function xoa-website() {
       ;;
     -h | --help)
       echo -e "${C_YELLOW}Cách dùng: wptt xoa-website [Tùy chọn]${C_RESET}"
-      echo "  -d, --domain <tên-miền>   Tên miền cần thêm"
+      echo "  -d, --domain <tên-miền>   Tên miền cần xóa"
       echo "  -q, --quiet               Chạy ngầm (Ansible/CI)"
       return 0
       ;;
@@ -807,6 +1408,13 @@ function xoa-website() {
   fi
 }
 
+# @cmd: khoiphuc
+# @group: backup
+# @usage: -d|--domain <domain>
+# @desc: Khôi phục mã nguồn & database của website từ bản sao lưu
+# @opts:
+#   -d, --domain <domain>   Tên miền cần khôi phục
+# @example: wptt khoiphuc -d example.com
 function khoiphuc() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -835,6 +1443,13 @@ function khoiphuc() {
   . /etc/wptt/backup-restore/wptt-khoiphuc "$target_domain"
 }
 
+# @cmd: ssl
+# @group: website
+# @usage: -d|--domain <domain>
+# @desc: Cài đặt hoặc gia hạn chứng chỉ SSL Let's Encrypt cho website
+# @opts:
+#   -d, --domain <domain>   Tên miền cần cài đặt SSL
+# @example: wptt ssl -d example.com
 function ssl() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -862,6 +1477,13 @@ function ssl() {
   . /etc/wptt/ssl/wptt-caissl "$target_domain"
 }
 
+# @cmd: install-wordpress
+# @group: website
+# @usage: -d|--domain <domain>
+# @desc: Tải và cài đặt mới WordPress tự động cho tên miền đã tạo
+# @opts:
+#   -d, --domain <domain>   Tên miền cần cài WordPress
+# @example: wptt install-wordpress -d example.com
 function install-wordpress() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -893,6 +1515,13 @@ function install-wordpress() {
 # NHÓM CONTEXT AWARE (HỖ TRỢ TRUYỀN CỜ HOẶC TỰ ĐỘNG BẮT FOLDER PWD)
 # ==============================================================================
 
+# @cmd: rm-query-monitor
+# @group: wp
+# @usage: [-d|--domain <domain>]
+# @desc: Tắt và gỡ bỏ plugin debug Query Monitor khỏi website WordPress
+# @opts:
+#   -d, --domain <domain>   Tên miền mục tiêu (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt rm-query-monitor -d example.com
 function rm-query-monitor() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -934,6 +1563,13 @@ function rm-query-monitor() {
   _rundone "Hủy Kích hoạt query monitor cho website $name_web"
 }
 
+# @cmd: query-monitor
+# @group: wp
+# @usage: [-d|--domain <domain>]
+# @desc: Cài và bật nhanh plugin Query Monitor để soi truy vấn SQL / hook chậm
+# @opts:
+#   -d, --domain <domain>   Tên miền mục tiêu (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt query-monitor -d example.com
 function query-monitor() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -1164,6 +1800,13 @@ _wptt_detect_active_cache() {
 # echo "Key bi day ra : " . ($stats["evicted_keys"] ?? 0) . " (evicted_keys)\n";
 # ' --allow-root
 
+# @cmd: wp-redis2
+# @group: cache
+# @usage: [-d|--domain <domain>]
+# @desc: Kích hoạt Redis Object Cache (plugin redis-cache + tự chọn Relay/PhpRedis & Igbinary)
+# @opts:
+#   -d, --domain <domain>   Tên miền WordPress (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt wp-redis2 -d example.com
 function wp-redis2() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -1308,6 +1951,13 @@ function wp-redis2() {
 # ==============================================================================
 # 2. GỠ BỎ REDIS OBJECT CACHE (redis-cache + OPcache)
 # ==============================================================================
+# @cmd: rm-wp-redis2
+# @group: cache
+# @usage: [-d|--domain <domain>]
+# @desc: Gỡ bỏ Redis Object Cache (redis-cache) và dọn cấu hình WP_REDIS_* trong wp-config.php
+# @opts:
+#   -d, --domain <domain>   Tên miền WordPress (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt rm-wp-redis2 -d example.com
 function rm-wp-redis2() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -1381,6 +2031,13 @@ function rm-wp-redis2() {
 # ==============================================================================
 # 3. KÍCH HOẠT PANTHEON WP-REDIS (Auto Relay/PhpRedis + Giữ quyền + OPcache)
 # ==============================================================================
+# @cmd: wp-redis
+# @group: cache
+# @usage: [-d|--domain <domain>]
+# @desc: Kích hoạt Object Cache bằng plugin Pantheon wp-redis (hỗ trợ Relay/PhpRedis)
+# @opts:
+#   -d, --domain <domain>   Tên miền WordPress (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt wp-redis -d example.com
 function wp-redis() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -1513,6 +2170,13 @@ function wp-redis() {
 # ==============================================================================
 # 4. GỠ BỎ PANTHEON WP-REDIS (Giữ quyền + Xóa WP_REDIS_USE_RELAY + OPcache)
 # ==============================================================================
+# @cmd: rm-wp-redis
+# @group: cache
+# @usage: [-d|--domain <domain>]
+# @desc: Gỡ bỏ plugin Pantheon wp-redis và dọn cấu hình $redis_server trong wp-config.php
+# @opts:
+#   -d, --domain <domain>   Tên miền WordPress (bỏ trống sẽ lấy theo thư mục hiện tại)
+# @example: wptt rm-wp-redis -d example.com
 function rm-wp-redis() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -1583,10 +2247,21 @@ function rm-wp-redis() {
   return 0
 }
 
+# @cmd: status
+# @group: system
+# @desc: Mở bảng Dashboard trạng thái tổng quan thời gian thực của VPS
+# @example: wptt status
 function status() {
   . /etc/wptt/wptt-status2
 }
 
+# @cmd: ssl-tra-phi-config
+# @group: website
+# @usage: -d|--domain <domain>
+# @desc: Cấu hình chứng chỉ SSL trả phí (Sectigo/DigiCert/Cloudflare Origin) cho tên miền
+# @opts:
+#   -d, --domain <domain>   Tên miền đã có thư mục /usr/local/lsws/<domain>/ssl
+# @example: wptt ssl-tra-phi-config -d example.com
 function ssl-tra-phi-config() {
   local target_domain=""
   while [[ "$#" -gt 0 ]]; do
@@ -1624,23 +2299,60 @@ function ssl-tra-phi-config() {
   bash /etc/wptt/ssl/wptt-config-ssl-tra-phi "$target_domain"
 }
 # ==============================================================================
-# BỘ XỬ LÝ LỆNH TRUNG TÂM (SMART DISPATCHER & FLAG ROUTER)
+# BỘ XỬ LÝ LỆNH TRUNG TÂM (SMART DISPATCHER, AUTO-HELP & TYPO SUGGESTION)
 # ==============================================================================
-if [[ -n "$1" ]]; then
-  # Bắt ngay cờ help toàn cục
-  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+_wptt_cli_finish() {
+  local rc="${1:-0}"
+  if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return "$rc"
+  fi
+  exit "$rc"
+}
+
+_wptt_dispatch() {
+  local cmd="${1:-}"
+  if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
     help
-    exit 0
+    return 0
   fi
 
-  # Kiểm tra xem hàm do người dùng gõ có tồn tại trong script không
-  if declare -f "$1" >/dev/null; then
-    "$@" # Chuyền toàn bộ cờ (flags) vào bên trong hàm để xử lý
-  else
-    echo -e "${C_RED}LỖI: Lệnh '${C_YELLOW}wptt $1${C_RED}' không tồn tại trong hệ thống!${C_RESET}\n"
-    help
-    exit 1
+  # Chặn gọi trực tiếp các hàm nội bộ từ CLI
+  if [[ "$cmd" == _* || "$cmd" == "get_web_context" ]]; then
+    printf '%bLỖI: Lệnh '\''%bwptt %s%b'\'' không tồn tại trong hệ thống!%b\n' \
+      "${C_RED:-}" "${C_YELLOW:-}" "$cmd" "${C_RED:-}" "${C_RESET:-}" >&2
+    printf 'Gõ %swptt help%s để xem danh sách lệnh hợp lệ.\n' "${C_GREEN:-}" "${C_RESET:-}" >&2
+    return 1
   fi
-else
-  help
-fi
+
+  if ! declare -F "$cmd" >/dev/null 2>&1; then
+    local suggestions=""
+    suggestions="$(_wptt_auto_help "suggest" "$cmd" 2>/dev/null || true)"
+    printf '%bLỖI: Lệnh '\''%bwptt %s%b'\'' không tồn tại trong hệ thống!%b\n' \
+      "${C_RED:-}" "${C_YELLOW:-}" "$cmd" "${C_RED:-}" "${C_RESET:-}" >&2
+    if [[ -n "$suggestions" ]]; then
+      printf '  %b↳ Có phải bạn muốn gõ:%b %s\n' "${C_CYAN:-}" "${C_RESET:-}" "$suggestions" >&2
+    fi
+    printf '  Gõ %bwptt help%b để xem toàn bộ danh sách lệnh hoặc %bwptt help <từ-khóa>%b để tìm nhanh.\n' \
+      "${C_GREEN:-}" "${C_RESET:-}" "${C_GREEN:-}" "${C_RESET:-}" >&2
+    return 1
+  fi
+
+  shift
+
+  # Tự động chặn cờ -h/--help cho mọi lệnh (ngoại trừ doctor/docter tự in usage kèm exit-code chi tiết,
+  # và help tự xử lý) -> đảm bảo ngay cả lệnh nguy hiểm như "wptt reboot-all --help" cũng an toàn tuyệt đối!
+  if [[ "$cmd" != "help" && "$cmd" != "doctor" && "$cmd" != "docter" ]]; then
+    local a=""
+    for a in "$@"; do
+      if [[ "$a" == "-h" || "$a" == "--help" ]]; then
+        _wptt_auto_help "cmd" "$cmd"
+        return 0
+      fi
+    done
+  fi
+
+  "$cmd" "$@"
+}
+
+_wptt_dispatch "$@"
+_wptt_cli_finish $?

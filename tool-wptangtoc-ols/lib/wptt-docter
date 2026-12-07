@@ -1,0 +1,1606 @@
+#!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @since: 2026
+# @description: Thư viện lõi WPTT Doctor — Chẩn đoán tổng lực VPS & Website (Read-Only)
+#
+# Cách dùng qua CLI:
+#   wptt doctor                             : Khám tổng quát toàn VPS (alias: wptt docter)
+#   wptt doctor <domain>                    : Soi sâu 1 website (503/SSL/PHP/DB/Cache)
+#   wptt doctor -d <domain> --export --anon : Xuất báo cáo sạch & ẩn danh IP/domain
+#
+# Exit code:
+#   0 = Hệ thống sạch | 1 = Có lỗi nghiêm trọng | 2 = Chỉ có cảnh báo / sai cú pháp
+
+# Guard chống nạp trùng khi file được source nhiều lần trong cùng phiên shell
+if [[ -n "${_WPTT_DOCTOR_LOADED:-}" ]]; then
+  if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+  fi
+  exit 0
+fi
+_WPTT_DOCTOR_LOADED=1
+
+# ==============================================================================
+# HƯỚNG DẪN & TIỆN ÍCH HIỂN THỊ
+# ==============================================================================
+_wptt_doc_usage() {
+  cat <<'EOF'
+Sử dụng:
+  wptt doctor [domain] [-d|--domain <domain>] [--export] [--anon] [--no-color]
+  (Alias: wptt docter)
+
+Tùy chọn:
+  domain, -d, --domain <domain>
+               Kiểm tra chuyên sâu riêng 1 website (vhost, LSPHP, DB, quyền, Redis, SSL, HTTP)
+  --export     Xuất báo cáo chẩn đoán + 30 dòng log lỗi gần nhất (mode 600, tự che mật khẩu/token)
+  --anon       Ẩn danh nhất quán IP máy chủ và tên miền (áp dụng cho cả màn hình lẫn file --export)
+  --no-color   Tắt mã màu ANSI khi in màn hình
+  -h, --help   Hiển thị hướng dẫn này
+
+Ví dụ:
+  wptt doctor
+  wptt doctor example.com
+  wptt doctor -d example.com --export --anon
+
+Mã thoát:
+  0  Hệ thống sạch, không phát hiện lỗi hay cảnh báo
+  1  Phát hiện lỗi nghiêm trọng cần xử lý
+  2  Có cảnh báo cần lưu ý (hoặc sai tham số)
+EOF
+}
+
+_wptt_doc_resolve_tmp_dir() {
+  local preferred="${WPTT_DOC_TMP_DIR:-/etc/wptt/tmp}"
+  if [[ -d "$preferred" && -w "$preferred" ]]; then
+    printf '%s' "$preferred"
+    return 0
+  fi
+  if (umask 077 && /bin/mkdir -p -- "$preferred") 2>/dev/null && [[ -w "$preferred" ]]; then
+    printf '%s' "$preferred"
+    return 0
+  fi
+  printf '%s' "${TMPDIR:-/tmp}"
+}
+
+_wptt_doc_cleanup() {
+  local f=""
+  for f in "${DOC_TMP_FILES[@]+"${DOC_TMP_FILES[@]}"}"; do
+    if [[ -n "$f" && -f "$f" ]]; then
+      case "$f" in
+        /etc/wptt/tmp/wptt_doc_* | /tmp/wptt_doc_* | "${TMPDIR:-/tmp}"/wptt_doc_*)
+          /bin/rm -f -- "${f:?}" 2>/dev/null || true
+          ;;
+      esac
+    fi
+  done
+}
+
+_wptt_doc_out() {
+  local line="$1"
+  # Khi bật --anon, đệm toàn bộ vào file tạm để ẩn danh trước khi hiển thị (tránh rò IP/domain lên màn hình)
+  if [[ "${DOC_ANON:-0}" -eq 1 && -n "${DOC_RAW_FILE:-}" ]]; then
+    printf '%b\n' "$line" >> "$DOC_RAW_FILE"
+  else
+    printf '%b\n' "$line"
+    if [[ "${DOC_EXPORT:-0}" -eq 1 && -n "${DOC_RAW_FILE:-}" ]]; then
+      printf '%b\n' "$line" >> "$DOC_RAW_FILE"
+    fi
+  fi
+}
+
+_wptt_doc_section() {
+  local title="$1"
+  _wptt_doc_out ""
+  _wptt_doc_out "${DOC_C_CYAN}━━━ ${DOC_C_WHITE}${title}${DOC_C_CYAN} ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${DOC_C_RESET}"
+}
+
+_wptt_doc_pad_label() {
+  local label="$1"
+  local width=20
+  local len="${#label}"
+  if ((len < width)); then
+    printf '%s%*s' "$label" $((width - len)) ""
+  else
+    printf '%s' "$label"
+  fi
+}
+
+_wptt_doc_ok() {
+  local label="$1"
+  local detail="$2"
+  ((DOC_PASS++)) || true
+  _wptt_doc_out "  ${DOC_C_GREEN}[✔]${DOC_C_RESET} $(_wptt_doc_pad_label "$label") : ${detail}"
+}
+
+_wptt_doc_warn() {
+  local label="$1"
+  local detail="$2"
+  local hint="${3:-}"
+  ((DOC_WARN++)) || true
+  _wptt_doc_out "  ${DOC_C_YELLOW}[⚠]${DOC_C_RESET} $(_wptt_doc_pad_label "$label") : ${DOC_C_YELLOW}${detail}${DOC_C_RESET}"
+  if [[ -n "$hint" ]]; then
+    _wptt_doc_out "      ${DOC_C_CYAN}↳ Gợi ý:${DOC_C_RESET} ${hint}"
+  fi
+}
+
+_wptt_doc_fail() {
+  local label="$1"
+  local detail="$2"
+  local hint="${3:-}"
+  ((DOC_FAIL++)) || true
+  _wptt_doc_out "  ${DOC_C_RED}[✖]${DOC_C_RESET} $(_wptt_doc_pad_label "$label") : ${DOC_C_RED}${detail}${DOC_C_RESET}"
+  if [[ -n "$hint" ]]; then
+    _wptt_doc_out "      ${DOC_C_CYAN}↳ Gợi ý:${DOC_C_RESET} ${hint}"
+  fi
+}
+
+_wptt_doc_info() {
+  local label="$1"
+  local detail="$2"
+  _wptt_doc_out "  ${DOC_C_CYAN}[i]${DOC_C_RESET} $(_wptt_doc_pad_label "$label") : ${detail}"
+}
+
+# ==============================================================================
+# HELPERS KIỂM ĐỊNH & ĐỌC CẤU HÌNH AN TOÀN (KHÔNG SOURCE FILE KHÔNG TIN CẬY)
+# ==============================================================================
+_wptt_doc_validate_domain() {
+  local d="$1"
+  [[ -n "$d" && "${#d}" -le 253 ]] || return 1
+  [[ "$d" != -* && "$d" != *".."* ]] || return 1
+  [[ "$d" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9-]{2,63}$ ]]
+}
+
+_wptt_doc_read_kv() {
+  local file="$1"
+  local key="$2"
+  [[ -r "$file" && ! -L "$file" ]] || return 1
+  awk -v k="$key" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+      eq = index(line, "=")
+      if (eq <= 1) next
+      cur = substr(line, 1, eq - 1)
+      gsub(/[[:space:]]+$/, "", cur)
+      if (cur == k) {
+        val = substr(line, eq + 1)
+        sub(/^[[:space:]]+/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        if ((substr(val, 1, 1) == "\x27" && substr(val, length(val), 1) == "\x27") ||
+            (substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"")) {
+          val = substr(val, 2, length(val) - 2)
+        }
+        print val
+        exit
+      }
+    }
+  ' "$file" 2>/dev/null
+}
+
+_wptt_doc_read_wp_define() {
+  local wp_cfg="$1"
+  local const_name="$2"
+  [[ -r "$wp_cfg" ]] || return 1
+  awk -v k="$const_name" '
+    /^[[:space:]]*\/\// || /^[[:space:]]*#/ || /^[[:space:]]*\*/ { next }
+    {
+      if (match($0, "define[[:space:]]*\\([[:space:]]*[\x27\"]" k "[\x27\"][[:space:]]*,[[:space:]]*[\x27\"][^\x27\"]*[\x27\"]")) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^[^,]*,[[:space:]]*[\x27"]/, "", s)
+        sub(/[\x27"]$/, "", s)
+        print s
+        exit
+      }
+    }
+  ' "$wp_cfg" 2>/dev/null
+}
+
+_wptt_doc_read_redis_db_from_wp() {
+  local wp_cfg="$1"
+  [[ -r "$wp_cfg" ]] || return 1
+  local db=""
+  # 1. Plugin redis-cache: define('WP_REDIS_DATABASE', 3)
+  db="$(grep -oE "WP_REDIS_DATABASE['\"][[:space:]]*,[[:space:]]*['\"]?[0-9]+" "$wp_cfg" 2>/dev/null | grep -oE '[0-9]+$' | head -n 1 || true)"
+  if [[ -n "$db" ]]; then
+    printf '%s' "$db"
+    return 0
+  fi
+  # 2. Plugin Pantheon wp-redis: $redis_server = array(... 'database' => 3 ...)
+  db="$(grep -oE "\\\$redis_server[[:space:]]*=.*['\"]database['\"][[:space:]]*=>[[:space:]]*['\"]?[0-9]+" "$wp_cfg" 2>/dev/null | grep -oE '[0-9]+$' | head -n 1 || true)"
+  if [[ -n "$db" ]]; then
+    printf '%s' "$db"
+    return 0
+  fi
+  return 1
+}
+
+_wptt_doc_get_ols_group() {
+  if getent group nogroup >/dev/null 2>&1; then
+    printf 'nogroup'
+  else
+    printf 'nobody'
+  fi
+}
+
+# Tìm file cấu hình vhost OLS chuẩn của WPTangToc OLS (<domain>.conf, dự phòng vhconf.conf)
+_wptt_doc_find_vhost_conf() {
+  local domain="$1"
+  local cand=""
+  for cand in \
+    "/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf" \
+    "/usr/local/lsws/conf/vhosts/${domain}/vhconf.conf"; do
+    if [[ -r "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Kiểm tra chứng chỉ/fullchain xem có Intermediate/Root CA dùng ECDSA P-256 (bị Chrome chặn từ 15/03/2027)
+# Return: 0 = An toàn | 1 = Dính CA P-256 | 2 = Không đọc được
+_wptt_doc_ssl_chain_has_p256_ca() {
+  local chain_file="$1"
+  local include_first="${2:-0}"
+  [[ -r "$chain_file" ]] || return 2
+  command -v openssl >/dev/null 2>&1 || return 2
+
+  local idx=0 cert_pem="" line=""
+  while IFS= read -r line; do
+    if [[ "$line" == "-----BEGIN CERTIFICATE-----" ]]; then
+      cert_pem="${line}"$'\n'
+    elif [[ -n "$cert_pem" ]]; then
+      cert_pem+="${line}"$'\n'
+      if [[ "$line" == "-----END CERTIFICATE-----" ]]; then
+        ((idx++)) || true
+        if ((include_first == 1 || idx >= 2)); then
+          if openssl x509 -noout -text <<< "$cert_pem" 2>/dev/null \
+            | grep -qiE 'ASN1 OID:[[:space:]]*(prime256v1|secp256r1)|NIST CURVE:[[:space:]]*P-256'; then
+            return 1
+          fi
+        fi
+        cert_pem=""
+      fi
+    fi
+  done < "$chain_file"
+  return 0
+}
+
+_wptt_doc_find_domain_cert() {
+  local domain="$1"
+  local vhconf="" cert_path=""
+  vhconf="$(_wptt_doc_find_vhost_conf "$domain" || true)"
+  if [[ -n "$vhconf" ]]; then
+    cert_path="$(awk '/^[[:space:]]*certFile[[:space:]]+/ {print $2; exit}' "$vhconf" 2>/dev/null || true)"
+  fi
+  if [[ -n "$cert_path" && -r "$cert_path" ]]; then
+    printf '%s' "$cert_path"
+    return 0
+  fi
+  local cand=""
+  for cand in \
+    "/etc/letsencrypt/live/${domain}/fullchain.pem" \
+    "/etc/letsencrypt/live/${domain}/cert.pem" \
+    "/usr/local/lsws/${domain}/ssl/cert.pem" \
+    "/etc/wptt-ssl-tu-ky/${domain}/cert.crt"; do
+    if [[ -r "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_wptt_doc_find_domain_key() {
+  local domain="$1"
+  local vhconf="" key_path=""
+  vhconf="$(_wptt_doc_find_vhost_conf "$domain" || true)"
+  if [[ -n "$vhconf" ]]; then
+    key_path="$(awk '/^[[:space:]]*keyFile[[:space:]]+/ {print $2; exit}' "$vhconf" 2>/dev/null || true)"
+  fi
+  if [[ -n "$key_path" && -r "$key_path" ]]; then
+    printf '%s' "$key_path"
+    return 0
+  fi
+  local cand=""
+  for cand in \
+    "/etc/letsencrypt/live/${domain}/privkey.pem" \
+    "/usr/local/lsws/${domain}/ssl/privkey.pem" \
+    "/etc/wptt-ssl-tu-ky/${domain}/${domain}.key"; do
+    if [[ -r "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Kiểm tra CA P-256 cho domain (hỗ trợ cả fullchain.pem lẫn cert.pem + chain.pem/CACertFile riêng)
+_wptt_doc_check_domain_ca_p256() {
+  local domain="$1"
+  local cert_f="$2"
+  local cert_dir="" vhconf="" ca_file=""
+
+  cert_dir="$(dirname -- "$cert_f")"
+  # Nếu cert_f là cert.pem (1 chứng chỉ lá), ưu tiên kiểm tra fullchain.pem hoặc chain.pem cùng thư mục
+  if [[ -r "${cert_dir}/fullchain.pem" ]]; then
+    _wptt_doc_ssl_chain_has_p256_ca "${cert_dir}/fullchain.pem" 0
+    return $?
+  fi
+  if [[ -r "${cert_dir}/chain.pem" ]]; then
+    _wptt_doc_ssl_chain_has_p256_ca "${cert_dir}/chain.pem" 1
+    return $?
+  fi
+
+  vhconf="$(_wptt_doc_find_vhost_conf "$domain" || true)"
+  if [[ -n "$vhconf" ]]; then
+    ca_file="$(awk '/^[[:space:]]*CACertFile[[:space:]]+/ {print $2; exit}' "$vhconf" 2>/dev/null || true)"
+    if [[ -n "$ca_file" && -r "$ca_file" ]]; then
+      _wptt_doc_ssl_chain_has_p256_ca "$ca_file" 1
+      return $?
+    fi
+  fi
+
+  _wptt_doc_ssl_chain_has_p256_ca "$cert_f" 0
+}
+
+# ==============================================================================
+# TẦNG 1: KIỂM TRA HỆ THỐNG & PHẦN CỨNG
+# ==============================================================================
+_wptt_doc_check_system() {
+  _wptt_doc_section "1. HỆ THỐNG & PHẦN CỨNG"
+
+  local os_name="Linux" kernel_ver="" arch="" virt="none"
+  if [[ -r /etc/os-release ]]; then
+    os_name="$(awk -F= '/^PRETTY_NAME=/{v=$2; gsub(/"/, "", v); print v; exit}' /etc/os-release 2>/dev/null || echo "Linux")"
+  fi
+  kernel_ver="$(uname -r 2>/dev/null || echo "unknown")"
+  arch="$(uname -m 2>/dev/null || echo "unknown")"
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    virt="$(systemd-detect-virt 2>/dev/null || true)"
+    [[ -z "$virt" ]] && virt="none"
+  fi
+  _wptt_doc_ok "OS & Kernel" "${os_name} | Kernel ${kernel_ver} (${arch}) | Ảo hóa: ${virt}"
+
+  # CPU & Load Average (0 subshell đọc /proc/loadavg)
+  local cpu_cores=1 l1="0" l2="0" l3="0" _
+  if [[ -r /proc/cpuinfo ]]; then
+    cpu_cores="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+  fi
+  [[ "$cpu_cores" =~ ^[0-9]+$ && "$cpu_cores" -gt 0 ]] || cpu_cores=1
+  if [[ -r /proc/loadavg ]]; then
+    read -r l1 l2 l3 _ < /proc/loadavg
+  fi
+  local l1_int="${l1%%.*}"
+  [[ "$l1_int" =~ ^[0-9]+$ ]] || l1_int=0
+  if ((l1_int >= cpu_cores * 2)); then
+    _wptt_doc_warn "CPU & Load" "${cpu_cores} core | Load: ${l1}, ${l2}, ${l3} (tải cao)" "Kiểm tra tiến trình ăn CPU bằng: wptt monitor hoặc top"
+  else
+    _wptt_doc_ok "CPU & Load" "${cpu_cores} core | Load: ${l1}, ${l2}, ${l3}"
+  fi
+
+  # RAM & Swap / ZRAM (Pure Bash /proc/meminfo)
+  local k v _ mem_total=0 mem_avail=-1 mem_free=0 mem_buf=0 mem_cache=0 swap_total=0 swap_free=0
+  if [[ -r /proc/meminfo ]]; then
+    while read -r k v _; do
+      case "$k" in
+        MemTotal:) mem_total=$v ;;
+        MemAvailable:) mem_avail=$v ;;
+        MemFree:) mem_free=$v ;;
+        Buffers:) mem_buf=$v ;;
+        Cached:) mem_cache=$v ;;
+        SwapTotal:) swap_total=$v ;;
+        SwapFree:) swap_free=$v ;;
+      esac
+    done < /proc/meminfo
+  fi
+  ((mem_avail < 0)) && mem_avail=$((mem_free + mem_buf + mem_cache))
+  local ram_total_mb=$((mem_total / 1024))
+  local ram_avail_mb=$((mem_avail / 1024))
+  local ram_used_mb=$((ram_total_mb - ram_avail_mb))
+  ((ram_used_mb < 0)) && ram_used_mb=0
+  local ram_pct=0
+  ((ram_total_mb > 0)) && ram_pct=$((ram_used_mb * 100 / ram_total_mb))
+
+  local swap_total_mb=$((swap_total / 1024))
+  local swap_used_mb=$(((swap_total - swap_free) / 1024))
+  ((swap_used_mb < 0)) && swap_used_mb=0
+  local zram_tag=""
+  if [[ -r /proc/swaps ]] && grep -q '/dev/zram' /proc/swaps 2>/dev/null; then
+    zram_tag=" (có ZRAM)"
+  fi
+
+  if ((ram_pct >= 90 || (ram_total_mb > 0 && ram_avail_mb < 96))); then
+    _wptt_doc_fail "RAM & Swap" "RAM dùng ${ram_used_mb}/${ram_total_mb}MB (${ram_pct}%, trống ${ram_avail_mb}MB) | Swap: ${swap_used_mb}/${swap_total_mb}MB${zram_tag}" "RAM sắp cạn dễ gây OOM-Kill MariaDB. Chạy Menu Swap/ZRAM hoặc tối ưu lại RAM (Auto-Tune)."
+  elif ((swap_total_mb == 0 && ram_total_mb <= 2048)); then
+    _wptt_doc_warn "RAM & Swap" "RAM dùng ${ram_used_mb}/${ram_total_mb}MB (${ram_pct}%) | Chưa có Swap/ZRAM trên VPS <= 2GB" "Nên tạo Swap hoặc bật ZRAM trong Menu Swap để chống sập MariaDB."
+  elif ((ram_pct >= 80)); then
+    _wptt_doc_warn "RAM & Swap" "RAM dùng ${ram_used_mb}/${ram_total_mb}MB (${ram_pct}%) | Swap: ${swap_used_mb}/${swap_total_mb}MB${zram_tag}" "Theo dõi tiến trình chiếm RAM bằng: wptt monitor"
+  else
+    _wptt_doc_ok "RAM & Swap" "RAM dùng ${ram_used_mb}/${ram_total_mb}MB (${ram_pct}%) | Swap: ${swap_used_mb}/${swap_total_mb}MB${zram_tag}"
+  fi
+
+  # Disk & Inode (khử trùng mountpoint)
+  local mnt_list=() target_p="" real_mnt="" seen_mnt="" already=0
+  for target_p in / /var /usr/local/lsws; do
+    [[ -d "$target_p" ]] || continue
+    real_mnt="$(LC_ALL=C df -P "$target_p" 2>/dev/null | awk 'NR==2 {print $6}')"
+    [[ -n "$real_mnt" ]] || continue
+    already=0
+    for seen_mnt in "${mnt_list[@]+"${mnt_list[@]}"}"; do
+      if [[ "$seen_mnt" == "$real_mnt" ]]; then
+        already=1
+        break
+      fi
+    done
+    if ((already == 0)); then
+      mnt_list+=("$real_mnt")
+    fi
+  done
+
+  local mp="" d_line="" i_line="" d_pct=0 d_avail="" i_pct=0
+  for mp in "${mnt_list[@]+"${mnt_list[@]}"}"; do
+    d_line="$(LC_ALL=C df -Ph "$mp" 2>/dev/null | awk 'NR==2 {print $4, $5}')"
+    i_line="$(LC_ALL=C df -Pi "$mp" 2>/dev/null | awk 'NR==2 {print $5}')"
+    d_avail="${d_line%% *}"
+    d_pct="${d_line##* }"
+    d_pct="${d_pct%%%}"
+    i_pct="${i_line%%%}"
+    [[ "$d_pct" =~ ^[0-9]+$ ]] || d_pct=0
+    [[ "$i_pct" =~ ^[0-9]+$ ]] || i_pct=0
+
+    if ((d_pct >= 95 || i_pct >= 95)); then
+      _wptt_doc_fail "Disk (${mp})" "Dung lượng ${d_pct}% (còn ${d_avail}) | Inode ${i_pct}%" "Ổ cứng/Inode gần đầy! Chạy: wptt disk để soi chi tiết, dọn Logs, Thùng rác ảo hoặc backup cũ."
+    elif ((d_pct >= 85 || i_pct >= 85)); then
+      _wptt_doc_warn "Disk (${mp})" "Dung lượng ${d_pct}% (còn ${d_avail}) | Inode ${i_pct}%" "Cần dọn log, cache hoặc backup cũ trước khi đầy đĩa (xem chi tiết: wptt disk)."
+    else
+      _wptt_doc_ok "Disk (${mp})" "Dung lượng ${d_pct}% (còn ${d_avail}) | Inode ${i_pct}%"
+    fi
+  done
+
+  # OOM-Killer 72h gần nhất
+  local oom_hits="" oom_count=0 oom_last=""
+  if command -v journalctl >/dev/null 2>&1; then
+    oom_hits="$(timeout 4 journalctl -k --since "72 hours ago" --no-pager 2>/dev/null | grep -iE 'Out of memory:|Killed process|oom-kill' || true)"
+  elif command -v dmesg >/dev/null 2>&1; then
+    oom_hits="$(timeout 3 dmesg 2>/dev/null | grep -iE 'Out of memory:|Killed process|oom-kill' || true)"
+  fi
+  if [[ -n "$oom_hits" ]]; then
+    oom_count="$(wc -l <<< "$oom_hits")"
+    oom_count="${oom_count//[[:space:]]/}"
+    oom_last="$(tail -n 1 <<< "$oom_hits" | cut -c 1-110)"
+    _wptt_doc_fail "OOM-Killer (72h)" "Phát hiện ${oom_count} sự kiện hết RAM bị Kernel giết tiến trình (${oom_last})" "Tạo thêm Swap/ZRAM hoặc hạ cấu hình MariaDB/LSPHP qua Auto-Tune."
+  else
+    _wptt_doc_ok "OOM-Killer (72h)" "Không ghi nhận tiến trình bị giết do hết RAM"
+  fi
+
+  # Time sync & Locale
+  local ntp_ok=0
+  if command -v timedatectl >/dev/null 2>&1; then
+    if timedatectl status 2>/dev/null | grep -qiE 'System clock synchronized:[[:space:]]*yes|NTP synchronized:[[:space:]]*yes'; then
+      ntp_ok=1
+    fi
+  fi
+  if ((ntp_ok == 0)) && command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet chronyd 2>/dev/null \
+      || systemctl is-active --quiet chrony 2>/dev/null \
+      || systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+      ntp_ok=1
+    fi
+  fi
+  local cur_time=""
+  printf -v cur_time '%(%Y-%m-%d %H:%M:%S %Z)T' -1 2>/dev/null || cur_time="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  if ((ntp_ok == 1)); then
+    _wptt_doc_ok "Đồng bộ thời gian" "Đã đồng bộ NTP (${cur_time})"
+  else
+    _wptt_doc_warn "Đồng bộ thời gian" "Chưa phát hiện NTP đang đồng bộ (${cur_time})" "Chạy /etc/wptt/wptt-chronyd-dong-bo-times để tránh lỗi SSL/2FA."
+  fi
+
+  if [[ "${LC_ALL:-${LANG:-}}" == *"UTF-8"* || "${LC_ALL:-${LANG:-}}" == *"utf8"* ]]; then
+    _wptt_doc_ok "Locale UTF-8" "${LC_ALL:-${LANG:-}}"
+  else
+    _wptt_doc_warn "Locale UTF-8" "Đang dùng '${LC_ALL:-${LANG:-unset}}' (có thể lệch độ rộng UI)" "Cài đặt hoặc bật locale C.UTF-8 / en_US.UTF-8."
+  fi
+}
+
+# ==============================================================================
+# TẦNG 2: DỊCH VỤ CỐT LÕI
+# ==============================================================================
+_wptt_doc_check_services() {
+  _wptt_doc_section "2. DỊCH VỤ CỐT LÕI"
+
+  # --- OpenLiteSpeed ---
+  local ols_ver="unknown" ols_alive=0 ols_pid=""
+  [[ -r /usr/local/lsws/VERSION ]] && IFS= read -r ols_ver < /usr/local/lsws/VERSION
+  if [[ -r /tmp/lshttpd/lshttpd.pid ]]; then
+    IFS= read -r ols_pid < /tmp/lshttpd/lshttpd.pid 2>/dev/null || true
+    ols_pid="${ols_pid%%[![:digit:]]*}"
+    if [[ "$ols_pid" =~ ^[0-9]+$ ]] && kill -0 "$ols_pid" 2>/dev/null; then
+      ols_alive=1
+    fi
+  fi
+  if ((ols_alive == 0)) && { pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x lshttpd >/dev/null 2>&1; }; then
+    ols_alive=1
+  fi
+
+  local ols_test_out="" ols_test_rc=0
+  if [[ -x /usr/local/lsws/bin/openlitespeed ]]; then
+    ols_test_out="$(timeout 5 /usr/local/lsws/bin/openlitespeed -t 2>&1)" || ols_test_rc=$?
+  fi
+
+  if ((ols_alive == 1 && ols_test_rc == 0)); then
+    _wptt_doc_ok "OpenLiteSpeed" "Đang chạy (v${ols_ver}) | Cú pháp cấu hình: OK"
+  elif ((ols_alive == 0)); then
+    _wptt_doc_fail "OpenLiteSpeed" "NGỪNG HOẠT ĐỘNG (v${ols_ver})" "Kiểm tra lỗi bằng /usr/local/lsws/bin/openlitespeed -t và chạy: wptt reboot-ls"
+  else
+    local ols_err_short=""
+    ols_err_short="$(grep -iE 'error|fail|syntax' <<< "$ols_test_out" | head -n 1 | cut -c 1-100)"
+    _wptt_doc_fail "OpenLiteSpeed" "Đang chạy (v${ols_ver}) nhưng cấu hình LỖI cú pháp: ${ols_err_short:-openlitespeed -t thất bại}" "Sửa file cấu hình vhost/httpd_config.conf trước khi chạy: wptt reboot-ls"
+  fi
+
+  # Circuit Breaker của wptt_smart_reload_lsws
+  local cb_file="/etc/wptt/tmp/run/lsws-reload.cb"
+  if [[ -r "$cb_file" ]]; then
+    local now_s=0 cb_cnt=0 cb_line=""
+    printf -v now_s '%(%s)T' -1 2>/dev/null || now_s="$(date +%s)"
+    while IFS= read -r cb_line; do
+      if [[ "$cb_line" =~ ^[0-9]+$ ]] && ((now_s - cb_line < 300)); then
+        ((cb_cnt++)) || true
+      fi
+    done < "$cb_file"
+    if ((cb_cnt >= 5)); then
+      _wptt_doc_fail "OLS CircuitBreaker" "ĐANG NGẮT MẠCH (${cb_cnt} lần reload lỗi trong 5 phút)" "Kiểm tra /usr/local/lsws/logs/error.log rồi xóa ${cb_file} sau khi đã khắc phục."
+    elif ((cb_cnt > 0)); then
+      _wptt_doc_warn "OLS CircuitBreaker" "Ghi nhận ${cb_cnt} lần reload lỗi trong 5 phút qua" "Theo dõi /usr/local/lsws/logs/error.log (hoặc chạy: wptt log)."
+    fi
+  fi
+
+  # --- MariaDB ---
+  local db_svc="" db_alive=0 db_sock=""
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet mariadb.service 2>/dev/null; then
+      db_svc="mariadb"
+      db_alive=1
+    elif systemctl is-active --quiet mysql.service 2>/dev/null; then
+      db_svc="mysql"
+      db_alive=1
+    fi
+  fi
+  if ((db_alive == 0)) && { pgrep -x mariadbd >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1; }; then
+    db_alive=1
+    db_svc="process"
+  fi
+  local sp=""
+  for sp in /run/mysqld/mysqld.sock /var/run/mysqld/mysqld.sock /var/lib/mysql/mysql.sock /tmp/mysql.sock; do
+    if [[ -S "$sp" ]]; then
+      db_sock="$sp"
+      break
+    fi
+  done
+
+  if ((db_alive == 1)) && [[ -n "$db_sock" ]]; then
+    local db_ver=""
+    db_ver="$(timeout 3 mariadb --version 2>/dev/null | awk '{print $5}' | tr -d ',' || timeout 3 mysql --version 2>/dev/null | awk '{print $5}' | tr -d ',' || true)"
+    _wptt_doc_ok "MariaDB" "Đang chạy (${db_svc}${db_ver:+, v$db_ver}) | Socket: ${db_sock}"
+  elif ((db_alive == 1)); then
+    _wptt_doc_warn "MariaDB" "Tiến trình sống nhưng không thấy Unix Socket chuẩn" "Kiểm tra cấu hình socket trong /etc/my.cnf và /etc/my.cnf.d/."
+  else
+    _wptt_doc_fail "MariaDB" "NGỪNG HOẠT ĐỘNG" "Chạy: wptt reboot-db hoặc kiểm tra Menu Database -> Cấp cứu MariaDB / Force Restart."
+  fi
+
+  # Kiểm tra dấu vết InnoDB crash gần đây
+  if command -v journalctl >/dev/null 2>&1; then
+    local innodb_err=""
+    innodb_err="$(timeout 3 journalctl -u mariadb -u mysql --since "24 hours ago" --no-pager 2>/dev/null | grep -iE 'InnoDB:.*corrupt|crash recovery|Assertion failure|Cannot allocate memory' | tail -n 1 || true)"
+    if [[ -n "$innodb_err" ]]; then
+      _wptt_doc_warn "MariaDB Log (24h)" "Có cảnh báo InnoDB/Memory: $(cut -c 1-95 <<< "$innodb_err")" "Kiểm tra journalctl -u mariadb và chạy sửa chữa DB nếu cần."
+    fi
+  fi
+
+  # --- Object Cache (Valkey / Redis / KeyDB / Memcached) ---
+  local cache_name="" cache_svc="" cache_conf="" cache_sock=""
+  if command -v valkey-server >/dev/null 2>&1 || systemctl list-unit-files valkey.service >/dev/null 2>&1; then
+    cache_name="Valkey"; cache_svc="valkey"
+    for sp in /etc/valkey/valkey.conf /etc/valkey.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
+    for sp in /run/valkey/valkey.sock /var/run/valkey/valkey.sock /tmp/valkey.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
+  elif command -v keydb-server >/dev/null 2>&1; then
+    cache_name="KeyDB"; cache_svc="keydb"
+    for sp in /etc/keydb/keydb.conf /etc/keydb.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
+    for sp in /run/keydb/keydb.sock /var/run/keydb/keydb.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
+  elif command -v redis-server >/dev/null 2>&1; then
+    cache_name="Redis"; cache_svc="redis"
+    for sp in /etc/redis/redis.conf /etc/redis.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
+    for sp in /run/redis/redis.sock /var/run/redis/redis.sock /run/redis/redis-server.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
+  fi
+
+  if [[ -n "$cache_name" ]]; then
+    local cache_active=0
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-active --quiet "${cache_svc}.service" 2>/dev/null || systemctl is-active --quiet "${cache_svc}-server.service" 2>/dev/null; then
+        cache_active=1
+      fi
+    fi
+    if ((cache_active == 1)); then
+      local db_limit=16 site_cnt=0
+      if [[ -n "$cache_conf" && -r "$cache_conf" ]]; then
+        local cfg_dbs=""
+        cfg_dbs="$(awk '/^[[:space:]]*databases[[:space:]]+[0-9]+/ {print $2; exit}' "$cache_conf" 2>/dev/null || true)"
+        [[ "$cfg_dbs" =~ ^[0-9]+$ ]] && db_limit="$cfg_dbs"
+      fi
+      local vf=""
+      shopt -s nullglob
+      for vf in /etc/wptt/vhost/.*.conf; do
+        if [[ -f "$vf" && "$vf" != *"/..conf" ]]; then
+          ((site_cnt++)) || true
+        fi
+      done
+      shopt -u nullglob
+
+      if ((site_cnt >= db_limit)); then
+        _wptt_doc_warn "Object Cache" "${cache_name} đang chạy (${cache_sock:-TCP}) nhưng databases=${db_limit} <= ${site_cnt} website!" "Tăng 'databases 1024' trong ${cache_conf:-file cấu hình} rồi restart ${cache_name} để tránh lỗi ERR DB index out of range."
+      else
+        _wptt_doc_ok "Object Cache" "${cache_name} đang chạy (${cache_sock:-TCP}) | Giới hạn DB: ${db_limit} (${site_cnt} site)"
+      fi
+    else
+      _wptt_doc_warn "Object Cache" "${cache_name} đã cài nhưng hiện KHÔNG chạy" "Khởi động lại ${cache_name} hoặc kiểm tra trong Menu Cache."
+    fi
+  elif command -v memcached >/dev/null 2>&1; then
+    if systemctl is-active --quiet memcached.service 2>/dev/null; then
+      _wptt_doc_ok "Object Cache" "Memcached đang chạy"
+    else
+      _wptt_doc_warn "Object Cache" "Memcached đã cài nhưng không chạy" "Kiểm tra systemctl status memcached."
+    fi
+  else
+    _wptt_doc_info "Object Cache" "Chưa cài Valkey / Redis / KeyDB / Memcached"
+  fi
+
+  # --- Dịch vụ phụ trợ ---
+  local cron_ok=0
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet crond.service 2>/dev/null || systemctl is-active --quiet cron.service 2>/dev/null; then
+      cron_ok=1
+    fi
+  elif pgrep -x crond >/dev/null 2>&1 || pgrep -x cron >/dev/null 2>&1; then
+    cron_ok=1
+  fi
+  if ((cron_ok == 1)); then
+    _wptt_doc_ok "Cron Daemon" "Đang chạy (crond/cron)"
+  else
+    _wptt_doc_fail "Cron Daemon" "NGỪNG HOẠT ĐỘNG (Auto-Backup & Auto-SSL sẽ không chạy!)" "Chạy: systemctl enable --now crond (RHEL) hoặc systemctl enable --now cron (Ubuntu)."
+  fi
+
+  local aux_svc=""
+  for aux_svc in monit wptt-htaccess-watcher wptt-phanquyen-watcher; do
+    if [[ -f "/etc/systemd/system/${aux_svc}.service" || -f "/usr/lib/systemd/system/${aux_svc}.service" || -f "/lib/systemd/system/${aux_svc}.service" ]]; then
+      if systemctl is-active --quiet "${aux_svc}.service" 2>/dev/null; then
+        _wptt_doc_ok "Service phụ trợ" "${aux_svc}: active"
+      else
+        _wptt_doc_warn "Service phụ trợ" "${aux_svc}: KHÔNG hoạt động" "Kiểm tra: journalctl -u ${aux_svc} -n 20"
+      fi
+    fi
+  done
+}
+
+# ==============================================================================
+# TẦNG 3: BẢO MẬT, SELINUX & TƯỜNG LỬA
+# ==============================================================================
+_wptt_doc_check_security() {
+  _wptt_doc_section "3. BẢO MẬT, SELINUX & TƯỜNG LỬA"
+
+  # SELinux (AlmaLinux / Rocky / RHEL)
+  if command -v getenforce >/dev/null 2>&1; then
+    local se_mode="" avc_cnt=0 avc_sample=""
+    se_mode="$(getenforce 2>/dev/null || echo "Unknown")"
+    if [[ "$se_mode" == "Enforcing" || "$se_mode" == "Permissive" ]]; then
+      if command -v ausearch >/dev/null 2>&1; then
+        local avc_raw=""
+        avc_raw="$(timeout 4 ausearch -m avc -ts yesterday 2>/dev/null | grep 'avc:[[:space:]]*denied' || true)"
+        if [[ -n "$avc_raw" ]]; then
+          avc_cnt="$(wc -l <<< "$avc_raw")"
+          avc_cnt="${avc_cnt//[[:space:]]/}"
+          avc_sample="$(tail -n 1 <<< "$avc_raw" | grep -oE 'comm="[^"]+"|name="[^"]+"' | tr '\n' ' ')"
+        fi
+      elif [[ -r /var/log/audit/audit.log ]]; then
+        avc_cnt="$(grep -c 'avc:[[:space:]]*denied' /var/log/audit/audit.log 2>/dev/null || echo 0)"
+      fi
+      if ((avc_cnt > 0)); then
+        _wptt_doc_warn "SELinux (${se_mode})" "Có ${avc_cnt} sự kiện AVC bị chặn gần đây (${avc_sample:-xem audit.log})" "Kiểm tra ausearch -m avc -ts recent và chạy restorecon -Fv cho file bị chặn nhãn."
+      else
+        _wptt_doc_ok "SELinux (${se_mode})" "Không phát hiện lỗi AVC bị chặn trong 24h qua"
+      fi
+    else
+      _wptt_doc_info "SELinux" "Trạng thái: ${se_mode}"
+    fi
+  fi
+
+  # Phát hiện xung đột tường lửa
+  local active_fws=()
+  if command -v csf >/dev/null 2>&1 && [[ -f /etc/csf/csf.conf ]] && ! grep -qE '^TESTING[[:space:]]*=[[:space:]]*"1"' /etc/csf/csf.conf 2>/dev/null; then
+    if systemctl is-active --quiet lfd.service 2>/dev/null || iptables -L LOCALINPUT -n >/dev/null 2>&1; then
+      active_fws+=("CSF")
+    fi
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl is-active --quiet nftables.service 2>/dev/null && active_fws+=("Nftables")
+    systemctl is-active --quiet firewalld.service 2>/dev/null && active_fws+=("Firewalld")
+    if systemctl is-active --quiet ufw.service 2>/dev/null && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+      active_fws+=("UFW")
+    fi
+  fi
+
+  if ((${#active_fws[@]} == 0)); then
+    _wptt_doc_warn "Tường lửa" "Không phát hiện tường lửa (Nftables/CSF/Firewalld/UFW) đang bật" "Nên bật Nftables hoặc CSF trong Menu Bảo mật."
+  elif ((${#active_fws[@]} == 1)); then
+    _wptt_doc_ok "Tường lửa" "Đang chạy đồng nhất: ${active_fws[0]}"
+  else
+    _wptt_doc_fail "Xung đột Tường lửa" "Đang bật đồng thời ${#active_fws[@]} tường lửa: ${active_fws[*]}" "Chỉ giữ 1 tường lửa duy nhất để tránh đè rule hoặc mất kết nối sau reboot."
+  fi
+
+  # Kiểm tra cú pháp /etc/nftables.conf & GeoBlock
+  if command -v nft >/dev/null 2>&1 && [[ -r /etc/nftables.conf ]] && systemctl is-active --quiet nftables.service 2>/dev/null; then
+    if timeout 5 nft -c -f /etc/nftables.conf >/dev/null 2>&1; then
+      _wptt_doc_ok "Nftables Config" "/etc/nftables.conf cú pháp hợp lệ (an toàn khi reboot)"
+    else
+      _wptt_doc_fail "Nftables Config" "/etc/nftables.conf LỖI CÚ PHÁP — sẽ hỏng tường lửa khi reboot!" "Chạy: nft -c -f /etc/nftables.conf để xem dòng lỗi và cấu hình lại."
+    fi
+
+    if timeout 3 nft list ruleset 2>/dev/null | grep -qiE 'vn_ipv4|geoblock|chan_quoc_te'; then
+      _wptt_doc_warn "Nftables GeoBlock" "Đang bật chặn IP quốc tế — lưu ý gia hạn SSL Let's Encrypt cổng 80" "Đảm bảo dùng Cloudflare DNS API hoặc mở cổng 80 khi chạy cron gia hạn SSL."
+    fi
+  fi
+
+  # Kiểm tra wptt-anti-ddos (bắt riêng 203/EXEC & OOM)
+  if [[ -f /etc/systemd/system/wptt-anti-ddos.service ]]; then
+    if systemctl is-active --quiet wptt-anti-ddos.service 2>/dev/null; then
+      _wptt_doc_ok "Anti-DDoS Go" "wptt-anti-ddos.service đang chạy"
+    else
+      local ddos_jlog=""
+      ddos_jlog="$(timeout 3 journalctl -u wptt-anti-ddos -n 10 --no-pager 2>/dev/null || true)"
+      if grep -q '203/EXEC' <<< "$ddos_jlog"; then
+        _wptt_doc_fail "Anti-DDoS Go" "Thất bại với lỗi 203/EXEC (thường do sai nhãn SELinux hoặc thiếu quyền thực thi)" "Chạy: chmod 755 /usr/local/bin/wptt-anti-ddos && restorecon -Fv /usr/local/bin/wptt-anti-ddos && systemctl restart wptt-anti-ddos"
+      elif grep -qiE 'oom-kill|out of memory' <<< "$ddos_jlog"; then
+        _wptt_doc_fail "Anti-DDoS Go" "Bị OOM-Kill do vượt trần MemoryMax" "Tăng MemoryMax và đặt GOMEMLIMIT trong /etc/systemd/system/wptt-anti-ddos.service."
+      else
+        _wptt_doc_fail "Anti-DDoS Go" "wptt-anti-ddos.service ĐÃ DỪNG" "Kiểm tra chi tiết bằng: journalctl -u wptt-anti-ddos -n 25"
+      fi
+    fi
+  fi
+
+  # Fail2ban / SSHGuard
+  local ids_list=()
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl is-active --quiet fail2ban.service 2>/dev/null && ids_list+=("Fail2ban")
+    systemctl is-active --quiet sshguard.service 2>/dev/null && ids_list+=("SSHGuard")
+  fi
+  if ((${#ids_list[@]} > 0)); then
+    _wptt_doc_ok "IDS/Chống Brute" "Đang chạy: ${ids_list[*]}"
+  fi
+
+  # Cổng SSH đang lắng nghe
+  local ssh_ports=""
+  if command -v ss >/dev/null 2>&1; then
+    ssh_ports="$(ss -tlnp 2>/dev/null | awk '/"sshd"/ { n=split($4, a, ":"); p=a[n]; if (p ~ /^[0-9]+$/ && !seen[p]++) out=(out ? out","p : p) } END { print out }')"
+  fi
+  if [[ -z "$ssh_ports" && -r /etc/ssh/sshd_config ]]; then
+    ssh_ports="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config 2>/dev/null || echo "22")"
+  fi
+  _wptt_doc_ok "SSH Port" "Đang lắng nghe cổng: ${ssh_ports:-22}"
+}
+
+# ==============================================================================
+# TẦNG 4: NỘI BỘ WPTANGTOC OLS (QUYỀN, LOCK, FD LEAK, INOTIFY, RÁC)
+# ==============================================================================
+_wptt_doc_check_wptt_internal() {
+  _wptt_doc_section "4. NỘI BỘ WPTANGTOC OLS"
+
+  local cur_ver="" latest_ver="" branch_lbl="main"
+  cur_ver="$(_wptt_doc_read_kv /etc/wptt/.wptt.conf version_wptangtoc_ols || true)"
+  [[ "$(_wptt_doc_read_kv /etc/wptt/.wptt.conf beta_wptangtoc_ols || true)" == "1" ]] && branch_lbl="beta"
+  if [[ -r /etc/wptt/tmp/wptangtoc-ols-version ]]; then
+    IFS= read -r latest_ver < /etc/wptt/tmp/wptangtoc-ols-version 2>/dev/null || true
+    latest_ver="${latest_ver//[$'\r\n\t ']/}"
+  fi
+  if [[ -n "$latest_ver" && -n "$cur_ver" && "$latest_ver" != "$cur_ver" ]]; then
+    _wptt_doc_warn "Phiên bản WPTT" "Đang cài v${cur_ver} (${branch_lbl}) — có bản mới v${latest_ver}" "Chạy: wptt update để cập nhật bản vá bảo mật mới nhất."
+  else
+    _wptt_doc_ok "Phiên bản WPTT" "v${cur_ver:-unknown} (nhánh ${branch_lbl})"
+  fi
+
+  # Quyền file nhạy cảm
+  if [[ -f /etc/wptt/.wptt.conf ]]; then
+    local conf_mode=""
+    conf_mode="$(stat -c '%a' /etc/wptt/.wptt.conf 2>/dev/null || echo "")"
+    if [[ "$conf_mode" == "600" || "$conf_mode" == "400" ]]; then
+      _wptt_doc_ok "Quyền .wptt.conf" "An toàn (${conf_mode}, root:root)"
+    else
+      _wptt_doc_fail "Quyền .wptt.conf" "Không an toàn (mode ${conf_mode}, nên là 600)!" "Chạy: chmod 600 /etc/wptt/.wptt.conf && chown root:root /etc/wptt/.wptt.conf"
+    fi
+  else
+    _wptt_doc_fail "Cấu hình chính" "Không tìm thấy /etc/wptt/.wptt.conf" "Kiểm tra lại quá trình cài đặt WPTangToc OLS."
+  fi
+
+  if [[ -d /etc/wptt/tmp ]]; then
+    local tmp_mode=""
+    tmp_mode="$(stat -c '%a' /etc/wptt/tmp 2>/dev/null || echo "")"
+    if [[ "$tmp_mode" == "700" ]]; then
+      _wptt_doc_ok "Thư mục /etc/wptt/tmp" "An toàn (mode 700)"
+    else
+      _wptt_doc_warn "Thư mục /etc/wptt/tmp" "Mode ${tmp_mode} (khuyến nghị 700)" "Chạy: chmod 700 /etc/wptt/tmp"
+    fi
+  fi
+
+  # Rà Lock mồ côi & rò rỉ File Descriptor sang OLS/MariaDB
+  local stale_locks=() lf="" lock_age=0 now_ts=0
+  printf -v now_ts '%(%s)T' -1 2>/dev/null || now_ts="$(date +%s)"
+  shopt -s nullglob
+  for lf in /etc/wptt/tmp/wptt_lock_*.lock /etc/passwd.lock /etc/shadow.lock; do
+    [[ -f "$lf" ]] || continue
+    local mtime=0
+    mtime="$(stat -c '%Y' "$lf" 2>/dev/null || echo "$now_ts")"
+    lock_age=$((now_ts - mtime))
+    if ((lock_age > 3600)); then
+      stale_locks+=("${lf} (${lock_age}s)")
+    fi
+  done
+  shopt -u nullglob
+
+  local leaked_fds=() dpid="" fd_link="" fd_target=""
+  while IFS= read -r dpid; do
+    [[ "$dpid" =~ ^[0-9]+$ && -d "/proc/${dpid}/fd" ]] || continue
+    shopt -s nullglob
+    for fd_link in "/proc/${dpid}/fd"/*; do
+      fd_target="$(readlink "$fd_link" 2>/dev/null || true)"
+      case "$fd_target" in
+        /etc/wptt/tmp/wptt_lock_*)
+          leaked_fds+=("PID ${dpid} giữ ${fd_target}")
+          ;;
+      esac
+    done
+    shopt -u nullglob
+  done < <(pgrep -x 'openlitespeed|lshttpd|mariadbd|mysqld' 2>/dev/null || true)
+
+  if ((${#leaked_fds[@]} > 0)); then
+    _wptt_doc_fail "Rò rỉ Lock FD" "Daemon đang giữ nhầm khóa: ${leaked_fds[0]}" "Reload lại OpenLiteSpeed (wptt reboot-ls) hoặc MariaDB (wptt reboot-db) để giải phóng FD khóa."
+  elif ((${#stale_locks[@]} > 0)); then
+    _wptt_doc_warn "File Lock cũ" "Có ${#stale_locks[@]} lock tồn tại >1h: ${stale_locks[0]}" "Kiểm tra bằng fuser trước khi xóa lock mồ côi."
+  else
+    _wptt_doc_ok "Khóa & Lock FD" "Không có lock mồ côi hay rò rỉ FD sang daemon"
+  fi
+
+  # Kiểm tra giới hạn inotify
+  local max_watches=0 site_total=0
+  [[ -r /proc/sys/fs/inotify/max_user_watches ]] && IFS= read -r max_watches < /proc/sys/fs/inotify/max_user_watches
+  shopt -s nullglob
+  for lf in /etc/wptt/vhost/.*.conf; do
+    if [[ -f "$lf" && "$lf" != *"/..conf" ]]; then
+      ((site_total++)) || true
+    fi
+  done
+  shopt -u nullglob
+
+  if [[ "$max_watches" =~ ^[0-9]+$ ]] && ((max_watches > 0)); then
+    if ((site_total >= 15 && max_watches < 65536)); then
+      _wptt_doc_warn "Inotify Watches" "max_user_watches=${max_watches} thấp so với ${site_total} website" "Nâng fs.inotify.max_user_watches=524288 trong /etc/sysctl.conf để watcher không mất sự kiện."
+    else
+      _wptt_doc_ok "Inotify Watches" "max_user_watches=${max_watches} (${site_total} website)"
+    fi
+  fi
+
+  # Dung lượng các thư mục hay phình to (timeout 3s chống treo đĩa)
+  local log_sz="0" web_bak_sz="0" trash_sz="0"
+  local trash_dir="${WPTT_TRASH_PATH:-/usr/local/.wptt_trash}"
+  [[ -d /usr/local/lsws/logs ]] && log_sz="$(timeout 3 du -sh /usr/local/lsws/logs 2>/dev/null | cut -f1 || echo "?")"
+  [[ -d /usr/local/backup-website ]] && web_bak_sz="$(timeout 3 du -sh /usr/local/backup-website 2>/dev/null | cut -f1 || echo "?")"
+  [[ -d "$trash_dir" ]] && trash_sz="$(timeout 3 du -sh "$trash_dir" 2>/dev/null | cut -f1 || echo "?")"
+  _wptt_doc_info "Dung lượng Rác/Bak" "OLS logs: ${log_sz} | Backup web: ${web_bak_sz} | Thùng rác ảo: ${trash_sz}"
+}
+
+# ==============================================================================
+# TẦNG 5: TỔNG QUAN SSL TOÀN VPS (BAO GỒM QUÉT CA P-256 CHROME 2027)
+# ==============================================================================
+_wptt_doc_check_ssl_all() {
+  _wptt_doc_section "5. TỔNG QUAN SSL TOÀN VPS"
+
+  local total=0 has_ssl=0 self_signed=0 no_ssl=0
+  local expired_list=() soon_list=() p256_list=()
+  local now_s=0 vf="" dom="" cert_f="" end_str="" end_ep=0 days_left=0
+  printf -v now_s '%(%s)T' -1 2>/dev/null || now_s="$(date +%s)"
+
+  shopt -s nullglob
+  for vf in /etc/wptt/vhost/.*.conf; do
+    [[ -f "$vf" && "$vf" != *"/..conf" ]] || continue
+    dom="${vf##*/}"
+    dom="${dom#.}"
+    dom="${dom%.conf}"
+    _wptt_doc_validate_domain "$dom" || continue
+    ((total++)) || true
+
+    cert_f=""
+    cert_f="$(_wptt_doc_find_domain_cert "$dom" || true)"
+    if [[ -z "$cert_f" ]]; then
+      ((no_ssl++)) || true
+      continue
+    fi
+    if [[ "$cert_f" == /etc/wptt-ssl-tu-ky/* ]]; then
+      ((self_signed++)) || true
+      continue
+    fi
+    ((has_ssl++)) || true
+
+    if command -v openssl >/dev/null 2>&1; then
+      end_str="$(openssl x509 -in "$cert_f" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
+      if [[ -n "$end_str" ]]; then
+        end_ep="$(LC_ALL=C date -d "$end_str" +%s 2>/dev/null || echo 0)"
+        if ((end_ep > 0)); then
+          days_left=$(((end_ep - now_s) / 86400))
+          if ((days_left < 0)); then
+            expired_list+=("${dom} (hết hạn ${days_left#-} ngày)")
+          elif ((days_left <= 15)); then
+            soon_list+=("${dom} (còn ${days_left} ngày)")
+          fi
+        fi
+      fi
+      if ! _wptt_doc_check_domain_ca_p256 "$dom" "$cert_f"; then
+        p256_list+=("$dom")
+      fi
+    fi
+  done
+  shopt -u nullglob
+
+  _wptt_doc_info "Thống kê SSL" "Tổng ${total} website | SSL thật: ${has_ssl} | Tự ký: ${self_signed} | Chưa SSL: ${no_ssl}"
+
+  if ((${#expired_list[@]} > 0)); then
+    _wptt_doc_fail "SSL đã hết hạn" "${#expired_list[@]} domain: ${expired_list[*]}" "Chạy Menu SSL -> Gia hạn SSL ngay hoặc: wptt ssl -d <domain>"
+  elif ((${#soon_list[@]} > 0)); then
+    _wptt_doc_warn "SSL sắp hết hạn" "${#soon_list[@]} domain (<=15 ngày): ${soon_list[*]}" "Kiểm tra cron gia hạn tự động hoặc chạy gia hạn SSL thủ công."
+  elif ((has_ssl > 0)); then
+    _wptt_doc_ok "Hạn chứng chỉ SSL" "Toàn bộ ${has_ssl} chứng chỉ đều còn hạn > 15 ngày"
+  fi
+
+  if ((${#p256_list[@]} > 0)); then
+    _wptt_doc_warn "CA ECDSA P-256" "${#p256_list[@]} domain dùng chuỗi CA P-256 (Chrome chặn từ 15/03/2027): ${p256_list[*]}" "Gia hạn cưỡng bức hoặc reissue SSL trả phí sang chuỗi P-384/RSA trước 15/03/2027."
+  elif ((has_ssl > 0)); then
+    _wptt_doc_ok "Chuẩn CA 2027" "Không có chứng chỉ nào dính chuỗi CA ECDSA P-256"
+  fi
+
+  # Kiểm tra cron gia hạn tự động
+  local ssl_cron_found=0
+  if crontab -l 2>/dev/null | grep -qE 'gia-han-tu-dong-ssl|certbot'; then
+    ssl_cron_found=1
+  elif grep -rqE 'gia-han-tu-dong-ssl|certbot' /etc/cron.d /etc/crontab 2>/dev/null; then
+    ssl_cron_found=1
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet certbot.timer 2>/dev/null; then
+    ssl_cron_found=1
+  fi
+  if ((has_ssl > 0 && ssl_cron_found == 0)); then
+    _wptt_doc_warn "Cron Auto-SSL" "Không tìm thấy lịch tự động gia hạn SSL" "Kiểm tra lại lịch cron /etc/wptt/ssl/gia-han-tu-dong-ssl-let-encrypt."
+  elif ((has_ssl > 0)); then
+    _wptt_doc_ok "Cron Auto-SSL" "Đã kích hoạt lịch tự động gia hạn SSL"
+  fi
+}
+
+# ==============================================================================
+# TẦNG 6: CHẨN ĐOÁN CHUYÊN SÂU 1 WEBSITE (wptt doctor <domain>)
+# ==============================================================================
+_wptt_doc_check_domain() {
+  local domain="$1"
+  _wptt_doc_section "6. CHẨN ĐOÁN CHUYÊN SÂU WEBSITE: ${domain}"
+
+  local vhost_conf="/etc/wptt/vhost/.${domain}.conf"
+  if [[ ! -f "$vhost_conf" ]]; then
+    _wptt_doc_fail "Cấu hình Vhost" "Không tìm thấy ${vhost_conf}" "Kiểm tra lại chính tả tên miền bằng: wptt list-domain"
+    return 1
+  fi
+
+  local v_user="" v_db_name="" v_db_user="" v_db_pass_enc="" v_db_pass=""
+  v_user="$(_wptt_doc_read_kv "$vhost_conf" User_name_vhost || true)"
+  v_db_name="$(_wptt_doc_read_kv "$vhost_conf" DB_Name_web || true)"
+  v_db_user="$(_wptt_doc_read_kv "$vhost_conf" DB_User_web || true)"
+  v_db_pass_enc="$(_wptt_doc_read_kv "$vhost_conf" DB_Password_web || true)"
+
+  # 6.1 Vhost, Mapping & DocRoot
+  local ols_vh="" ols_main="/usr/local/lsws/conf/httpd_config.conf"
+  local html_dir="/usr/local/lsws/${domain}/html"
+  ols_vh="$(_wptt_doc_find_vhost_conf "$domain" || true)"
+
+  if [[ -f "/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf.bkwptt" ]]; then
+    _wptt_doc_warn "Trạng thái Domain" "Domain đang bị TẠM KHÓA (tồn tại ${domain}.conf.bkwptt)" "Mở lại website trong Menu Domain -> Bật/Tắt Domain."
+  elif [[ -n "$ols_vh" ]]; then
+    _wptt_doc_ok "OLS Vhost Conf" "Tồn tại (${ols_vh})"
+  else
+    _wptt_doc_fail "OLS Vhost Conf" "Thiếu file cấu hình /usr/local/lsws/conf/vhosts/${domain}/${domain}.conf" "Kiểm tra lại cấu hình vhost của tên miền."
+  fi
+
+  if [[ -r "$ols_main" ]]; then
+    local map_cnt=0
+    map_cnt="$(grep -cE "^[[:space:]]*map[[:space:]]+${domain//./\\.}([[:space:]]|$)" "$ols_main" 2>/dev/null || echo 0)"
+    if ((map_cnt > 0)); then
+      _wptt_doc_ok "OLS Listener Map" "Đã ánh xạ vào ${map_cnt} listener trong httpd_config.conf"
+    else
+      _wptt_doc_fail "OLS Listener Map" "Không thấy dòng map cho ${domain} trong httpd_config.conf (dễ gây 404)" "Kiểm tra cấu hình listener HTTP/HTTPS trong httpd_config.conf."
+    fi
+  fi
+
+  if [[ -d "/usr/local/lsws/${domain}/html_clean" ]]; then
+    _wptt_doc_warn "Thư mục DocRoot" "Phát hiện /usr/local/lsws/${domain}/html_clean đang tồn tại (dở dang quy trình clean)" "Kiểm tra lại xem website có đang bị kẹt ở chế độ cô lập mã nguồn không."
+  elif [[ -d "$html_dir" ]]; then
+    _wptt_doc_ok "Thư mục DocRoot" "${html_dir}"
+  else
+    _wptt_doc_fail "Thư mục DocRoot" "Không tồn tại ${html_dir}" "Kiểm tra đường dẫn mã nguồn website."
+  fi
+
+  if [[ -L "/home/${domain}" ]]; then
+    local link_tgt=""
+    link_tgt="$(readlink -f "/home/${domain}" 2>/dev/null || true)"
+    if [[ "$link_tgt" == "/usr/local/lsws/${domain}" ]]; then
+      _wptt_doc_ok "Symlink /home" "/home/${domain} -> ${link_tgt}"
+    else
+      _wptt_doc_warn "Symlink /home" "/home/${domain} trỏ sai tới '${link_tgt}'" "Tạo lại symlink: ln -sfnT /usr/local/lsws/${domain} /home/${domain}"
+    fi
+  fi
+
+  # 6.2 LSPHP, ExtProcessor Socket Collision & PHP Fatal Logs
+  if [[ -n "$ols_vh" && -r "$ols_vh" ]]; then
+    local php_path="" sock_addr=""
+    php_path="$(awk '/^[[:space:]]*path[[:space:]]+.*lsphp/ {print $2; exit}' "$ols_vh" 2>/dev/null || true)"
+    sock_addr="$(awk '/^[[:space:]]*address[[:space:]]+uds:\/\// {print $2; exit}' "$ols_vh" 2>/dev/null || true)"
+
+    if [[ -n "$php_path" && -x "$php_path" ]]; then
+      local php_ver_str="" php_mods=""
+      php_ver_str="$("$php_path" -r 'echo PHP_VERSION;' 2>/dev/null || true)"
+      php_mods="$("$php_path" -m 2>/dev/null || true)"
+      local missing_ext=() ext=""
+      for ext in mysqli opcache; do
+        grep -qi "^${ext}" <<< "$php_mods" || missing_ext+=("$ext")
+      done
+      if ((${#missing_ext[@]} > 0)); then
+        _wptt_doc_warn "LSPHP Runtime" "${php_path} (v${php_ver_str}) thiếu extension: ${missing_ext[*]}" "Cài lại extension PHP tương ứng trong Menu PHP."
+      else
+        _wptt_doc_ok "LSPHP Runtime" "${php_path} (v${php_ver_str}) | Socket: ${sock_addr:-default}"
+      fi
+    else
+      _wptt_doc_fail "LSPHP Runtime" "Binary PHP không tồn tại hoặc thiếu quyền thực thi: ${php_path:-không rõ}" "Đổi lại phiên bản PHP cho tên miền trong Menu PHP."
+    fi
+
+    # Kiểm tra trùng socket extprocessor giữa các website (quét cả <domain>.conf và vhconf.conf)
+    if [[ -n "$sock_addr" ]]; then
+      local dup_sites=() other_vh="" other_dom=""
+      shopt -s nullglob
+      for other_vh in /usr/local/lsws/conf/vhosts/*/*.conf; do
+        [[ "$other_vh" == "$ols_vh" ]] && continue
+        if grep -Fq -- "$sock_addr" "$other_vh" 2>/dev/null; then
+          other_dom="$(basename "$(dirname "$other_vh")")"
+          [[ "$other_dom" == "$domain" ]] && continue
+          dup_sites+=("$other_dom")
+        fi
+      done
+      shopt -u nullglob
+      if ((${#dup_sites[@]} > 0)); then
+        _wptt_doc_fail "Xung đột Socket" "Socket '${sock_addr}' bị trùng với website: ${dup_sites[*]} (gây lỗi 503!)" "Cấp lại tên extprocessor/socket riêng cho ${domain} rồi chạy: wptt reboot-ls"
+      fi
+    fi
+  fi
+
+  # Quét nhanh lỗi PHP Fatal / Memory Exhausted / 503 gần nhất trong log riêng của site
+  local site_err_log="/usr/local/lsws/${domain}/logs/error.log"
+  if [[ -r "$site_err_log" ]]; then
+    local recent_fatal=""
+    recent_fatal="$(tail -n 200 "$site_err_log" 2>/dev/null | grep -iE 'PHP Fatal error|Allowed memory size|Max children|503 Service Unavailable' | tail -n 1 | cut -c 1-100 || true)"
+    if [[ -n "$recent_fatal" ]]; then
+      _wptt_doc_warn "PHP/Site ErrorLog" "Phát hiện lỗi gần đây: ${recent_fatal}" "Xem log chi tiết: wptt log -d ${domain} hoặc xuất báo cáo: wptt doctor ${domain} --export"
+    fi
+  fi
+
+  # 6.3 Kết nối Database & Khớp wp-config.php (dùng .my.cnf tạm quyền 600, tắt xtrace quanh secret)
+  local wp_cfg="${html_dir}/wp-config.php"
+  if [[ -n "$v_db_name" && -n "$v_db_user" ]]; then
+    local xtrace_on=0
+    [[ $- == *x* ]] && { xtrace_on=1; set +x; }
+
+    if [[ -n "$v_db_pass_enc" ]] && declare -F wptt_giai_ma >/dev/null 2>&1; then
+      v_db_pass="$(wptt_giai_ma "$v_db_pass_enc" 2>/dev/null || true)"
+    fi
+    [[ -z "$v_db_pass" ]] && v_db_pass="$v_db_pass_enc"
+
+    local db_bin=""
+    db_bin="$(command -v mariadb 2>/dev/null || command -v mysql 2>/dev/null || true)"
+    if [[ -n "$db_bin" && -n "$v_db_pass" ]]; then
+      local tmp_cnf="" esc_pw=""
+      tmp_cnf="$(umask 077 && mktemp -p "$DOC_TMP_DIR" wptt_doc_db_XXXXXX.cnf)"
+      DOC_TMP_FILES+=("$tmp_cnf")
+      esc_pw="${v_db_pass//\\/\\\\}"
+      esc_pw="${esc_pw//\"/\\\"}"
+      printf '[client]\nuser="%s"\npassword="%s"\n' "$v_db_user" "$esc_pw" > "$tmp_cnf"
+      unset esc_pw v_db_pass v_db_pass_enc
+      ((xtrace_on == 1)) && set -x
+
+      if timeout 4 "$db_bin" --defaults-extra-file="$tmp_cnf" -D "$v_db_name" -e "SELECT 1;" >/dev/null 2>&1; then
+        local crashed_tbls=""
+        crashed_tbls="$(timeout 4 "$db_bin" --defaults-extra-file="$tmp_cnf" -N -B -D "$v_db_name" \
+          -e "SHOW TABLE STATUS;" 2>/dev/null | awk -F'\t' '$2 == "" || tolower($18) ~ /crash|corrupt/ {print $1}' | tr '\n' ' ' || true)"
+        if [[ -n "$crashed_tbls" ]]; then
+          _wptt_doc_fail "Database (${v_db_name})" "Kết nối OK nhưng có bảng bị hỏng: ${crashed_tbls}" "Chạy Menu WordPress -> Sửa chữa Database."
+        else
+          _wptt_doc_ok "Database (${v_db_name})" "Kết nối thành công với user '${v_db_user}', các bảng bình thường"
+        fi
+      else
+        _wptt_doc_fail "Database (${v_db_name})" "KHÔNG kết nối được với user '${v_db_user}'" "Kiểm tra dịch vụ MariaDB (wptt reboot-db) hoặc chạy Menu Database -> Kết nối lại Database."
+      fi
+      /bin/rm -f -- "${tmp_cnf:?}" 2>/dev/null || true
+    else
+      unset v_db_pass v_db_pass_enc
+      ((xtrace_on == 1)) && set -x
+    fi
+
+    # Đối chiếu wp-config.php với vhost.conf (hỗ trợ cả nháy đơn và nháy kép)
+    if [[ -r "$wp_cfg" ]]; then
+      local wp_db_name="" wp_db_user=""
+      wp_db_name="$(_wptt_doc_read_wp_define "$wp_cfg" DB_NAME || true)"
+      wp_db_user="$(_wptt_doc_read_wp_define "$wp_cfg" DB_USER || true)"
+      if { [[ -n "$wp_db_name" && "$wp_db_name" != "$v_db_name" ]] || [[ -n "$wp_db_user" && "$wp_db_user" != "$v_db_user" ]]; }; then
+        _wptt_doc_warn "Khớp wp-config" "Lệch DB giữa wp-config.php (${wp_db_name}/${wp_db_user}) và vhost.conf (${v_db_name}/${v_db_user})" "Chạy Menu Database -> Kết nối Database để đồng bộ."
+      fi
+    fi
+  else
+    _wptt_doc_info "Database" "Website không khai báo DB_Name_web trong ${vhost_conf}"
+  fi
+
+  # 6.4 Phân quyền html/, luucache/ & Lock Down (chattr +i)
+  if [[ -d "$html_dir" && -n "$v_user" ]]; then
+    local html_owner=""
+    html_owner="$(stat -c '%U' "$html_dir" 2>/dev/null || echo "")"
+    if [[ "$html_owner" == "$v_user" ]]; then
+      _wptt_doc_ok "Phân quyền html/" "Chủ sở hữu đúng: ${html_owner}"
+    else
+      _wptt_doc_fail "Phân quyền html/" "Chủ sở hữu là '${html_owner}' (kỳ vọng '${v_user}')" "Chạy: wptt phan-quyen -d ${domain}"
+    fi
+  fi
+
+  local cache_dir="/usr/local/lsws/${domain}/luucache"
+  if [[ -d "$cache_dir" ]]; then
+    local cache_owner="" ols_grp=""
+    cache_owner="$(stat -c '%U:%G' "$cache_dir" 2>/dev/null || echo "")"
+    ols_grp="$(_wptt_doc_get_ols_group)"
+    if [[ "$cache_owner" == "root:root" ]]; then
+      _wptt_doc_fail "Quyền luucache/" "Đang thuộc root:root — OpenLiteSpeed không ghi được LSCache!" "Chạy: chown -R nobody:${ols_grp} ${cache_dir} && chmod 750 ${cache_dir}"
+    else
+      _wptt_doc_ok "Quyền luucache/" "Chủ sở hữu: ${cache_owner}"
+    fi
+  fi
+
+  if command -v lsattr >/dev/null 2>&1 && [[ -f "$wp_cfg" ]]; then
+    if lsattr "$wp_cfg" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+      _wptt_doc_info "Lock Down" "Đang BẬT khóa chống ghi (chattr +i) trên wp-config.php"
+    fi
+  fi
+
+  # 6.5 Cô lập Object Cache (Redis/Valkey DB ID — hỗ trợ cả redis-cache & Pantheon wp-redis)
+  if [[ -f "${html_dir}/wp-content/object-cache.php" && -r "$wp_cfg" ]]; then
+    local my_redis_db=""
+    my_redis_db="$(_wptt_doc_read_redis_db_from_wp "$wp_cfg" || true)"
+    if [[ -n "$my_redis_db" ]]; then
+      local clash_sites=() other_cfg="" other_db="" other_d=""
+      shopt -s nullglob
+      for other_cfg in /usr/local/lsws/*/html/wp-config.php; do
+        [[ "$other_cfg" == "$wp_cfg" ]] && continue
+        other_db="$(_wptt_doc_read_redis_db_from_wp "$other_cfg" || true)"
+        if [[ "$other_db" == "$my_redis_db" ]]; then
+          other_d="${other_cfg#/usr/local/lsws/}"
+          other_d="${other_d%%/html/wp-config.php}"
+          clash_sites+=("$other_d")
+        fi
+      done
+      shopt -u nullglob
+      if ((${#clash_sites[@]} > 0)); then
+        _wptt_doc_fail "Cô lập ObjectCache" "Redis DB #${my_redis_db} bị TRÙNG với: ${clash_sites[*]} (rò rỉ dữ liệu chéo site!)" "Chạy lại thiết lập Object Cache cho ${domain} để cấp DB ID riêng."
+      else
+        _wptt_doc_ok "Cô lập ObjectCache" "object-cache.php hoạt động độc lập trên Redis DB #${my_redis_db}"
+      fi
+    else
+      _wptt_doc_warn "Cô lập ObjectCache" "Có wp-content/object-cache.php nhưng chưa định nghĩa WP_REDIS_DATABASE (dùng DB 0 chung)" "Khai báo WP_REDIS_DATABASE và WP_CACHE_KEY_SALT riêng trong wp-config.php."
+    fi
+  fi
+
+  # 6.6 SSL khớp cặp Key/Cert, Hạn dùng, CA P-256 & Local HTTP Probe
+  local d_cert="" d_key=""
+  d_cert="$(_wptt_doc_find_domain_cert "$domain" || true)"
+  d_key="$(_wptt_doc_find_domain_key "$domain" || true)"
+  if [[ -n "$d_cert" && "$d_cert" == /etc/wptt-ssl-tu-ky/* ]]; then
+    _wptt_doc_info "SSL (${domain})" "Đang dùng SSL tự ký nội bộ (${d_cert})"
+  elif [[ -n "$d_cert" && -n "$d_key" ]] && command -v openssl >/dev/null 2>&1; then
+    local cert_pub="" key_pub="" end_str="" end_ep=0 now_s=0 days_left=999
+    printf -v now_s '%(%s)T' -1 2>/dev/null || now_s="$(date +%s)"
+    cert_pub="$(openssl x509 -in "$d_cert" -pubkey -noout 2>/dev/null | openssl sha256 2>/dev/null || true)"
+    key_pub="$(openssl pkey -in "$d_key" -pubout 2>/dev/null | openssl sha256 2>/dev/null || true)"
+    end_str="$(openssl x509 -in "$d_cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
+    if [[ -n "$end_str" ]]; then
+      end_ep="$(LC_ALL=C date -d "$end_str" +%s 2>/dev/null || echo 0)"
+      ((end_ep > 0)) && days_left=$(((end_ep - now_s) / 86400))
+    fi
+
+    if [[ -z "$cert_pub" || "$cert_pub" != "$key_pub" ]]; then
+      _wptt_doc_fail "SSL (${domain})" "Private Key và Certificate KHÔNG KHỚP NHAU!" "Cài lại SSL cho ${domain} bằng: wptt ssl -d ${domain}"
+    elif ((days_left < 0)); then
+      _wptt_doc_fail "SSL (${domain})" "Chứng chỉ đã HẾT HẠN ${days_left#-} ngày!" "Gia hạn SSL ngay: wptt ssl -d ${domain}"
+    elif ((days_left <= 15)); then
+      _wptt_doc_warn "SSL (${domain})" "Key/Cert khớp nhưng sắp hết hạn (còn ${days_left} ngày)" "Chạy gia hạn SSL: wptt ssl -d ${domain}"
+    elif ! _wptt_doc_check_domain_ca_p256 "$domain" "$d_cert"; then
+      _wptt_doc_warn "SSL (${domain})" "Key/Cert khớp (còn ${days_left} ngày) nhưng chuỗi CA dùng ECDSA P-256 (Chrome chặn 15/03/2027)" "Gia hạn cưỡng bức hoặc reissue sang chuỗi CA P-384/RSA."
+    else
+      _wptt_doc_ok "SSL (${domain})" "Key & Cert khớp | Còn hạn ${days_left} ngày | Chuỗi CA đạt chuẩn"
+    fi
+  else
+    _wptt_doc_info "SSL (${domain})" "Chưa cài chứng chỉ SSL"
+  fi
+
+  # Local HTTP/HTTPS Probe (không qua Internet/Cloudflare, đo thẳng OLS)
+  if command -v curl >/dev/null 2>&1; then
+    local probe_scheme="http" probe_port="80"
+    [[ -n "$d_cert" ]] && { probe_scheme="https"; probe_port="443"; }
+    local hdr_tmp="" probe_metrics="" http_code="" ttfb_s="" lsc_hdr=""
+    hdr_tmp="$(umask 077 && mktemp -p "$DOC_TMP_DIR" wptt_doc_hdr_XXXXXX)"
+    DOC_TMP_FILES+=("$hdr_tmp")
+
+    probe_metrics="$(timeout 5 curl -skL --max-redirs 2 --connect-timeout 3 --max-time 4 \
+      --resolve "${domain}:${probe_port}:127.0.0.1" \
+      -D "$hdr_tmp" -o /dev/null \
+      -w '%{http_code} %{time_starttransfer}' \
+      "${probe_scheme}://${domain}/" 2>/dev/null || echo "000 0")"
+    http_code="${probe_metrics%% *}"
+    ttfb_s="${probe_metrics##* }"
+    lsc_hdr="$(awk -F: 'tolower($1)=="x-litespeed-cache"{gsub(/^[[:space:]]+|\r$/, "", $2); print $2; exit}' "$hdr_tmp" 2>/dev/null || true)"
+    /bin/rm -f -- "${hdr_tmp:?}" 2>/dev/null || true
+
+    if [[ "$http_code" =~ ^[23][0-9]{2}$ ]]; then
+      _wptt_doc_ok "Local HTTP Probe" "HTTP ${http_code} | TTFB: ${ttfb_s}s | x-litespeed-cache: ${lsc_hdr:-none}"
+    elif [[ "$http_code" == "503" || "$http_code" == "500" || "$http_code" == "502" ]]; then
+      _wptt_doc_fail "Local HTTP Probe" "Trả về HTTP ${http_code} trên localhost:${probe_port}!" "Xem log lỗi bằng: wptt log -d ${domain} hoặc xuất báo cáo: wptt doctor ${domain} --export"
+    else
+      _wptt_doc_warn "Local HTTP Probe" "HTTP ${http_code} trên localhost:${probe_port} (TTFB: ${ttfb_s}s)" "Kiểm tra firewall cục bộ, chuyển hướng .htaccess hoặc listener OLS."
+    fi
+  fi
+}
+
+# ==============================================================================
+# CẮT LOG CHÍNH XÁC (30 DÒNG CUỐI) & LỌC CHE THÔNG TIN NHẠY CẢM / ẨN DANH
+# ==============================================================================
+_wptt_doc_append_logs() {
+  local target_domain="${1:-}"
+  local raw_file="$2"
+
+  {
+    printf '\n==============================================================================\n'
+    printf 'PHỤ LỤC LOG LỖI (TỐI ĐA 30 DÒNG GẦN NHẤT MỖI NGUỒN — ĐÃ LỌC BẢO MẬT)\n'
+    printf '==============================================================================\n'
+
+    if [[ -r /usr/local/lsws/logs/error.log ]]; then
+      printf '\n--- [OLS] /usr/local/lsws/logs/error.log (30 dòng cuối) ---\n'
+      tail -n 30 /usr/local/lsws/logs/error.log 2>/dev/null || true
+    fi
+
+    if [[ -n "$target_domain" && -r "/usr/local/lsws/${target_domain}/logs/error.log" ]]; then
+      printf '\n--- [SITE] /usr/local/lsws/%s/logs/error.log (30 dòng cuối) ---\n' "$target_domain"
+      tail -n 30 "/usr/local/lsws/${target_domain}/logs/error.log" 2>/dev/null || true
+    fi
+
+    if command -v journalctl >/dev/null 2>&1; then
+      printf '\n--- [MariaDB] journalctl -u mariadb (30 dòng cuối) ---\n'
+      timeout 3 journalctl -u mariadb -u mysql -n 30 --no-pager 2>/dev/null || true
+
+      if [[ -f /etc/systemd/system/wptt-anti-ddos.service ]]; then
+        printf '\n--- [Anti-DDoS] journalctl -u wptt-anti-ddos (30 dòng cuối) ---\n'
+        timeout 3 journalctl -u wptt-anti-ddos -n 30 --no-pager 2>/dev/null || true
+      fi
+    fi
+
+    if command -v ausearch >/dev/null 2>&1; then
+      local avc_tail=""
+      avc_tail="$(timeout 3 ausearch -m avc -ts yesterday 2>/dev/null | grep 'avc:[[:space:]]*denied' | tail -n 30 || true)"
+      if [[ -n "$avc_tail" ]]; then
+        printf '\n--- [SELinux AVC] 30 dòng denied gần nhất ---\n%s\n' "$avc_tail"
+      fi
+    fi
+
+    local wptt_log=""
+    for wptt_log in /var/log/wptangtoc-ols.log /var/log/wptt.log /etc/wptt/logs/wptt.log; do
+      if [[ -r "$wptt_log" ]]; then
+        printf '\n--- [WPTT] %s (30 dòng cuối) ---\n' "$wptt_log"
+        tail -n 30 "$wptt_log" 2>/dev/null || true
+        break
+      fi
+    done
+  } >> "$raw_file"
+}
+
+_wptt_doc_sanitize_file() {
+  local in_file="$1"
+  local out_file="$2"
+  local anon_mode="${3:-0}"
+  local strip_ansi="${4:-1}"
+  local extra_domain="${5:-}"
+
+  local map_file=""
+  map_file="$(umask 077 && mktemp -p "$DOC_TMP_DIR" wptt_doc_anonmap_XXXXXX)"
+  DOC_TMP_FILES+=("$map_file")
+
+  if ((anon_mode == 1)); then
+    local idx=0 ip="" d="" vf=""
+    local ips=()
+    if command -v ip >/dev/null 2>&1; then
+      while IFS= read -r ip; do
+        [[ -n "$ip" && "$ip" != "127.0.0.1" && "$ip" != "::1" ]] && ips+=("$ip")
+      done < <(ip -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' | sort -u)
+    fi
+    if declare -F wptt_get_public_ip >/dev/null 2>&1; then
+      local pub_ip=""
+      pub_ip="$(timeout 3 wptt_get_public_ip 2>/dev/null || true)"
+      [[ -n "$pub_ip" ]] && ips+=("$pub_ip")
+    fi
+    if ((${#ips[@]} > 0)); then
+      while IFS= read -r ip; do
+        [[ -n "$ip" ]] || continue
+        ((idx++)) || true
+        printf '%s\tIP_SERVER_%d\n' "$ip" "$idx" >> "$map_file"
+      done < <(printf '%s\n' "${ips[@]}" | awk 'NF && !seen[$0]++ {print length, $0}' | sort -rn | cut -d' ' -f2-)
+    fi
+
+    # Gom toàn bộ tên miền (sắp xếp dài nhất trước để tránh cắt nhầm subdomain)
+    local d_idx=0 doms=()
+    [[ -n "$extra_domain" ]] && doms+=("$extra_domain")
+    shopt -s nullglob
+    for vf in /etc/wptt/vhost/.*.conf; do
+      [[ -f "$vf" && "$vf" != *"/..conf" ]] || continue
+      d="${vf##*/}"; d="${d#.}"; d="${d%.conf}"
+      _wptt_doc_validate_domain "$d" && doms+=("$d")
+    done
+    shopt -u nullglob
+    if ((${#doms[@]} > 0)); then
+      while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        ((d_idx++)) || true
+        printf '%s\tsite-%d.example\n' "$d" "$d_idx" >> "$map_file"
+      done < <(printf '%s\n' "${doms[@]}" | awk 'NF && !seen[$0]++ {print length, $0}' | sort -rn | cut -d' ' -f2-)
+    fi
+  fi
+
+  awk -v map_path="$map_file" -v strip_ansi="$strip_ansi" '
+    function replace_all(str, old, rep,    pos, out, olen) {
+      olen = length(old)
+      if (olen == 0) return str
+      out = ""
+      while ((pos = index(str, old)) > 0) {
+        out = out substr(str, 1, pos - 1) rep
+        str = substr(str, pos + olen)
+      }
+      return out str
+    }
+    function redact_kv_quoted(str,    out, s, pre, matched, q, rest, close_pos) {
+      # Mask dạng key="secret" hoặc key=\x27secret\x27 hoặc key: "secret" (kể cả key có hậu tố như DB_Password_web)
+      out = ""
+      s = str
+      while (match(tolower(s), /[a-z0-9_]*(password|passwd|requirepass|secret|token|api_key|apikey|telegram_api|telegram_id|auth_key|nonce_key|_salt|cloudflare_api|redis_acl_pass)[a-z0-9_]*[[:space:]]*[:=][[:space:]]*[\x27"]/)) {
+        pre = substr(s, 1, RSTART - 1)
+        matched = substr(s, RSTART, RLENGTH)
+        q = substr(matched, length(matched), 1)
+        rest = substr(s, RSTART + RLENGTH)
+        close_pos = index(rest, q)
+        if (close_pos > 0) {
+          out = out pre substr(matched, 1, length(matched) - 1) q "[REDACTED]" q
+          s = substr(rest, close_pos + 1)
+        } else {
+          out = out pre matched "[REDACTED]"
+          s = ""
+          break
+        }
+      }
+      return out s
+    }
+    function redact_kv_plain(str,    out, s, pre, matched, eqpos, keypart, ms, ml) {
+      # Mask dạng key=secret hoặc key: secret (không bọc ngoặc)
+      out = ""
+      s = str
+      while (match(tolower(s), /[a-z0-9_]*(password|passwd|secret|token|api_key|apikey|telegram_api|telegram_id|auth_key|nonce_key|_salt|cloudflare_api|redis_acl_pass)[a-z0-9_]*[[:space:]]*[:=][[:space:]]*[^[:space:],;"\x27\)]+/)) {
+        ms = RSTART; ml = RLENGTH
+        pre = substr(s, 1, ms - 1)
+        matched = substr(s, ms, ml)
+        if (index(matched, "[REDACTED]") > 0) {
+          out = out pre matched
+        } else {
+          eqpos = match(matched, /[:=]/)
+          keypart = substr(matched, 1, eqpos)
+          out = out pre keypart "[REDACTED]"
+        }
+        s = substr(s, ms + ml)
+      }
+      return out s
+    }
+    BEGIN {
+      n_map = 0
+      while ((getline mline < map_path) > 0) {
+        tb = index(mline, "\t")
+        if (tb > 1) {
+          n_map++
+          m_old[n_map] = substr(mline, 1, tb - 1)
+          m_new[n_map] = substr(mline, tb + 1)
+        }
+      }
+      close(map_path)
+    }
+    {
+      line = $0
+      # 1. Xóa mã màu ANSI khi xuất file thuần text
+      if (strip_ansi == 1) {
+        gsub(/\033\[[0-9;]*[A-Za-z]/, "", line)
+      }
+
+      # 2. Che chuỗi mã hóa OpenSSL (U2FsdGVkX1...), Telegram Bot Token & Bearer/Auth
+      gsub(/U2FsdGVkX1[A-Za-z0-9+\/=]+/, "[REDACTED]", line)
+      gsub(/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/, "bot[REDACTED]", line)
+      gsub(/Bearer[[:space:]]+[A-Za-z0-9._~+\/=-]+/, "Bearer [REDACTED]", line)
+      gsub(/requirepass[[:space:]]+[\x27"]?[^[:space:]\x27"]+[\x27"]?/, "requirepass [REDACTED]", line)
+
+      # 3. Che giá trị secret trong cặp key=value / key: value / define(...)
+      if (tolower(line) ~ /(password|passwd|requirepass|secret|token|api_key|apikey|telegram_api|telegram_id|auth_key|nonce_key|_salt|cloudflare_api|redis_acl_pass)/) {
+        line = redact_kv_quoted(line)
+        line = redact_kv_plain(line)
+        if (line ~ /define[[:space:]]*\(/) {
+          gsub(/,[[:space:]]*[\x27"][^\x27"]*[\x27"][[:space:]]*\)/, ", \x27[REDACTED]\x27)", line)
+          gsub(/,[[:space:]]*array[[:space:]]*\([^\)]*\)[[:space:]]*\)/, ", \x27[REDACTED]\x27)", line)
+        }
+      }
+
+      # 4. Ẩn danh IP & Domain (thay chuỗi nguyên văn, không dính regex metacharacter)
+      for (i = 1; i <= n_map; i++) {
+        line = replace_all(line, m_old[i], m_new[i])
+      }
+      print line
+    }
+  ' "$in_file" > "$out_file"
+
+  /bin/rm -f -- "${map_file:?}" 2>/dev/null || true
+}
+
+# ==============================================================================
+# ĐIỂM VÀO CHÍNH (MAIN ENTRYPOINT)
+# ==============================================================================
+_wptt_doc_main() {
+  local target_domain=""
+  DOC_EXPORT=0
+  DOC_ANON=0
+  DOC_NO_COLOR=0
+  DOC_PASS=0
+  DOC_WARN=0
+  DOC_FAIL=0
+  DOC_RAW_FILE=""
+  DOC_TMP_DIR=""
+  DOC_TMP_FILES=()
+
+  local arg=""
+  while (($# > 0)); do
+    arg="$1"
+    case "$arg" in
+      -h | --help)
+        _wptt_doc_usage
+        return 0
+        ;;
+      -d | --domain)
+        if (($# < 2)) || [[ -z "${2:-}" ]]; then
+          printf 'Lỗi: Thiếu tên miền sau cờ %s\n' "$arg" >&2
+          return 2
+        fi
+        target_domain="$2"
+        shift
+        ;;
+      --export)
+        DOC_EXPORT=1
+        ;;
+      --anon | --anonymize)
+        DOC_ANON=1
+        ;;
+      --no-color)
+        DOC_NO_COLOR=1
+        ;;
+      -*)
+        printf 'Lỗi: Tham số không hợp lệ: %s\n' "$arg" >&2
+        _wptt_doc_usage >&2
+        return 2
+        ;;
+      *)
+        if [[ -z "$target_domain" ]]; then
+          target_domain="$arg"
+        else
+          printf 'Lỗi: Chỉ hỗ trợ kiểm tra 1 tên miền mỗi lần (dư: %s)\n' "$arg" >&2
+          return 2
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  if [[ -n "$target_domain" ]] && ! _wptt_doc_validate_domain "$target_domain"; then
+    printf 'Lỗi: Tên miền không hợp lệ: %s\n' "$target_domain" >&2
+    return 2
+  fi
+
+  # Tự tắt màu nếu stdout không phải TTY hoặc có --no-color
+  local use_color=0
+  if [[ -t 1 && "$DOC_NO_COLOR" -eq 0 ]]; then
+    use_color=1
+    DOC_C_GREEN="${C_GREEN:-\033[1;32m}"
+    DOC_C_YELLOW="${C_YELLOW:-\033[1;33m}"
+    DOC_C_RED="${C_RED:-\033[1;31m}"
+    DOC_C_CYAN="${C_CYAN:-\033[1;36m}"
+    DOC_C_WHITE="${C_BOLD_WHITE:-\033[1;37m}"
+    DOC_C_RESET="${C_RESET:-\033[0m}"
+  else
+    DOC_C_GREEN="" DOC_C_YELLOW="" DOC_C_RED="" DOC_C_CYAN="" DOC_C_WHITE="" DOC_C_RESET=""
+  fi
+
+  DOC_TMP_DIR="$(_wptt_doc_resolve_tmp_dir)"
+
+  trap _wptt_doc_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+
+  if [[ "$DOC_EXPORT" -eq 1 || "$DOC_ANON" -eq 1 ]]; then
+    DOC_RAW_FILE="$(umask 077 && mktemp -p "$DOC_TMP_DIR" wptt_doc_raw_XXXXXX)"
+    DOC_TMP_FILES+=("$DOC_RAW_FILE")
+  fi
+
+  local ts_now=""
+  printf -v ts_now '%(%Y-%m-%d %H:%M:%S)T' -1 2>/dev/null || ts_now="$(date '+%Y-%m-%d %H:%M:%S')"
+
+  _wptt_doc_out "${DOC_C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${DOC_C_RESET}"
+  _wptt_doc_out "${DOC_C_CYAN}│${DOC_C_RESET}  ${DOC_C_WHITE}WPTANGTOC OLS DOCTOR — CHẨN ĐOÁN HỆ THỐNG (READ-ONLY)${DOC_C_RESET}  [${ts_now}]"
+  _wptt_doc_out "${DOC_C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${DOC_C_RESET}"
+
+  if [[ -n "$target_domain" ]]; then
+    _wptt_doc_check_services
+    _wptt_doc_check_domain "$target_domain"
+  else
+    _wptt_doc_check_system
+    _wptt_doc_check_services
+    _wptt_doc_check_security
+    _wptt_doc_check_wptt_internal
+    _wptt_doc_check_ssl_all
+  fi
+
+  _wptt_doc_out ""
+  _wptt_doc_out "${DOC_C_CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${DOC_C_RESET}"
+  _wptt_doc_out "  Tổng kết : ${DOC_C_GREEN}${DOC_PASS} Đạt${DOC_C_RESET} | ${DOC_C_YELLOW}${DOC_WARN} Cảnh báo${DOC_C_RESET} | ${DOC_C_RED}${DOC_FAIL} Lỗi nghiêm trọng${DOC_C_RESET}"
+  _wptt_doc_out "${DOC_C_CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${DOC_C_RESET}"
+
+  # Nếu bật --anon: lọc ẩn danh rồi mới in ra màn hình (giữ màu nếu TTY, tắt màu nếu pipe)
+  if ((DOC_ANON == 1)); then
+    local screen_tmp="" strip_for_screen=1
+    ((use_color == 1)) && strip_for_screen=0
+    screen_tmp="$(umask 077 && mktemp -p "$DOC_TMP_DIR" wptt_doc_screen_XXXXXX)"
+    DOC_TMP_FILES+=("$screen_tmp")
+    _wptt_doc_sanitize_file "$DOC_RAW_FILE" "$screen_tmp" 1 "$strip_for_screen" "$target_domain"
+    /bin/cat -- "$screen_tmp"
+    /bin/rm -f -- "${screen_tmp:?}" 2>/dev/null || true
+  fi
+
+  if ((DOC_EXPORT == 1)); then
+    local ts_file="" report_file=""
+    printf -v ts_file '%(%Y%m%d-%H%M%S)T' -1 2>/dev/null || ts_file="$(date '+%Y%m%d-%H%M%S')"
+    report_file="${DOC_TMP_DIR}/wptt-doctor-report-${ts_file}.txt"
+    _wptt_doc_append_logs "$target_domain" "$DOC_RAW_FILE"
+    (umask 077 && _wptt_doc_sanitize_file "$DOC_RAW_FILE" "$report_file" "$DOC_ANON" 1 "$target_domain")
+    printf '  %b✔ Đã xuất báo cáo bảo mật (mode 600%s):%b %s\n' \
+      "$DOC_C_GREEN" "$( ((DOC_ANON == 1)) && printf ', đã ẩn danh IP/domain' )" "$DOC_C_RESET" "$report_file"
+  fi
+
+  if ((DOC_FAIL > 0)); then
+    return 1
+  elif ((DOC_WARN > 0)); then
+    return 2
+  fi
+  return 0
+}
+
+wptt_doctor_run() {
+  ( _wptt_doc_main "$@" )
+}
