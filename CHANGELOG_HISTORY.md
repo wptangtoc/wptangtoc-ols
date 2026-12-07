@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.4.3.1
+
+### 🚀 Tính năng mới
+- Cải tiến và tối ưu hóa công cụ chuẩn đoán hệ thống `wptt doctor`, giúp ghi nhận và báo cáo lỗi nhanh chóng, trực quan và thuận tiện hơn cho quản trị viên máy chủ.
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.3.0
 
 ### 🚀 Tính năng mới
