@@ -576,7 +576,7 @@ Mục đích chính:
 ```text
 💡 TÍNH NĂNG: TRUY VẤN VÀ THAY THẾ DỮ LIỆU HÀNG LOẠT (SEARCH & REPLACE)
 
-Đây là công cụ cực kỳ mạnh mẽ giúp bạn tự động tìm kiếm và thay thế dữ liệu trực tiếp bên trong cơ sở dữ liệu (Database) của WordPress.
+Đây là công cụ cực kỳ mạnh mẽ giúp bạn tự động tìm kiếm và thay thế dữ liệu trực tiếp bên trong cơ sở dữ liệu (Database) của WordPress (hỗ trợ tự động tính lại dữ liệu PHP serialized an toàn).
 
 🎯 TẠI SAO TÍNH NĂNG NÀY LẠI ĐÁNG GIÁ?
 Hãy tưởng tượng bạn cần đổi một số điện thoại, email hay tên thương hiệu đang nằm rải rác ở hàng trăm, hàng ngàn bài viết và trang sản phẩm. Việc mở từng bài ra để sửa thủ công là "nhiệm vụ bất khả thi" và rất dễ sai sót. Công cụ này sẽ thay bạn làm điều đó chỉ trong vài giây, quét sâu vào database và thay thế chính xác tuyệt đối.
@@ -588,7 +588,7 @@ Hãy tưởng tượng bạn cần đổi một số điện thoại, email hay 
 ➜ Sửa lỗi chính tả hàng loạt hoặc thay thế mã shortcode cũ.
 
 🛡️ AN TOÀN TUYỆT ĐỐI (DRY RUN):
-Hệ thống được thiết kế thông minh: luôn quét và "Chạy thử" trước để báo cáo có bao nhiêu kết quả được tìm thấy. Chỉ khi bạn xác nhận "Đồng ý", dữ liệu mới thực sự được thay thế. Không lo thao tác nhầm!
+Hệ thống luôn quét thử (Dry Run) trước để báo cáo chính xác bảng và số lượng bản ghi khớp. Chỉ khi có kết quả và bạn xác nhận đồng ý, dữ liệu mới thực sự được thay thế.
 ```
 
 ---

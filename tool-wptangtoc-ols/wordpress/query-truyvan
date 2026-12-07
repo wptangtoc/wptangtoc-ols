@@ -1,10 +1,13 @@
 #!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @description: Truy vấn và thay thế dữ liệu hàng loạt trong Database WordPress (Search & Replace)
 
 function huong_dan() {
   cat <<'EOF'
   💡 TÍNH NĂNG: TRUY VẤN VÀ THAY THẾ DỮ LIỆU HÀNG LOẠT (SEARCH & REPLACE)
 
-  Đây là công cụ cực kỳ mạnh mẽ giúp bạn tự động tìm kiếm và thay thế dữ liệu trực tiếp bên trong cơ sở dữ liệu (Database) của WordPress.
+  Đây là công cụ cực kỳ mạnh mẽ giúp bạn tự động tìm kiếm và thay thế dữ liệu trực tiếp bên trong cơ sở dữ liệu (Database) của WordPress (hỗ trợ tự động tính lại dữ liệu PHP serialized an toàn).
 
   🎯 TẠI SAO TÍNH NĂNG NÀY LẠI ĐÁNG GIÁ?
   Hãy tưởng tượng bạn cần đổi một số điện thoại, email hay tên thương hiệu đang nằm rải rác ở hàng trăm, hàng ngàn bài viết và trang sản phẩm. Việc mở từng bài ra để sửa thủ công là "nhiệm vụ bất khả thi" và rất dễ sai sót. Công cụ này sẽ thay bạn làm điều đó chỉ trong vài giây, quét sâu vào database và thay thế chính xác tuyệt đối.
@@ -16,115 +19,278 @@ function huong_dan() {
   ➜ Sửa lỗi chính tả hàng loạt hoặc thay thế mã shortcode cũ.
 
   🛡️ AN TOÀN TUYỆT ĐỐI (DRY RUN):
-  Hệ thống được thiết kế thông minh: luôn quét và "Chạy thử" trước để báo cáo có bao nhiêu kết quả được tìm thấy. Chỉ khi bạn xác nhận "Đồng ý", dữ liệu mới thực sự được thay thế. Không lo thao tác nhầm!
+  Hệ thống luôn quét thử (Dry Run) trước để báo cáo chính xác bảng và số lượng bản ghi khớp. Chỉ khi có kết quả và bạn xác nhận đồng ý, dữ liệu mới thực sự được thay thế.
 EOF
 }
 
-[[ -t 0 ]] && stty iutf8 2>/dev/null || true #từ latin1 sang utf8, nhiều khi anh em dùng bộ gõ tiếng việt: dùng à â nó thêm \xc3 hay \xa9 ... tương thích với bộ gõ tiếng việt telex khi nhập domain
+set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
 
-. /etc/wptt/core-functions
-wptt_load_main_conf
-if [[ -z "$ngon_ngu" ]]; then
-  ngon_ngu='vi'
+# Tương thích bộ gõ Tiếng Việt Telex UTF-8 khi nhập từ khóa
+[[ -t 0 ]] && stty iutf8 2>/dev/null || true
+
+# shellcheck source=/dev/null
+[[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null || true
+if declare -F wptt_init_locale >/dev/null 2>&1; then
+  wptt_init_locale
 fi
-. /etc/wptt/echo-color
-echo ""
-echo ""
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_BOLD_WHITE}Quản lý WordPress ➜ Truy vấn và thay thế database${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
+[[ -f "/etc/wptt/lang/${ngon_ngu}.sh" ]] && . "/etc/wptt/lang/${ngon_ngu}.sh" 2>/dev/null || true
+# shellcheck source=/dev/null
+[[ -f /etc/wptt/echo-color ]] && . /etc/wptt/echo-color 2>/dev/null || true
 
-wptt_check_mariadb "${1:-}" "MariaDB đang bị sập! Hệ thống từ chối không cho phép tối ưu database."
+MENU_ROUTE="${1:-}"
+TMP_DRY=""
+TMP_OUT=""
 
+_wptt_sr_cleanup() {
+  local f=""
+  for f in "${TMP_DRY:-}" "${TMP_OUT:-}"; do
+    if [[ -n "$f" && -f "$f" ]]; then
+      case "$f" in
+        /etc/wptt/tmp/*) /bin/rm -f -- "${f:?}" 2>/dev/null || true ;;
+      esac
+    fi
+  done
+  TMP_DRY=""
+  TMP_OUT=""
+}
+
+_wptt_sr_exit() {
+  local code="${1:-0}"
+  local pause="${2:-}"
+  _wptt_sr_cleanup
+  trap - EXIT INT TERM HUP
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    if [[ -n "$pause" ]]; then
+      wptt_quay_ve_menu "$MENU_ROUTE" "$code" "$pause"
+    else
+      wptt_quay_ve_menu "$MENU_ROUTE" "$code"
+    fi
+  fi
+  exit "$code"
+}
+
+# Tính mức RAM an toàn cho WP-CLI từ /proc/meminfo để không gây OOM trên VPS 512MB
+_wptt_sr_calc_wpcli_mem() {
+  local k="" v=0 _="" mem_avail_kb=0 mem_total_kb=0
+  if [[ -r /proc/meminfo ]]; then
+    while read -r k v _; do
+      case "$k" in
+        MemTotal:) mem_total_kb="$v" ;;
+        MemAvailable:) mem_avail_kb="$v" ;;
+      esac
+    done < /proc/meminfo
+  fi
+  local base_mb=$(( (mem_avail_kb > 0 ? mem_avail_kb : mem_total_kb) / 1024 ))
+  local limit_mb=$(( base_mb / 2 ))
+  (( limit_mb < 128 )) && limit_mb=128
+  (( limit_mb > 512 )) && limit_mb=512
+  printf '%d' "$limit_mb"
+}
+
+trap _wptt_sr_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+printf '\n\n%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+center_text "${C_BOLD_WHITE:-}Quản lý WordPress ➜ Truy vấn và thay thế database${C_RESET:-}"
+printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+wptt_check_mariadb "$MENU_ROUTE" "MariaDB đang ngừng hoạt động! Hệ thống từ chối truy vấn và thay thế database."
+
+# shellcheck source=/dev/null
 . /etc/wptt/tenmien --wp-only
 lua_chon_NAME "Truy vấn và thay thế database"
 
-if [[ "$NAME" = "0" || -z "$NAME" ]]; then
-  wptt_quay_ve_menu "${1:-}" 1
+if [[ "${NAME:-}" == "0" || -z "${NAME:-}" ]]; then
+  _wptt_sr_exit 0
 fi
 
-pathcheck="/etc/wptt/vhost/.$NAME.conf"
-if [[ ! -f "$pathcheck" ]]; then
-  echoDo "Tên miền không tồn tại trên hệ thống này"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+# Validate tên miền chống path traversal / option injection
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *".."* ]]; then
+  echoDo "Tên miền không hợp lệ."
+  _wptt_sr_exit 1 "enter"
 fi
 
-pathcheckwp="/usr/local/lsws/$NAME/html/wp-load.php"
-if [[ ! -f "$pathcheckwp" ]]; then
-  echoDo "Hệ thống xác nhận bạn không sử dụng WordPress"
-  echoDo "Tính năng này chỉcó thể hoạt động trên WordPress"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+VHOST_CONF="/etc/wptt/vhost/.${NAME}.conf"
+if [[ ! -f "$VHOST_CONF" ]]; then
+  echoDo "Tên miền $NAME không tồn tại trên hệ thống này."
+  _wptt_sr_exit 1 "enter"
 fi
 
-unset check check2
-read -rp "Nhập từ khoá dữ liệu cũ bạn cần thay thế [0=Thoát]: " check
-if [[ "$check" = "0" || -z "$check" ]]; then
-  wptt_quay_ve_menu "${1:-}" 1
+WP_PATH="/usr/local/lsws/${NAME}/html"
+WP_REAL_PATH="$(readlink -f -- "$WP_PATH" 2>/dev/null || true)"
+if [[ -z "$WP_REAL_PATH" || "$WP_REAL_PATH" != "/usr/local/lsws/${NAME}/html" ]]; then
+  echoDo "Đường dẫn mã nguồn của $NAME không hợp lệ hoặc bị trỏ symlink bất thường."
+  _wptt_sr_exit 1 "enter"
 fi
 
-read -rp "Nhập từ khoá dữ liệu mới bạn muốn thay thế vào [0=Thoát]: " check2
-if [[ "$check2" = "0" || -z "$check2" ]]; then
-  wptt_quay_ve_menu "${1:-}" 1
+if [[ ! -f "${WP_REAL_PATH}/wp-load.php" ]]; then
+  echoDo "Hệ thống xác nhận $NAME không sử dụng WordPress."
+  echoDo "Tính năng này chỉ có thể hoạt động trên WordPress."
+  _wptt_sr_exit 1 "enter"
 fi
 
-unset dongy
-echo -e "Xác nhận Bạn có muốn $check thay bằng $check2 trong database của website $NAME không?: "
-prompt="Nhập lựa chọn của bạn [1-2]: "
-dongy="n"
-options=("Đồng ý" "Không đồng ý")
-PS3="$prompt"
-select opt in "${options[@]}"; do
-  case "$REPLY" in
-  1)
-    dongy="y"
-    break
-    ;;
+# Nhập dữ liệu: dùng IFS= để giữ nguyên khoảng trắng đầu/cuối nếu người dùng chủ động nhập.
+# Dùng Enter trống để thoát thay vì số '0' để vẫn thay thế được giá trị bằng '0'.
+OLD_VAL=""
+NEW_VAL=""
+printf '%bLưu ý:%b Nhấn [Enter] để trống bất kỳ lúc nào để hủy và quay lại menu.\n\n' "${C_YELLOW:-}" "${C_RESET:-}"
 
-  2)
-    dongy="n"
-    break
-    ;;
+IFS= read -rp "1) Nhập từ khóa CŨ cần tìm kiếm       : " OLD_VAL
+if [[ -z "$OLD_VAL" ]]; then
+  _wptt_sr_exit 0
+fi
 
-  $((${#options[@]} + 1)))
-    printf "\nBạn nhập sai hệ thống sẽ chọn là không đồng ý\n"
-    break
-    ;;
-  *)
-    printf "Bạn nhập sai hệ thống sẽ chọn là không đồng ý\n"
-    break
-    ;;
-  esac
-done
+IFS= read -rp "2) Nhập từ khóa MỚI muốn thay thế vào : " NEW_VAL
+if [[ -z "$NEW_VAL" ]]; then
+  _wptt_sr_exit 0
+fi
 
-if [[ "$dongy" = 'y' ]]; then
-  wptt_load_vhost_conf "$NAME"
-  if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
-    wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
-    _runloi "Không xác định được phiên bản PHP"
-    wptt_quay_ve_menu "${1:-}" 1 "enter"
+if [[ "$OLD_VAL" == "$NEW_VAL" ]]; then
+  echoDo "Từ khóa CŨ và từ khóa MỚI đang giống hệt nhau. Không có gì để thay thế."
+  _wptt_sr_exit 1 "enter"
+fi
+
+# WP-CLI không hỗ trợ '--' làm dấu kết thúc option; chặn chuỗi bắt đầu bằng '--' để tránh hiểu nhầm thành cờ
+if [[ "$OLD_VAL" == --* || "$NEW_VAL" == --* ]]; then
+  echoDo "WP-CLI không hỗ trợ chuỗi tìm kiếm hoặc thay thế bắt đầu bằng '--' qua dòng lệnh trực tiếp."
+  _wptt_sr_exit 1 "enter"
+fi
+
+# Hiển thị rõ chiều thay thế CŨ ➜ MỚI để tránh nhập nhầm tay
+printf '\n%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+printf '  Website   : %b%s%b\n' "${C_BOLD_WHITE:-}" "$NAME" "${C_RESET:-}"
+printf '  Tìm (CŨ)  : %b%s%b\n' "${C_RED:-}" "$OLD_VAL" "${C_RESET:-}"
+printf '  Đổi (MỚI) : %b%s%b\n' "${C_GREEN:-}" "$NEW_VAL" "${C_RESET:-}"
+printf '  Chiều đổi : [%b%s%b]  ➜  [%b%s%b]\n' "${C_RED:-}" "$OLD_VAL" "${C_RESET:-}" "${C_GREEN:-}" "$NEW_VAL" "${C_RESET:-}"
+printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_YELLOW:-}" "${C_RESET:-}"
+
+# Nạp vhost & cấu hình PHP cho website
+wptt_load_vhost_conf "$NAME"
+if [[ -z "${User_name_vhost:-}" || ! "$User_name_vhost" =~ ^[a-zA-Z0-9._-]+$ ]] || ! id -u "$User_name_vhost" >/dev/null 2>&1; then
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Không xác định được User_name_vhost hợp lệ cho domain $NAME."
+  echoDo "Không xác định được tài khoản hệ thống hợp lệ của website $NAME."
+  _wptt_sr_exit 1 "enter"
+fi
+
+# shellcheck source=/dev/null
+if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (php-cli-domain-config thất bại)."
+  echoDo "Không xác định được phiên bản PHP đang chạy cho website $NAME."
+  _wptt_sr_exit 1 "enter"
+fi
+
+if [[ ! "${phien_ban_php_domain_thuc_thi:-}" =~ ^[0-9]+$ ]]; then
+  echoDo "Phiên bản PHP trả về không hợp lệ: '${phien_ban_php_domain_thuc_thi:-trống}'."
+  _wptt_sr_exit 1 "enter"
+fi
+
+PHP_BIN="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php"
+WP_BIN="/usr/local/bin/wp"
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+
+if [[ ! -x "$PHP_BIN" ]]; then
+  echoDo "Không tìm thấy binary PHP thực thi: $PHP_BIN"
+  _wptt_sr_exit 1 "enter"
+fi
+if [[ ! -f "$WP_BIN" ]]; then
+  echoDo "Không tìm thấy WP-CLI tại $WP_BIN. Hãy cài đặt/cập nhật WP-CLI trước."
+  _wptt_sr_exit 1 "enter"
+fi
+if [[ ! -x "$RUNUSER_BIN" ]]; then
+  echoDo "Không tìm thấy lệnh runuser trên hệ thống."
+  _wptt_sr_exit 1 "enter"
+fi
+
+WPCLI_MEM="$(_wptt_sr_calc_wpcli_mem)"
+NICE_PREFIX=()
+command -v nice >/dev/null 2>&1 && NICE_PREFIX+=(nice -n 10)
+command -v ionice >/dev/null 2>&1 && NICE_PREFIX+=(ionice -c2 -n7)
+
+# Lưu ý: giữ '--' ngay sau runuser, TUYỆT ĐỐI không đặt '--' trước "$OLD_VAL" "$NEW_VAL" của WP-CLI
+WP_SR_CMD=(
+  ${NICE_PREFIX[@]+"${NICE_PREFIX[@]}"}
+  "$RUNUSER_BIN" -u "$User_name_vhost" --
+  "$PHP_BIN" -d "memory_limit=${WPCLI_MEM}M" "$WP_BIN" search-replace
+  --path="$WP_REAL_PATH"
+  --all-tables-with-prefix
+  --skip-plugins
+  --skip-themes
+  --skip-columns=guid
+)
+
+(umask 077 && /bin/mkdir -p -- /etc/wptt/tmp) 2>/dev/null || true
+
+# ==============================================================================
+# BƯỚC 1: CHẠY THỬ (DRY RUN — CHỈ ĐỌC, KHÔNG GHI DATABASE)
+# ==============================================================================
+TMP_DRY="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_sr_dry_XXXXXX)"
+TASK_DRY="Quét thử (Dry Run) database website $NAME"
+_runing "$TASK_DRY"
+
+if "${WP_SR_CMD[@]}" --dry-run --report-changed-only "$OLD_VAL" "$NEW_VAL" > "$TMP_DRY" 2>&1; then
+  _rundone "$TASK_DRY"
+  printf '\n'
+  cat -- "$TMP_DRY"
+  printf '\n'
+else
+  _runloi "$TASK_DRY"
+  printf '\n%b✖ Chạy thử (Dry Run) thất bại! Không có dữ liệu nào bị thay đổi.%b\n' "${C_RED:-}" "${C_RESET:-}"
+  tail -n 10 -- "$TMP_DRY" 2>/dev/null || true
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "WP-CLI search-replace dry-run thất bại cho $NAME."
+  _wptt_sr_exit 1 "enter"
+fi
+
+# Dừng sớm nếu không tìm thấy bản ghi nào khớp
+if grep -qiE 'Success:[[:space:]]*0[[:space:]]+replacements?' "$TMP_DRY"; then
+  printf '%bKhông tìm thấy dữ liệu nào khớp trong database của %s. Không cần thay thế.%b\n' "${C_YELLOW:-}" "$NAME" "${C_RESET:-}"
+  _wptt_sr_exit 0 "enter"
+fi
+
+# ==============================================================================
+# BƯỚC 2: XÁC NHẬN & THỰC THI THAY THẾ THẬT
+# ==============================================================================
+printf '%b⚠ CẢNH BÁO:%b Thao tác này ghi trực tiếp vào Database (khuyến nghị đã sao lưu DB trước).\n' "${C_YELLOW:-}" "${C_RESET:-}"
+confirm=""
+read -rp "Bạn có chắc chắn muốn thay thế thật trên $NAME không? (y/n): " confirm
+
+if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" ]]; then
+  printf '%bĐã hủy thao tác. Database của %s vẫn được giữ nguyên.%b\n' "${C_YELLOW:-}" "$NAME" "${C_RESET:-}"
+  _wptt_sr_exit 0 "enter"
+fi
+
+TMP_OUT="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_sr_out_XXXXXX)"
+TASK_RUN="Thay thế dữ liệu trong database website $NAME"
+_runing "$TASK_RUN"
+
+if "${WP_SR_CMD[@]}" --report-changed-only "$OLD_VAL" "$NEW_VAL" > "$TMP_OUT" 2>&1; then
+  # Xả Object Cache (WP-CLI) + Page Cache (LSCache) để thấy ngay dữ liệu mới
+  "$RUNUSER_BIN" -u "$User_name_vhost" -- "$PHP_BIN" -d "memory_limit=${WPCLI_MEM}M" "$WP_BIN" cache flush \
+    --path="$WP_REAL_PATH" --skip-plugins --skip-themes >/dev/null 2>&1 || true
+  if [[ -f /etc/wptt/cache/wptt-xoacache ]]; then
+    /bin/bash /etc/wptt/cache/wptt-xoacache "$NAME" >/dev/null 2>&1 || true
   fi
-  path="/usr/local/lsws/$NAME/html"
-  echo "Đang chạy thử (Dry Run)..."
-  echo "Thay thế $check thay bằng $check2 trong database website $NAME"
-  sleep 2
-  if /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp search-replace --path="$path" --dry-run -- "${check}" "${check2}"; then #phải chạy thành công thì mới được phép hỏi
+  _rundone "$TASK_RUN"
 
-    read -rp "Bạn có chắc chắn muốn thay thế thật không? (y/n): " confirm
-    if [[ "$confirm" == "y" ]]; then
-      _runing "Thay thế $check thay bằng $check2 trong database website $NAME"
-      if /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp search-replace --path="$path" -- "${check}" "${check2}" >/dev/null 2>&1; then
-        (/bin/bash /etc/wptt/cache/wptt-xoacache "$NAME" >/dev/null 2>&1)
-        _rundone "Thay thế $check thay bằng $check2 trong database website $NAME"
-      else
-        _runloi "Thay thế $check thay bằng $check2 trong database website $NAME"
-        wptt_quay_ve_menu "${1:-}" 1 "enter"
-      fi
-    fi
-  else
-    echo 'Chạy thử thất bại'
-    _runloi "Chạy thử Thay thế $check thay bằng $check2 trong database website $NAME"
-    wptt_quay_ve_menu "${1:-}" 1 "enter"
-  fi
+  printf '\n'
+  cat -- "$TMP_OUT"
+  printf '\n'
+
+  # Chỉ ghi log kết quả tổng hợp, không ghi raw từ khóa phòng lộ thông tin nhạy cảm
+  summary_line="$(grep -i 'Success:' "$TMP_OUT" | tail -n 1 || true)"
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Search-replace hoàn tất trên $NAME (${summary_line:-OK})."
+  _wptt_sr_exit 0 "enter"
+else
+  _runloi "$TASK_RUN"
+  printf '\n%b✖ Thay thế dữ liệu thất bại trên %s:%b\n' "${C_RED:-}" "$NAME" "${C_RESET:-}"
+  tail -n 10 -- "$TMP_OUT" 2>/dev/null || true
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "WP-CLI search-replace thất bại trên $NAME."
+  _wptt_sr_exit 1 "enter"
 fi
-
-wptt_quay_ve_menu "${1:-}" 0
