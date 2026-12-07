@@ -3,7 +3,7 @@
 setup_file() {
   export CI="true"
   export SCRIPT_GOC="/etc/wptt/wptt-sao-chep-website"
-  export SCRIPT_XOA="/etc/wptt/domain/wptt-xoawebsite"
+  export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
   export SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
   
   # Khai báo sẵn 2 domain để dùng chung cho việc dọn dẹp

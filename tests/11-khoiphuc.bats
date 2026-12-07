@@ -5,6 +5,8 @@
 # MỤC ĐÍCH: Kiểm thử Toàn diện Cơ chế Khôi phục (Restore) Website & Database
 # ==============================================================================
 
+load 'helpers/wptt_test_helper'
+
 export CI="true"
 export SCRIPT_KHOIPHUC="${WPTT_RESTORE_SCRIPT:-/etc/wptt/backup-restore/wptt-khoiphuc}"
 export SCRIPT_SAOLUU="${WPTT_SAOLUU_SCRIPT:-/etc/wptt/backup-restore/wptt-saoluu}"
@@ -144,6 +146,8 @@ EOF
   run bash -c "bash $SCRIPT_KHOIPHUC $TEST_DOMAIN <<< $'1\n1\n'"
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
+  wptt_assert_rundone "Khôi phục database website $TEST_DOMAIN"
+  wptt_assert_rundone "Giải nén mã nguồn website $TEST_DOMAIN"
   
   [ -f "/usr/local/lsws/$TEST_DOMAIN/html/wp-config.php" ]
 }
@@ -172,6 +176,8 @@ EOF
   run bash -c "bash $SCRIPT_KHOIPHUC $TEST_DOMAIN <<< $'1\n1\n'"
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
+  wptt_assert_rundone "Khôi phục database website $TEST_DOMAIN"
+  wptt_assert_rundone "Giải nén mã nguồn website $TEST_DOMAIN"
   
   run cat "/usr/local/lsws/$TEST_DOMAIN/html/wp-load.php"
   [[ ! "$output" =~ "FILE_BI_HONG" ]]
@@ -191,6 +197,8 @@ EOF
   run bash -c "bash $SCRIPT_KHOIPHUC $TEST_DOMAIN <<< $'1\n1\n'"
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
+  wptt_assert_rundone "Khôi phục database website $TEST_DOMAIN"
+  wptt_assert_rundone "Giải nén mã nguồn website $TEST_DOMAIN"
   
   run cat "/usr/local/lsws/$TEST_DOMAIN/html/wp-load.php"
   [[ ! "$output" =~ "FILE_BI_HONG" ]]
@@ -226,6 +234,7 @@ EOF
   
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
+  wptt_assert_runloi "Giải nén mã nguồn website $TEST_DOMAIN"
   
   # Chốt chặn tối thượng: BATS trực tiếp kiểm tra file vật lý thay vì tin vào màn hình console
   run cat "/usr/local/lsws/$TEST_DOMAIN/html/wp-load.php"
@@ -249,6 +258,7 @@ EOF
   
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
+  wptt_assert_runloi "Giải nén mã nguồn website $TEST_DOMAIN"
 
   run cat "/usr/local/lsws/$TEST_DOMAIN/html/wp-load.php"
   [[ "$output" =~ "// DONG_CHU_NAY_PHAI_CON_NGUYEN_VEN_GZ" ]]
@@ -270,6 +280,7 @@ EOF
   
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
+  wptt_assert_runloi "Giải nén mã nguồn website $TEST_DOMAIN"
 
   run cat "/usr/local/lsws/$TEST_DOMAIN/html/wp-load.php"
   [[ "$output" =~ "// DONG_CHU_NAY_PHAI_CON_NGUYEN_VEN_ZST" ]]
@@ -291,7 +302,7 @@ EOF
   
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
-  [[ "$output" =~ "hỏng cấu trúc" ]] || [[ "$output" =~ "Corrupt" ]] || [[ "$output" =~ "lỗi" ]]
+  wptt_assert_runloi "File SQL bị hỏng cấu trúc (Corrupt)!"
 }
 
 
@@ -311,7 +322,7 @@ EOF
   
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
-  [[ "$output" =~ "hỏng cấu trúc" ]] || [[ "$output" =~ "Corrupt" ]] || [[ "$output" =~ "lỗi" ]]
+  wptt_assert_runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
 }
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Database nếu file SQL.ZST bị hỏng" {
@@ -330,6 +341,6 @@ EOF
   
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
-  [[ "$output" =~ "hỏng cấu trúc" ]] || [[ "$output" =~ "Corrupt" ]] || [[ "$output" =~ "lỗi" ]]
+  wptt_assert_runloi "File SQL.ZST bị hỏng cấu trúc (Corrupt)!"
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 
 # WPTangToc OLS - RSYNC MOVE (MIGRATION) TESTS
+load 'helpers/wptt_test_helper'
 export SCRIPT_GOC="/etc/wptt/chuyen-web/get-rsync-move"
 export TEST_DOMAIN_1="migration-web1.com"
 export TEST_DOMAIN_2="migration-web2.com"
@@ -149,8 +150,8 @@ EOF
 
   run bash "$SCRIPT_TEST"
 
-  [[ ! "$output" =~ "Khởi tạo website: $TEST_DOMAIN_1" ]]
-  [[ "$output" =~ "Khởi tạo website: $TEST_DOMAIN_2" ]]
+  wptt_assert_not_rundone "Khởi tạo website: $TEST_DOMAIN_1"
+  wptt_assert_rundone "Khởi tạo website: $TEST_DOMAIN_2"
 }
 
 @test "Edge-Bug Bypass: Khởi tạo Vhost thất bại -> Bỏ qua và chạy tiếp domain khác" {
@@ -166,8 +167,8 @@ EOF
 
   run bash "$SCRIPT_TEST"
 
-  [[ "$output" =~ "Lỗi: Khởi tạo Vhost cho $TEST_DOMAIN_1 thất bại! Đã Bypass" ]]
-  [[ "$output" =~ "Lỗi: Khởi tạo Vhost cho $TEST_DOMAIN_2 thất bại! Đã Bypass" ]]
+  wptt_assert_runloi "Khởi tạo website: $TEST_DOMAIN_1"
+  wptt_assert_runloi "Khởi tạo website: $TEST_DOMAIN_2"
 }
 
 @test "Thực chiến: Chạy mượt mà toàn bộ quy trình Import (Vhost + Database + IP Check)" {
@@ -184,8 +185,8 @@ EOF
 
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
-  [[ "$output" =~ "Khởi tạo website: $TEST_DOMAIN_1" ]]
-  [[ "$output" =~ "Import website $TEST_DOMAIN_1" ]]
+  wptt_assert_rundone "Khởi tạo website: $TEST_DOMAIN_1"
+  wptt_assert_rundone "Import website $TEST_DOMAIN_1"
   [[ "$output" =~ "HOÀN TẤT NẠP TẤT CẢ WEBSITE" ]]
   [[ "$output" =~ "Địa chỉ IPv4 máy chủ mới" ]]
 }

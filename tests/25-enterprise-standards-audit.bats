@@ -131,7 +131,7 @@ _collect_repo_scripts() {
   ! grep -qE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
 }
 
-@test "Enterprise 7. [Helper Self-Test] Kiểm chứng wptt_mock_bin, wptt_read_repo_file và wptt_assert_file_mode hoạt động chuẩn" {
+@test "Enterprise 7. [Helper Self-Test] Kiểm chứng wptt_mock_bin, wptt_read_repo_file, wptt_assert_file_mode và assert _rundone/_runloi hoạt động chuẩn" {
   wptt_mock_bin "fake-wptt-cli" 'echo "MOCK_OK:$1"; exit 0'
   run fake-wptt-cli "enterprise"
   wptt_assert_status 0
@@ -144,6 +144,23 @@ _collect_repo_scripts() {
   local ubuntu_content
   ubuntu_content="$(wptt_read_repo_file "wptangtoc-ols-ubuntu")"
   [[ "$ubuntu_content" == *"WPTT_SECURE_TMP"* ]]
+
+  # Kiểm chứng các hàm assert chuẩn UI (_rundone / _runloi) trực tiếp trên echo-color thật
+  run bash -c '
+    . "$1/tool-wptangtoc-ols/echo-color"
+    _runing "Xác thực Chữ ký điện tử (GPG Signature)"
+    WPTT_RUN_START_TS=$((WPTT_RUN_START_TS - 3))
+    _rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+    _runing "Kiểm tra kết nối"
+    _runloi "Kiểm tra kết nối"
+  ' _ "$REPO_ROOT"
+  wptt_assert_status 0
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_no_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_runloi "Kiểm tra kết nối"
+  wptt_assert_not_rundone "Kiểm tra kết nối"
+  ! wptt_assert_rundone "Kiểm tra kết nối" 3>/dev/null
+  ! wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)" 3>/dev/null
 }
 
 @test "Enterprise 8. [Security] Cấm truyền mật khẩu DB trực tiếp qua tham số dòng lệnh (-p / --password=)" {

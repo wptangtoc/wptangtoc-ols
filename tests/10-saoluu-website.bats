@@ -2,6 +2,8 @@
 
 #Kiểm thử tính năng Sao lưu (Backup) và cả sao lưu riêng database của WPTangToc OLS
 
+load 'helpers/wptt_test_helper'
+
 export SCRIPT_GOC="${WPTT_SAOLUU_SCRIPT:-/etc/wptt/backup-restore/wptt-saoluu}"
 export SCRIPT_THEM="${WPTT_THEMWEBSITE_SCRIPT:-/etc/wptt/domain/wptt-themwebsite}"
 export SCRIPT_XOA="${WPTT_XOAWEBSITE_SCRIPT:-/etc/wptt/domain/wptt-xoa-website}"
@@ -309,7 +311,8 @@ EOF
 
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
-  [[ "$output" =~ "thành công" ]]
+  wptt_assert_rundone "Sao lưu database website $TEST_DOMAIN"
+  wptt_assert_rundone "sao lưu mã nguồn website $TEST_DOMAIN"
 
   local zip_file sql_file
   zip_file=$(find "$BACKUP_ROOT/$TEST_DOMAIN" -maxdepth 1 -name "*.zip" -print -quit 2>/dev/null)
@@ -365,7 +368,7 @@ EOF
 
   in_log_neu_loi 1
   [ "$status" -ne 0 ]
-  [[ "$output" =~ "Đụng Độ Tiến Trình" ]]
+  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình"
 }
 
 @test "Integration: Không đủ dung lượng đĩa — từ chối sao lưu VÀ giải phóng lock ngay" {
