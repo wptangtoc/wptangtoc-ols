@@ -254,3 +254,51 @@ EOF
   wptt_assert_status 0
   wptt_assert_output_contains "PARENT_SHELL_ALIVE"
 }
+
+@test "Doctor 10. [Object Cache] Không báo ảo Valkey khi chưa cài; nhận diện đúng active/stopped & Memcached độc lập" {
+  # Kịch bản 1: Không cài gì (kể cả khi systemctl list-unit-files trả exit 0 như systemd thật)
+  run bash -c '
+    . "$1"
+    DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
+    DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
+    _wptt_doc_cache_is_active() { return 1; }
+    _wptt_doc_cache_is_installed() { return 1; }
+    _wptt_doc_check_object_cache
+    printf "SUMMARY:%d/%d/%d\n" "$DOC_PASS" "$DOC_WARN" "$DOC_FAIL"
+  ' _ "$WPTT_DOCTOR_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Chưa cài đặt (Valkey / KeyDB / Redis / Memcached)"
+  [[ "$output" != *"Valkey đã cài"* ]]
+  wptt_assert_output_contains "SUMMARY:0/0/0"
+
+  # Kịch bản 2: Redis đang chạy + Memcached cũng đang chạy song song (Valkey không cài)
+  run bash -c '
+    . "$1"
+    DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
+    DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
+    _wptt_doc_cache_is_active() { [[ "$1" == "redis" || "$1" == "memcached" ]]; }
+    _wptt_doc_cache_is_installed() { [[ "$1" == "redis" || "$1" == "memcached" ]]; }
+    _wptt_doc_check_object_cache
+    printf "SUMMARY:%d/%d/%d\n" "$DOC_PASS" "$DOC_WARN" "$DOC_FAIL"
+  ' _ "$WPTT_DOCTOR_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Redis đang chạy"
+  wptt_assert_output_contains "Memcached đang chạy"
+  wptt_assert_output_contains "SUMMARY:2/0/0"
+
+  # Kịch bản 3: Chỉ cài Valkey nhưng dịch vụ đang dừng
+  run bash -c '
+    . "$1"
+    DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
+    DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
+    _wptt_doc_cache_is_active() { return 1; }
+    _wptt_doc_cache_is_installed() { [[ "$1" == "valkey" ]]; }
+    _wptt_doc_unit_file_exists() { [[ "$1" == "valkey.service" ]]; }
+    _wptt_doc_check_object_cache
+    printf "SUMMARY:%d/%d/%d\n" "$DOC_PASS" "$DOC_WARN" "$DOC_FAIL"
+  ' _ "$WPTT_DOCTOR_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Valkey đã cài nhưng hiện KHÔNG chạy"
+  wptt_assert_output_contains "systemctl restart valkey"
+  wptt_assert_output_contains "SUMMARY:0/1/0"
+}

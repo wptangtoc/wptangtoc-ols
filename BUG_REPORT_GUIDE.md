@@ -41,7 +41,7 @@ wptt docter --export --anon
 # (hoặc: wptt doctor --export --anon)
 ```
 
-#### Trường hợp B — Lỗi riêng 1 website (lỗi 503/500/404, SSL, Database, Redis, phân quyền...)
+#### Trường hợp B — Lỗi riêng 1 website (lỗi 503/500/404, SSL, Database, valkey, phân quyền...)
 Thay `tenmien.com` bằng tên miền đang gặp lỗi:
 ```bash
 wptt docter tenmien.com --export --anon

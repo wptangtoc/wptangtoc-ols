@@ -505,6 +505,141 @@ _wptt_doc_check_system() {
   fi
 }
 
+_wptt_doc_unit_file_exists() {
+  local unit="$1"
+  [[ -f "/etc/systemd/system/${unit}" || -f "/usr/lib/systemd/system/${unit}" || -f "/lib/systemd/system/${unit}" ]]
+}
+
+_wptt_doc_cache_is_active() {
+  local svc="$1"
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then
+      return 0
+    fi
+    if [[ "$svc" != "memcached" ]] && systemctl is-active --quiet "${svc}-server.service" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if [[ "$svc" == "memcached" ]]; then
+    pgrep -x memcached >/dev/null 2>&1 && return 0
+  else
+    pgrep -x "${svc}-server" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+_wptt_doc_cache_is_installed() {
+  local svc="$1"
+  if [[ "$svc" == "memcached" ]]; then
+    command -v memcached >/dev/null 2>&1 && return 0
+    _wptt_doc_unit_file_exists "memcached.service" && return 0
+    return 1
+  fi
+  command -v "${svc}-server" >/dev/null 2>&1 && return 0
+  _wptt_doc_unit_file_exists "${svc}.service" && return 0
+  _wptt_doc_unit_file_exists "${svc}-server.service" && return 0
+  return 1
+}
+
+_wptt_doc_check_object_cache() {
+  # Kiểm tra chính xác theo chuẩn WPTangToc OLS:
+  # - Nhóm Redis-family (Valkey -> KeyDB -> Redis): ưu tiên engine ĐANG CHẠY trước, không dùng `systemctl list-unit-files` (luôn exit 0).
+  # - Memcached: kiểm tra độc lập (có thể chạy riêng hoặc song song).
+  local has_any_cache=0
+  local active_redis_svcs=() installed_redis_svcs=()
+  local entry="" svc=""
+
+  for entry in "valkey:Valkey" "keydb:KeyDB" "redis:Redis"; do
+    svc="${entry%%:*}"
+    if _wptt_doc_cache_is_active "$svc"; then
+      active_redis_svcs+=("$entry")
+    elif _wptt_doc_cache_is_installed "$svc"; then
+      installed_redis_svcs+=("$entry")
+    fi
+  done
+
+  if ((${#active_redis_svcs[@]} > 0)); then
+    has_any_cache=1
+    local primary="${active_redis_svcs[0]}"
+    local cache_svc="${primary%%:*}"
+    local cache_name="${primary#*:}"
+    local cache_conf="" cache_sock="" sp=""
+
+    case "$cache_svc" in
+      valkey)
+        for sp in /etc/valkey/valkey.conf /etc/valkey.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
+        for sp in /var/run/valkey/valkey.sock /run/valkey/valkey.sock /tmp/valkey.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
+        ;;
+      keydb)
+        for sp in /etc/keydb/keydb.conf /etc/keydb.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
+        for sp in /var/run/keydb/keydb.sock /run/keydb/keydb.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
+        ;;
+      redis)
+        for sp in /etc/redis/redis.conf /etc/redis.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
+        for sp in /var/run/redis/redis.sock /run/redis/redis.sock /var/run/redis/redis-server.sock /run/redis/redis-server.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
+        ;;
+    esac
+
+    local db_limit=16 site_cnt=0
+    if [[ -n "$cache_conf" && -r "$cache_conf" ]]; then
+      local cfg_dbs=""
+      cfg_dbs="$(awk '/^[[:space:]]*databases[[:space:]]+[0-9]+/ {print $2; exit}' "$cache_conf" 2>/dev/null || true)"
+      [[ "$cfg_dbs" =~ ^[0-9]+$ ]] && db_limit="$cfg_dbs"
+    fi
+    local vf=""
+    shopt -s nullglob
+    for vf in /etc/wptt/vhost/.*.conf; do
+      if [[ -f "$vf" && "$vf" != *"/..conf" ]]; then
+        ((site_cnt++)) || true
+      fi
+    done
+    shopt -u nullglob
+
+    if ((site_cnt >= db_limit)); then
+      _wptt_doc_warn "Object Cache" "${cache_name} đang chạy (${cache_sock:-TCP}) nhưng databases=${db_limit} <= ${site_cnt} website!" "Tăng 'databases 1024' trong ${cache_conf:-file cấu hình} rồi restart ${cache_name} để tránh lỗi ERR DB index out of range."
+    else
+      _wptt_doc_ok "Object Cache" "${cache_name} đang chạy (${cache_sock:-TCP}) | Giới hạn DB: ${db_limit} (${site_cnt} site)"
+    fi
+
+    if ((${#active_redis_svcs[@]} > 1)); then
+      local names=()
+      for entry in "${active_redis_svcs[@]}"; do
+        names+=("${entry#*:}")
+      done
+      _wptt_doc_warn "Xung đột Cache" "Đang chạy đồng thời ${#active_redis_svcs[@]} engine Redis-family: ${names[*]}" "Chỉ nên chạy 1 engine (Valkey hoặc KeyDB hoặc Redis) trong Menu Cache để tiết kiệm RAM."
+    fi
+  elif ((${#installed_redis_svcs[@]} > 0)); then
+    has_any_cache=1
+    local stopped="${installed_redis_svcs[0]}"
+    local cache_svc="${stopped%%:*}"
+    local cache_name="${stopped#*:}"
+    local restart_unit="${cache_svc}"
+    if _wptt_doc_unit_file_exists "${cache_svc}-server.service" && ! _wptt_doc_unit_file_exists "${cache_svc}.service"; then
+      restart_unit="${cache_svc}-server"
+    fi
+    _wptt_doc_warn "Object Cache" "${cache_name} đã cài nhưng hiện KHÔNG chạy" "Chạy: systemctl restart ${restart_unit} hoặc kiểm tra trong Menu Cache."
+  fi
+
+  # Kiểm tra Memcached độc lập (WPTangToc OLS hỗ trợ cài riêng hoặc song song)
+  local mc_label="Object Cache"
+  ((has_any_cache == 1)) && mc_label="Memcached"
+  if _wptt_doc_cache_is_active "memcached"; then
+    has_any_cache=1
+    local mc_sock="" sp=""
+    for sp in /var/run/memcached/memcached.sock /run/memcached/memcached.sock; do
+      [[ -S "$sp" ]] && { mc_sock="$sp"; break; }
+    done
+    _wptt_doc_ok "$mc_label" "Memcached đang chạy (${mc_sock:-TCP})"
+  elif _wptt_doc_cache_is_installed "memcached"; then
+    has_any_cache=1
+    _wptt_doc_warn "$mc_label" "Memcached đã cài nhưng hiện KHÔNG chạy" "Chạy: systemctl restart memcached hoặc kiểm tra trong Menu Cache."
+  fi
+
+  if ((has_any_cache == 0)); then
+    _wptt_doc_info "Object Cache" "Chưa cài đặt (Valkey / KeyDB / Redis / Memcached)"
+  fi
+}
+
 # ==============================================================================
 # TẦNG 2: DỊCH VỤ CỐT LÕI
 # ==============================================================================
@@ -599,62 +734,8 @@ _wptt_doc_check_services() {
     fi
   fi
 
-  # --- Object Cache (Valkey / Redis / KeyDB / Memcached) ---
-  local cache_name="" cache_svc="" cache_conf="" cache_sock=""
-  if command -v valkey-server >/dev/null 2>&1 || systemctl list-unit-files valkey.service >/dev/null 2>&1; then
-    cache_name="Valkey"; cache_svc="valkey"
-    for sp in /etc/valkey/valkey.conf /etc/valkey.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
-    for sp in /run/valkey/valkey.sock /var/run/valkey/valkey.sock /tmp/valkey.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
-  elif command -v keydb-server >/dev/null 2>&1; then
-    cache_name="KeyDB"; cache_svc="keydb"
-    for sp in /etc/keydb/keydb.conf /etc/keydb.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
-    for sp in /run/keydb/keydb.sock /var/run/keydb/keydb.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
-  elif command -v redis-server >/dev/null 2>&1; then
-    cache_name="Redis"; cache_svc="redis"
-    for sp in /etc/redis/redis.conf /etc/redis.conf; do [[ -r "$sp" ]] && { cache_conf="$sp"; break; }; done
-    for sp in /run/redis/redis.sock /var/run/redis/redis.sock /run/redis/redis-server.sock; do [[ -S "$sp" ]] && { cache_sock="$sp"; break; }; done
-  fi
-
-  if [[ -n "$cache_name" ]]; then
-    local cache_active=0
-    if command -v systemctl >/dev/null 2>&1; then
-      if systemctl is-active --quiet "${cache_svc}.service" 2>/dev/null || systemctl is-active --quiet "${cache_svc}-server.service" 2>/dev/null; then
-        cache_active=1
-      fi
-    fi
-    if ((cache_active == 1)); then
-      local db_limit=16 site_cnt=0
-      if [[ -n "$cache_conf" && -r "$cache_conf" ]]; then
-        local cfg_dbs=""
-        cfg_dbs="$(awk '/^[[:space:]]*databases[[:space:]]+[0-9]+/ {print $2; exit}' "$cache_conf" 2>/dev/null || true)"
-        [[ "$cfg_dbs" =~ ^[0-9]+$ ]] && db_limit="$cfg_dbs"
-      fi
-      local vf=""
-      shopt -s nullglob
-      for vf in /etc/wptt/vhost/.*.conf; do
-        if [[ -f "$vf" && "$vf" != *"/..conf" ]]; then
-          ((site_cnt++)) || true
-        fi
-      done
-      shopt -u nullglob
-
-      if ((site_cnt >= db_limit)); then
-        _wptt_doc_warn "Object Cache" "${cache_name} đang chạy (${cache_sock:-TCP}) nhưng databases=${db_limit} <= ${site_cnt} website!" "Tăng 'databases 1024' trong ${cache_conf:-file cấu hình} rồi restart ${cache_name} để tránh lỗi ERR DB index out of range."
-      else
-        _wptt_doc_ok "Object Cache" "${cache_name} đang chạy (${cache_sock:-TCP}) | Giới hạn DB: ${db_limit} (${site_cnt} site)"
-      fi
-    else
-      _wptt_doc_warn "Object Cache" "${cache_name} đã cài nhưng hiện KHÔNG chạy" "Khởi động lại ${cache_name} hoặc kiểm tra trong Menu Cache."
-    fi
-  elif command -v memcached >/dev/null 2>&1; then
-    if systemctl is-active --quiet memcached.service 2>/dev/null; then
-      _wptt_doc_ok "Object Cache" "Memcached đang chạy"
-    else
-      _wptt_doc_warn "Object Cache" "Memcached đã cài nhưng không chạy" "Kiểm tra systemctl status memcached."
-    fi
-  else
-    _wptt_doc_info "Object Cache" "Chưa cài Valkey / Redis / KeyDB / Memcached"
-  fi
+  # --- Object Cache (Valkey / KeyDB / Redis / Memcached) ---
+  _wptt_doc_check_object_cache
 
   # --- Dịch vụ phụ trợ ---
   local cron_ok=0
@@ -672,8 +753,8 @@ _wptt_doc_check_services() {
   fi
 
   local aux_svc=""
-  for aux_svc in monit wptt-htaccess-watcher wptt-phanquyen-watcher; do
-    if [[ -f "/etc/systemd/system/${aux_svc}.service" || -f "/usr/lib/systemd/system/${aux_svc}.service" || -f "/lib/systemd/system/${aux_svc}.service" ]]; then
+  for aux_svc in monit wptt-htaccess wptt-phanquyen wptt-htaccess-watcher wptt-phanquyen-watcher; do
+    if _wptt_doc_unit_file_exists "${aux_svc}.service"; then
       if systemctl is-active --quiet "${aux_svc}.service" 2>/dev/null; then
         _wptt_doc_ok "Service phụ trợ" "${aux_svc}: active"
       else
