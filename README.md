@@ -120,6 +120,7 @@
     <li><b>Trải nghiệm thử cấu trúc Menu, giao diện điều khiển của WPTangToc OLS ngay trên trình duyệt:</b> <a href="https://wptangtoc.com/wptangtoc-ols-gia-lap/">Tại đây</a></li>
     <li><b>Nhật ký cập nhật (Changelog):</b> <a href="https://wptangtoc.com/changelog-wptangtoc-ols/">Tại đây</a></li>
     <li><b>Bảng cam kết hỗ trợ OS / PHP / MariaDB & mốc EOL:</b> <a href="SUPPORT.md">SUPPORT.md</a></li>
+    <li><b>Nội quy & hướng dẫn báo lỗi chuẩn (<code>wptt docter</code>):</b> <a href="BUG_REPORT_GUIDE.md">BUG_REPORT_GUIDE.md</a></li>
     <li><b>Hướng dẫn đóng góp mã nguồn & kiểm thử cục bộ (BATS):</b> <a href="CONTRIBUTING.md">CONTRIBUTING.md</a> &amp; <a href="tests/README.md">tests/README.md</a></li>
     <li><b>Chính sách báo cáo lỗ hổng bảo mật:</b> <a href="SECURITY.md">SECURITY.md</a></li>
     <li><b>Cộng đồng hỗ trợ:</b> Tham gia <a href="https://www.facebook.com/groups/wptangtoc/">Group Tăng Tốc WordPress</a> trên Facebook để được giải đáp thắc mắc.</li>

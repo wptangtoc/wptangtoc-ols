@@ -12,7 +12,7 @@ WPTangToc OLS hướng tới tiêu chuẩn **Enterprise-grade** cho hệ sinh th
 | :--- | :--- |
 | **Hỏi đáp cách sử dụng, tối ưu WordPress/VPS, lỗi cấu hình cá nhân** | [Group Cộng đồng Tăng Tốc WordPress (Facebook)](https://www.facebook.com/groups/wptangtoc/) |
 | **Tra cứu tính năng & hướng dẫn sử dụng** | [Tài liệu chính thức](https://wptangtoc.com/wptangtoc-ols-huong-dan/) & [Bộ giả lập Menu](https://wptangtoc.com/wptangtoc-ols-gia-lap/) |
-| **Báo lỗi mã nguồn (Bug) hoặc Đề xuất tính năng (Feature)** | [GitHub Issues](https://github.com/wptangtoc/wptangtoc-ols/issues/new/choose) (sử dụng đúng mẫu Issue có sẵn) |
+| **Báo lỗi mã nguồn (Bug) hoặc Đề xuất tính năng (Feature)** | [GitHub Issues](https://github.com/wptangtoc/wptangtoc-ols/issues/new/choose) — đọc trước [BUG_REPORT_GUIDE.md](BUG_REPORT_GUIDE.md) và chạy `wptt docter --export --anon` |
 | **Báo cáo lỗ hổng bảo mật (Security Vulnerability)** | **KHÔNG mở Issue công khai.** Xem hướng dẫn báo cáo riêng tư tại [SECURITY.md](SECURITY.md) |
 | **Kiểm tra hệ điều hành, PHP, MariaDB được hỗ trợ chính thức** | Xem bảng cam kết hỗ trợ tại [SUPPORT.md](SUPPORT.md) |
 
@@ -34,6 +34,7 @@ wptangtoc-ols/
 │   ├── run-local-tests.sh       # Script chạy nhanh toàn bộ kiểm định cục bộ trên máy cá nhân
 │   ├── helpers/                 # Thư viện helper mock & assertion dùng chung
 │   └── templates/               # Mẫu tạo file test BATS chuẩn Enterprise
+├── BUG_REPORT_GUIDE.md          # Nội quy & hướng dẫn báo lỗi chuẩn với wptt docter
 ├── SUPPORT.md                   # Bảng cam kết hỗ trợ OS, PHP, MariaDB & mốc EOL
 └── SECURITY.md                  # Chính sách bảo mật & quy trình báo cáo lỗ hổng
 ```
