@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.5.0
+
+### 🚀 Tính năng mới
+- Chính thức hỗ trợ hệ điều hành **Ubuntu 26.04**, giúp quản trị viên dễ dàng triển khai và vận hành WPTangToc OLS ổn định trên nền tảng máy chủ mới nhất.
+
+### 🐛 Sửa lỗi
+- Khắc phục lỗi và cải tiến tính năng **Search and Replace** cho WordPress, đảm bảo quá trình tìm kiếm và thay thế dữ liệu (như đổi tên miền hoặc cập nhật URL) diễn ra chính xác, an toàn và mượt mà hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.4.3.1
 
 ### 🚀 Tính năng mới
