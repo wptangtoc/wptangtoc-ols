@@ -155,6 +155,14 @@ wptt_run() {
   done
 }
 
+# Kiểm tra gói APT có bản cài đặt thật hay không (loại trừ virtual package kiểu Candidate: (none))
+_wptt_apt_has_candidate() {
+  local pkg="$1"
+  local cand=""
+  cand="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/^[[:space:]]*Candidate:/ {print $2; exit}')"
+  [[ -n "$cand" && "$cand" != "(none)" ]]
+}
+
 # ==============================================================================
 # 2. KHỞI TẠO BIẾN & MÔI TRƯỜNG
 # ==============================================================================
@@ -288,7 +296,7 @@ _success "Phiên bản cài đặt: $wptangtocols_version (Ubuntu ${OS_VERSION_I
 # ==============================================================================
 php_version="8.3"
 if [[ "$OS_VERSION_ID" == "26.04" ]]; then
-  mariadb_version="11.4"
+  mariadb_version="11.8"
 else
   mariadb_version="10.11"
 fi
@@ -431,13 +439,19 @@ wptt_run env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
 _success "Hệ điều hành đã được nâng cấp"
 
 _step "Dọn dẹp các dịch vụ rác và xung đột"
-rbb_services=(apache2 httpd nginx postfix acpid sendmail xfs autofs isdn nfslock apmd yum-cron php-fpm php-common ufw firewalld fail2ban cockpit)
+rbb_services=(apache2 nginx postfix acpid sendmail xfs autofs apmd php-fpm php-common ufw firewalld fail2ban cockpit)
+pkgs_to_remove=()
 for svc in "${rbb_services[@]}"; do
   systemctl stop "$svc" >>"$LOG_FILE" 2>&1 || true
   systemctl disable "$svc" >>"$LOG_FILE" 2>&1 || true
   pkill -9 -x "$svc" >>"$LOG_FILE" 2>&1 || true
-  env DEBIAN_FRONTEND=noninteractive apt-get remove -y "$svc" >>"$LOG_FILE" 2>&1 || true
+  if dpkg-query -W -f='${Status}' "$svc" 2>/dev/null | grep -q 'install ok installed'; then
+    pkgs_to_remove+=("$svc")
+  fi
 done
+if ((${#pkgs_to_remove[@]} > 0)); then
+  env DEBIAN_FRONTEND=noninteractive apt-get remove -y "${pkgs_to_remove[@]}" >>"$LOG_FILE" 2>&1 || true
+fi
 _success "Dọn dẹp hệ thống sạch sẽ"
 
 _step "Cài đặt thư viện cốt lõi"
@@ -771,7 +785,6 @@ _success "Tối ưu Kernel Linux, ZRAM, Network (BBR/HTTP3) & I/O hoàn tất"
 # ==============================================================================
 work_cpucore='1024'
 cpucore="$(grep -c ^processor /proc/cpuinfo || echo 1)"
-max_client=$((work_cpucore * cpucore * 2))
 max_client_max=$((work_cpucore * cpucore * 3))
 rong_ram_mb="$mem_total_mb"
 tong_ram_mb_db=$((rong_ram_mb / 4))
@@ -799,7 +812,7 @@ if [[ ! -f "$WPTT_KEY_FILE" ]]; then
 fi
 
 # ==============================================================================
-# 8. CÀI ĐẶT MARIADB (IDEMPOTENCY FIX + UBUNTU REPO SCRIPT)
+# 8. CÀI ĐẶT MARIADB (TỰ FALLBACK KHI UPSTREAM CHƯA HỖ TRỢ BẢN UBUNTU MỚI)
 # ==============================================================================
 _step "Cấu hình Repository và cài đặt MariaDB $mariadb_version"
 
@@ -819,10 +832,29 @@ if ! (cd "$WPTT_SECURE_TMP" && sha256sum -c --status mariadb_repo_setup.sha256);
 fi
 
 chmod 700 -- "$setup_script"
-wptt_run "$setup_script" --mariadb-server-version="mariadb-${mariadb_version}"
+
+if ! "$setup_script" --mariadb-server-version="mariadb-${mariadb_version}" >>"$LOG_FILE" 2>&1; then
+  _warn "Kho MariaDB ${mariadb_version} chưa khả dụng cho Ubuntu ${OS_VERSION_ID} (${OS_CODENAME}). Đang thử bản mặc định mới nhất từ MariaDB..."
+  if ! "$setup_script" >>"$LOG_FILE" 2>&1; then
+    _warn "Kho upstream MariaDB chưa hỗ trợ Ubuntu ${OS_VERSION_ID} (${OS_CODENAME}). Chuyển sang dùng MariaDB chính chủ từ kho Ubuntu."
+    /bin/rm -f -- /etc/apt/sources.list.d/mariadb.list /etc/apt/sources.list.d/mariadb.sources 2>/dev/null || true
+    wptt_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  fi
+fi
+
 /bin/rm -f -- "${setup_script:?}" "${setup_sha256:?}"
 
+if ! _wptt_apt_has_candidate mariadb-server; then
+  _error "Không tìm thấy gói mariadb-server khả dụng cho Ubuntu ${OS_VERSION_ID} (${OS_CODENAME})."
+fi
+
 wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server mariadb-client
+
+# Đồng bộ lại phiên bản MariaDB thực tế đã cài để bước tối ưu my.cnf phía sau luôn khớp
+detected_mdb_ver="$(mariadb --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+if [[ -n "$detected_mdb_ver" ]]; then
+  mariadb_version="$detected_mdb_ver"
+fi
 
 systemctl enable --now mariadb.service >>"$LOG_FILE" 2>&1 || true
 
@@ -863,7 +895,7 @@ EOF
 )
 chmod 600 /etc/mysql/debian.cnf
 
-_success "MariaDB cài đặt và tối ưu bảo mật hoàn tất"
+_success "MariaDB ($mariadb_version) cài đặt và tối ưu bảo mật hoàn tất"
 
 # ==============================================================================
 # 9. LITESPEED & PHP EXTENSIONS (UBUNTU 22.04 / 24.04 / 26.04)
@@ -899,10 +931,12 @@ case "${VERSION_ID:-}" in
     ;;
 esac
 
-# Kiểm tra kho APT LiteSpeed đã hỗ trợ codename hiện tại trước khi cấu hình (tránh trộn ABI khác bản OS)
+# Kiểm tra kho APT LiteSpeed đã hỗ trợ codename hiện tại trước khi cấu hình (chấp nhận cả InRelease hoặc Release)
+readonly LS_INRELEASE_URL="https://rpms.litespeedtech.com/debian/dists/${codename}/InRelease"
 readonly LS_RELEASE_URL="https://rpms.litespeedtech.com/debian/dists/${codename}/Release"
-if ! curl --fail --silent --head --location --max-time 15 "$LS_RELEASE_URL" >/dev/null 2>&1; then
-  echo "Lỗi: Kho APT LiteSpeed chưa phát hành nhánh cho Ubuntu ${VERSION_ID:-unknown} (${codename}) tại ${LS_RELEASE_URL}." >&2
+if ! curl --fail --silent --head --location --max-time 15 "$LS_INRELEASE_URL" >/dev/null 2>&1 \
+  && ! curl --fail --silent --head --location --max-time 15 "$LS_RELEASE_URL" >/dev/null 2>&1; then
+  echo "Lỗi: Kho APT LiteSpeed chưa phát hành nhánh cho Ubuntu ${VERSION_ID:-unknown} (${codename})." >&2
   exit 1
 fi
 
@@ -963,23 +997,38 @@ _success "Khởi tạo User hoàn tất"
 _step "Cài đặt LSPHP $php_version và Extensions (Ubuntu)"
 php_ver_chon="${php_version//[-._]/}"
 
-# 1. Cài gói lõi lsphp bắt buộc (không nuốt lỗi bằng || true)
-if ! apt-cache show "lsphp${php_ver_chon}" >/dev/null 2>&1; then
+# 1. Cài gói lõi lsphp bắt buộc
+if ! _wptt_apt_has_candidate "lsphp${php_ver_chon}"; then
   _error "Kho LiteSpeed cho Ubuntu ${OS_VERSION_ID} (${OS_CODENAME}) chưa có gói lsphp${php_ver_chon}."
 fi
 wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y "lsphp${php_ver_chon}"
 
-# 2. Lọc chỉ các extension thực sự tồn tại trên kho APT của bản Ubuntu hiện tại
+# 2. Chỉ chọn các extension có Candidate thật (loại bỏ virtual package như lsphp83-gd)
 candidate_exts=(common mysql curl intl opcache igbinary imagick gd imap)
 valid_ext_pkgs=()
 for ext in "${candidate_exts[@]}"; do
   pkg="lsphp${php_ver_chon}-${ext}"
-  if apt-cache show "$pkg" >/dev/null 2>&1; then
+  if _wptt_apt_has_candidate "$pkg"; then
     valid_ext_pkgs+=("$pkg")
   fi
 done
+
 if ((${#valid_ext_pkgs[@]} > 0)); then
-  wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y "${valid_ext_pkgs[@]}"
+  if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y "${valid_ext_pkgs[@]}" >>"$LOG_FILE" 2>&1; then
+    _warn "Cài hàng loạt extension LSPHP gặp xung đột phụ thuộc, chuyển sang cài từng gói..."
+    for pkg in "${valid_ext_pkgs[@]}"; do
+      if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" >>"$LOG_FILE" 2>&1; then
+        case "$pkg" in
+          lsphp*-common | lsphp*-mysql | lsphp*-curl | lsphp*-opcache)
+            _error "Không thể cài extension lõi bắt buộc: $pkg"
+            ;;
+          *)
+            _warn "Bỏ qua extension tùy chọn không tương thích: $pkg"
+            ;;
+        esac
+      fi
+    done
+  fi
 fi
 
 if [[ ! -x "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" ]]; then
@@ -1590,7 +1639,7 @@ _success "Auto tune đã được thiết lập"
 
 _step "Cấu hình bảo mật SSH chống máy tính lượng tử (Port $port_ssh)"
 
-# 1. Đổi Port SSH (hỗ trợ cả ssh.service và socket activation ssh.socket trên Ubuntu 22.04+/24.04/26.04)
+# 1. Đổi Port SSH (hỗ trợ cả ssh.service và socket activation ssh.socket trên Ubuntu 22.04/24.04/26.04)
 if [[ "$port_ssh" != "22" ]]; then
   sed -i -E '/^[#[:space:]]*Port[[:space:]]+/d' /etc/ssh/sshd_config
   sed -i "1 i Port $port_ssh" /etc/ssh/sshd_config
