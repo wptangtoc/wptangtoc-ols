@@ -2,15 +2,21 @@
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
 # @email: giatuan@wptangtoc.com
-# @description: Bộ cài đặt Ubuntu
+# @description: Bộ cài đặt Ubuntu (22.04 / 24.04 / 26.04 LTS)
 # @since: 2026
 
 set -Eeuo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
 
-WPTT_INSTALL_SCRIPT=$(readlink -f "$0")
+WPTT_INSTALL_SCRIPT="$(readlink -f "$0")"
 LOG_FILE="/var/log/wptangtoc-install.log"
-touch "$LOG_FILE" && chmod 600 "$LOG_FILE"
-echo "=== BẮT ĐẦU CÀI ĐẶT WPTANGTOC OLS: $(date) ===" >"$LOG_FILE"
+(
+  umask 077
+  : >"$LOG_FILE"
+)
+chmod 600 -- "$LOG_FILE"
+printf '=== BẮT ĐẦU CÀI ĐẶT WPTANGTOC OLS: %s ===\n' "$(date)" >"$LOG_FILE"
 
 C_RED='\033[1;31m'
 C_GREEN='\033[1;32m'
@@ -21,16 +27,12 @@ C_BOLD='\033[1m'
 C_RESET='\033[0m'
 
 CURRENT_STEP=""
-WPTT_SECURE_TMP=$(mktemp -d)
+WPTT_SECURE_TMP="$(umask 077 && mktemp -d)"
 export WPTT_SECURE_TMP
 
 port_ssh="22"
 query_cache_type=""
 query_cache_size=""
-gio=""
-gio2=""
-gio3=""
-phut=""
 
 _step() {
   CURRENT_STEP="$1"
@@ -42,7 +44,7 @@ _error() {
   echo -e "\n${C_RED}✖ LỖI NGHIÊM TRỌNG: $1${C_RESET}"
   echo -e "${C_YELLOW}Chi tiết log: $LOG_FILE${C_RESET}"
   tput cnorm 2>/dev/null || true
-  [[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && rm -rf "$WPTT_SECURE_TMP" || true
+  [[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && /bin/rm -rf -- "${WPTT_SECURE_TMP:?}" || true
   exit 1
 }
 
@@ -93,6 +95,14 @@ box_out() {
   echo -e "${BOX_COLOR}╰${border}╯${C_RESET}"
 }
 
+wptt_cleanup_trap() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  tput cnorm 2>/dev/null || true
+  [[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && /bin/rm -rf -- "${WPTT_SECURE_TMP:?}" || true
+  exit "$rc"
+}
+
 wptt_error_trap() {
   local exit_code=$?
   local line_no=$1
@@ -101,9 +111,12 @@ wptt_error_trap() {
   echo -e "\n\n${C_RED}✖ TIẾN TRÌNH CÀI ĐẶT BỊ ĐỨT GÃY TẠI DÒNG: $line_no (Mã lỗi: $exit_code)${C_RESET}"
   echo -e "${C_YELLOW}Lệnh gây lỗi: $err_cmd${C_RESET}"
   echo -e "Vui lòng kiểm tra file $LOG_FILE để tìm nguyên nhân."
-  [[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && rm -rf "$WPTT_SECURE_TMP" || true
+  [[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && /bin/rm -rf -- "${WPTT_SECURE_TMP:?}" || true
 }
 trap 'wptt_error_trap ${LINENO} "$BASH_COMMAND"' ERR
+trap wptt_cleanup_trap EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 wptt_run() {
   local n=1 max=3 delay_retry=5
@@ -132,11 +145,11 @@ wptt_run() {
     else
       if [[ $n -lt $max ]]; then
         printf "\e[1A\r\033[K${C_YELLOW} ➜ %s... (Lỗi %d, đang thử lại %d/%d) ${C_RESET}\n" "$CURRENT_STEP" "$exit_code" "$n" "$max"
-        sleep $delay_retry
+        sleep "$delay_retry"
         ((n++))
       else
         printf "\e[1A\r\033[K${C_CYAN} ➜ %s... ${C_RESET}\n" "$CURRENT_STEP"
-        return $exit_code
+        return "$exit_code"
       fi
     fi
   done
@@ -145,6 +158,30 @@ wptt_run() {
 # ==============================================================================
 # 2. KHỞI TẠO BIẾN & MÔI TRƯỜNG
 # ==============================================================================
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+  _error "Vui lòng chạy bộ cài đặt với quyền root."
+fi
+
+OS_ID=""
+OS_VERSION_ID=""
+OS_CODENAME=""
+if [[ -r /etc/os-release ]]; then
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  OS_ID="${ID:-}"
+  OS_VERSION_ID="${VERSION_ID:-}"
+  OS_CODENAME="${VERSION_CODENAME:-}"
+else
+  _error "Không tìm thấy /etc/os-release để xác định hệ điều hành."
+fi
+
+if [[ "$OS_ID" != "ubuntu" ]]; then
+  _error "Bộ cài đặt này chỉ dành cho Ubuntu (phát hiện: ${OS_ID:-unknown})."
+fi
+if [[ ! "$OS_CODENAME" =~ ^[a-z0-9-]+$ ]]; then
+  _error "VERSION_CODENAME không hợp lệ: ${OS_CODENAME:-<rỗng>}."
+fi
+
 _wptt_init_locale() {
   local avail="" line="" chosen="" found_en="" cand="" err=""
   if command -v locale >/dev/null 2>&1; then
@@ -177,7 +214,7 @@ _wptt_init_locale() {
   unset LC_CTYPE
 }
 _wptt_init_locale
-stty iutf8 2>/dev/null || true
+[[ -t 0 ]] && stty iutf8 2>/dev/null || true
 
 UNATTENDED=0
 for arg in "$@"; do
@@ -203,18 +240,22 @@ NAME="${NAME:-wptangtoc-ols.com}"
 NAME="${NAME,,}"
 NAME="${NAME//$'\r'/}"
 NAME="${NAME//[[:space:]]/}"
-[[ "$NAME" == *"://"* ]] && NAME=$(echo "$NAME" | cut -f3 -d '/')
+[[ "$NAME" == *"://"* ]] && NAME="$(printf '%s' "$NAME" | cut -f3 -d '/')"
 [[ "$NAME" == www.* ]] && NAME="${NAME#www.}"
 
-check_root=$(who | awk '{print $1}' | head -1 || echo "root")
-wordpress=${1:-0}
+check_root="$(who 2>/dev/null | awk '{print $1}' | head -n 1 || echo "root")"
+[[ -z "$check_root" ]] && check_root="root"
+wordpress="${1:-0}"
 
 if [[ ! "$NAME" =~ ^[a-z0-9]+([a-z0-9.-]*[a-z0-9]+)?\.[a-z]{2,}$ ]]; then
   echo -e "${C_YELLOW} ⚠ Domain không hợp lệ. Đổi về mặc định wptangtoc-ols.com${C_RESET}"
   NAME='wptangtoc-ols.com'
 fi
 
-[[ -w /etc/resolv.conf ]] && printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\n' >/etc/resolv.conf 2>/dev/null || true
+# Chỉ ghi trực tiếp /etc/resolv.conf khi không phải symlink của systemd-resolved
+if [[ ! -L /etc/resolv.conf && -w /etc/resolv.conf ]]; then
+  printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\n' >/etc/resolv.conf 2>/dev/null || true
+fi
 
 # Cập nhật /etc/environment an toàn, idempotent (giữ nguyên biến sẵn có như PATH)
 if [[ -w /etc ]]; then
@@ -226,7 +267,7 @@ if [[ -w /etc ]]; then
         grep -vE '^[[:space:]]*(LANG|LC_ALL)=' /etc/environment >"$_env_tmp" 2>/dev/null || true
       fi
       printf 'LANG=%s\nLC_ALL=%s\n' "$_env_locale" "$_env_locale" >>"$_env_tmp"
-      chmod 644 "$_env_tmp" 2>/dev/null || true
+      chmod 644 -- "$_env_tmp" 2>/dev/null || true
       /bin/mv -fT -- "$_env_tmp" /etc/environment 2>/dev/null || /bin/rm -f -- "$_env_tmp" 2>/dev/null || true
     fi
   fi
@@ -234,21 +275,27 @@ if [[ -w /etc ]]; then
 fi
 
 _step "Kiểm tra phiên bản WPTangToc OLS"
-wptangtocols_version=$(curl --tlsv1.3 -s --connect-timeout 10 "https://wptangtoc.com/share/version-wptangtoc-ols.txt?domain-install=$NAME" || true)
+wptangtocols_version="$(curl --tlsv1.3 -s --connect-timeout 10 "https://wptangtoc.com/share/version-wptangtoc-ols.txt?domain-install=$NAME" 2>/dev/null | head -n 1 || true)"
+wptangtocols_version="${wptangtocols_version//[$'\r\n\t ']/}"
 if [[ -z "${wptangtocols_version:-}" ]]; then
-  wptangtocols_version=$(curl --tlsv1.2 -s --connect-timeout 10 "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/version-wptangtoc-ols.txt" || echo "4.0.0")
+  wptangtocols_version="$(curl --tlsv1.2 -s --connect-timeout 10 "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/version-wptangtoc-ols.txt" 2>/dev/null | head -n 1 || echo "4.0.0")"
+  wptangtocols_version="${wptangtocols_version//[$'\r\n\t ']/}"
 fi
-_success "Phiên bản cài đặt: $wptangtocols_version"
+_success "Phiên bản cài đặt: $wptangtocols_version (Ubuntu ${OS_VERSION_ID} - ${OS_CODENAME})"
 
 # ==============================================================================
 # 3. GIAO DIỆN TƯƠNG TÁC
 # ==============================================================================
 php_version="8.3"
-mariadb_version="10.11"
+if [[ "$OS_VERSION_ID" == "26.04" ]]; then
+  mariadb_version="11.4"
+else
+  mariadb_version="10.11"
+fi
 
 if [[ "$UNATTENDED" -eq 0 ]]; then
   _step "Đang quét danh sách phiên bản MariaDB từ máy chủ"
-  rest_api_mariadb_verison=$(curl -s "https://downloads.mariadb.org/rest-api/mariadb" | tr "}" "\n" | grep '"release_support_type": "Long Term Support"' | grep '"release_status": "Stable"' | sed -E 's/.*"release_name": "([^"]+)".*/\1/' || true)
+  rest_api_mariadb_verison="$(curl -s --connect-timeout 8 --max-time 15 "https://downloads.mariadb.org/rest-api/mariadb" 2>/dev/null | tr "}" "\n" | grep '"release_support_type": "Long Term Support"' | grep '"release_status": "Stable"' | sed -E 's/.*"release_name": "([^"]+)".*/\1/' || true)"
 
   clear 2>/dev/null || true
 
@@ -256,47 +303,31 @@ if [[ "$UNATTENDED" -eq 0 ]]; then
   echo -e "${C_CYAN}│${C_RESET} ${C_BOLD_WHITE}BẠN HÃY LỰA CHỌN PHIÊN BẢN MARIADB MUỐN SỬ DỤNG${C_RESET}                      ${C_CYAN}│${C_RESET}"
   echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────┤${C_RESET}"
 
+  recommended_mdb="$mariadb_version"
   if [[ -n "${rest_api_mariadb_verison:-}" ]]; then
     mapfile -t selects <<<"$rest_api_mariadb_verison"
-    for i in "${!selects[@]}"; do
-      if [[ "${selects[$i]}" == "10.11" ]]; then
-        printf "${C_CYAN}│${C_RESET}  ${C_GREEN}[%d]${C_RESET} Phiên bản: %-10s ${C_YELLOW}(LTS - Khuyên dùng)%-23s${C_CYAN}│${C_RESET}\n" "$((i + 1))" "${selects[$i]}" ""
-      else
-        printf "${C_CYAN}│${C_RESET}  ${C_GREEN}[%d]${C_RESET} Phiên bản: %-52s ${C_CYAN}│${C_RESET}\n" "$((i + 1))" "${selects[$i]}"
-      fi
-    done
-    echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
-
-    while true; do
-      read -rp " ➜ Nhập lựa chọn của bạn [1-${#selects[@]}]: " choice
-      if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#selects[@]})); then
-        mariadb_version="${selects[$((choice - 1))]}"
-        break
-      else
-        echo -e "${C_YELLOW} ⚠ Lựa chọn không hợp lệ, vui lòng nhập lại!${C_RESET}"
-      fi
-    done
   else
-    options=("11.4" "10.11" "10.6")
-    for i in "${!options[@]}"; do
-      if [[ "${options[$i]}" == "10.11" ]]; then
-        printf "${C_CYAN}│${C_RESET}  ${C_GREEN}[%d]${C_RESET} Phiên bản: %-10s ${C_YELLOW}(LTS - Khuyên dùng)%-23s${C_CYAN}│${C_RESET}\n" "$((i + 1))" "${options[$i]}" ""
-      else
-        printf "${C_CYAN}│${C_RESET}  ${C_GREEN}[%d]${C_RESET} Phiên bản: %-52s ${C_CYAN}│${C_RESET}\n" "$((i + 1))" "${options[$i]}"
-      fi
-    done
-    echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
-
-    while true; do
-      read -rp " ➜ Nhập lựa chọn của bạn [1-${#options[@]}]: " choice
-      if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#options[@]})); then
-        mariadb_version="${options[$((choice - 1))]}"
-        break
-      else
-        echo -e "${C_YELLOW} ⚠ Lựa chọn không hợp lệ, vui lòng nhập lại!${C_RESET}"
-      fi
-    done
+    selects=("11.8" "11.4" "10.11")
   fi
+
+  for i in "${!selects[@]}"; do
+    if [[ "${selects[$i]}" == "$recommended_mdb" ]]; then
+      printf "${C_CYAN}│${C_RESET}  ${C_GREEN}[%d]${C_RESET} Phiên bản: %-10s ${C_YELLOW}(LTS - Khuyên dùng)%-23s${C_CYAN}│${C_RESET}\n" "$((i + 1))" "${selects[$i]}" ""
+    else
+      printf "${C_CYAN}│${C_RESET}  ${C_GREEN}[%d]${C_RESET} Phiên bản: %-52s ${C_CYAN}│${C_RESET}\n" "$((i + 1))" "${selects[$i]}"
+    fi
+  done
+  echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
+
+  while true; do
+    read -rp " ➜ Nhập lựa chọn của bạn [1-${#selects[@]}]: " choice
+    if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#selects[@]})); then
+      mariadb_version="${selects[$((choice - 1))]}"
+      break
+    else
+      echo -e "${C_YELLOW} ⚠ Lựa chọn không hợp lệ, vui lòng nhập lại!${C_RESET}"
+    fi
+  done
   _success "Đã chọn MariaDB bản: ${C_BOLD_WHITE}$mariadb_version${C_RESET}"
 
   echo ""
@@ -350,42 +381,38 @@ sleep 2
 # ==============================================================================
 _step "Cấu hình tương thích & Tối ưu hóa trình quản lý APT"
 
-# ==============================================================================
-# TẠO SWAP ĐĨA TẠM (/var/swap.1) CHO VPS <= 1GB RAM ĐỂ CHỐNG OOM (MÃ LỖI 137)
-# (File /var/swap.1 này sẽ được ZRAM tự động tắt và xóa sạch ở cuối quá trình cài)
-# ==============================================================================
-# tình huống người dùng mua VPS dung lượng ram quá ít RAM và mà hãng VPS templates họ không đóng giúp sẵn swap, khi apt upgrade và apt update nó chạy cũng đốt khá nhiều ram nếu tình huống ít ram thật mà không có swap cứu hộ thì dễ bị OOM
+# Tạo Swap đĩa tạm (/var/swap.1) cho VPS <= 1GB RAM để chống OOM (mã lỗi 137) khi apt upgrade
+# File /var/swap.1 sẽ được ZRAM tự động tắt và xóa sạch ở cuối quá trình cài
 wptt_init_temp_swap_install() {
   local ram_kb ram_mb swap_kb swap_mb free_disk_mb
-  ram_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 2097152)
+  ram_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 2097152)"
   ram_mb=$((ram_kb / 1024))
-  swap_kb=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  swap_kb="$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
   swap_mb=$((swap_kb / 1024))
 
-  # Nếu VPS <= 1GB RAM (thực tế ~960MB - 1250MB) và Swap hiện tại < 512MB
   if ((ram_mb <= 1250 && swap_mb < 512)); then
-    # Kiểm tra ổ cứng còn trống tối thiểu 3GB mới tạo Swap tạm
-    free_disk_mb=$(df -Pm / | awk 'NR==2 {print $4}' 2>/dev/null || echo 0)
+    free_disk_mb="$(df -Pm / | awk 'NR==2 {print $4}' 2>/dev/null || echo 0)"
     if ((free_disk_mb >= 3072)) && [[ ! -f /var/swap.1 ]]; then
       (
         umask 077
         /bin/dd if=/dev/zero of=/var/swap.1 bs=1M count=1024 status=none 2>/dev/null || true
-        chmod 600 /var/swap.1 2>/dev/null || true
+        chmod 600 -- /var/swap.1 2>/dev/null || true
         /sbin/mkswap /var/swap.1 >/dev/null 2>&1 || true
         /sbin/swapon /var/swap.1 >/dev/null 2>&1 || true
       ) || true
 
       if ! swapon --show=NAME 2>/dev/null | grep -q '^/var/swap.1$'; then
-        rm -f -- /var/swap.1 2>/dev/null || true
+        /bin/rm -f -- /var/swap.1 2>/dev/null || true
       fi
     fi
 
-    # Xả bộ nhớ đệm (PageCache) tồn đọng của cloud-init trước khi chạy dnf update
+    # Xả PageCache tồn đọng của cloud-init trước khi chạy apt-get upgrade
     sync 2>/dev/null || true
     echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
   fi
 }
 wptt_init_temp_swap_install
+
 # Tắt cảnh báo APT CLI
 echo 'Binary::apt::Apt::Cmd::Disable-Script-Warning "true";' >/etc/apt/apt.conf.d/no_script_warning
 
@@ -393,9 +420,9 @@ wptt_run env DEBIAN_FRONTEND=noninteractive apt-get update -y
 _success "Tối ưu và cập nhật Repositories APT hoàn tất"
 
 _step "Cập nhật hệ điều hành (OS Upgrade) an toàn"
-ROOT_DEV=$(df -P / | tail -1 | awk '{print $1}')
-BOOT_DEV=$(df -P /boot | tail -1 | awk '{print $1}')
-if [ "$ROOT_DEV" != "$BOOT_DEV" ]; then
+ROOT_DEV="$(df -P / | tail -n 1 | awk '{print $1}')"
+BOOT_DEV="$(df -P /boot | tail -n 1 | awk '{print $1}')"
+if [[ "$ROOT_DEV" != "$BOOT_DEV" ]]; then
   packages_to_hold=(linux-generic linux-image-generic linux-headers-generic grub-pc grub-efi-amd64 grub-common shim-signed intel-microcode)
   apt-mark hold "${packages_to_hold[@]}" >/dev/null 2>&1 || true
 fi
@@ -404,23 +431,26 @@ wptt_run env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
 _success "Hệ điều hành đã được nâng cấp"
 
 _step "Dọn dẹp các dịch vụ rác và xung đột"
-rbb_services=(apache2 httpd nginx postfix acpid sendmail xfs autofs isdn nfslock apmd yum-cron php-fpm php-common ufw fail2ban cockpit)
+rbb_services=(apache2 httpd nginx postfix acpid sendmail xfs autofs isdn nfslock apmd yum-cron php-fpm php-common ufw firewalld fail2ban cockpit)
 for svc in "${rbb_services[@]}"; do
   systemctl stop "$svc" >>"$LOG_FILE" 2>&1 || true
   systemctl disable "$svc" >>"$LOG_FILE" 2>&1 || true
-  killall -9 "$svc" >>"$LOG_FILE" 2>&1 || true
+  pkill -9 -x "$svc" >>"$LOG_FILE" 2>&1 || true
   env DEBIAN_FRONTEND=noninteractive apt-get remove -y "$svc" >>"$LOG_FILE" 2>&1 || true
 done
 _success "Dọn dẹp hệ thống sạch sẽ"
 
 _step "Cài đặt thư viện cốt lõi"
-# Dùng apt-get install -y --ignore-missing thay vì dnf strict=0
-wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --ignore-missing language-pack-en locales nano wget zip unzip curl git certbot openssl bc python3 vim pv tar gnupg2 fzf ipset ncurses-bin cron
+wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+  ca-certificates gnupg apt-transport-https \
+  language-pack-en locales nano wget zip unzip curl git certbot openssl bc python3 vim pv tar fzf ipset ncurses-bin cron
 systemctl enable --now cron >>"$LOG_FILE" 2>&1 || true
 _success "Cài đặt thư viện lõi thành công"
 
-rm -rf -- /var/lib/sss/db/* || true
-systemctl restart sssd >>"$LOG_FILE" 2>&1 || true
+if [[ -d /var/lib/sss/db ]]; then
+  /bin/rm -rf -- /var/lib/sss/db/* || true
+  systemctl restart sssd >>"$LOG_FILE" 2>&1 || true
+fi
 
 # ==============================================================================
 # 5. KERNEL TCP & TỐI ƯU HIỆU SUẤT TẦNG THẤP
@@ -441,48 +471,43 @@ mem_total_mb=$((mem_total_kb / 1024))
 ((mem_total_mb <= 0)) && mem_total_mb=1024
 
 if ((mem_total_mb <= 768)); then
-  # VPS 512MB RAM: Giữ VFS_PRESSURE=100 để Slab dentry không chiếm RAM của MariaDB
   CONNTRACK_MAX=65536
   CONNTRACK_HASHSIZE=16384
   MIN_FREE_KB=16384
   MAX_TW_BUCKETS=65536
   TCP_MAX_MEM=8388608
   VFS_PRESSURE=100
-  DIRTY_BG_BYTES=16777216  # 16MB
-  DIRTY_MAX_BYTES=67108864 # 64MB
+  DIRTY_BG_BYTES=16777216
+  DIRTY_MAX_BYTES=67108864
 elif ((mem_total_mb <= 1536)); then
-  # VPS 1GB RAM
   CONNTRACK_MAX=131072
   CONNTRACK_HASHSIZE=32768
   MIN_FREE_KB=32768
   MAX_TW_BUCKETS=131072
   TCP_MAX_MEM=16777216
   VFS_PRESSURE=100
-  DIRTY_BG_BYTES=33554432   # 32MB
-  DIRTY_MAX_BYTES=134217728 # 128MB
+  DIRTY_BG_BYTES=33554432
+  DIRTY_MAX_BYTES=134217728
 elif ((mem_total_mb <= 4096)); then
-  # VPS 2GB - 4GB RAM: Giảm VFS_PRESSURE xuống 60 để ưu tiên giữ cache cây thư mục WordPress
   CONNTRACK_MAX=262144
   CONNTRACK_HASHSIZE=65536
   MIN_FREE_KB=65536
   MAX_TW_BUCKETS=262144
   TCP_MAX_MEM=16777216
   VFS_PRESSURE=60
-  DIRTY_BG_BYTES=67108864   # 64MB
-  DIRTY_MAX_BYTES=268435456 # 256MB
+  DIRTY_BG_BYTES=67108864
+  DIRTY_MAX_BYTES=268435456
 else
-  # Máy chủ > 4GB RAM: Giữ chặt cấu trúc inode/dentry của WordPress trên RAM (VFS_PRESSURE=50)
   CONNTRACK_MAX=524288
   CONNTRACK_HASHSIZE=131072
   MIN_FREE_KB=65536
   MAX_TW_BUCKETS=1440000
   TCP_MAX_MEM=33554432
   VFS_PRESSURE=50
-  DIRTY_BG_BYTES=134217728  # 128MB
-  DIRTY_MAX_BYTES=536870912 # 512MB
+  DIRTY_BG_BYTES=134217728
+  DIRTY_MAX_BYTES=536870912
 fi
 
-# Tự động nhận diện ZRAM (kể cả khi bước cài đặt ZRAM chạy ở phía sau trong bộ cài): kiểm tra xem hệ thống có support zram không
 if [[ -d /sys/block/zram0 ]] ||
   [[ -f /etc/systemd/zram-generator.conf ]] ||
   [[ -f /etc/default/zramswap ]] ||
@@ -501,12 +526,12 @@ fi
 web_user="nobody"
 
 cat >/etc/security/limits.d/99-wptangtoc.conf <<EOF
-*          soft    nofile    524288
-*          hard    nofile    524288
+-          soft    nofile    524288
+-          hard    nofile    524288
 root       soft    nofile    524288
 root       hard    nofile    524288
-*          soft    nproc     16384
-*          hard    nproc     16384
+-          soft    nproc     16384
+-          hard    nproc     16384
 ${web_user}     soft    nproc     32768
 ${web_user}     hard    nproc     32768
 root       soft    nproc     unlimited
@@ -515,7 +540,7 @@ EOF
 chmod 644 /etc/security/limits.d/99-wptangtoc.conf
 
 if [[ -f /etc/security/limits.d/20-nproc.conf ]]; then
-  /bin/rm -f /etc/security/limits.d/20-nproc.conf
+  /bin/rm -f -- /etc/security/limits.d/20-nproc.conf
 fi
 
 cat >/etc/systemd/system.conf.d/99-wptangtoc-limits.conf <<'EOF'
@@ -554,7 +579,7 @@ EOF
     TCP_CC="cubic"
   fi
 
-  /bin/rm -f /etc/sysctl.d/101-sysctl.conf
+  /bin/rm -f -- /etc/sysctl.d/101-sysctl.conf
 
   cat >/etc/sysctl.d/99-wptangtoc-ols.conf <<EOF
 # ==============================================================================
@@ -712,7 +737,7 @@ EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable --now wptt-disable-thp.service >>"${LOG_FILE:-/dev/null}" 2>&1 || true
 
-  # 5. Đồng bộ Tuned Profile: Ghi đè cả dirty_ratio=0 của latency-performance để bảo toàn dirty_bytes
+  # 5. Đồng bộ Tuned Profile (nếu cài tuned)
   if command -v tuned-adm >/dev/null 2>&1; then
     /bin/mkdir -p /etc/tuned/wptangtoc-performance 2>/dev/null
     cat >/etc/tuned/wptangtoc-performance/tuned.conf <<EOF
@@ -745,18 +770,15 @@ _success "Tối ưu Kernel Linux, ZRAM, Network (BBR/HTTP3) & I/O hoàn tất"
 # 6. TÍNH TOÁN CẤU HÌNH RAM/CPU THEO TỶ LỆ
 # ==============================================================================
 work_cpucore='1024'
-cpucore=$(grep -c ^processor /proc/cpuinfo || echo 1)
+cpucore="$(grep -c ^processor /proc/cpuinfo || echo 1)"
 max_client=$((work_cpucore * cpucore * 2))
 max_client_max=$((work_cpucore * cpucore * 3))
-max_client_php=$((work_cpucore * cpucore / 8))
-tong_ram_byte=$(awk '/MemTotal/ {print $2}' /proc/meminfo || echo 2048000)
-rong_ram_mb=$((tong_ram_byte / 1024))
+rong_ram_mb="$mem_total_mb"
 tong_ram_mb_db=$((rong_ram_mb / 4))
 tong_ram_gb=$((rong_ram_mb / 1024))
 [[ "$tong_ram_gb" -eq 0 ]] && tong_ram_gb=1
 db_table_size=$((tong_ram_gb * 64))
 buffer_db=$((rong_ram_mb / 6))
-gioi_han_tien_trinh_bao_loi_503=$((max_client / 8))
 core_tien_lsphp_child=$((cpucore * 2))
 
 # ==============================================================================
@@ -765,56 +787,50 @@ core_tien_lsphp_child=$((cpucore * 2))
 WPTT_AES_DIR="/etc/wptt-aes"
 WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
 if [[ ! -d "$WPTT_AES_DIR" ]]; then
-  mkdir -p "$WPTT_AES_DIR"
-  chmod 700 "$WPTT_AES_DIR"
+  /bin/mkdir -p -- "$WPTT_AES_DIR"
+  chmod 700 -- "$WPTT_AES_DIR"
 fi
 if [[ ! -f "$WPTT_KEY_FILE" ]]; then
-  old_umask=$(umask)
-  umask 077
-  openssl rand -base64 48 >"$WPTT_KEY_FILE"
-  umask "$old_umask"
+  (
+    umask 077
+    openssl rand -base64 48 >"$WPTT_KEY_FILE"
+  )
+  chmod 600 -- "$WPTT_KEY_FILE"
 fi
 
 # ==============================================================================
 # 8. CÀI ĐẶT MARIADB (IDEMPOTENCY FIX + UBUNTU REPO SCRIPT)
 # ==============================================================================
-# _step "Cấu hình Repository và cài đặt MariaDB $mariadb_version"
-
 _step "Cấu hình Repository và cài đặt MariaDB $mariadb_version"
 
 setup_script="${WPTT_SECURE_TMP}/mariadb_repo_setup"
 setup_sha256="${WPTT_SECURE_TMP}/mariadb_repo_setup.sha256"
 
-# 1. Tải script và tệp checksum SHA256 chính thức từ MariaDB CDN (chặn HTTP lỗi và giới hạn thời gian)
 wptt_run curl --fail --silent --show-error --location --max-time 60 -o "$setup_script" "https://dlm.mariadb.com/MariaDB/mariadb_repo_setup"
 wptt_run curl --fail --silent --show-error --location --max-time 30 -o "$setup_sha256" "https://dlm.mariadb.com/MariaDB/mariadb_repo_setup.sha256"
 
-# 2. Xác thực định dạng và đối chiếu SHA256 trước khi cấp quyền thực thi
 if ! grep -Eq '^[0-9a-fA-F]{64}[[:space:]]+\*?mariadb_repo_setup$' "$setup_sha256"; then
-  rm -f -- "${setup_script:?}" "${setup_sha256:?}"
+  /bin/rm -f -- "${setup_script:?}" "${setup_sha256:?}"
   _error "Tệp checksum mariadb_repo_setup.sha256 không hợp lệ."
 fi
 if ! (cd "$WPTT_SECURE_TMP" && sha256sum -c --status mariadb_repo_setup.sha256); then
-  rm -f -- "${setup_script:?}" "${setup_sha256:?}"
+  /bin/rm -f -- "${setup_script:?}" "${setup_sha256:?}"
   _error "Xác thực SHA256 cho mariadb_repo_setup thất bại! Hủy cài đặt để bảo vệ hệ thống."
 fi
 
-# 3. Cấp quyền và thực thi sau khi đã xác thực toàn vẹn
-chmod 700 "$setup_script"
+chmod 700 -- "$setup_script"
 wptt_run "$setup_script" --mariadb-server-version="mariadb-${mariadb_version}"
-
-# 4. Dọn dẹp chiến trường
-rm -f -- "${setup_script:?}" "${setup_sha256:?}"
+/bin/rm -f -- "${setup_script:?}" "${setup_sha256:?}"
 
 wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server mariadb-client
 
 systemctl enable --now mariadb.service >>"$LOG_FILE" 2>&1 || true
 
 if command -v apt-mark >/dev/null 2>&1; then
-  apt-mark hold mariadb-server mariadb-client >/dev/null 2>&1
+  apt-mark hold mariadb-server mariadb-client >/dev/null 2>&1 || true
 fi
 
-db_root_password=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 32)
+db_root_password="$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 32)"
 mariadb <<EOF
 use mysql;
 CREATE USER IF NOT EXISTS 'wordpressadmin'@'localhost' IDENTIFIED BY '$db_root_password';
@@ -824,12 +840,12 @@ DROP USER IF EXISTS 'root'@'localhost';
 FLUSH PRIVILEGES;
 EOF
 
-# Tạo /etc/mysql/debian.cnf an toàn với umask 077 ngay từ lúc khởi tạo và chmod 600
-mkdir -p /etc/mysql
+# Tạo /etc/mysql/debian.cnf an toàn với umask 077 ngay từ lúc khởi tạo
+/bin/mkdir -p /etc/mysql
 (
   umask 077
-  tmp_debian_cnf=$(mktemp /etc/mysql/.debian.cnf.XXXXXX)
-  trap 'rm -f -- "${tmp_debian_cnf:-}"' EXIT
+  tmp_debian_cnf="$(mktemp /etc/mysql/.debian.cnf.XXXXXX)"
+  trap '/bin/rm -f -- "${tmp_debian_cnf:-}"' EXIT
   cat >"$tmp_debian_cnf" <<EOF
 [client]
 host     = localhost
@@ -840,9 +856,9 @@ host     = localhost
 user     = wordpressadmin
 password = $db_root_password
 EOF
-  chmod 600 "$tmp_debian_cnf"
-  chown root:root "$tmp_debian_cnf"
-  mv -fT "$tmp_debian_cnf" /etc/mysql/debian.cnf
+  chmod 600 -- "$tmp_debian_cnf"
+  chown root:root -- "$tmp_debian_cnf"
+  /bin/mv -fT -- "$tmp_debian_cnf" /etc/mysql/debian.cnf
   trap - EXIT
 )
 chmod 600 /etc/mysql/debian.cnf
@@ -850,84 +866,81 @@ chmod 600 /etc/mysql/debian.cnf
 _success "MariaDB cài đặt và tối ưu bảo mật hoàn tất"
 
 # ==============================================================================
-# 9. FIREWALL & LITESPEED & PHP EXTENSIONS (UBUNTU)
+# 9. LITESPEED & PHP EXTENSIONS (UBUNTU 22.04 / 24.04 / 26.04)
 # ==============================================================================
-# _step "Cấu hình Firewalld (Mở Port Web: 80/tcp, 443/tcp, 443/udp)"
-systemctl unmask firewalld >>"$LOG_FILE" 2>&1 || true
-systemctl enable --now firewalld >>"$LOG_FILE" 2>&1 || true
-systemctl mask ip6tables iptables >>"$LOG_FILE" 2>&1 || true
-# firewall-cmd --zone=public --add-service=http --add-service=https --permanent >>"$LOG_FILE" 2>&1 || true
-# firewall-cmd --zone=public --add-port=443/udp --permanent >>"$LOG_FILE" 2>&1 || true
-# firewall-cmd --reload >>"$LOG_FILE" 2>&1 || true
-# _success "Tường lửa đã kích hoạt, các cổng giao tiếp Web đã mở"
-
 _step "Cài đặt Repository & Môi trường OpenLiteSpeed"
-mkdir -p /etc/wptt/ /etc/wptt/vhost /etc/wptt-user
+/bin/mkdir -p /etc/wptt /etc/wptt/vhost /etc/wptt-user
 
 wptt_run bash -c '
 set -Eeuo pipefail
 
-# 1. Trích xuất OS Info an toàn từ /etc/os-release
 if [[ -f /etc/os-release ]]; then
-    # shellcheck source=/dev/null
-    . /etc/os-release
+  # shellcheck source=/dev/null
+  . /etc/os-release
 else
-    echo "Lỗi: Không thể xác định hệ điều hành (thiếu /etc/os-release)." >&2
-    exit 1
+  echo "Lỗi: Không thể xác định hệ điều hành (thiếu /etc/os-release)." >&2
+  exit 1
 fi
 
-# Chốt chặn: Chỉ thực thi nếu đúng là Ubuntu
 if [[ "${ID:-}" != "ubuntu" ]]; then
-    exit 0
+  exit 0
 fi
 
-# 2. Xác thực phiên bản & codename theo whitelist
 codename="${VERSION_CODENAME:-}"
 if [[ ! "$codename" =~ ^[a-z0-9-]+$ ]]; then
-    echo "Lỗi: VERSION_CODENAME không hợp lệ: ${codename}" >&2
-    exit 1
-fi
-if [[ "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" ]]; then
-    echo "Cảnh báo: Phiên bản Ubuntu ${VERSION_ID:-unknown} (${codename}) có thể chưa được hỗ trợ chính thức." >&2
+  echo "Lỗi: VERSION_CODENAME không hợp lệ: ${codename}" >&2
+  exit 1
 fi
 
-# 3. Cấu hình trực tiếp LiteSpeed APT repository + ghim GPG fingerprint RSA-4096 (không thực thi script từ xa)
+case "${VERSION_ID:-}" in
+  22.04 | 24.04 | 26.04) ;;
+  *)
+    echo "Cảnh báo: Phiên bản Ubuntu ${VERSION_ID:-unknown} (${codename}) có thể chưa được hỗ trợ chính thức." >&2
+    ;;
+esac
+
+# Kiểm tra kho APT LiteSpeed đã hỗ trợ codename hiện tại trước khi cấu hình (tránh trộn ABI khác bản OS)
+readonly LS_RELEASE_URL="https://rpms.litespeedtech.com/debian/dists/${codename}/Release"
+if ! curl --fail --silent --head --location --max-time 15 "$LS_RELEASE_URL" >/dev/null 2>&1; then
+  echo "Lỗi: Kho APT LiteSpeed chưa phát hành nhánh cho Ubuntu ${VERSION_ID:-unknown} (${codename}) tại ${LS_RELEASE_URL}." >&2
+  exit 1
+fi
+
+# Cấu hình trực tiếp LiteSpeed APT repository + ghim GPG fingerprint RSA-4096
 readonly EXPECTED_LS_FPR="3E892522DB44E1B063D366C5011AA62DEDA1F085"
 readonly LS_KEY_URL="https://rpms.litespeedtech.com/debian/lst_repo.gpg"
 readonly LS_KEYRING="/etc/apt/keyrings/litespeed-archive-keyring.gpg"
 readonly LS_LIST="/etc/apt/sources.list.d/lst_debian_repo.list"
 
-tmp_key=$(mktemp -p "${WPTT_SECURE_TMP:?}" litespeed_gpg.XXXXXX)
-tmp_list=$(mktemp -p "${WPTT_SECURE_TMP:?}" litespeed_list.XXXXXX)
+tmp_key="$(mktemp -p "${WPTT_SECURE_TMP:?}" litespeed_gpg.XXXXXX)"
+tmp_list="$(mktemp -p "${WPTT_SECURE_TMP:?}" litespeed_list.XXXXXX)"
 cleanup_ls_repo() {
-    rm -f -- "${tmp_key:-}" "${tmp_list:-}"
+  /bin/rm -f -- "${tmp_key:-}" "${tmp_list:-}"
 }
 trap cleanup_ls_repo EXIT
 
 curl --fail --silent --show-error --location --max-time 30 -o "$tmp_key" "$LS_KEY_URL"
 if [[ ! -s "$tmp_key" ]]; then
-    echo "Lỗi: Tệp khóa GPG LiteSpeed rỗng." >&2
-    exit 1
+  echo "Lỗi: Tệp khóa GPG LiteSpeed rỗng." >&2
+  exit 1
 fi
 
-# Chỉ chấp nhận đúng 1 khóa chính khớp fingerprint đã ghim
-primary_fprs=$(gpg --show-keys --with-colons "$tmp_key" 2>/dev/null | awk -F: '\''$1=="pub"{want=1; next} want && $1=="fpr"{print $10; want=0}'\'')
+primary_fprs="$(gpg --show-keys --with-colons "$tmp_key" 2>/dev/null | awk -F: '\''$1=="pub"{want=1; next} want && $1=="fpr"{print $10; want=0}'\'')"
 if [[ "$primary_fprs" != "$EXPECTED_LS_FPR" ]]; then
-    echo "Lỗi bảo mật: GPG fingerprint của LiteSpeed không khớp! Kỳ vọng: ${EXPECTED_LS_FPR}, nhận được: ${primary_fprs:-<rỗng>}" >&2
-    exit 1
+  echo "Lỗi bảo mật: GPG fingerprint của LiteSpeed không khớp! Kỳ vọng: ${EXPECTED_LS_FPR}, nhận được: ${primary_fprs:-<rỗng>}" >&2
+  exit 1
 fi
 
 install -d -m 0755 /etc/apt/keyrings
 install -m 0644 -o root -g root "$tmp_key" "$LS_KEYRING"
 
-# Ghi tệp .list nguyên tử với signed-by và HTTPS
 cat >"$tmp_list" <<EOF
 deb [signed-by=${LS_KEYRING}] https://rpms.litespeedtech.com/debian/ ${codename} main
 #deb [signed-by=${LS_KEYRING}] https://rpms.litespeedtech.com/edge/debian/ ${codename} main
 EOF
-chmod 644 "$tmp_list"
-chown root:root "$tmp_list"
-mv -fT "$tmp_list" "$LS_LIST"
+chmod 644 -- "$tmp_list"
+chown root:root -- "$tmp_list"
+/bin/mv -fT -- "$tmp_list" "$LS_LIST"
 
 DEBIAN_FRONTEND=noninteractive apt-get update -qq
 '
@@ -938,53 +951,71 @@ wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y openlitespeed
 _success "Cài đặt OpenLiteSpeed hoàn tất"
 
 _step "Tạo User và phân quyền WebRoot"
-random_suffix=$(openssl rand -base64 32 | tr -dc 'a-z0-9' | head -c 3)
+random_suffix="$(openssl rand -base64 32 | tr -dc 'a-z0-9' | head -c 3)"
 USER="${NAME//[-._]/$random_suffix}"
-USER=$(echo "$USER" | cut -c 1-30)
+USER="${USER:0:30}"
 if ! id "$USER" &>/dev/null; then
   useradd -m -d "/usr/local/lsws/$NAME" -s /sbin/nologin "$USER" >/dev/null 2>&1 || true
 fi
 usermod -L "$USER" >/dev/null 2>&1 || true
 _success "Khởi tạo User hoàn tất"
 
-_step "Biên dịch LSPHP $php_version và Extensions (Ubuntu)"
-php_ver_chon=${php_version//[-._]/}
-# Gói PHP trên Debian/Ubuntu có khác biệt, gộp vào lệnh duy nhất. Bỏ qua các module lõi đã tích hợp.
+_step "Cài đặt LSPHP $php_version và Extensions (Ubuntu)"
+php_ver_chon="${php_version//[-._]/}"
 
-extensions=(gd mysql opcache imap intl curl common pecl-igbinary igbinary)
+# 1. Cài gói lõi lsphp bắt buộc (không nuốt lỗi bằng || true)
+if ! apt-cache show "lsphp${php_ver_chon}" >/dev/null 2>&1; then
+  _error "Kho LiteSpeed cho Ubuntu ${OS_VERSION_ID} (${OS_CODENAME}) chưa có gói lsphp${php_ver_chon}."
+fi
+wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y "lsphp${php_ver_chon}"
 
-wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y --ignore-missing lsphp"${php_ver_chon}" "${extensions[@]/#/lsphp${php_ver_chon}-}" >/dev/null 2>&1 || true
+# 2. Lọc chỉ các extension thực sự tồn tại trên kho APT của bản Ubuntu hiện tại
+candidate_exts=(common mysql curl intl opcache igbinary imagick gd imap)
+valid_ext_pkgs=()
+for ext in "${candidate_exts[@]}"; do
+  pkg="lsphp${php_ver_chon}-${ext}"
+  if apt-cache show "$pkg" >/dev/null 2>&1; then
+    valid_ext_pkgs+=("$pkg")
+  fi
+done
+if ((${#valid_ext_pkgs[@]} > 0)); then
+  wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y "${valid_ext_pkgs[@]}"
+fi
 
-ln -sf /usr/local/lsws/lsphp"${php_ver_chon}"/bin/lsphp /usr/local/lsws/fcgi-bin/lsphp"${php_ver_chon}" || true
-ln -sf /usr/local/lsws/lsphp"${php_ver_chon}"/bin/lsphp /usr/local/lsws/fcgi-bin/lsphp5 || true
-ln -sf /usr/local/lsws/lsphp"${php_ver_chon}"/bin/php /usr/bin/php || true
-_success "LSPHP biên dịch hoàn tất"
+if [[ ! -x "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" ]]; then
+  _error "Không tìm thấy binary /usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp sau khi cài đặt."
+fi
+
+ln -sf "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" "/usr/local/lsws/fcgi-bin/lsphp${php_ver_chon}"
+ln -sf "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" "/usr/local/lsws/fcgi-bin/lsphp5"
+ln -sf "/usr/local/lsws/lsphp${php_ver_chon}/bin/php" /usr/bin/php
+_success "LSPHP $php_version cài đặt hoàn tất"
 
 systemctl enable --now lsws >>"$LOG_FILE" 2>&1 || true
 
 _step "Khởi tạo tài khoản quản trị Admin Console"
-touch /usr/local/lsws/conf/disablewebconsole #tắt luôn webadmin theo mặc định cho an toàn bảo mật
-Webadmin_Pass=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)
-id_ols_admin=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)
-Encrypt_string=$(/usr/local/lsws/admin/fcgi-bin/admin_php -q /usr/local/lsws/admin/misc/htpasswd.php "${Webadmin_Pass}" || true)
-echo "$id_ols_admin:$Encrypt_string" >/usr/local/lsws/admin/conf/htpasswd
+touch /usr/local/lsws/conf/disablewebconsole
+Webadmin_Pass="$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)"
+id_ols_admin="$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)"
+Encrypt_string="$(/usr/local/lsws/admin/fcgi-bin/admin_php -q /usr/local/lsws/admin/misc/htpasswd.php "${Webadmin_Pass}" || true)"
+printf '%s:%s\n' "$id_ols_admin" "$Encrypt_string" >/usr/local/lsws/admin/conf/htpasswd
 _success "Tài khoản OLS WebGUI cấu hình thành công"
 
 # ==============================================================================
 # 10. TẠO CẤU HÌNH LITESPEED
 # ==============================================================================
 _step "Sinh cấu hình Litespeed HTTPD & VHOST Auto-tune"
-if [ "$rong_ram_mb" -le 1200 ]; then
+if ((rong_ram_mb <= 1200)); then
   BUFFER_SIZE="60M"
   MMAP_CACHE_SIZE="20M"
   KA_TIMEOUT="15"
   KA_REQS="1000"
-elif [ "$rong_ram_mb" -le 2500 ]; then
+elif ((rong_ram_mb <= 2500)); then
   BUFFER_SIZE="120M"
   MMAP_CACHE_SIZE="40M"
   KA_TIMEOUT="30"
   KA_REQS="3000"
-elif [ "$rong_ram_mb" -le 4500 ]; then
+elif ((rong_ram_mb <= 4500)); then
   BUFFER_SIZE="180M"
   MMAP_CACHE_SIZE="80M"
   KA_TIMEOUT="45"
@@ -1123,7 +1154,7 @@ extprocessor lsphp {
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
-  path                    /usr/local/lsws/lsphp83/bin/lsphp
+  path                    /usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp
   backlog                 100
   instances               1
   memSoftLimit            2048M
@@ -1249,36 +1280,29 @@ vhTemplate EasyRailsWithSuEXEC {
 }
 EOF
 
-# Mặc định OLS sẽ dùng Namespace 2 (Cách ly an toàn nhất) cho máy vật lý / KVM
+# Mặc định OLS dùng Namespace 2 cho máy vật lý / KVM; hạ về 1 cho ảo hóa container
 lsapi_namespace="2"
-
-# 1. Kiểm tra ảo hóa AN TOÀN (Nuốt lỗi bằng || true)
-# Không gán thẳng biến từ subshell nếu có khả năng lệnh trong subshell văng exit code > 0
 virt_type="unknown"
 if command -v systemd-detect-virt >/dev/null 2>&1; then
-  # Nếu lệnh thất bại (chạy trên máy vật lý), gán "none" thay vì báo lỗi
-  virt_type=$(systemd-detect-virt 2>/dev/null || echo "none")
+  virt_type="$(systemd-detect-virt 2>/dev/null || echo "none")"
 fi
 
-# 2. Xử lý Logic chuyển đổi an toàn (Dùng case esac thay vì [[ ... =~ ]] phức tạp)
 case "${virt_type}" in
-lxc | lxd | openvz | docker | container | wsl)
-  lsapi_namespace="1"
-  ;;
-*)
-  # Nếu không bắt được bằng systemd, kiểm tra fallback bằng file hoặc biến môi trường
-  if [[ -f /proc/user_beancounters ]] ||
-    [[ "${GITHUB_ACTIONS:-}" == "true" ]] ||
-    [[ "${CI:-}" == "true" ]]; then
+  lxc | lxd | openvz | docker | container | wsl)
     lsapi_namespace="1"
-  fi
-  ;;
+    ;;
+  *)
+    if [[ -f /proc/user_beancounters ]] ||
+      [[ "${GITHUB_ACTIONS:-}" == "true" ]] ||
+      [[ "${CI:-}" == "true" ]]; then
+      lsapi_namespace="1"
+    fi
+    ;;
 esac
-#anh em ảo hóa giá rẻ 1 phần không hỗ trợ namespace
 
-mkdir -p /usr/local/lsws/conf/vhosts/"$NAME"/
-NAMEPHP=${NAME//[-._]/}
-cat >/usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf <<EOF
+/bin/mkdir -p "/usr/local/lsws/conf/vhosts/$NAME"
+NAMEPHP="${NAME//[-._]/}"
+cat >"/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" <<EOF
 docRoot                   /usr/local/lsws/$NAME/html
 vhDomain                  $NAME
 enableGzip                1
@@ -1318,7 +1342,7 @@ extprocessor $NAMEPHP {
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
-  path                    /usr/local/lsws/lsphp83/bin/lsphp
+  path                    /usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp
   backlog                 100
   instances               1
   extUser                 $USER
@@ -1387,19 +1411,19 @@ module cache {
 }
 EOF
 
-chown -hR lsadm:nogroup /usr/local/lsws/conf/vhosts/"$NAME"
-chmod -R 750 /usr/local/lsws/conf/vhosts/"$NAME"
-mkdir -p /usr/local/lsws/"$NAME"/html /usr/local/lsws/"$NAME"/backup-website /usr/local/lsws/"$NAME"/luucache
-chown -hR "$USER":"$USER" /usr/local/lsws/"$NAME"/html /usr/local/lsws/"$NAME"/backup-website
-chown root:root /usr/local/lsws/"$NAME"
-chown nobody:nogroup /usr/local/lsws/"$NAME"/luucache
-chmod 755 /usr/local/lsws/"$NAME" /usr/local/lsws/"$NAME"/html
-chmod 700 /usr/local/lsws/"$NAME"/backup-website
+chown -hR lsadm:nogroup -- "/usr/local/lsws/conf/vhosts/$NAME"
+chmod -R 750 -- "/usr/local/lsws/conf/vhosts/$NAME"
+/bin/mkdir -p "/usr/local/lsws/$NAME/html" "/usr/local/lsws/$NAME/backup-website" "/usr/local/lsws/$NAME/luucache"
+chown -hR "$USER:$USER" -- "/usr/local/lsws/$NAME/html" "/usr/local/lsws/$NAME/backup-website"
+chown root:root -- "/usr/local/lsws/$NAME"
+chown nobody:nogroup -- "/usr/local/lsws/$NAME/luucache"
+chmod 755 -- "/usr/local/lsws/$NAME" "/usr/local/lsws/$NAME/html"
+chmod 700 -- "/usr/local/lsws/$NAME/backup-website"
 
 ssl_dir="/etc/wptt-ssl-tu-ky/$NAME"
 key_file="$ssl_dir/$NAME.key"
 crt_file="$ssl_dir/cert.crt"
-mkdir -p /etc/wptt-ssl-tu-ky/"$NAME"
+/bin/mkdir -p -- "$ssl_dir"
 if /usr/bin/openssl req -x509 -nodes -days 3650 \
   -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
   -keyout "$key_file" \
@@ -1407,15 +1431,13 @@ if /usr/bin/openssl req -x509 -nodes -days 3650 \
   -addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
   -subj "/C=VN/ST=Hanoi/L=Hanoi/O=WPTT/CN=$NAME" \
   >/dev/null 2>&1; then
-
   /bin/chmod 600 -- "$key_file"
   /bin/chmod 644 -- "$crt_file"
 else
-  echo "Khởi tạo SSL tự ký ECDSA cho $NAME bị lỗi"
-  return 1 2>/dev/null || exit 1
+  _error "Khởi tạo SSL tự ký ECDSA P-384 cho $NAME bị lỗi."
 fi
 
-ipv6=$(ip -6 a | grep 'inet6 ' | awk '{print $2}' | sed '/fe80::/d' | grep -v '^::1/' || true)
+ipv6="$(ip -6 a | grep 'inet6 ' | awk '{print $2}' | sed '/fe80::/d' | grep -v '^::1/' || true)"
 if [[ -z "$ipv6" ]]; then
   sed -i -e '/^listener http /,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
   sed -i -e '/^listener https /,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
@@ -1448,7 +1470,7 @@ _success "Cấu hình Litespeed & SSL tự ký đã xong"
 # 11. TỐI ƯU HÓA MARIADB & PHP INI
 # ==============================================================================
 _step "Tối ưu thông số MariaDB và PHP.ini"
-timedatectl set-timezone Asia/Ho_Chi_Minh || true
+timedatectl set-timezone Asia/Ho_Chi_Minh 2>/dev/null || true
 max_connections=$((64 * tong_ram_gb))
 query_cache_type=1
 query_cache_size='50M'
@@ -1466,7 +1488,7 @@ fi
 cat >/etc/mysql/my.cnf <<EOF
 [mysqld]
 key_buffer_size = ${buffer_db}M
-table_cache = 2000
+table_open_cache = 2000
 innodb_buffer_pool_size = ${tong_ram_mb_db}M
 max_connections = $max_connections
 query_cache_type = $query_cache_type
@@ -1481,28 +1503,35 @@ wait_timeout=60
 interactive_timeout=60
 EOF
 
-lowest_version=$(printf '%s\n%s\n' "10.8" "$mariadb_version" | sort -V | head -n1 || echo "10.8")
-if [[ "$lowest_version" == "10.8" ]]; then sed -i '/query_cache/d' /etc/mysql/my.cnf; fi
+lowest_version="$(printf '%s\n%s\n' "10.8" "$mariadb_version" | sort -V | head -n1 || echo "10.8")"
+if [[ "$lowest_version" == "10.8" ]]; then
+  sed -i '/query_cache/d' /etc/mysql/my.cnf
+fi
 sed -i '/skip-log-bin/d' /etc/mysql/my.cnf
 sed -i '/skip-networking/d' /etc/mysql/my.cnf
 sed -i '/\[mysqld\]/a skip-log-bin' /etc/mysql/my.cnf
 sed -i '/\[mysqld\]/a skip-networking' /etc/mysql/my.cnf
 systemctl restart mariadb.service >>"$LOG_FILE" 2>&1
 
-cat >>/usr/local/lsws/lsphp"${php_ver_chon}"/etc/php/$php_version/litespeed/php.ini <<EOF
+php_ini_file="/usr/local/lsws/lsphp${php_ver_chon}/etc/php/${php_version}/litespeed/php.ini"
+if [[ -f "$php_ini_file" ]]; then
+  cat >>"$php_ini_file" <<'EOF'
 opcache.memory_consumption=128
 opcache.interned_strings_buffer=8
 opcache.max_accelerated_files=10000
 opcache.revalidate_freq=100
-opcache.fast_shutdown=1
 opcache.enable_cli=1
 opcache.jit_buffer_size=0
 realpath_cache_size = 1M
 realpath_cache_ttl = 7200
 EOF
-sed -i "s/expose_php = On/expose_php = off/g" /usr/local/lsws/lsphp"${php_ver_chon}"/etc/php/$php_version/litespeed/php.ini
-sed -i "s/upload_max_filesize = 2M/upload_max_filesize = 8M/g" /usr/local/lsws/lsphp"${php_ver_chon}"/etc/php/$php_version/litespeed/php.ini
-sed -i "s/max_execution_time = 30/max_execution_time = 120/g" /usr/local/lsws/lsphp"${php_ver_chon}"/etc/php/$php_version/litespeed/php.ini
+  sed -i 's/expose_php = On/expose_php = Off/g' "$php_ini_file"
+  sed -i 's/upload_max_filesize = 2M/upload_max_filesize = 8M/g' "$php_ini_file"
+  sed -i 's/max_execution_time = 30/max_execution_time = 120/g' "$php_ini_file"
+else
+  _warn "Không tìm thấy $php_ini_file để áp dụng cấu hình OPcache."
+fi
+
 sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/httpd_config.conf"
 sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
 
@@ -1512,7 +1541,7 @@ _success "Áp dụng cấu hình Tuning Database & PHP hoàn tất"
 # 12. TÍCH HỢP HỆ THỐNG WPTANGTOC OLS LÕI KHÁNG GPG FAIL
 # ==============================================================================
 _step "Tải và xác thực chữ ký GPG cho WPTangToc Core/User"
-cd "$WPTT_SECURE_TMP" || exit
+cd "$WPTT_SECURE_TMP" || _error "Không thể chuyển vào thư mục tạm $WPTT_SECURE_TMP"
 
 wptt_run curl -sLfo wptangtoc-ols.zip "https://wptangtoc.com/share/wptangtoc-ols.zip"
 wptt_run curl -sLfo wptangtoc-ols.zip.sig -A "checksum wptangtoc ols" "https://hub.wptangtoc.com/wptangtoc-ols.zip.sig"
@@ -1523,51 +1552,50 @@ if ! gpg --list-keys "$EXPECTED_FP" 2>/dev/null | grep -qi "$KEY_EMAIL"; then
   _error "Public key WPTangToc chưa được import. Không thể xác thực gói cài đặt."
 fi
 
-gpg_status_core=$(gpg --status-fd 1 --batch --verify wptangtoc-ols.zip.sig wptangtoc-ols.zip 2>>"$LOG_FILE" || true)
+gpg_status_core="$(gpg --status-fd 1 --batch --verify wptangtoc-ols.zip.sig wptangtoc-ols.zip 2>>"$LOG_FILE" || true)"
 if ! (grep -q '\[GNUPG:\] GOODSIG' <<<"$gpg_status_core" &&
   grep -qE "\[GNUPG:\] VALIDSIG ${EXPECTED_FP}" <<<"$gpg_status_core"); then
   _error "Chữ ký GPG của Core bị giả mạo hoặc hỏng! Quá trình cài đặt bị chặn đứng."
 fi
 
 unzip -oq wptangtoc-ols.zip
-mkdir -p /etc/wptt /etc/wptt/vhost
-mv tool-wptangtoc-ols/* /etc/wptt/
+/bin/mkdir -p /etc/wptt /etc/wptt/vhost
+/bin/mv -- tool-wptangtoc-ols/* /etc/wptt/
 chown -R root:root /etc/wptt /etc/wptt/vhost
 chmod -R 700 /etc/wptt /etc/wptt/vhost
 
 wptt_run curl -sLfo wptangtoc-ols-user.zip "https://wptangtoc.com/share/wptangtoc-ols-user.zip"
 wptt_run curl -sLfo wptangtoc-ols-user.zip.sig -A "checksum wptangtoc ols" "https://hub.wptangtoc.com/wptangtoc-ols-user.zip.sig"
 
-gpg_status_user=$(gpg --status-fd 1 --batch --verify wptangtoc-ols-user.zip.sig wptangtoc-ols-user.zip 2>>"$LOG_FILE" || true)
+gpg_status_user="$(gpg --status-fd 1 --batch --verify wptangtoc-ols-user.zip.sig wptangtoc-ols-user.zip 2>>"$LOG_FILE" || true)"
 if ! (grep -q '\[GNUPG:\] GOODSIG' <<<"$gpg_status_user" &&
   grep -qE "\[GNUPG:\] VALIDSIG ${EXPECTED_FP}" <<<"$gpg_status_user"); then
   _error "Chữ ký GPG của User bị giả mạo hoặc hỏng! Quá trình cài đặt bị chặn đứng."
 fi
 
 unzip -oq wptangtoc-ols-user.zip
-mkdir -p /etc/wptt-user
-mv tool-wptangtoc-ols-user/* /etc/wptt-user/
+/bin/mkdir -p /etc/wptt-user
+/bin/mv -- tool-wptangtoc-ols-user/* /etc/wptt-user/
 chown -R root:root /etc/wptt-user
 chmod -R 700 /etc/wptt-user
 
 _success "Tích hợp hệ sinh thái WPTangToc an toàn (GPG Verified)"
 
 # ==============================================================================
-# 13. TIỆN ÍCH BỔ TRỢ, CRON & WP-CLI
+# 13. TIỆN ÍCH BỔ TRỢ, CRON, BẢO MẬT SSH & WP-CLI
 # ==============================================================================
 _step "Khởi tạo auto tune khi thay đổi cấu hình"
 echo '@reboot /bin/bash /etc/wptt/cau-hinh/wptt-auto-tune >/dev/null 2>&1' | crontab - || true
-_success "Auto auto tune đã được thiết lập"
+_success "Auto tune đã được thiết lập"
 
-# 14B. CẤU HÌNH BẢO MẬT SSH
 _step "Cấu hình bảo mật SSH chống máy tính lượng tử (Port $port_ssh)"
 
-# 1. Đổi Port SSH (Ubuntu ssh.service / ssh.socket)
+# 1. Đổi Port SSH (hỗ trợ cả ssh.service và socket activation ssh.socket trên Ubuntu 22.04+/24.04/26.04)
 if [[ "$port_ssh" != "22" ]]; then
   sed -i -E '/^[#[:space:]]*Port[[:space:]]+/d' /etc/ssh/sshd_config
   sed -i "1 i Port $port_ssh" /etc/ssh/sshd_config
   if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
-    mkdir -p /etc/systemd/system/ssh.socket.d
+    /bin/mkdir -p /etc/systemd/system/ssh.socket.d
     cat >/etc/systemd/system/ssh.socket.d/override.conf <<EOF
 [Socket]
 ListenStream=
@@ -1577,10 +1605,7 @@ EOF
   fi
 fi
 
-# 2. Mở Port trên Firewalld
-# firewall-cmd --zone=public --add-port="${port_ssh:-22}"/tcp --permanent >>"$LOG_FILE" 2>&1 || true
-# firewall-cmd --reload >>"$LOG_FILE" 2>&1 || true
-# 4. Cấu hình cô lập bảo mật SFTP (Chroot)
+# 2. Cấu hình cô lập bảo mật SFTP (Chroot)
 sed -i -E '/^[#[:space:]]*Subsystem[[:space:]]+sftp/d' /etc/ssh/sshd_config || true
 sed -i '1 i Subsystem sftp internal-sftp' /etc/ssh/sshd_config
 sed -i -e "/^#begin-WPTT_JAIL_$USER/,/^#end-WPTT_JAIL_$USER$/d" /etc/ssh/sshd_config 2>/dev/null || true
@@ -1593,6 +1618,7 @@ Match User $USER
     X11Forwarding no
 #end-WPTT_JAIL_$USER
 EOF
+
 if sshd -t >>"$LOG_FILE" 2>&1; then
   if systemctl is-active --quiet ssh.socket 2>/dev/null || systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
     systemctl restart ssh.socket >>"$LOG_FILE" 2>&1 || true
@@ -1601,74 +1627,76 @@ if sshd -t >>"$LOG_FILE" 2>&1; then
     systemctl reload ssh.service >>"$LOG_FILE" 2>&1 || systemctl restart ssh.service >>"$LOG_FILE" 2>&1 || true
   fi
 fi
-bash -c 'bash /etc/wptt/ssh/wptt-chong-luong-tu-ssh >/dev/null 2>&1 || true'
-_success "SSH và Tường lửa đã được bảo vệ hoàn chỉnh"
+/bin/bash /etc/wptt/ssh/wptt-chong-luong-tu-ssh >/dev/null 2>&1 || true
+_success "SSH đã được bảo vệ hoàn chỉnh"
 
-_step "Cấu hình tối ưu hệ thống (Tường Lửa Nftables,Zram, Opcache, Phân quyền...)"
+_step "Cấu hình tối ưu hệ thống (Tường Lửa Nftables, Zram, Opcache, Phân quyền...)"
 wptt_run bash -c '
-    bash /etc/wptt/db/lemalloc >/dev/null 2>&1 || true
-    bash /etc/wptt/monit >/dev/null 2>&1 || true
-    bash /etc/wptt/oomscore >/dev/null 2>&1 || true
-    bash /etc/wptt/disk-optimize >/dev/null 2>&1 || true
-    bash /etc/wptt/zram on >/dev/null 2>&1 || true
-    bash /etc/wptt/cache/opcache-optimize-tune >/dev/null 2>&1 || true
-    bash /etc/wptt/cache/object-cache-optimize-tune >/dev/null 2>&1 || true
-    bash /etc/wptt/tai-nguyen-server/wptt-trim >/dev/null 2>&1 || true
-    bash /etc/wptt/trash/wptt-bat-tat-trash on >/dev/null 2>&1 || true
-    bash /etc/wptt/cau-hinh/htaccess-apply >/dev/null 2>&1 || true
-    bash /etc/wptt/thiet-lap-auto-phanquyen on >/dev/null 2>&1 || true
-    bash /etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan >/dev/null 2>&1 || true
-    bash /etc/wptt/wptt-chronyd-dong-bo-times >/dev/null 2>&1 || true
-	bash /etc/wptt/logs/wptt-journald-optimize >/dev/null 2>&1 || true
-	bash /etc/wptt/update/thiet-lap-cron-check-phien-ban-cache-wptangtoc-ols >/dev/null 2>&1 || true
-	bash /etc/wptt/bao-mat/nftables/wptt-setup-nftables >/dev/null 2>&1 || true
-	bash /etc/wptt/fail2ban/install-sshguard >/dev/null 2>&1 || true
-		chronyc makestep >/dev/null 2>&1 || true 
+  bash /etc/wptt/db/lemalloc >/dev/null 2>&1 || true
+  bash /etc/wptt/monit >/dev/null 2>&1 || true
+  bash /etc/wptt/oomscore >/dev/null 2>&1 || true
+  bash /etc/wptt/disk-optimize >/dev/null 2>&1 || true
+  bash /etc/wptt/zram on >/dev/null 2>&1 || true
+  bash /etc/wptt/cache/opcache-optimize-tune >/dev/null 2>&1 || true
+  bash /etc/wptt/cache/object-cache-optimize-tune >/dev/null 2>&1 || true
+  bash /etc/wptt/tai-nguyen-server/wptt-trim >/dev/null 2>&1 || true
+  bash /etc/wptt/trash/wptt-bat-tat-trash on >/dev/null 2>&1 || true
+  bash /etc/wptt/cau-hinh/htaccess-apply >/dev/null 2>&1 || true
+  bash /etc/wptt/thiet-lap-auto-phanquyen on >/dev/null 2>&1 || true
+  bash /etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan >/dev/null 2>&1 || true
+  bash /etc/wptt/wptt-chronyd-dong-bo-times >/dev/null 2>&1 || true
+  bash /etc/wptt/logs/wptt-journald-optimize >/dev/null 2>&1 || true
+  bash /etc/wptt/update/thiet-lap-cron-check-phien-ban-cache-wptangtoc-ols >/dev/null 2>&1 || true
+  bash /etc/wptt/bao-mat/nftables/wptt-setup-nftables >/dev/null 2>&1 || true
+  bash /etc/wptt/fail2ban/install-sshguard >/dev/null 2>&1 || true
+  chronyc makestep >/dev/null 2>&1 || true
 '
 _success "Cấu hình tối ưu nâng cao hoàn tất"
 
 _step "Cài đặt và cấu hình WP-CLI"
 wptt_run bash -c '
-    cd "'"$WPTT_SECURE_TMP"'" || exit
-    curl --tlsv1.2 -sLfo wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
-    curl --tlsv1.2 -sLfo wp-cli.phar.asc https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar.asc
-    curl --tlsv1.2 -sL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/wp-cli.pgp | gpg --import --quiet >/dev/null 2>&1 || true
-    if gpg --verify wp-cli.phar.asc wp-cli.phar >/dev/null 2>&1; then
-        chmod +x wp-cli.phar && mv wp-cli.phar /usr/local/bin/wp
-        ln -sf /usr/local/bin/wp /usr/bin/wp
-    fi
+  cd "${WPTT_SECURE_TMP:?}" || exit 1
+  curl --tlsv1.2 -sLfo wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+  curl --tlsv1.2 -sLfo wp-cli.phar.asc https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar.asc
+  curl --tlsv1.2 -sL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/wp-cli.pgp | gpg --import --quiet >/dev/null 2>&1 || true
+  if gpg --verify wp-cli.phar.asc wp-cli.phar >/dev/null 2>&1; then
+    chmod 755 wp-cli.phar && /bin/mv -fT -- wp-cli.phar /usr/local/bin/wp
+    ln -sf /usr/local/bin/wp /usr/bin/wp
+  fi
 '
 _success "Nạp tiện ích WP-CLI thành công"
 
 # ==============================================================================
-# 14. KHỞI TẠO WEBSITE & BẢO MẬT SSH
+# 14. KHỞI TẠO WEBSITE & DATABASE ĐỘC LẬP
 # ==============================================================================
-ip=$(curl -skf --connect-timeout 5 https://ipv4.icanhazip.com || curl -skf --connect-timeout 5 https://checkip.amazonaws.com | grep -Eo '[0-9]{1,3}(\.[0-9]{1,3}){3}' || true)
+ip="$(curl -sf --connect-timeout 5 https://ipv4.icanhazip.com 2>/dev/null || curl -sf --connect-timeout 5 https://checkip.amazonaws.com 2>/dev/null | grep -Eo '[0-9]{1,3}(\.[0-9]{1,3}){3}' || true)"
 
 if [[ -z "$ip" ]]; then
-  # Lấy Public IPv6, nếu lỗi mạng thì dự phòng bằng lệnh đọc IP nội bộ của OS
-  ip=$(curl -skf --connect-timeout 5 https://ipv6.icanhazip.com) || ip=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")
+  ip="$(curl -sf --connect-timeout 5 https://ipv6.icanhazip.com 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")"
 fi
 
-# 14A. KHỞI TẠO DATABASE
 _step "Khởi tạo Database độc lập cho website $NAME"
-name_db=${NAME//[-._]/}
+name_db="${NAME//[-._]/}"
 name_db="${name_db:0:20}"
-ramdom_db=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 18)
+ramdom_db="$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 18)"
 database123="${name_db}_${ramdom_db}_dbname"
 username123="${name_db}_${ramdom_db}_username"
-password123=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)
+password123="$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)"
 
 if [[ "$NAME" != 'wptangtoc-ols.com' ]]; then
-  cat >"$WPTT_SECURE_TMP/db_auth.cnf" <<EOF
+  (
+    umask 077
+    cat >"$WPTT_SECURE_TMP/db_auth.cnf" <<EOF
 [client]
 password="${db_root_password}"
 EOF
-  chmod 600 "$WPTT_SECURE_TMP/db_auth.cnf"
+  )
+  chmod 600 -- "$WPTT_SECURE_TMP/db_auth.cnf"
 
-  wptt_run mariadb --defaults-extra-file="$WPTT_SECURE_TMP/db_auth.cnf" -u wordpressadmin -e "CREATE DATABASE IF NOT EXISTS ${database123}; CREATE USER IF NOT EXISTS '${username123}'@'localhost' IDENTIFIED BY '${password123}'; GRANT ALL PRIVILEGES ON ${database123}.* TO '${username123}'@'localhost'; FLUSH PRIVILEGES;"
+  wptt_run mariadb --defaults-extra-file="$WPTT_SECURE_TMP/db_auth.cnf" -u wordpressadmin \
+    -e "CREATE DATABASE IF NOT EXISTS \`${database123}\`; CREATE USER IF NOT EXISTS '${username123}'@'localhost' IDENTIFIED BY '${password123}'; GRANT ALL PRIVILEGES ON \`${database123}\`.* TO '${username123}'@'localhost'; FLUSH PRIVILEGES;"
 
-  rm -f "$WPTT_SECURE_TMP/db_auth.cnf"
+  /bin/rm -f -- "$WPTT_SECURE_TMP/db_auth.cnf"
   _success "Database độc lập đã được khởi tạo"
 else
   _success "Bỏ qua tạo Database do sử dụng tên miền mặc định"
@@ -1679,12 +1707,14 @@ fi
 # ==============================================================================
 _step "Tạo Symlink Alias & Bảo mật AES Local Vault"
 wptt_ma_hoa() {
-  echo -n "$1" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null || true
+  printf '%s' "$1" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null || true
 }
-password_database_root_ma_hoa_luu_tru=$(wptt_ma_hoa "$db_root_password" | tr -d '\n\r')
-thoi_gian_cai_dat_phan_mem=$(date "+%d-%m-%Y")
+password_database_root_ma_hoa_luu_tru="$(wptt_ma_hoa "$db_root_password" | tr -d '\n\r')"
+thoi_gian_cai_dat_phan_mem="$(date "+%d-%m-%Y")"
 
-cat >/etc/wptt/.wptt.conf <<EOF
+(
+  umask 077
+  cat >/etc/wptt/.wptt.conf <<EOF
 port_ssh=$port_ssh
 database_admin_username=wordpressadmin
 database_admin_password='${password_database_root_ma_hoa_luu_tru}'
@@ -1695,9 +1725,10 @@ WPTT_TRASH_ENABLE=1
 ngon_ngu=${WPTT_INSTALL_LANG:-vi}
 thoi_gian_cai_dat_phan_mem=$thoi_gian_cai_dat_phan_mem
 EOF
+)
 chmod 600 /etc/wptt/.wptt.conf
 
-mkdir -p -m 700 /etc/wptt/tmp
+/bin/mkdir -p -m 700 /etc/wptt/tmp
 printf '%s\n' "$wptangtocols_version" >"/etc/wptt/tmp/wptangtoc-ols-version"
 
 if [[ -n "${WPTT_INSTALL_LANG:-}" && "${WPTT_INSTALL_LANG}" != "vi" && "${WPTT_INSTALL_LANG}" =~ ^[a-z]{2,5}$ ]]; then
@@ -1706,9 +1737,12 @@ if [[ -n "${WPTT_INSTALL_LANG:-}" && "${WPTT_INSTALL_LANG}" != "vi" && "${WPTT_I
   fi
 fi
 
-bash -c 'bash /etc/wptt/search-wptangtoc --preload-cache </dev/null >/dev/null 2>&1 || true'
-password_database_website_ma_hoa_luu_tru=$(wptt_ma_hoa "$password123" | tr -d '\n\r')
-cat >/etc/wptt/vhost/."$NAME".conf <<EOF
+/bin/bash /etc/wptt/search-wptangtoc --preload-cache </dev/null >/dev/null 2>&1 || true
+password_database_website_ma_hoa_luu_tru="$(wptt_ma_hoa "$password123" | tr -d '\n\r')"
+
+(
+  umask 077
+  cat >"/etc/wptt/vhost/.$NAME.conf" <<EOF
 Website_main=$NAME
 DB_Name_web=$database123
 DB_User_web=$username123
@@ -1717,10 +1751,11 @@ Duong_Dan_thu_muc_web=/usr/local/lsws/$NAME/html
 User_name_vhost=$USER
 phien_ban_php_domain=$php_version
 EOF
-chmod 600 /etc/wptt/vhost/."$NAME".conf
+)
+chmod 600 -- "/etc/wptt/vhost/.$NAME.conf"
 
 echo '[[ $- != *i* ]] && return' >>/root/.bashrc
-if [[ $NAME = 'wptangtoc-ols.com' ]]; then
+if [[ "$NAME" == 'wptangtoc-ols.com' ]]; then
   echo '. /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com' >>/root/.bashrc
 fi
 
@@ -1753,27 +1788,27 @@ export PATH
 EOF
 fi
 
-cp -rf /etc/skel/. /usr/local/lsws/"$NAME"
-find /usr/local/lsws/"$NAME" -maxdepth 1 -name ".*" ! -name "." ! -name ".." -exec chown "$USER:$USER" {} +
+/bin/cp -rf /etc/skel/. "/usr/local/lsws/$NAME"
+find "/usr/local/lsws/$NAME" -maxdepth 1 -name ".*" ! -name "." ! -name ".." -exec chown "$USER:$USER" {} +
 
-echo '[[ $- != *i* ]] && return' >>/usr/local/lsws/"$NAME"/.bashrc
+echo '[[ $- != *i* ]] && return' >>"/usr/local/lsws/$NAME/.bashrc"
 echo "alias 1='exec wptangtoc-user'" >>"/usr/local/lsws/$NAME/.bashrc"
 echo "alias 11='exec wptangtoc-user'" >>"/usr/local/lsws/$NAME/.bashrc"
-echo ". /etc/wptt-user/wptt-status" >>/usr/local/lsws/"$NAME"/.bashrc
+echo ". /etc/wptt-user/wptt-status" >>"/usr/local/lsws/$NAME/.bashrc"
 
-mkdir -p /usr/local/backup-website/"$NAME" /wptangtoc-ols/"$NAME"/backup-website
-chmod 700 /usr/local/backup-website /usr/local/backup-website/"$NAME"
-ln -sf /usr/local/lsws/"$NAME"/html /wptangtoc-ols/"$NAME"/html || true
-ln -sf /usr/local/backup-website/"$NAME"/ /wptangtoc-ols/"$NAME"/backup-website || true
-ln -sf /usr/local/lsws/"$NAME" /home/"$NAME" || true
+/bin/mkdir -p "/usr/local/backup-website/$NAME" "/wptangtoc-ols/$NAME/backup-website"
+chmod 700 /usr/local/backup-website "/usr/local/backup-website/$NAME"
+ln -sf "/usr/local/lsws/$NAME/html" "/wptangtoc-ols/$NAME/html" || true
+ln -sf "/usr/local/backup-website/$NAME/" "/wptangtoc-ols/$NAME/backup-website" || true
+ln -sf "/usr/local/lsws/$NAME" "/home/$NAME" || true
 
-mv /etc/wptt/wptangtoc /usr/bin/ || true
-mv /etc/wptt/wptt /usr/bin/ || true
-\cp -f /etc/wptt/tai-nguyen-server/wtop /usr/bin/ || true
-mv /etc/wptt-user/wptangtoc-user /usr/bin/ || true
+/bin/mv -- /etc/wptt/wptangtoc /usr/bin/ || true
+/bin/mv -- /etc/wptt/wptt /usr/bin/ || true
+/bin/cp -f -- /etc/wptt/tai-nguyen-server/wtop /usr/bin/ || true
+/bin/mv -- /etc/wptt-user/wptangtoc-user /usr/bin/ || true
 chmod 700 /usr/bin/wptangtoc-user
 
-cat <<EOF >/etc/logrotate.d/wptangtoc-ols
+cat <<'EOF' >/etc/logrotate.d/wptangtoc-ols
 /var/log/wptangtoc-ols.log {
     su root root
     weekly
@@ -1787,39 +1822,39 @@ cat <<EOF >/etc/logrotate.d/wptangtoc-ols
 EOF
 systemctl daemon-reload
 
-if ((rong_ram_mb < 1024)); then bash /etc/wptt/cau-hinh/wptt-litespeed-config-cau-hinh-optimize-nhieu-web --no-reload >/dev/null 2>&1 || true; fi
+if ((rong_ram_mb < 1024)); then
+  /bin/bash /etc/wptt/cau-hinh/wptt-litespeed-config-cau-hinh-optimize-nhieu-web --no-reload >/dev/null 2>&1 || true
+fi
 
-if [[ $wordpress = '1' ]]; then
+if [[ "$wordpress" == '1' ]]; then
   echo 'wptangtoc_ols_giatuan=1' >>/etc/wptt/.wptt.conf
-  echo -e 'opcache.validate_timestamps=0\nopcache.file_update_protection=0' >>/usr/local/lsws/lsphp"${php_ver_chon}"/etc/php/$php_version/litespeed/php.ini
+  if [[ -f "$php_ini_file" ]]; then
+    printf 'opcache.validate_timestamps=0\nopcache.file_update_protection=0\n' >>"$php_ini_file"
+  fi
   wptt_run env DEBIAN_FRONTEND=noninteractive apt-get install -y vim pigz
 fi
 
-mkdir -p /etc/wptt/tmp
-chmod 700 /etc/wptt/tmp
-cp -f /etc/wptt/index.php /usr/local/lsws/"$NAME"/html/ || true
-sed -i "s/domain.com/$NAME/g" /usr/local/lsws/"$NAME"/html/index.php || true
-chown "$USER":"$USER" /usr/local/lsws/"$NAME"/html/index.php
+/bin/mkdir -p -m 700 /etc/wptt/tmp
+/bin/cp -f -- /etc/wptt/index.php "/usr/local/lsws/$NAME/html/" || true
+sed -i "s/domain.com/$NAME/g" "/usr/local/lsws/$NAME/html/index.php" || true
+chown "$USER:$USER" -- "/usr/local/lsws/$NAME/html/index.php"
 
-TOTAL_RAM=$(free -m | awk '/^Mem:/{print $2}' || echo "2048")
-echo "${TOTAL_RAM:-2048}" >/etc/wptt/.ram_hien_tai || true
+printf '%s\n' "${mem_total_mb:-2048}" >/etc/wptt/.ram_hien_tai || true
 _success "Liên kết và đồng bộ toàn hệ thống hoàn tất"
 
 # ==============================================================================
 # 16. KẾT THÚC VÀ BÁO CÁO UX
 # ==============================================================================
-[[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && rm -rf "$WPTT_SECURE_TMP" || true
+[[ -n "${WPTT_SECURE_TMP:-}" && -d "$WPTT_SECURE_TMP" ]] && /bin/rm -rf -- "${WPTT_SECURE_TMP:?}" || true
 
-trap - ERR EXIT SIGINT SIGTERM
+trap - ERR EXIT INT TERM HUP
 tput cnorm 2>/dev/null || true
 
 Time_Count=$SECONDS
 Caidat_Time="$((Time_Count / 3600)) giờ $(((Time_Count / 60) % 60)) phút $((Time_Count % 60)) giây"
-Caidat_Time=${Caidat_Time:-}
 
 clear 2>/dev/null || true
 
-# UX BẢNG THÔNG BÁO HOÀN TẤT ĐỈNH CAO
 BOX_COLOR="$C_GREEN"
 box_out "CÀI ĐẶT THÀNH CÔNG WPTANGTOC OLS $wptangtocols_version"
 
@@ -1846,7 +1881,7 @@ fi
 echo -e "----------------------------------------------------------------------"
 echo -e "${C_CYAN}>>> KIỂM TRA NETWORK / TƯỜNG LỬA CLOUD${C_RESET}"
 check_ip="$ip"
-if [[ "$ip" == *":"* ]]; then check_ip="[$ip]"; fi #tương thích với ipv6
+if [[ "$ip" == *":"* ]]; then check_ip="[$ip]"; fi
 if curl -s -m 5 "http://$check_ip" >/dev/null 2>&1 || curl -s -m 5 -k "https://$check_ip" >/dev/null 2>&1; then
   echo -e " └─ Trạng thái Port Web  : ${C_GREEN}Kết nối thành công (Mạng thông suốt)${C_RESET}"
 else
@@ -1859,10 +1894,10 @@ echo -e "======================================================================"
 if [[ ! -d /usr/local/lsws ]]; then
   echo -e "${C_RED}${C_BOLD}CẢNH BÁO: CHƯA CÀI ĐẶT ĐƯỢC LITESPEED! Xem log tại $LOG_FILE${C_RESET}"
 else
-  rm -f /var/log/wptangtoc-install.log || true
+  /bin/rm -f -- /var/log/wptangtoc-install.log || true
 fi
 
-rm -f "${WPTT_INSTALL_SCRIPT:?}" 2>/dev/null || true
+/bin/rm -f -- "${WPTT_INSTALL_SCRIPT:?}" 2>/dev/null || true
 
 _step "Máy chủ sẽ tự động khởi động lại sau 3 giây để áp dụng cấu hình..."
 sleep 3

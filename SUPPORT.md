@@ -21,8 +21,9 @@ Tài liệu này công bố rõ **phạm vi hỗ trợ chính thức**, **mức 
 | **Rocky Linux** | **8** *(8.x mới nhất)* | ✅ | ❌ | ⚠️ **Bảo trì (Maintenance)** | ⏸️ Kế thừa EL8 | 31/05/2024 | **31/05/2029** | Chỉ hỗ trợ `x86_64`; không khuyến nghị cài mới. |
 | **RHEL / Oracle Linux** | **9, 10** | ✅ | ✅ | ✅ **Tương thích EL9/EL10** | 🔄 Tương thích ABI với AlmaLinux/Rocky | 2027 / 2030 | **2032 / 2035** | Sử dụng bộ cài EL9 / EL10 tương ứng. |
 | **RHEL / Oracle Linux** | **8** | ✅ | ❌ | ⚠️ **Bảo trì (EL8)** | 🔄 Tương thích ABI với AlmaLinux 8 | 31/05/2024 | **31/05/2029** | Chỉ hỗ trợ `x86_64`. |
-| **Ubuntu LTS** | **24.04 LTS** *(Noble)* | ✅ | ✅ | 🧪 **Thử nghiệm (Experimental)** | ✅ Full Integration CI (x86_64 + ARM64) | 05/2029 | **05/2029** *(Standard)* | Chạy tốt cho dev/test; chưa khuyến nghị Production so với EL9. |
-| **Ubuntu LTS** | **22.04 LTS** *(Jammy)* | ✅ | ✅ | 🧪 **Thử nghiệm (Experimental)** | 🔄 Hỗ trợ qua bộ cài `ubuntu` | 05/2027 | **05/2027** *(Standard)* | Nên ưu tiên Ubuntu 24.04 LTS hoặc chuyển sang AlmaLinux 9. |
+| **Ubuntu LTS** | **26.04 LTS** *(Raccoon)* | ✅ | ✅ | 🧪 **Thử nghiệm (Experimental)** | 🔄 Hỗ trợ qua bộ cài `ubuntu` | 05/2031 | **05/2031** *(Standard)* | Chạy tốt cho dev/test hoặc chuyển sang AlmaLinux 9. |
+| **Ubuntu LTS** | **24.04 LTS** *(Noble)* | ✅ | ✅ | 🧪 **Thử nghiệm (Experimental)** | ✅ Hỗ trợ qua bộ cài `ubuntu` | 05/2029 | **05/2029** *(Standard)* | Chạy tốt cho dev/test chưa khuyến nghị Production so với EL9. |
+| **Ubuntu LTS** | **22.04 LTS** *(Jammy)* | ✅ | ✅ | 🧪 **Thử nghiệm (Experimental)** | 🔄 Hỗ trợ qua bộ cài `ubuntu` | 05/2027 | **05/2027** *(Standard)* | Chạy tốt cho dev/test hoặc chuyển sang AlmaLinux 9. |
 
 ### 1.2. Các hệ điều hành & môi trường đã ngừng hỗ trợ / không hỗ trợ
 
