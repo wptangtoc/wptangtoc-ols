@@ -1,4 +1,9 @@
 #!/bin/bash
+set -Euo pipefail
+
+# Đặt PATH an toàn cố định
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
 
 function huong_dan() {
   cat <<'EOF'
@@ -17,149 +22,274 @@ EOF
 
 clear
 
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
+# shellcheck source=/dev/null
+[[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions
+# shellcheck source=/dev/null
+[[ -f /etc/wptt/echo-color ]] && . /etc/wptt/echo-color
+
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+ngon_ngu="${ngon_ngu:-vi}"
+
+# Giá trị mặc định phòng trường hợp chạy độc lập ngoài môi trường WPTangToc
+C_CYAN="${C_CYAN:-\033[0;36m}"
+C_YELLOW="${C_YELLOW:-\033[1;33m}"
+C_RED="${C_RED:-\033[0;31m}"
+C_GREEN="${C_GREEN:-\033[0;32m}"
+C_BOLD_WHITE="${C_BOLD_WHITE:-\033[1;37m}"
+C_RESET="${C_RESET:-\033[0m}"
+
+readonly DONATE_URL="https://wptangtoc.com/donate/"
+readonly BOX_INNER_WIDTH=78
 
 # ==============================================================================
-# HÀM TRỢ GIÚP VẼ KHUNG 78 (ÉP TRÁI & CHỐNG LỆCH BẰNG UTF-8 BYTE-STRIPPING)
+# HÀM TRỢ GIÚP VẼ KHUNG 78 (AN TOÀN UTF-8 & CHỐNG VỠ KHUNG)
 # ==============================================================================
-box_inner_width=78
-
 get_clean_len() {
-  # 1. Xóa toàn bộ mã màu ANSI và dấu enter ẩn
-  local clean
-  clean=$(echo -en "$1" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g" | tr -d '\r\n')
-  
-  # 2. TUYỆT CHIÊU: Xóa các byte nối UTF-8 (từ \200 đến \277 Octal)
-  # Nhờ đó lệnh wc -c sẽ đếm ra chính xác số lượng KÝ TỰ thay vì số Byte, bất chấp VPS có cài Locale hay không!
-  local char_count
-  char_count=$(echo -n "$clean" | tr -d '\200-\277' | wc -c | tr -d ' ')
-  
-  echo "$char_count"
+  local raw="$1"
+  local clean char_count
+  clean=$(printf '%b' "$raw" | sed -E 's/\x1B\[[0-9;]*[a-zA-Z]//g' | tr -d '\r\n')
+  # Xóa các continuation byte UTF-8 (Octal 200-277) để đếm đúng số ký tự bất chấp Locale
+  char_count=$(printf '%s' "$clean" | tr -d '\200-\277' | wc -c | tr -d ' ')
+  printf '%s' "$char_count"
 }
 
 center_text() {
   local text="$1"
   local border_color="${2:-$C_CYAN}"
-  # Cắt khoảng trắng thừa ở đuôi để chống lồi khung
-  text=$(echo -en "$text" | sed 's/[[:space:]]*$//' | tr -d '\r\n')
-  local clean_len=$(get_clean_len "$text")
-  
-  if ((clean_len >= box_inner_width)); then
-    printf "${border_color}│${C_RESET} %b ${border_color}│${C_RESET}\n" "$text"
-    return
+  local clean_len pad_left pad_right
+
+  text=$(printf '%s' "$text" | sed 's/[[:space:]]*$//' | tr -d '\r\n')
+  clean_len=$(get_clean_len "$text")
+
+  if ((clean_len >= BOX_INNER_WIDTH)); then
+    printf '%b│%b %b %b│%b\n' "$border_color" "$C_RESET" "$text" "$border_color" "$C_RESET"
+    return 0
   fi
-  local pad_left=$(((box_inner_width - clean_len) / 2))
-  local pad_right=$((box_inner_width - clean_len - pad_left))
-  printf "${border_color}│${C_RESET}%*s%b%*s${border_color}│${C_RESET}\n" "$pad_left" "" "$text" "$pad_right" ""
+
+  pad_left=$(((BOX_INNER_WIDTH - clean_len) / 2))
+  pad_right=$((BOX_INNER_WIDTH - clean_len - pad_left))
+  printf '%b│%b%*s%b%*s%b│%b\n' \
+    "$border_color" "$C_RESET" "$pad_left" "" "$text" "$pad_right" "" "$border_color" "$C_RESET"
 }
 
 center_no_border() {
   local text="$1"
-  text=$(echo -en "$text" | sed 's/[[:space:]]*$//' | tr -d '\r\n')
-  local clean_len=$(get_clean_len "$text")
-  local pad_left=$(((80 - clean_len) / 2))
-  [[ $pad_left -lt 0 ]] && pad_left=0
-  printf "%*s%b\n" "$pad_left" "" "$text"
+  local clean_len pad_left
+
+  text=$(printf '%s' "$text" | sed 's/[[:space:]]*$//' | tr -d '\r\n')
+  clean_len=$(get_clean_len "$text")
+  pad_left=$(((80 - clean_len) / 2))
+  ((pad_left < 0)) && pad_left=0
+  printf '%*s%b\n' "$pad_left" "" "$text"
 }
 
-print_full_line() {
+print_line() {
   local text="$1"
   local border_color="${2:-$C_CYAN}"
-  text=$(echo -en "$text" | sed 's/[[:space:]]*$//' | tr -d '\r\n')
-  local clean_len=$(get_clean_len "$text")
-  
-  # Khung 78. Đã in 1 dấu cách lề trái nên cần trừ đi 1 cho lề phải
-  local pad=$((box_inner_width - clean_len - 1))
-  [[ $pad -lt 0 ]] && pad=0
-  
-  echo -e "${border_color}│${C_RESET} ${text}$(printf '%*s' "$pad" "")${border_color}│${C_RESET}"
+  local clean_len pad
+
+  text=$(printf '%s' "$text" | sed 's/[[:space:]]*$//' | tr -d '\r\n')
+  clean_len=$(get_clean_len "$text")
+  pad=$((BOX_INNER_WIDTH - clean_len - 1))
+  ((pad < 0)) && pad=0
+
+  printf '%b│%b %b%*s%b│%b\n' "$border_color" "$C_RESET" "$text" "$pad" "" "$border_color" "$C_RESET"
+}
+
+# Tự động ngắt dòng dài để tuyệt đối không bao giờ tràn viền khung 78 cột
+print_wrapped_donor() {
+  local text="$1"
+  local border_color="${2:-$C_GREEN}"
+  local max_chars=73
+  local first_line=1
+  local chunk
+
+  while IFS= read -r chunk; do
+    [[ -z "$chunk" ]] && continue
+    if ((first_line == 1)); then
+      print_line "  * ${chunk}" "$border_color"
+      first_line=0
+    else
+      print_line "    ${chunk}" "$border_color"
+    fi
+  done < <(printf '%s\n' "$text" | fold -s -w "$max_chars")
 }
 
 # ==============================================================================
-# HEADER & LOGO ASCII WPTANGTOC OLS
+# PARSE DỮ LIỆU TỪ WEBSITE (TẦNG 1: JSON CONTRACT -> TẦNG 2: HTML SẠCH)
 # ==============================================================================
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_YELLOW}ỦNG HỘ & TÀI TRỢ DỰ ÁN WPTANGTOC OLS${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+parse_donate_data() {
+  local html_content="$1"
 
-echo -e "${C_RED}
-     .:..........................             
-      .::::::::::::::::::::::::::::..         
-        ..:::::::::::::::::::::::::::::.      
-                             ...:::::::::.    
-                                  .:::::::.   
-          .:::::::.         .        .:::::::  
-         .::::::::::::::::::::..        ::::::: 
-         ::::::::::::::::::::::::.      ::::::.
-        .::::::::::::::::::::::::::.   .:::::.
-        .::::::::::::::::::::::::::::  .:::::.
-        .::::::::::::::::::::::::::.   .:::::.
-         ::::::::::::::::::::::::.      ::::::.
-.::::::  .:::::::::::::::::::::.      ::::::. 
-          .:::::::.                 .:::::::  
-        ::::::::::::.               .:::::::.   
-        ......:::::::::...    ...:::::::::.    
-               .:::::::::::::::::::::::.      
- ..............::::::::::::::::::..          
- .:::::::::::::................. ${C_RESET}\n"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$html_content" | python3 -c '
+import sys, re, json, html
 
-center_no_border "${C_BOLD_WHITE}Bánh mì trên bàn không phải là miễn phí!${C_RESET}"
-center_no_border "Nhưng phần mềm này thì có, và sẽ luôn như vậy."
-center_no_border "Nếu bạn yêu thích dự án, hãy mời tác giả một ly cafe nhé."
-echo ""
+raw = sys.stdin.read()
+
+# TẦNG 1: Đọc khối JSON chuẩn id="wptt-donors-data" (bất tử khi đổi giao diện)
+m = re.search(
+    r"<script[^>]*id=[\"\x27]wptt-donors-data[\"\x27][^>]*>(.*?)</script>",
+    raw, re.S | re.I
+)
+if m:
+    try:
+        data = json.loads(m.group(1).strip())
+        title = str(data.get("title", "")).strip()
+        donors = [str(x).strip() for x in data.get("donors", []) if str(x).strip()]
+        if title:
+            print("TITLE|" + title)
+        for d in donors:
+            print("DONOR|" + d)
+        sys.exit(0)
+    except Exception:
+        pass
+
+# TẦNG 2 (Fallback): Xóa comment, script, style, svg và footer (không xóa header/nav tránh ăn lan)
+clean = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
+clean = re.sub(r"<(script|style|noscript|svg|footer)[^>]*>.*?</\1>", "", clean, flags=re.S | re.I)
+
+# Ưu tiên lấy h2 chứa từ "tài trợ", nếu không có thì lấy h2 đầu tiên
+h2_list = re.findall(r"<h2[^>]*>(.*?)</h2>", clean, flags=re.S | re.I)
+title = ""
+for h in h2_list:
+    t = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", h)).split())
+    if "tài trợ" in t.lower() or "donate" in t.lower():
+        title = t
+        break
+if not title and h2_list:
+    title = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", h2_list[0])).split())
+if title:
+    print("TITLE|" + title)
+
+# Lọc danh sách nhà tài trợ: kiểm tra blacklist trên TEXT THUẦN để không lọc nhầm thẻ VIP
+blacklist_text = (
+    "văn phòng", "địa chỉ", "điều khoản", "chính sách", "vui lòng ghi",
+    "bản quyền", "liên hệ", "trang chủ", "giới thiệu", "bài viết", "hotline"
+)
+# Chỉ lấy các mục có chứa đơn vị tiền tệ hoặc từ khóa ủng hộ để không bao giờ dính menu/footer
+money_re = re.compile(r"(\d[\d.,]*\s*(?:vnđ|vnd|đ|usd|\$|k\b)|cafe|cà phê|coffee)", re.I)
+
+for item in re.findall(r"<li[^>]*>(.*?)</li>", clean, flags=re.S | re.I):
+    text = re.sub(r"</(b|strong)>", " ", item, flags=re.I)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    text = " ".join(text.split())
+    if not (2 <= len(text) <= 200):
+        continue
+    text_lower = text.lower()
+    if any(b in text_lower for b in blacklist_text):
+        continue
+    if not money_re.search(text):
+        continue
+    # Chèn " - " sạch giữa Tên và Số tiền (không cắt nhầm dấu chấm trong 3.000.000)
+    text = re.sub(r"([^\s\d.,-])\s*(\d[\d.,]*\s*(?:VNĐ|VND|đ|USD|\$))", r"\1 - \2", text, flags=re.I)
+    print("DONOR|" + text)
+'
+    return 0
+  fi
+
+  # Fallback thuần POSIX (khi VPS tối giản không có python3)
+  printf '%s' "$html_content" | tr -d '\r' | awk '
+    BEGIN { in_comment=0; in_skip=0 }
+    {
+      gsub(/<!--[^>]*-->/, "")
+      if ($0 ~ /<!--/) { in_comment=1; sub(/<!--.*/, "") }
+      if (in_comment) { if ($0 ~ /-->/) { in_comment=0; sub(/.*-->/, "") } else next }
+      if (tolower($0) ~ /<(script|footer)/) { in_skip=1 }
+      if (in_skip) { if (tolower($0) ~ /<\/(script|footer)>/) { in_skip=0 } ; next }
+      print
+    }
+  ' | sed -n '/<li[^>]*>/,/<\/li>/p' \
+    | sed -E 's|<\/(b|strong)>| - |gi; s|<[^>]*>| |g; s|&nbsp;| |g; s|[[:space:]]+| |g; s|^[[:space:]]+||; s|[[:space:]]+$||' \
+    | grep -Eiv 'văn phòng|địa chỉ|điều khoản|chính sách|vui lòng ghi|hotline' \
+    | grep -Ei '([0-9][0-9.,]*[[:space:]]*(vnđ|vnd|đ|usd|\$)|cafe|cà phê)' \
+    | awk 'NF > 0 { print "DONOR|" $0 }' || true
+}
 
 # ==============================================================================
-# FETCH THÔNG TIN TỪ WEBSITE (LOẠI BỎ \r VÀ CÁC THẺ HTML ẨN)
+# LUỒNG THỰC THI CHÍNH
 # ==============================================================================
-_runing "Kết nối với máy chủ để tải Bảng Vàng Vinh Danh"
+main() {
+  local donate_task="Kết nối với máy chủ để tải Bảng Vàng Vinh Danh"
+  local account_holder="HOÀNG GIA TUẤN"
+  local raw_html=""
+  local parsed_output=""
+  local title_donate=""
+  local -a donors=()
+  local line
 
-title_donate=$(curl --tlsv1.3 -s --connect-timeout 5 https://wptangtoc.com/donate/ 2>/dev/null | tr -d '\r' | grep '<h2 class' | head -1 | sed -e 's|</b>|-|g' -e 's|<[^>]*>||g')
+  # HEADER
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "$C_CYAN" "$C_RESET"
+  center_text "${C_YELLOW}ỦNG HỘ & TÀI TRỢ DỰ ÁN WPTANGTOC OLS${C_RESET}"
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "$C_CYAN" "$C_RESET"
 
-list_donate=$(curl --tlsv1.3 -s --connect-timeout 5 https://wptangtoc.com/donate/ 2>/dev/null | tr -d '\r' | sed -e '/<li>/,/li>/!d' | sed '/footer/d' | sed '/div/d' | sed '/wptangtoc.com/d' | sed '/class/d' | sed '/^$/d' | sed '/wptangtoc/d' | sed '/dieu-khoan-dich-vu/d' | sed '/chinh-sach-thanh-toan/d' | sed '/tel:0/d' | sed 's/<li>//g' | sed 's/<\/li>//g' | sed '/html>/d' | sed '/Vui lòng ghi: nội dung/d' | sed -e 's|</b>|-|g' -e 's|<[^>]*>||g'| sed '/wp-admin/d')
+  local msg_slogan_1="${C_BOLD_WHITE}Bánh mì trên bàn không phải là miễn phí!${C_RESET}"
+  local msg_slogan_2="Nhưng phần mềm này thì có, và sẽ luôn như vậy."
+  local msg_slogan_3="Nếu bạn yêu thích dự án, hãy mời tác giả một ly cafe nhé."
+  center_no_border "$msg_slogan_1"
+  center_no_border "$msg_slogan_2"
+  center_no_border "$msg_slogan_3"
+  printf '\n'
 
-_rundone "Kết nối với máy chủ để tải Bảng Vàng Vinh Danh"
+  # FETCH 1 LẦN DUY NHẤT (có timeout & fail-fast)
+  _runing "$donate_task"
+  if raw_html=$(curl --fail --silent --show-error --location --tlsv1.3 \
+      --connect-timeout 5 --max-time 10 "$DONATE_URL" 2>/dev/null); then
+    parsed_output=$(parse_donate_data "$raw_html") || true
+    while IFS= read -r line; do
+      case "$line" in
+        TITLE\|*) title_donate="${line#TITLE|}" ;;
+        DONOR\|*) donors+=("${line#DONOR|}") ;;
+      esac
+    done <<< "$parsed_output"
+    _rundone "$donate_task"
+  else
+    _runloi "$donate_task"
+  fi
 
-# ==============================================================================
-# BẢNG VÀNG VINH DANH
-# ==============================================================================
-if [[ -n "$title_donate" || -n "$list_donate" ]]; then
-  echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_YELLOW}BẢNG VÀNG VINH DANH${C_RESET}" "$C_GREEN"
-  echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  [[ -n "$title_donate" ]] && center_text "${C_BOLD_WHITE}$title_donate${C_RESET}" "$C_GREEN"
-  echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  
-  while IFS= read -r line; do
-    if [[ -n "$line" ]]; then
-      # Xóa mã HTML trắng &nbsp; và các dấu space thừa ở đuôi do Curl bóc tách
-      line=$(echo -en "$line" | sed 's/&nbsp;/ /g' | sed 's/[[:space:]]*$//' | tr -d '\r\n')
-      print_full_line "  * $line" "$C_GREEN"
+  # HIỂN THỊ BẢNG VÀNG VINH DANH
+  if [[ -n "$title_donate" || ${#donors[@]} -gt 0 ]]; then
+    printf '\n%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "$C_GREEN" "$C_RESET"
+    center_text "${C_YELLOW}BẢNG VÀNG VINH DANH${C_RESET}" "$C_GREEN"
+    printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "$C_GREEN" "$C_RESET"
+    if [[ -n "$title_donate" ]]; then
+      if [[ "$ngon_ngu" == "vi" ]]; then
+        center_text "${C_BOLD_WHITE}${title_donate}${C_RESET}" "$C_GREEN"
+      else
+        center_text "${C_BOLD_WHITE}Tài trợ phát triển WPTangToc OLS${C_RESET}" "$C_GREEN"
+      fi
+      printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "$C_GREEN" "$C_RESET"
     fi
-  done <<< "$list_donate"
-  echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
-fi
 
-# ==============================================================================
-# THÔNG TIN CHUYỂN KHOẢN (ĐÓNG KHUNG NỔI BẬT)
-# ==============================================================================
-echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_BOLD_WHITE}THÔNG TIN TÀI TRỢ (DONATE)${C_RESET}" "$C_CYAN"
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-print_full_line "  ${C_YELLOW}1. NGÂN HÀNG MB BANK${C_RESET}" "$C_CYAN"
-print_full_line "  - Số tài khoản : ${C_GREEN}2222223338888${C_RESET}" "$C_CYAN"
-print_full_line "  - Chủ tài khoản: ${C_BOLD_WHITE}HOÀNG GIA TUẤN${C_RESET}" "$C_CYAN"
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-print_full_line "  ${C_YELLOW}2. PAYPAL KẾT NỐI TOÀN CẦU${C_RESET}" "$C_CYAN"
-print_full_line "  - Link Donate  : ${C_GREEN}https://www.paypal.com/paypalme/wptangtoc${C_RESET}" "$C_CYAN"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+    if ((${#donors[@]} > 0)); then
+      for line in "${donors[@]}"; do
+        print_wrapped_donor "$line" "$C_GREEN"
+      done
+    else
+      center_text "Danh sách đang được cập nhật tại wptangtoc.com/donate" "$C_GREEN"
+    fi
+    printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "$C_GREEN" "$C_RESET"
+  fi
 
-# ==============================================================================
-# ĐIỀU HƯỚNG QUAY LẠI
-# ==============================================================================
-check_menu_wptangtoc_active=${1:-}
-if [[ "$check_menu_wptangtoc_active" == "98" ]]; then
-  wptt_quay_ve_menu "${1:-}" 0 "enter"
-fi
+  # THÔNG TIN CHUYỂN KHOẢN
+  printf '\n%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "$C_CYAN" "$C_RESET"
+  center_text "${C_BOLD_WHITE}THÔNG TIN TÀI TRỢ (DONATE)${C_RESET}" "$C_CYAN"
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "$C_CYAN" "$C_RESET"
+  print_line "  ${C_YELLOW}1. NGÂN HÀNG MB BANK${C_RESET}" "$C_CYAN"
+  print_line "  - Số tài khoản : ${C_GREEN}2222223338888${C_RESET}" "$C_CYAN"
+  print_line "  - Chủ tài khoản: ${C_BOLD_WHITE}${account_holder}${C_RESET}" "$C_CYAN"
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "$C_CYAN" "$C_RESET"
+  print_line "  ${C_YELLOW}2. PAYPAL KẾT NỐI TOÀN CẦU${C_RESET}" "$C_CYAN"
+  print_line "  - Link ủng hộ  : ${C_GREEN}https://www.paypal.com/paypalme/wptangtoc${C_RESET}" "$C_CYAN"
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "$C_CYAN" "$C_RESET"
+
+  # ĐIỀU HƯỚNG QUAY LẠI
+  local check_menu_wptangtoc_active="${1:-}"
+  if [[ "$check_menu_wptangtoc_active" == "98" ]]; then
+    wptt_quay_ve_menu "${1:-}" 0 "enter"
+  fi
+}
+
+main "$@"
