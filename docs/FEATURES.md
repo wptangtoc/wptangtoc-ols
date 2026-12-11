@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.0)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.0.0)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.0**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.0.0**.
 
 ---
 
@@ -933,14 +933,14 @@ Mục Đích Chính
 - **Tệp nguồn:** `/etc/wptt/domain/wptt-list-domain`
 
 ```text
-Tính năng Liệt kê danh sách tên miền không chỉ hiển thị toàn bộ website đang chạy trên VPS mà còn đóng vai trò như một công cụ kiểm toán nhanh cấu hình và trạng thái bảo mật cho từng tên miền.
+  Tính năng Liệt kê danh sách tên miền không chỉ hiển thị toàn bộ website đang chạy trên VPS mà còn đóng vai trò như một công cụ kiểm toán nhanh cấu hình và trạng thái bảo mật cho từng tên miền.
 
-Các thông tin quan trọng được thống kê chi tiết:
-* Thẩm định thực chất chứng chỉ SSL: Phân biệt rõ ràng chứng chỉ do CA cấp còn hạn, SSL sắp hết hạn cần gia hạn, SSL đã quá hạn, chứng chỉ tự ký [Self-Signed] hoặc tên miền chưa cài SSL.
-* Hiển thị đồng bộ phiên bản PHP đang chạy, trạng thái Hoạt động hay Tạm khóa, cùng các nhãn cấu hình quan trọng [tên miền Chính, khóa bảo vệ Lock, bật HSTS].
-* Hiển thị thông minh theo môi trường: Tự động co giãn độ rộng cột theo tên miền dài nhất; tự chuyển sang định dạng danh sách thuần [TSV] khi chạy qua pipe/cron hoặc khi cửa sổ terminal hẹp dưới 80 cột để dễ lọc dữ liệu.
+  Các thông tin quan trọng được thống kê chi tiết:
+- Thẩm định thực chất chứng chỉ SSL: Phân biệt rõ ràng chứng chỉ do CA cấp còn hạn, SSL sắp hết hạn cần gia hạn, SSL đã quá hạn, chứng chỉ tự ký [Self-Signed] hoặc tên miền chưa cài SSL.
+- Hiển thị đồng bộ phiên bản PHP đang chạy, trạng thái Hoạt động hay Tạm khóa, cùng các nhãn cấu hình quan trọng [tên miền Chính, khóa bảo vệ Lock, bật HSTS].
+- Hiển thị thông minh theo môi trường: Tự động co giãn độ rộng cột theo tên miền dài nhất; tự chuyển sang định dạng danh sách thuần [TSV] khi chạy qua pipe/cron hoặc khi cửa sổ terminal hẹp dưới 80 cột để dễ lọc dữ liệu.
 
-Khi nào nên dùng: Kiểm tra sức khỏe toàn bộ tên miền định kỳ, rà soát SSL sắp hết hạn hoặc đối chiếu phiên bản PHP trước khi nâng cấp hệ thống.
+  Khi nào nên dùng: Kiểm tra sức khỏe toàn bộ tên miền định kỳ, rà soát SSL sắp hết hạn hoặc đối chiếu phiên bản PHP trước khi nâng cấp hệ thống.
 ```
 
 ---

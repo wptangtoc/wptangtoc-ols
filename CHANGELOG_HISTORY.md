@@ -1,3 +1,15 @@
+## 🚀 Phiên bản 8.5.0.0
+
+### 🛠️ Tối ưu hệ thống
+- Mở rộng và hoàn thiện thêm hệ thống bản dịch đa ngôn ngữ, giúp quản trị viên máy chủ thao tác trên giao diện quản lý trực quan, dễ hiểu và thuận tiện hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.0
 
 ### 🚀 Tính năng mới
