@@ -1,3 +1,15 @@
+## 🚀 Phiên bản 8.5.0.1
+
+### 🛠️ Tối ưu hệ thống
+- Chuẩn hóa quy trình đăng ký dịch vụ hệ thống (systemd) cho OpenLiteSpeed ngay từ bước cài đặt ban đầu và chỉ kích hoạt cơ chế dự phòng khi thiếu cấu hình mặc định, giúp quá trình triển khai máy chủ mới diễn ra suôn sẻ, ổn định và tin cậy hơn cho quản trị viên.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.0.0
 
 ### 🛠️ Tối ưu hệ thống
