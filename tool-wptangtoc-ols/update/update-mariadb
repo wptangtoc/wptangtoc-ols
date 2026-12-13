@@ -24,10 +24,13 @@ echo -e "\e[32m[WPTangToc OLS] BẮT ĐẦU QUY TRÌNH NÂNG CẤP MARIADB AN TO
 
 wptt_load_main_conf
 BACKUP_DIR=""
+BACKUP_READY=0
 MONIT_WAS_RUNNING=0
 
-password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
-[[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
+password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)
+if [[ -z "$password_database_root" ]]; then
+  password_database_root="$database_admin_password" #không mã hoá trả tương thích ngược
+fi
 
 TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
 chmod 600 "$TEMP_CNF_ROOT" # Chỉ root mới có quyền đọc
@@ -62,17 +65,18 @@ check_menu_wptangtoc_active=${1:-}
 # =========================================================
 auto_rollback() {
   set +e
+  trap - ERR SIGINT SIGTERM
   echo -e "\n\e[41m\e[97m [ CẢNH BÁO ] PHÁT HIỆN LỖI TRONG QUÁ TRÌNH NÂNG CẤP! \e[0m"
   echo -e "\e[33m[*] Đang kích hoạt giao thức Tự Động Khôi Phục (Auto-Rollback)...\e[0m"
 
   systemctl stop mariadb >/dev/null 2>&1
 
-  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+  if [[ "$BACKUP_READY" -eq 1 && -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     echo -e "\e[33m[*] 1. Đang dọn dẹp cấu trúc dữ liệu bị lỗi...\e[0m"
     rm -rf /var/lib/mysql
 
     echo -e "\e[33m[*] 2. Đang phục hồi dữ liệu từ bản sao lưu: $BACKUP_DIR...\e[0m"
-    cp -a "$BACKUP_DIR" /var/lib/mysql
+    cp -a -- "$BACKUP_DIR" /var/lib/mysql
 
     echo -e "\e[33m[*] 3. Đang khởi động lại MariaDB với dữ liệu gốc...\e[0m"
     systemctl daemon-reload
@@ -84,18 +88,31 @@ auto_rollback() {
       echo -e "\e[31m[LỖI NGHIÊM TRỌNG] Khôi phục dữ liệu thành công nhưng MariaDB không thể khởi động.\e[0m"
     fi
   else
-    echo -e "\e[31m[!] Không tìm thấy thư mục Backup gốc. Vui lòng kiểm tra và xử lý thủ công!\e[0m"
+    # Lỗi xảy ra trước khi sao lưu hoàn tất: giữ nguyên dữ liệu gốc /var/lib/mysql
+    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+      echo -e "\e[33m[*] Đang dọn dẹp thư mục sao lưu dở dang: $BACKUP_DIR...\e[0m"
+      rm -rf -- "${BACKUP_DIR:?}"
+    fi
+    echo -e "\e[33m[*] Dữ liệu gốc chưa bị thay đổi. Đang khởi động lại MariaDB...\e[0m"
+    systemctl daemon-reload
+    systemctl start mariadb
+
+    if systemctl is-active --quiet mariadb; then
+      echo -e "\e[32m[OK] MariaDB đã khởi động lại bình thường với dữ liệu gốc.\e[0m"
+    else
+      echo -e "\e[31m[LỖI NGHIÊM TRỌNG] Không thể khởi động lại MariaDB. Vui lòng kiểm tra thủ công!\e[0m"
+    fi
   fi
 
   # LUÔN LUÔN dọn dẹp file chứa mật khẩu để bảo mật tuyệt đối
-  rm -f "${TEMP_CNF_ROOT:?}"
+  rm -f -- "${TEMP_CNF_ROOT:?}"
 
   # Bật lại Monit nếu trước đó nó đang chạy
   if [[ "$MONIT_WAS_RUNNING" -eq 1 ]] && ! systemctl is-active --quiet monit; then
     systemctl start monit
   fi
 
-	wptt_quay_ve_menu "${check_menu_wptangtoc_active:-}" 1 "enter"
+  wptt_quay_ve_menu "${check_menu_wptangtoc_active:-}" 1 "enter"
 }
 
 # ---------------------------------------------------------
@@ -143,29 +160,31 @@ if [ "$FREE_SPACE" -lt "$REQUIRED_SPACE" ]; then
 fi
 
 # ---------------------------------------------------------
-# BƯỚC 2: SAO LƯU TOÀN BỘ VÀ BẬT BẪY LỖI
+# BƯỚC 2: TẠM DỪNG MONIT, TẮT DATABASE VÀ SAO LƯU LẠNH
 # ---------------------------------------------------------
-BACKUP_DIR="/var/lib/mysql_wptt_backup_$(date +%Y%m%d_%H%M%S)"
-echo -e "\e[33m[1/5] Đang sao lưu vật lý toàn bộ /var/lib/mysql sang thư mục $BACKUP_DIR...\e[0m"
-cp -a /var/lib/mysql "$BACKUP_DIR"
-echo -e "Sao lưu hoàn tất!"
-
-# KÍCH HOẠT BẪY LỖI
+# KÍCH HOẠT BẪY LỖI trước khi dừng dịch vụ để luôn khôi phục MariaDB & Monit nếu có sự cố
 trap 'auto_rollback' ERR SIGINT SIGTERM
 
-# TẠM DỪNG MONIT (Tránh tình trạng Monit tự động bật DB khi đang cài đặt)
+# TẠM DỪNG MONIT (Tránh tình trạng Monit tự động bật DB khi đang sao lưu/cài đặt)
 if systemctl is-active --quiet monit; then
   systemctl stop monit
   MONIT_WAS_RUNNING=1
 fi
 
-# BƯỚC 3: TẮT DATABASE
-echo -e "\e[33m[2/5] Đang tắt tiến trình MariaDB...\e[0m"
+# TẮT DATABASE TRƯỚC KHI SAO LƯU (Cold Backup - đảm bảo tính toàn vẹn InnoDB)
+echo -e "\e[33m[1/5] Đang tắt tiến trình MariaDB để sao lưu an toàn...\e[0m"
 systemctl stop mariadb
 if systemctl is-active --quiet mariadb; then
   false
 fi
 echo -e "Đã tắt MariaDB an toàn!"
+
+# SAO LƯU VẬT LÝ TOÀN BỘ /var/lib/mysql KHI MARIADB ĐÃ DỪNG HOÀN TOÀN
+BACKUP_DIR="/var/lib/mysql_wptt_backup_$(date +%Y%m%d_%H%M%S)"
+echo -e "\e[33m[2/5] Đang sao lưu vật lý toàn bộ /var/lib/mysql sang thư mục $BACKUP_DIR...\e[0m"
+cp -a -- /var/lib/mysql "$BACKUP_DIR"
+BACKUP_READY=1
+echo -e "Sao lưu hoàn tất!"
 
 # BƯỚC 4: GỠ RÀO CẢN VÀ CÀI ĐẶT BẢN MỚI
 echo -e "\e[33m[3/5] Đang tải và cài đặt MariaDB phiên bản mới...\e[0m"

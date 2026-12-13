@@ -79,6 +79,23 @@ USER="${USER//$'\r'/}"       # Lọc tận gốc ký tự CRLF (Windows)
 USER="${USER// /}"           # Xóa toàn bộ khoảng trắng thừa
 USER="${USER//[[:space:]]/}" # Xóa các ký tự Tab hoặc khoảng trắng đặc biệt khác
 
+if [[ -z "$USER" ]]; then
+  echoDo "Lỗi: Username không được để trống."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+if [[ ! "$USER" =~ ^[a-zA-Z0-9]+$ ]]; then
+  echoDo "Lỗi: Username '$USER' không hợp lệ."
+  echo "Username chỉ được phép chứa các chữ cái (a-z, A-Z) và số (0-9)."
+  echo "Không được chứa khoảng trắng hoặc bất kỳ ký tự đặc biệt nào (như !@#$%^&*()_+-=[]{}|;':\",./<>?)."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+if ((${#USER} > 32)); then
+  echoDo "Lỗi: Username '$USER' không hợp lệ (tối đa 32 ký tự)."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
 if id "$USER" &>/dev/null; then
   clear
   echo "User đã tồn tại trên hệ thống này"
@@ -90,28 +107,9 @@ if ! wptt_xac_nhan "Xác nhận bạn muốn Thay đổi username cho website ${
 fi
 
 _runing "Xoá user cũ $User_name_vhost của website $NAME"
-username_regex='[^a-zA-Z0-9]' #sử dụng [^a-zA-Z0-9]. Dấu ^ bên trong [] có nghĩa là "KHÔNG PHẢI". Regex này sẽ tìm kiếm bất kỳ một ký tự nào không phải là chữ cái hoặc số.
-# Thực hiện kiểm tra
-if [[ "$USER" =~ $username_regex ]]; then #kiểm tra điều kiện người dùng nhập ký tự không hợp lệ
+if [[ -z "${User_name_vhost:-}" ]]; then
   _runloi "Xoá user cũ $User_name_vhost của website $NAME"
-  echo "Lỗi: Username $USER không hợp lệ."
-  echo "Username chỉ được phép chứa các chữ cái (a-z, A-Z) và số (0-9)."
-  echo "Không được chứa khoảng trắng hoặc bất kỳ ký tự đặc biệt nào (như !@#$%^&*()_+-=[]{}|;':\",./<>?)."
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-
-if id "$USER" &>/dev/null; then #kiểm tra điều kiện xem user name người dùng nhập đã tồn tại trước đó chưa
-  _runloi "Xoá user cũ $User_name_vhost của website $NAME"
-  echo "Người dùng $USER đã tồn tại trước đó rồi không thể thêm vào"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-
-#ky tu toi da là 32 ký tự user trong linux
-check_ky_tu=$(echo "$USER" | wc -c)
-if (($check_ky_tu > 32)); then # kiểm tra điều kiện số lượng ký tự nhập tối đa là 32 sẽ báo lỗi
-  _runloi "Xoá user cũ $User_name_vhost của website $NAME"
-  echo "Người dùng $USER không hợp lệ"
-  echo "Yêu cầu nhập nhỏ hơn dưới 32 ký tự"
+  echoDo "Không xác định được username cũ của website $NAME."
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
@@ -155,7 +153,7 @@ fi
 # =================================================================
 
 pkill -9 -u "$User_name_vhost" >/dev/null 2>&1
-ipcs -m | grep "$User_name_vhost" | awk '{print $2}' | xargs -r -n 1 ipcrm -m #Hãy tìm trong RAM tất cả những vùng nhớ được tạo bởi user $User_name_vhost. Nếu tìm thấy, lấy mã ID của chúng và âm thầm xóa đi từng cái một. Nếu không tìm thấy thì thôi, không làm gì cả.
+ipcs -m 2>/dev/null | awk -v u="$User_name_vhost" '$3 == u {print $2}' | xargs -r -n 1 ipcrm -m 2>/dev/null || true
 
 # 2. Xóa sạch lịch trình Cron cá nhân của User (nếu có)
 crontab -r -u "$User_name_vhost" >/dev/null 2>&1
@@ -174,8 +172,21 @@ if [[ -n "$User_name_vhost" && -d "/home/$User_name_vhost" ]]; then
   rm -rf "/home/${User_name_vhost:?}"
 fi
 
-#delete chmod
-sed -i -e "/^#begin-WPTT_JAIL_$User_name_vhost/,/^#end-WPTT_JAIL_$User_name_vhost$/d" /etc/ssh/sshd_config 2>/dev/null || true
+# Xóa block SSH Chroot cũ nguyên tử kèm kiểm tra sshd -t
+if [[ -f /etc/ssh/sshd_config ]]; then
+  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
+  tmp_sshd="$(umask 077; mktemp -p /etc/wptt/tmp sshd_config.XXXXXX)"
+  if [[ -n "$tmp_sshd" ]]; then
+    /bin/cp -fp -- /etc/ssh/sshd_config "$tmp_sshd"
+    sed -i -e "/^#begin-WPTT_JAIL_${User_name_vhost}\$/,/^#end-WPTT_JAIL_${User_name_vhost}\$/d" "$tmp_sshd" 2>/dev/null || true
+    if sshd -t -f "$tmp_sshd" >/dev/null 2>&1; then
+      /bin/chmod 600 -- "$tmp_sshd"
+      /bin/mv -fT -- "$tmp_sshd" /etc/ssh/sshd_config
+    else
+      /bin/rm -f -- "${tmp_sshd:?}"
+    fi
+  fi
+fi
 
 _rundone "Xoá user cũ $User_name_vhost của website $NAME"
 
@@ -289,9 +300,14 @@ fi
 wptt_smart_reload_lsws >/dev/null 2>&1
 wptt_logs "INFO" "Thiết lập chuyển đổi từ User $User_name_vhost thành User $USER của website $NAME"
 
-#chroot
-sed -i -e "/^#begin-WPTT_JAIL_$USER/,/^#end-WPTT_JAIL_$USER$/d" /etc/ssh/sshd_config 2>/dev/null || true
-cat <<EOF >>/etc/ssh/sshd_config
+#chroot (sửa nguyên tử kèm kiểm tra sshd -t)
+if [[ -f /etc/ssh/sshd_config ]]; then
+  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
+  tmp_sshd="$(umask 077; mktemp -p /etc/wptt/tmp sshd_config.XXXXXX)"
+  if [[ -n "$tmp_sshd" ]]; then
+    /bin/cp -fp -- /etc/ssh/sshd_config "$tmp_sshd"
+    sed -i -e "/^#begin-WPTT_JAIL_${USER}\$/,/^#end-WPTT_JAIL_${USER}\$/d" "$tmp_sshd" 2>/dev/null || true
+    cat <<EOF >>"$tmp_sshd"
 #begin-WPTT_JAIL_$USER
 Match User $USER
     ChrootDirectory /usr/local/lsws/$NAME
@@ -300,7 +316,15 @@ Match User $USER
     X11Forwarding no
 #end-WPTT_JAIL_$USER
 EOF
-systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null
+    if sshd -t -f "$tmp_sshd" >/dev/null 2>&1; then
+      /bin/chmod 600 -- "$tmp_sshd"
+      /bin/mv -fT -- "$tmp_sshd" /etc/ssh/sshd_config
+      systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+    else
+      /bin/rm -f -- "${tmp_sshd:?}"
+    fi
+  fi
+fi
 #chroot
 
 _rundone "Thiết lập chuyển đổi từ User $User_name_vhost thành User $USER của website $NAME"

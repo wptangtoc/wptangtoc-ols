@@ -60,17 +60,24 @@ echo -e "   Ví dụ: Nhập 1024 cho 1GB, hoặc 2048 cho 2GB.\n"
 echo -en "${C_CYAN}Nhập dung lượng Swap (MB) muốn tạo [0=Thoát]: ${C_RESET}"
 read -r swap
 
-if [[ "$swap" == '0' || -z "$swap" ]]; then
+if [[ -z "$swap" ]]; then
   echo -e "${C_YELLOW}Đã hủy thao tác.${C_RESET}\n"
-	wptt_quay_ve_menu "${1:-}" 0
+  wptt_quay_ve_menu "${1:-}" 0
 fi
 
-# Làm sạch input (FIX BUGS BẢN CŨ)
-swap=$(echo "$swap" | sed -E 's/[mM][bB]?|[[:space:]]//g')
+# Làm sạch input trước khi kiểm tra giá trị (chặn các trường hợp 0MB, 00, khoảng trắng)
+swap=$(printf '%s' "$swap" | sed -E 's/[mM][bB]?|[[:space:]]//g')
 
 if ! [[ "$swap" =~ ^[0-9]+$ ]]; then
-  echo -e "\n${C_RED}❌ Lỗi: Bạn phải nhập một số nguyên (VD: 1024, 2048...).${C_RESET}"
-	wptt_quay_ve_menu "${1:-}" 1 "enter"
+  echo -e "\n${C_RED}❌ Lỗi: Bạn phải nhập một số nguyên dương (VD: 1024, 2048...).${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+# Ép kiểu thập phân (tránh octal như 08/00) và từ chối giá trị <= 0
+swap=$((10#$swap))
+if (( swap <= 0 )); then
+  echo -e "${C_YELLOW}Đã hủy thao tác.${C_RESET}\n"
+  wptt_quay_ve_menu "${1:-}" 0
 fi
 
 gap3swap=$(( rong_ram_mb * 2 ))
@@ -104,17 +111,36 @@ swapoff -a -v >/dev/null 2>&1
 rm -f /var/swap.1
 _rundone "Tắt các tiến trình Swap cũ (nếu có)"
 
-# Bước dd cực kỳ chậm nếu tạo Swap to, ta thêm Spinner thủ công cho xịn
+# Tạo file swap với umask 077 ngay từ đầu để tránh cửa sổ 0644 lộ nội dung RAM swap
 echo -en "   ${C_CYAN}Đang ghi ${C_YELLOW}${swap} MB${C_CYAN} dữ liệu rỗng (Zero Bytes) xuống ổ cứng...${C_RESET}"
-/bin/dd if=/dev/zero of=/var/swap.1 bs=1M count="$swap" >/dev/null 2>&1
+if ! (umask 077 && /bin/dd if=/dev/zero of=/var/swap.1 bs=1M count="$swap" >/dev/null 2>&1); then
+  echo -e "\r  ${C_RED} ✘ Cấp phát không gian Swap (${swap} MB) thất bại (kiểm tra dung lượng ổ cứng).${C_RESET}"
+  /bin/rm -f -- /var/swap.1
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+if ! chmod 600 /var/swap.1; then
+  echo -e "\r  ${C_RED} ✘ Không thể thiết lập quyền 0600 cho /var/swap.1.${C_RESET}"
+  /bin/rm -f -- /var/swap.1
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 echo -e "\r  ${C_GREEN} ✔ Đã cấp phát thành công ${C_YELLOW}${swap} MB${C_GREEN} không gian trên ổ cứng.        ${C_RESET}"
 
 _runing "Định dạng phân vùng thành chuẩn Swap Linux"
-/sbin/mkswap /var/swap.1 >/dev/null 2>&1
+if ! /sbin/mkswap /var/swap.1 >/dev/null 2>&1; then
+  _runloi "Định dạng phân vùng thành chuẩn Swap Linux"
+  /bin/rm -f -- /var/swap.1
+  echo -e "${C_RED}❌ Lỗi: mkswap thất bại. Đã dọn dẹp /var/swap.1 và giữ nguyên /etc/fstab.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 _rundone "Định dạng phân vùng thành chuẩn Swap Linux"
 
 _runing "Kích hoạt bộ nhớ ảo (Swapon)"
-/sbin/swapon /var/swap.1 >/dev/null 2>&1
+if ! /sbin/swapon /var/swap.1 >/dev/null 2>&1; then
+  _runloi "Kích hoạt bộ nhớ ảo (Swapon)"
+  /bin/rm -f -- /var/swap.1
+  echo -e "${C_RED}❌ Lỗi: swapon thất bại (môi trường container/VPS có thể không hỗ trợ swap). Đã dọn dẹp /var/swap.1 và giữ nguyên /etc/fstab.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 _rundone "Kích hoạt bộ nhớ ảo (Swapon)"
 
 _runing "Thêm thiết lập khởi động (Fstab) tự động"

@@ -169,11 +169,15 @@ max_allowed_packet=1G
 default-character-set=utf8mb4
 EOF
 
+mkdir -p "/usr/local/backup-website/$domain"
 db_path="/usr/local/backup-website/$domain/${domain}${timedate}.sql.gz"
+set -o pipefail
 mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" | gzip >"$db_path"
+db_dump_rc=$?
+set +o pipefail
 rm -rf "${TEMP_CNF:?}"
 
-if [[ -s "$db_path" ]]; then
+if [[ $db_dump_rc -eq 0 && -s "$db_path" ]]; then
   _rundone "Kết xuất Cơ sở dữ liệu (Database)"
   file_size_sql=$(stat -c %s "$db_path")
   file_size_mb_sql=$(echo "scale=2; $file_size_sql/1024/1024" | bc)
@@ -203,6 +207,7 @@ if [[ -s "$db_path" ]]; then
     }
   fi
 else
+  rm -f -- "${db_path:?}"
   _runloi "Kết xuất Cơ sở dữ liệu (Database)"
   echo -e "${C_RED:-}Lỗi kết xuất Database!${C_RESET:-}"
 fi

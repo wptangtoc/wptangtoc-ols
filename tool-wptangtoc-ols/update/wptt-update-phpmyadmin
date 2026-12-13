@@ -156,13 +156,15 @@ if [[ "$dongy" == "y" ]]; then
   # ==========================================================================
   PMA_TMP="/usr/local/lsws/phpmyadmin"
   mkdir -p "$PMA_TMP"
-  chown -R nobody:$tuong_thich_nhom_litespeed "$PMA_TMP"
-	chmod 555 "$PMA_TMP"
-
-  # chmod 770 "$PMA_TMP" # Bắt buộc phải là 770 (hoặc 750) để PHP có thể GHI cache
+  pma_tmp_owner="nobody"
+  if wptt_load_vhost_conf "$Website_chinh" 2>/dev/null && [[ -n "${User_name_vhost:-}" ]] && id -u "$User_name_vhost" >/dev/null 2>&1; then
+    pma_tmp_owner="$User_name_vhost"
+  fi
+  chown -hR "${pma_tmp_owner}:${tuong_thich_nhom_litespeed}" "$PMA_TMP"
+  chmod 770 "$PMA_TMP" # Bắt buộc phải là 770 để PHP (vhost user hoặc group OLS) ghi được cache Twig
 
   # Phân quyền 100% hoàn chỉnh ở khu vực nháp trước khi đưa vào thực chiến
-  chown -R nobody:$tuong_thich_nhom_litespeed "$PMA_PREPARED"
+  chown -hR "nobody:${tuong_thich_nhom_litespeed}" "$PMA_PREPARED"
 
   find "$PMA_PREPARED" -type d -exec chmod 555 {} \;
   find "$PMA_PREPARED" -type f -exec chmod 555 {} \;
@@ -173,17 +175,36 @@ if [[ "$dongy" == "y" ]]; then
   # Chuyển dữ liệu nháp vào cùng phân vùng với thư mục web để mv chạy tức thì
   PMA_NEW="${PMA_ROOT}_new_$(date +%s)"
   PMA_OLD="${PMA_ROOT}_old_$(date +%s)"
-  
-  cp -a "$PMA_PREPARED" "$PMA_NEW"
 
-  # Giai đoạn Downtime = 0.001s: Đổi tên cực nhanh
-  mv "$PMA_ROOT" "$PMA_OLD" && mv "$PMA_NEW" "$PMA_ROOT"
+  if ! /bin/cp -a -- "$PMA_PREPARED" "$PMA_NEW"; then
+    /bin/rm -rf -- "${PMA_NEW:?}" "${tmp_dir:?}"
+    _runloi "$UI_STRING"
+    echo -e "${C_RED}Lỗi: Không thể sao chép bản phpMyAdmin mới sang phân vùng đích. Cập nhật đã hủy.${C_RESET}"
+    wptt_quay_ve_menu "$check_menu_wptangtoc_active" 1 "enter"
+  fi
+
+  # Giai đoạn Downtime = 0.001s: Đổi tên cực nhanh và rollback nếu lỗi
+  if ! /bin/mv -T -- "$PMA_ROOT" "$PMA_OLD"; then
+    /bin/rm -rf -- "${PMA_NEW:?}" "${tmp_dir:?}"
+    _runloi "$UI_STRING"
+    echo -e "${C_RED}Lỗi: Không thể di chuyển thư mục phpMyAdmin cũ. Cập nhật đã hủy.${C_RESET}"
+    wptt_quay_ve_menu "$check_menu_wptangtoc_active" 1 "enter"
+  fi
+
+  if ! /bin/mv -T -- "$PMA_NEW" "$PMA_ROOT"; then
+    # Rollback lại bản cũ để không làm mất phpMyAdmin
+    /bin/mv -T -- "$PMA_OLD" "$PMA_ROOT" 2>/dev/null || true
+    /bin/rm -rf -- "${PMA_NEW:?}" "${tmp_dir:?}"
+    _runloi "$UI_STRING"
+    echo -e "${C_RED}Lỗi: Hoán đổi thư mục phpMyAdmin mới thất bại, đã khôi phục phiên bản cũ.${C_RESET}"
+    wptt_quay_ve_menu "$check_menu_wptangtoc_active" 1 "enter"
+  fi
 
   # ==========================================================================
-  # 6. DỌN DẸP RÁC CHUẨN XÁC
+  # 6. DỌN DẸP RÁC CHUẨN XÁC (CHỈ XÓA PMA_OLD KHI SWAP THÀNH CÔNG)
   # ==========================================================================
-  rm -rf "$PMA_OLD"
-  rm -rf "${tmp_dir:?}"
+  /bin/rm -rf -- "${PMA_OLD:?}"
+  /bin/rm -rf -- "${tmp_dir:?}"
   wptt_smart_reload_lsws >/dev/null 2>&1
 
   wptt_logs "INFO" "Cập nhật PhpMyAdmin lên $phpmyadmin_version"

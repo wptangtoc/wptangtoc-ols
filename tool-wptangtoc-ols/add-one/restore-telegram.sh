@@ -153,7 +153,16 @@ download_and_merge_telegram() {
 
   echo -e "\n${C_CYAN}➜ Đang xử lý tải xuống: ${C_YELLOW}$target_file${C_RESET}"
 
-  mapfile -t dulieu_all < <(grep "$target_file" "$log_file" | sort -k2,2V)
+  mapfile -t dulieu_all < <(
+    awk -v target="$target_file" '
+      $2 == target || (index($2, target ".part_") == 1 && substr($2, length(target) + 7) ~ /^[0-9]+$/)
+    ' "$log_file" | sort -k2,2V
+  )
+
+  if [[ ${#dulieu_all[@]} -eq 0 ]]; then
+    _runloi "Không tìm thấy mảnh dữ liệu cho: $target_file"
+    return 1
+  fi
 
   for du_lieu in "${dulieu_all[@]}"; do
     # Vá lỗi SC2155: Khai báo local riêng, gán giá trị riêng
@@ -175,6 +184,7 @@ download_and_merge_telegram() {
     file_size_api=$(echo "$file_info" | jq -r '.result.file_size')
 
     if [[ "$file_path" == "null" || -z "$file_path" ]]; then
+      rm -f -- "${path_dl:?}/${target_file:?}"
       _runloi "Không thể lấy link tải mảnh: $ten_file_part"
       return 1
     fi
@@ -191,6 +201,7 @@ download_and_merge_telegram() {
       downloaded_size=$(stat -c %s "$path_dl/$ten_file_part")
 
       if [[ "$downloaded_size" != "$file_size_api" ]]; then
+        rm -f -- "${path_dl:?}/${ten_file_part:?}" "${path_dl:?}/${target_file:?}"
         _runloi "Lỗi rớt mạng! Dung lượng mảnh $ten_file_part bị thiếu."
         return 1
       fi
@@ -201,6 +212,7 @@ download_and_merge_telegram() {
         rm -f "${path_dl:?}/${ten_file_part:?}"
       fi
     else
+      rm -f -- "${path_dl:?}/${target_file:?}"
       _runloi "Tải mảnh thất bại: $ten_file_part"
       return 1
     fi
@@ -212,13 +224,19 @@ download_and_merge_telegram() {
 
 echo ""
 dongy_taifile1="n"
+taifile1_ok=false
 if wptt_xac_nhan "Xác nhận để tải File này về máy chủ?" "${C_BOLD_WHITE}Tên file:${C_RESET} ${C_YELLOW}$file1${C_RESET}" "" "Đồng ý Tải" "Hủy bỏ"; then
   dongy_taifile1="y"
-  download_and_merge_telegram "$file1"
+  if download_and_merge_telegram "$file1"; then
+    taifile1_ok=true
+  else
+    rm -f -- "/usr/local/backup-website/${NAME:?}/${file1:?}"
+  fi
 fi
 
 echo ""
 dongy_taifile2="n"
+taifile2_ok=false
 file2=""
 
 filtered_selects=()
@@ -271,7 +289,11 @@ if [[ ${#selects[@]} -gt 0 && "$dongy_taifile1" == "y" ]]; then
 
       if [[ -n "$file2" ]]; then
         dongy_taifile2="y"
-        download_and_merge_telegram "$file2"
+        if download_and_merge_telegram "$file2"; then
+          taifile2_ok=true
+        else
+          rm -f -- "/usr/local/backup-website/${NAME:?}/${file2:?}"
+        fi
       fi
     fi
   fi
@@ -287,7 +309,7 @@ echo -e "${C_GREEN}├───────────────────�
 has_error=false
 
 if [[ "$dongy_taifile1" == "y" ]]; then
-  if [[ -f "/usr/local/backup-website/$NAME/$file1" ]]; then
+  if $taifile1_ok && [[ -f "/usr/local/backup-website/$NAME/$file1" ]]; then
     left_text "▪ Đã lưu & ghép xong: ${C_GREEN}$file1${C_RESET}" 2
   else
     left_text "▪ Lỗi tải xuống     : ${C_RED}$file1${C_RESET}" 2
@@ -296,7 +318,7 @@ if [[ "$dongy_taifile1" == "y" ]]; then
 fi
 
 if [[ "$dongy_taifile2" == "y" && -n "$file2" ]]; then
-  if [[ -f "/usr/local/backup-website/$NAME/$file2" ]]; then
+  if $taifile2_ok && [[ -f "/usr/local/backup-website/$NAME/$file2" ]]; then
     left_text "▪ Đã lưu & ghép xong: ${C_GREEN}$file2${C_RESET}" 2
   else
     left_text "▪ Lỗi tải xuống     : ${C_RED}$file2${C_RESET}" 2
