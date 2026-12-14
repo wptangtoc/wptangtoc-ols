@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.5.0.2
+
+### 🛠️ Tối ưu hệ thống
+- Bổ sung cơ chế phát hiện xung đột phiên bản OpenLiteSpeed giữa kho lưu trữ (Repository) và bản cài đặt thủ công (Binary) trong quá trình cập nhật, giúp chủ động ngăn chặn ghi đè xung đột và tự động dừng tiến trình nâng cấp qua repo khi phát hiện bản binary tùy chỉnh, bảo vệ hệ thống máy chủ khỏi sự cố sập dịch vụ.
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.0.1
 
 ### 🛠️ Tối ưu hệ thống
