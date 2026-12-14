@@ -90,6 +90,96 @@ fi
 _rundone "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
 echo -e "${C_GREEN:-}Kiểm tra an toàn hệ thống: OK (Disk: ${FREE_SPACE_MB}MB, RAM: ${FREE_RAM_MB}MB)${C_RESET:-}"
 
+# 2.5 Kiểm tra xung đột phiên bản OpenLiteSpeed giữa gói Repo (rpm/dpkg) và Binary thực tế (lshttpd -v)
+# Nếu người dùng từng nâng cấp thủ công từ mã nguồn/binary, chạy dnf/apt upgrade có thể ghi đè gói Repo làm hỏng hệ thống.
+kiem_tra_xung_dot_ols_repo_binary() {
+  local task="Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  local ols_bin="/usr/local/lsws/bin/lshttpd"
+  local bin_line="" bin_ver=""
+  local repo_ver="" repo_pkg_info="" pkg_mgr=""
+  local is_debian=0
+
+  _runing "$task"
+
+  if [[ ! -x "$ols_bin" ]]; then
+    _rundone "$task"
+    return 0
+  fi
+
+  IFS= read -r bin_line < <("$ols_bin" -v 2>/dev/null) || true
+  if [[ "$bin_line" =~ LiteSpeed/([0-9]+(\.[0-9]+)+) ]]; then
+    bin_ver="${BASH_REMATCH[1]}"
+  fi
+
+  if [[ -z "$bin_ver" ]]; then
+    _rundone "$task"
+    return 0
+  fi
+
+  if [[ -r /etc/os-release ]] && grep -qiE '^ID(_LIKE)?=.*(ubuntu|debian)' /etc/os-release 2>/dev/null; then
+    is_debian=1
+  fi
+
+  if ((is_debian == 1)) && command -v dpkg-query >/dev/null 2>&1; then
+    pkg_mgr="dpkg"
+    local dpkg_status="" dpkg_ver="" dpkg_clean=""
+    if IFS=$'\t' read -r dpkg_status dpkg_ver < <(dpkg-query -W -f='${Status}\t${Version}\n' openlitespeed 2>/dev/null); then
+      if [[ "$dpkg_status" == *" ok installed" && -n "$dpkg_ver" ]]; then
+        repo_pkg_info="openlitespeed ${dpkg_ver}"
+        dpkg_clean="${dpkg_ver#*:}"
+        dpkg_clean="${dpkg_clean%%-*}"
+        if [[ "$dpkg_clean" =~ ^([0-9]+(\.[0-9]+)+) ]]; then
+          repo_ver="${BASH_REMATCH[1]}"
+        fi
+      fi
+    fi
+  elif command -v rpm >/dev/null 2>&1; then
+    pkg_mgr="rpm"
+    if rpm -q openlitespeed >/dev/null 2>&1; then
+      local rpm_ver="" rpm_nvra="" rpm_ver_clean=""
+      while IFS=$'\t' read -r rpm_ver rpm_nvra; do
+        [[ -n "$rpm_ver" ]] || continue
+        rpm_ver_clean=""
+        if [[ "$rpm_ver" =~ ^([0-9]+(\.[0-9]+)+) ]]; then
+          rpm_ver_clean="${BASH_REMATCH[1]}"
+        fi
+        if [[ -z "$repo_ver" ]]; then
+          repo_ver="$rpm_ver_clean"
+          repo_pkg_info="${rpm_nvra:-openlitespeed-${rpm_ver}}"
+        fi
+        if [[ -n "$rpm_ver_clean" && "$rpm_ver_clean" != "$bin_ver" ]]; then
+          repo_ver="$rpm_ver_clean"
+          repo_pkg_info="${rpm_nvra:-openlitespeed-${rpm_ver}}"
+          break
+        fi
+      done < <(rpm -q --qf '%{VERSION}\t%{NVRA}\n' openlitespeed 2>/dev/null)
+    fi
+  fi
+
+  if [[ -n "$repo_ver" && "$repo_ver" != "$bin_ver" ]]; then
+    _runloi "$task"
+    printf '%bCẢNH BÁO NGHIÊM TRỌNG: Phát hiện xung đột phiên bản OpenLiteSpeed giữa Repo và Binary!%b\n' "${C_RED:-}" "${C_RESET:-}"
+    printf '  - Phiên bản Repo (%s) ghi nhận   : %b%s%b (%s)\n' "$pkg_mgr" "${C_YELLOW:-}" "$repo_ver" "${C_RESET:-}" "$repo_pkg_info"
+    printf '  - Phiên bản thực tế (lshttpd -v) : %b%s%b\n' "${C_YELLOW:-}" "$bin_ver" "${C_RESET:-}"
+    printf '\n%bNguyên nhân:%b Máy chủ có dấu hiệu đã nâng cấp OpenLiteSpeed thủ công bằng gói mã nguồn / nhị phân (binary) nên lệch phiên bản với trình quản lý gói Repo.\n' "${C_YELLOW:-}" "${C_RESET:-}"
+    printf '%bRủi ro:%b Nếu tiếp tục chạy nâng cấp hệ thống (dnf/apt), gói OpenLiteSpeed từ Repo có thể ghi đè phiên bản khác và làm hỏng hệ thống.\n' "${C_RED:-}" "${C_RESET:-}"
+    printf '\n%bĐã HỦY quá trình cập nhật hệ thống để bảo vệ an toàn máy chủ!%b\n' "${C_RED:-}" "${C_RESET:-}"
+    printf 'Vui lòng KHÔNG chạy dnf upgrade / apt upgrade lúc này và xem hướng dẫn xử lý tại:\n'
+    printf '%bhttps://wptangtoc.com/cap-nhat-bi-loi/%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+    if declare -F wptt_logs >/dev/null 2>&1; then
+      wptt_logs "WARN" "Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (${pkg_mgr}: ${repo_ver}) != Binary (${bin_ver})"
+    fi
+    return 1
+  fi
+
+  _rundone "$task"
+  return 0
+}
+
+if ! kiem_tra_xung_dot_ols_repo_binary; then
+  thoat_ve_menu 1 "enter"
+fi
+
 # ==============================================================================
 # XỬ LÝ GPG KEYS VÀ REPO (TƯƠNG THÍCH NGƯỢC)
 # ==============================================================================
