@@ -1,0 +1,457 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Unit & Integration Tests cho update/wptt-update-he-thong
+# ------------------------------------------------------------------------------
+# Kiểm thử toàn diện các lớp bảo vệ của tính năng nâng cấp toàn bộ hệ thống:
+#   - Lớp khiên 1: Mutex lock (flock) chống chạy trùng lặp
+#   - Lớp khiên 2: Pre-flight (Internet, Disk, RAM, Inodes)
+#   - Lớp khiên 2.5: Phát hiện xung đột OpenLiteSpeed (Repo rpm/dpkg vs lshttpd -v)
+#   - Lớp khiên 3: Luồng nâng cấp RHEL/AlmaLinux (dnf) & Ubuntu (apt-get),
+#                  tự động --exclude=kernel* khi tách /boot, xử lý lỗi & dọn lock.
+# Toàn bộ kiểm thử chạy cô lập 100% trong $TEST_TMP, không chạm hệ thống thật.
+# ==============================================================================
+
+load 'helpers/wptt_test_helper'
+
+setup() {
+  wptt_test_init
+
+  export SRC_SCRIPT="$REPO_ROOT/tool-wptangtoc-ols/update/wptt-update-he-thong"
+  export SANDBOX_SCRIPT="$TEST_TMP/wptt-update-he-thong"
+  export CALLS_LOG="$TEST_TMP/calls.log"
+  export WPTT_LOG="$TEST_TMP/wptt.log"
+  export FAKE_WPTT="$TEST_TMP/etc-wptt"
+  export FAKE_LSWS="$TEST_TMP/lsws"
+  export FAKE_ETC="$TEST_TMP/etc"
+  export FAKE_SSS="$TEST_TMP/var/lib/sss/db"
+  export LOCK_FILE="$FAKE_WPTT/tmp/wptt_update_system.lock"
+
+  mkdir -p \
+    "$FAKE_WPTT/tmp" \
+    "$FAKE_WPTT/update" \
+    "$FAKE_WPTT/service" \
+    "$FAKE_LSWS/bin" \
+    "$FAKE_ETC/yum.repos.d" \
+    "$FAKE_SSS"
+
+  : >"$CALLS_LOG"
+  : >"$WPTT_LOG"
+
+  # Tạo bản sandbox của wptt-update-he-thong trỏ toàn bộ đường dẫn hệ thống vào $TEST_TMP
+  sed \
+    -e "s|/etc/wptt|${FAKE_WPTT}|g" \
+    -e "s|/usr/local/lsws|${FAKE_LSWS}|g" \
+    -e "s|/etc/os-release|${FAKE_ETC}/os-release|g" \
+    -e "s|/etc/\*release|${FAKE_ETC}/*release|g" \
+    -e "s|/etc/yum.repos.d|${FAKE_ETC}/yum.repos.d|g" \
+    -e "s|/var/lib/sss/db|${FAKE_SSS}|g" \
+    "$SRC_SCRIPT" >"$SANDBOX_SCRIPT"
+  chmod 755 "$SANDBOX_SCRIPT"
+
+  # Stub core-functions
+  cat >"$FAKE_WPTT/core-functions" <<EOF
+#!/bin/bash
+wptt_load_main_conf() {
+  ngon_ngu='vi'
+  Website_chinh='example.com'
+  version_wptangtoc_ols='9.9.9'
+}
+wptt_quay_ve_menu() {
+  local rc="\${2:-0}"
+  exit "\$rc"
+}
+wptt_logs() {
+  printf '%s|%s\n' "\${1:-INFO}" "\${2:-}" >>"${WPTT_LOG}"
+}
+wptt_migrate_ols_extapp_sock_configs() {
+  printf 'migrate_ols_extapp_sock\n' >>"${CALLS_LOG}"
+  return 0
+}
+EOF
+
+  # Stub echo-color
+  cat >"$FAKE_WPTT/echo-color" <<'EOF'
+#!/bin/bash
+C_RED=""
+C_GREEN=""
+C_YELLOW=""
+C_CYAN=""
+C_RESET=""
+_runing()  { printf '[RUN ] %s\n' "$1"; }
+_rundone() { printf '[✔] %s ...... [Hoàn tất]\n' "$1"; }
+_runloi()  { printf '[✖] %s ...... [Xảy ra sự cố]\n' "$1"; }
+echoDone() { printf '[DONE] %s\n' "$1"; }
+EOF
+
+  # Stub các script hậu kỳ
+  cat >"$FAKE_WPTT/update/wptt-wp-cli" <<EOF
+#!/bin/bash
+printf 'wptt-wp-cli\n' >>"${CALLS_LOG}"
+EOF
+  cat >"$FAKE_WPTT/update/update-mariadb" <<EOF
+#!/bin/bash
+printf 'update-mariadb\n' >>"${CALLS_LOG}"
+EOF
+  cat >"$FAKE_WPTT/service/reboot-server" <<EOF
+#!/bin/bash
+printf 'reboot-server\n' >>"${CALLS_LOG}"
+EOF
+  cat >"$FAKE_LSWS/bin/lswsctrl" <<EOF
+#!/bin/bash
+printf 'lswsctrl %s\n' "\$*" >>"${CALLS_LOG}"
+EOF
+  chmod 755 \
+    "$FAKE_WPTT/update/wptt-wp-cli" \
+    "$FAKE_WPTT/update/update-mariadb" \
+    "$FAKE_WPTT/service/reboot-server" \
+    "$FAKE_LSWS/bin/lswsctrl"
+
+  # Thiết lập môi trường mock mặc định (AlmaLinux 9, tài nguyên khỏe, OLS khớp 1.9.5)
+  mock_os_almalinux
+  mock_ols_binary "1.9.5"
+  mock_preflight_healthy
+  mock_default_system_cmds
+}
+
+teardown() {
+  wptt_test_cleanup
+}
+
+# --- Helpers cấu hình kịch bản mock ---
+
+mock_os_almalinux() {
+  rm -f -- "$FAKE_ETC"/*release
+  cat >"$FAKE_ETC/os-release" <<'EOF'
+NAME="AlmaLinux"
+VERSION="9.5 (Teal Serval)"
+ID="almalinux"
+ID_LIKE="rhel centos fedora"
+VERSION_ID="9.5"
+EOF
+  wptt_mock_bin "rpm" '
+if [[ "${1:-}" == "-q" && "${2:-}" == "openlitespeed" ]]; then
+  exit 0
+fi
+if [[ "${1:-}" == "-q" && "${2:-}" == "--qf" ]]; then
+  printf "1.9.5\topenlitespeed-1.9.5-2.el9.x86_64\n"
+  exit 0
+fi
+exit 0
+'
+}
+
+mock_os_ubuntu() {
+  rm -f -- "$FAKE_ETC"/*release
+  cat >"$FAKE_ETC/os-release" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.2 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+ID=ubuntu
+ID_LIKE=debian
+EOF
+  wptt_mock_bin "dpkg-query" '
+printf "install ok installed\t1.9.5-3+noble\n"
+exit 0
+'
+}
+
+mock_ols_binary() {
+  local ver="$1"
+  cat >"$FAKE_LSWS/bin/lshttpd" <<EOF
+#!/bin/bash
+cat <<OUT
+LiteSpeed/${ver} Open (BUILD built: Thu Dec 10 03:24:43 UTC 2026)
+	module versions:
+	lsquic 4.12.1
+	modgzip 1.1
+	cache 1.66
+	mod_security 1.5 (with libmodsecurity v3.0.17)
+OUT
+EOF
+  chmod 755 "$FAKE_LSWS/bin/lshttpd"
+}
+
+mock_preflight_healthy() {
+  local free_disk_mb="${1:-10240}"
+  local free_ram_mb="${2:-2048}"
+  local free_inodes="${3:-100000}"
+  local root_dev="${4:-/dev/vda1}"
+  local boot_dev="${5:-/dev/vda1}"
+
+  wptt_mock_bin "ping" 'exit 0'
+  wptt_mock_bin "df" "
+case \"\$1\" in
+  -m)
+    printf 'Filesystem 1M-blocks Used Available Use%% Mounted on\n'
+    printf '%s 50000 10000 %s 20%% /\n' '${root_dev}' '${free_disk_mb}'
+    ;;
+  -i)
+    printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\n'
+    printf '%s 200000 10000 %s 5%% /\n' '${root_dev}' '${free_inodes}'
+    ;;
+  -P)
+    if [[ \"\${2:-}\" == \"/boot\" ]]; then
+      printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+      printf '%s 1000000 100000 900000 10%% /boot\n' '${boot_dev}'
+    else
+      printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+      printf '%s 50000000 10000000 40000000 20%% /\n' '${root_dev}'
+    fi
+    ;;
+esac
+"
+  wptt_mock_bin "free" "
+printf '               total        used        free      shared  buff/cache   available\n'
+printf 'Mem:            4096        1024        1024          64        2048        %s\n' '${free_ram_mb}'
+"
+}
+
+mock_default_system_cmds() {
+  wptt_mock_bin "curl" 'printf "9.9.9\n"; exit 0'
+  wptt_mock_bin "systemctl" "printf 'systemctl %s\n' \"\$*\" >>'${CALLS_LOG}'; exit 0"
+  wptt_mock_bin "dnf" "printf 'dnf %s\n' \"\$*\" >>'${CALLS_LOG}'; exit 0"
+  wptt_mock_bin "apt-get" "printf 'apt-get %s\n' \"\$*\" >>'${CALLS_LOG}'; exit 0"
+}
+
+# ==============================================================================
+# 1. KIỂM TRA CÚ PHÁP & CẤU TRÚC
+# ==============================================================================
+
+@test "Update-OS 1. [Syntax] wptt-update-he-thong sạch cú pháp bash -n và có hàm kiểm tra xung đột OLS" {
+  run bash -n "$SRC_SCRIPT"
+  wptt_assert_status 0
+
+  run grep -q 'kiem_tra_xung_dot_ols_repo_binary()' "$SRC_SCRIPT"
+  wptt_assert_status 0
+}
+
+# ==============================================================================
+# 2. LỚP KHIÊN 1: MUTEX LOCK (FLOCK)
+# ==============================================================================
+
+@test "Update-OS 2. [Lock] Chặn chạy song song khi tiến trình khác đang giữ Mutex Lock" {
+  exec 9>"$LOCK_FILE"
+  flock -n 9
+
+  run bash "$SANDBOX_SCRIPT"
+  local rc=$status
+
+  flock -u 9
+  exec 9>&-
+
+  status=$rc
+  wptt_assert_status 1
+  wptt_assert_runloi "Hệ thống đang được cập nhật bởi một tiến trình khác! Vui lòng chờ"
+  run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
+}
+
+# ==============================================================================
+# 3. LỚP KHIÊN 2: PRE-FLIGHT CHECKS (INTERNET, DISK, RAM, INODES)
+# ==============================================================================
+
+@test "Update-OS 3. [Pre-flight] Hủy cập nhật khi mất kết nối Internet và dọn sạch lock" {
+  wptt_mock_bin "ping" 'exit 1'
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+  wptt_assert_output_contains "Mất kết nối Internet"
+  [ ! -f "$LOCK_FILE" ]
+  run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
+}
+
+@test "Update-OS 4. [Pre-flight] Hủy cập nhật khi ổ cứng / trống dưới 2048MB" {
+  mock_preflight_healthy 1024 2048 100000
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+  wptt_assert_output_contains "Ổ cứng / sắp đầy"
+  wptt_assert_output_contains "1024MB"
+  [ ! -f "$LOCK_FILE" ]
+}
+
+@test "Update-OS 5. [Pre-flight] Hủy cập nhật khi RAM khả dụng dưới 300MB" {
+  mock_preflight_healthy 10240 128 100000
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+  wptt_assert_output_contains "RAM khả dụng quá thấp"
+  wptt_assert_output_contains "128MB"
+  [ ! -f "$LOCK_FILE" ]
+}
+
+@test "Update-OS 6. [Pre-flight] Hủy cập nhật khi cạn kiệt Inodes dưới 15000" {
+  mock_preflight_healthy 10240 2048 5000
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+  wptt_assert_output_contains "Cạn kiệt Inodes"
+  wptt_assert_output_contains "5000 Inodes"
+  [ ! -f "$LOCK_FILE" ]
+}
+
+# ==============================================================================
+# 4. LỚP KHIÊN 2.5: CHỐNG XUNG ĐỘT OPENLITESPEED (REPO VS BINARY)
+# ==============================================================================
+
+@test "Update-OS 7. [OLS Conflict - RHEL] Hủy nâng cấp khi RPM ghi nhận 1.9.5 nhưng lshttpd -v chạy 1.9.6" {
+  mock_os_almalinux
+  mock_ols_binary "1.9.6"
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  wptt_assert_output_contains "Phát hiện xung đột phiên bản OpenLiteSpeed giữa Repo và Binary"
+  wptt_assert_output_contains "1.9.5"
+  wptt_assert_output_contains "openlitespeed-1.9.5-2.el9.x86_64"
+  wptt_assert_output_contains "1.9.6"
+  wptt_assert_output_contains "https://wptangtoc.com/cap-nhat-bi-loi/"
+  [ ! -f "$LOCK_FILE" ]
+
+  # Tuyệt đối không được chạy dnf hoặc apt-get hay reboot
+  run grep -q '^dnf \|^apt-get \|^reboot-server' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
+
+  # Phải ghi log cảnh báo WARN
+  run grep -q 'WARN|Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (rpm: 1.9.5) != Binary (1.9.6)' "$WPTT_LOG"
+  wptt_assert_status 0
+}
+
+@test "Update-OS 8. [OLS Conflict - Ubuntu] Hủy nâng cấp khi dpkg ghi nhận 1.9.5-3+noble nhưng lshttpd -v chạy 1.9.6" {
+  mock_os_ubuntu
+  mock_ols_binary "1.9.6"
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  wptt_assert_output_contains "Phát hiện xung đột phiên bản OpenLiteSpeed giữa Repo và Binary"
+  wptt_assert_output_contains "1.9.5"
+  wptt_assert_output_contains "openlitespeed 1.9.5-3+noble"
+  wptt_assert_output_contains "1.9.6"
+  wptt_assert_output_contains "https://wptangtoc.com/cap-nhat-bi-loi/"
+  [ ! -f "$LOCK_FILE" ]
+
+  # Tuyệt đối không được chạy apt-get
+  run grep -q '^apt-get \|^reboot-server' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
+
+  run grep -q 'WARN|Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (dpkg: 1.9.5) != Binary (1.9.6)' "$WPTT_LOG"
+  wptt_assert_status 0
+}
+
+@test "Update-OS 9. [OLS Edge - Ubuntu rc] Không chặn giả khi gói dpkg ở trạng thái deinstall config-files (rc)" {
+  mock_os_ubuntu
+  mock_ols_binary "1.9.6"
+  wptt_mock_bin "dpkg-query" '
+printf "deinstall ok config-files\t1.9.5-3+noble\n"
+exit 0
+'
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  run grep -q '^apt-get upgrade -y$' "$CALLS_LOG"
+  wptt_assert_status 0
+}
+
+@test "Update-OS 10. [OLS Edge - RHEL no RPM] Không chặn giả khi openlitespeed không nằm trong RPM DB" {
+  mock_os_almalinux
+  mock_ols_binary "1.9.6"
+  wptt_mock_bin "rpm" '
+printf "package openlitespeed is not installed\n"
+exit 1
+'
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  run grep -q '^dnf update -y' "$CALLS_LOG"
+  wptt_assert_status 0
+}
+
+# ==============================================================================
+# 5. LỚP KHIÊN 3: LUỒNG NÂNG CẤP HỆ ĐIỀU HÀNH & HẬU KỲ (RHEL / UBUNTU)
+# ==============================================================================
+
+@test "Update-OS 11. [RHEL Happy Path - Tách /boot] Tự động --exclude=kernel* và chạy đủ bảo trì hậu kỳ" {
+  mock_os_almalinux
+  mock_ols_binary "1.9.5"
+  mock_preflight_healthy 10240 2048 100000 "/dev/vda2" "/dev/vda1"
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  wptt_assert_rundone "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  wptt_assert_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
+  [ ! -f "$LOCK_FILE" ]
+
+  run grep -q '^dnf update -y --exclude=kernel\*' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^wptt-wp-cli$' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^update-mariadb$' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^migrate_ols_extapp_sock$' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^lswsctrl restart$' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^reboot-server$' "$CALLS_LOG"
+  wptt_assert_status 0
+}
+
+@test "Update-OS 12. [RHEL Happy Path - Chung /boot] Chạy dnf update -y đầy đủ không exclude kernel" {
+  mock_os_almalinux
+  mock_ols_binary "1.9.5"
+  mock_preflight_healthy 10240 2048 100000 "/dev/vda1" "/dev/vda1"
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  run grep -q '^dnf update -y$' "$CALLS_LOG"
+  wptt_assert_status 0
+}
+
+@test "Update-OS 13. [Ubuntu Happy Path] Chạy apt-get update & apt-get upgrade khi phiên bản OLS khớp" {
+  mock_os_ubuntu
+  mock_ols_binary "1.9.5"
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
+  wptt_assert_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
+  [ ! -f "$LOCK_FILE" ]
+
+  run grep -q '^apt-get update -y$' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^apt-get upgrade -y$' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^lswsctrl restart$' "$CALLS_LOG"
+  wptt_assert_status 0
+}
+
+@test "Update-OS 14. [Error Handling] Dừng an toàn, báo mã lỗi và không reboot khi dnf update thất bại" {
+  mock_os_almalinux
+  mock_ols_binary "1.9.5"
+  wptt_mock_bin "dnf" "
+printf 'dnf %s\n' \"\$*\" >>'${CALLS_LOG}'
+if [[ \"\${1:-}\" == \"update\" ]]; then
+  echo 'Error: Failed to download metadata for repo' >&2
+  exit 100
+fi
+exit 0
+"
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  wptt_assert_runloi "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
+  wptt_assert_output_contains "Exit Code: 100"
+  [ ! -f "$LOCK_FILE" ]
+
+  # Không được restart OLS hay gọi reboot khi OS update lỗi
+  run grep -q '^lswsctrl restart$\|^reboot-server$' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
+}
