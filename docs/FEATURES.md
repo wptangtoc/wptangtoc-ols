@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.0.2)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.0.3)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.0.2**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.0.3**.
 
 ---
 
@@ -1694,15 +1694,15 @@ Hãy thực hiện thao tác này với sự cẩn trọng tối đa và chỉ k
 - **Tệp nguồn:** `/etc/wptt/db/wptt-remote-database`
 
 ```text
-Tính năng Remote database [hay Truy cập cơ sở dữ liệu từ xa] là khả năng cho phép các ứng dụng, công cụ hoặc người dùng kết nối và tương tác với một máy chủ cơ sở dữ liệu [MariaDB] từ một máy tính hoặc máy chủ khác, không phải là máy chủ đang trực tiếp chứa cơ sở dữ liệu đó, thông qua một kết nối mạng [LAN hoặc Internet]
+  Tính năng Remote database [hay Truy cập cơ sở dữ liệu từ xa] là khả năng cho phép các ứng dụng, công cụ hoặc người dùng kết nối và tương tác với một máy chủ cơ sở dữ liệu [MariaDB] từ một máy tính hoặc máy chủ khác, không phải là máy chủ đang trực tiếp chứa cơ sở dữ liệu đó, thông qua một kết nối mạng [LAN hoặc Internet]
 
-Nói một cách đơn giản, thay vì website và database phải ở chung một nhà [cùng một server], tính năng này cho phép website ở nhà A có thể nói chuyện và lấy dữ liệu từ database đang ở nhà B.
+  Nói một cách đơn giản, thay vì website và database phải ở chung một nhà [cùng một server], tính năng này cho phép website ở nhà A có thể nói chuyện và lấy dữ liệu từ database đang ở nhà B.
 
-Mục Đích Chính
-* Phân tách kiến trúc ứng dụng: Cho phép máy chủ web [chạy ứng dụng] và máy chủ cơ sở dữ liệu hoạt động riêng biệt, giúp tăng khả năng mở rộng. [Ghi chú sẽ giảm hiệu suất, và rủi ro bảo mật hơn nếu dùng kết nối qua Internet không phải mạng lan]
-* Quản lý và phát triển từ xa: Lập trình viên hoặc quản trị viên cơ sở dữ liệu có thể làm việc với database từ máy tính cá nhân của họ bằng các công cụ quản lý database chuyên dụng [như MySQL Workbench, DBeaver, HeidiSQL] mà không cần đăng nhập trực tiếp vào server chứa database.
-* Tích hợp dữ liệu: Cho phép các hệ thống hoặc công cụ báo cáo khác nhau truy cập dữ liệu từ một nguồn database tập trung.
-* Mô hình microservices: Các dịch vụ nhỏ lẻ có thể chạy trên các server khác nhau nhưng cùng kết nối về một hoặc nhiều database từ xa.
+  Mục Đích Chính
+- Phân tách kiến trúc ứng dụng: Cho phép máy chủ web [chạy ứng dụng] và máy chủ cơ sở dữ liệu hoạt động riêng biệt, giúp tăng khả năng mở rộng. [Ghi chú sẽ giảm hiệu suất, và rủi ro bảo mật hơn nếu dùng kết nối qua Internet không phải mạng lan]
+- Quản lý và phát triển từ xa: Lập trình viên hoặc quản trị viên cơ sở dữ liệu có thể làm việc với database từ máy tính cá nhân của họ bằng các công cụ quản lý database chuyên dụng [như MySQL Workbench, DBeaver, HeidiSQL] mà không cần đăng nhập trực tiếp vào server chứa database.
+- Tích hợp dữ liệu: Cho phép các hệ thống hoặc công cụ báo cáo khác nhau truy cập dữ liệu từ một nguồn database tập trung.
+- Mô hình microservices: Các dịch vụ nhỏ lẻ có thể chạy trên các server khác nhau nhưng cùng kết nối về một hoặc nhiều database từ xa.
 ```
 
 ---
@@ -1734,21 +1734,25 @@ Lưu ý: Chỉ nên sử dụng khi hệ thống thực sự bị treo, vì vi�
 - **Tệp nguồn:** `/etc/wptt/db/wptt-thay-doi-phien-ban-mariadb`
 
 ```text
-🔄 TÍNH NĂNG: NÂNG CẤP / HẠ CẤP PHIÊN BẢN MARIADB (VERSION SWITCHER)
+  🔄 TÍNH NĂNG: NÂNG CẤP / HẠ CẤP PHIÊN BẢN MARIADB (VERSION SWITCHER - ZERO DATA LOSS)
 
-Việc thay đổi phiên bản lõi (Core Engine) của Cơ sở dữ liệu MariaDB thường là một "cơn ác mộng" với các quản trị viên, đòi hỏi kỹ năng DBA (Database Admin) chuyên sâu để tránh rủi ro mất mát dữ liệu.
+  Việc thay đổi phiên bản lõi (Core Engine) của Cơ sở dữ liệu MariaDB thường là một "cơn ác mộng" với các quản trị viên, đòi hỏi kỹ năng DBA (Database Admin) chuyên sâu để tránh rủi ro mất mát dữ liệu.
 
-Công cụ này được thiết kế để "Tự động hóa 100%" quy trình nguy hiểm này. Giúp bạn dễ dàng nâng cấp lên các nhánh LTS mới nhất để tận dụng công nghệ hiệu suất cao, hoặc hạ cấp an toàn nếu mã nguồn website quá cũ và chưa tương thích.
+  Công cụ này được thiết kế để "Tự động hóa 100%" quy trình chuyển đổi với kiến trúc phòng vệ đa tầng chuẩn Enterprise. Giúp bạn dễ dàng nâng cấp lên các nhánh LTS mới nhất để tận dụng công nghệ hiệu suất cao, hoặc hạ cấp an toàn (tự động chuyển đổi tương thích Collation uca1400) nếu mã nguồn website quá cũ.
 
-🚀 QUY TRÌNH CHUYỂN ĐỔI KHÉP KÍN (1-CLICK AUTOMATION):
-➜ 1. Bảo vệ Dữ liệu (Auto-Backup): Tự động quét toàn bộ hệ thống và đóng gói toàn bộ Database, Username, và Mật khẩu của tất cả website vào phân vùng an toàn trước khi "đụng dao kéo".
-➜ 2. Chuyển đổi Lõi (Core Switch): Gỡ bỏ MariaDB cũ, dọn sạch tàn dư và cài đặt phiên bản mới trực tiếp từ kho lưu trữ (Repository) chính hãng.
-➜ 3. Tối ưu Hệ thống (Auto-Tuning): Đo lường lại thông số CPU/RAM thực tế của máy chủ để tính toán và viết lại cấu hình `my.cnf` hoàn hảo nhất cho phiên bản MariaDB vừa cài (Tối ưu InnoDB, Cache).
-➜ 4. Phục sinh Dữ liệu (Auto-Restore): Tái tạo lại chính xác toàn bộ cấu trúc User/Password cũ, Import trả lại nguyên vẹn dữ liệu cho từng website và chạy lệnh nâng cấp cấu trúc bảng (Upgrade Schema).
+  🚀 QUY TRÌNH CHUYỂN ĐỔI KHÉP KÍN 5 LỚP BẢO VỆ:
+  ➜ 1. Tiền kiểm Kho gói (Pre-Verify Repo): Kiểm chứng trước kho lưu trữ MariaDB chính hãng và xác thực mã băm SHA256 tương thích với HĐH/CPU hiện tại TRƯỚC KHI chạm vào Database đang chạy.
+  ➜ 2. Bảo vệ Dữ liệu Toàn diện (100% DB & Grants Backup + Cold Snapshot): Tự động sao lưu toàn bộ Database trên máy chủ (bao gồm Website chính, Subfolder WordPress, DB tạo riêng, Routines/Triggers/Events), toàn bộ User/Grants (kể cả Remote %) kèm bản chụp vật lý lạnh để sẵn sàng tự phục hồi.
+  ➜ 3. Chuyển đổi Lõi & Tự Phục Hồi (Core Switch + Auto-Rollback): Nếu quá trình cài đặt phiên bản mới gặp sự cố mạng hoặc xung đột gói, hệ thống tự động khôi phục lại phiên bản và dữ liệu gốc.
+  ➜ 4. Tối ưu Hệ thống (Auto-Tuning): Tính toán thuần Bash theo đúng phân khúc RAM/CPU thực tế (từ VPS 512MB đến Server lớn), bảo toàn cấu hình mạng (Skip-Networking hoặc Port Remote tùy chỉnh).
+  ➜ 5. Phục sinh Dữ liệu (Auto-Restore & Schema Upgrade): Khôi phục toàn bộ User/Password/Grants, nạp lại dữ liệu nguyên vẹn và đồng bộ bảng hệ thống (mariadb-upgrade).
 
-⚠️ CẢNH BÁO QUAN TRỌNG:
-- Thời gian gián đoạn (Downtime): Tiến trình này bắt buộc phải gỡ bỏ dịch vụ Database cũ. Do đó, toàn bộ website trên máy chủ sẽ bị gián đoạn truy cập (Lỗi thiết lập kết nối cơ sở dữ liệu) trong khoảng 3 đến 10 phút tùy thuộc vào tổng dung lượng Database của hệ thống.
-- Không can thiệp thủ công: Máy chủ sẽ tự động xử lý mọi rủi ro từ A-Z. Vui lòng giữ nguyên cửa sổ Terminal và tuyệt đối không ngắt kết nối SSH cho đến khi nhận được thông báo hoàn tất!
+  Tham số hỗ trợ qua CLI:
+  - --dry-run : Kiểm tra phiên bản LTS, dung lượng đĩa, danh sách Database và thông số tối ưu dự kiến mà không thay đổi hệ thống.
+
+  ⚠️ CẢNH BÁO QUAN TRỌNG:
+- Thời gian gián đoạn (Downtime): Toàn bộ website sẽ tạm ngưng kết nối cơ sở dữ liệu trong khoảng 2 đến 10 phút tùy thuộc vào tổng dung lượng Database.
+- Vui lòng giữ nguyên cửa sổ Terminal cho đến khi nhận được thông báo hoàn tất (ngay cả khi đứt SSH, cơ chế bẫy SIGHUP vẫn sẽ bảo vệ dữ liệu an toàn).
 ```
 
 ---
@@ -1760,18 +1764,22 @@ Công cụ này được thiết kế để "Tự động hóa 100%" quy trình 
 - **Tệp nguồn:** `/etc/wptt/db/wptt-rebuild-mariadb`
 
 ```text
-🛠️ TÍNH NĂNG: REBUILD & TỐI ƯU HÓA MARIADB (AUTO-TUNING)
-Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để khắc phục triệt để các lỗi Crash Database liên tục, lỗi file Core hệ thống hoặc tình trạng máy chủ sụt giảm hiệu năng sau một thời gian dài hoạt động.
+🛠️ TÍNH NĂNG: REBUILD & TỐI ƯU HÓA MARIADB (DISASTER RECOVERY & AUTO-TUNING)
+Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để khắc phục triệt để các lỗi Crash Database liên tục, hỏng file nhị phân Core hệ thống, lệch quyền Socket hoặc tình trạng máy chủ sụt giảm hiệu năng sau thời gian dài hoạt động.
 
-⚠️ TÍNH NĂNG NÀY RẤT AN TOÀN - KHÔNG XÓA DATABASE CỦA BẠN!
-Quy trình Rebuild chỉ can thiệp vào "Động cơ" (Phần mềm MariaDB), hoàn toàn không chạm tới "Hàng hóa" (Dữ liệu Website của bạn).
+⚠️ TÍNH NĂNG NÀY AN TOÀN TUYỆT ĐỐI - KHÔNG XÓA DATABASE CỦA BẠN!
+Quy trình Rebuild chỉ làm mới "Động cơ" (Gói phần mềm & Cấu hình MariaDB), hoàn toàn không xóa hay ghi đè "Hàng hóa" (Dữ liệu Website trong /var/lib/mysql).
 
-🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE (TỰ ĐỘNG 100%):
-➜ Bước 1: Dừng an toàn dịch vụ và Gỡ cài đặt sạch sẽ Core MariaDB cũ.
-➜ Bước 2: Tải và cài đặt mới lại Core MariaDB (Giữ nguyên phiên bản).
-➜ Bước 3 (Auto-Tuning): Phân tích linh kiện phần cứng (RAM/CPU) hiện tại của máy chủ để tự động tiêm cấu hình tối ưu nhất vào file `my.cnf`. (Ví dụ: Tự động chia RAM cho `innodb_buffer_pool`, tối ưu Cache).
-➜ Bước 4 (Hardening): Tự động bật tính năng `skip-networking` để tắt cổng TCP, ép MariaDB chỉ chạy trên Unix Socket để tăng tốc độ và bảo mật.
-➜ Bước 5: Chạy tiến trình Tái cấu trúc (Upgrade Schema) để đồng bộ dữ liệu.
+🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE 6 LỚP PHÒNG VỆ:
+➜ Bước 1 (Pre-Download): Tải và xác thực trước gói cài đặt MariaDB vào bộ đệm cục bộ trước khi dừng dịch vụ — nếu mất mạng hoặc kho gói lỗi, hệ thống hủy an toàn không gây gián đoạn.
+➜ Bước 2 (Safe Stop & Snapshot): Tạm ngưng Monit/Socket, xả sạch bộ đệm InnoDB (Clean Flush) và sao lưu dự phòng toàn bộ cấu hình /etc hiện tại.
+➜ Bước 3 (Transactional Reinstall): Cài đặt làm mới đồng bộ toàn bộ gói Core MariaDB giữ nguyên phiên bản hiện hành, không làm gãy các gói phụ thuộc.
+➜ Bước 4 (Self-Healing & Auto-Tuning): Tự động sửa quyền thư mục Socket/Datadir/SELinux, tính toán thuần Bash cấu hình my.cnf tối ưu theo đúng phân khúc RAM/CPU (từ VPS 512MB đến Server lớn).
+➜ Bước 5 (Network Hardening): Bảo toàn chính xác cổng Remote Database nếu đang mở từ xa; ngược lại tự động khóa chặt bằng `skip-networking` (chỉ giao tiếp qua Unix Socket tốc độ cao).
+➜ Bước 6 (Schema & Table Check): Kiểm tra kết nối SQL thực tế, tự động Rollback cấu hình nếu xung đột và chạy `mariadb-upgrade` làm mới bảng hệ thống.
+
+Tham số hỗ trợ qua CLI:
+- --dry-run : Chẩn đoán phiên bản, gói cài đặt, trạng thái mạng và thông số RAM/CPU tối ưu dự kiến mà không thay đổi hệ thống.
 ```
 
 ---
@@ -2905,18 +2913,21 @@ Lợi ích cốt lõi:
 - **Tệp nguồn:** `/etc/wptt/update/wptt-update-he-thong`
 
 ```text
-Tính năng Cập nhật toàn bộ hệ thống Linux là quá trình áp dụng các bản cập nhật phần mềm mới nhất cho toàn bộ hệ điều hành Linux của bạn, bao gồm nhân [kernel], các thư viện hệ thống, các ứng dụng đã cài đặt, và quan trọng nhất là các bản vá bảo mật.
+  Tính năng Cập nhật toàn bộ hệ thống Linux là quá trình áp dụng các bản cập nhật phần mềm mới nhất cho toàn bộ hệ điều hành Linux của bạn, bao gồm nhân [kernel], các thư viện hệ thống, các ứng dụng đã cài đặt, và quan trọng nhất là các bản vá bảo mật.
 
-Nói một cách đơn giản, đây là việc bạn làm mới toàn bộ phần mềm trên máy Linux của mình, đưa nó lên phiên bản mới nhất mà nhà phát triển hoặc cộng đồng Linux cung cấp, giống như việc cập nhật Windows hay macOS.
+  Nói một cách đơn giản, đây là việc bạn làm mới toàn bộ phần mềm trên máy Linux của mình, đưa nó lên phiên bản mới nhất mà nhà phát triển hoặc cộng đồng Linux cung cấp, giống như việc cập nhật Windows hay macOS.
 
-Mục Đích Chính
-* Bảo mật [Quan trọng nhất]: Các bản cập nhật thường xuyên vá các lỗ hổng bảo mật mới được phát hiện, giúp bảo vệ hệ thống của bạn khỏi virus, mã độc, và các cuộc tấn công.
-* Sửa lỗi [Bug Fixes]: Khắc phục các lỗi đã biết trong phần mềm, giúp hệ thống hoạt động ổn định và đáng tin cậy hơn.
-* Tính năng mới và cải tiến: Cập nhật có thể mang đến các chức năng mới, cải thiện hiệu suất, và hỗ trợ phần cứng tốt hơn.
-* Đảm bảo tính ổn định: Việc sửa lỗi góp phần vào sự ổn định chung của hệ thống, giảm thiểu nguy cơ treo máy hoặc các hành vi không mong muốn.
-* Duy trì hỗ trợ: Các nhà phát triển phần mềm [bao gồm các bản phân phối Linux] sẽ ngừng hỗ trợ các phiên bản cũ. Cập nhật thường xuyên giúp hệ thống của bạn luôn nằm trong diện được hỗ trợ.
+  Mục Đích Chính
+- Bảo mật [Quan trọng nhất]: Các bản cập nhật thường xuyên vá các lỗ hổng bảo mật mới được phát hiện, giúp bảo vệ hệ thống của bạn khỏi virus, mã độc, và các cuộc tấn công.
+- Sửa lỗi [Bug Fixes]: Khắc phục các lỗi đã biết trong phần mềm, giúp hệ thống hoạt động ổn định và đáng tin cậy hơn.
+- Tính năng mới và cải tiến: Cập nhật có thể mang đến các chức năng mới, cải thiện hiệu suất, và hỗ trợ phần cứng tốt hơn.
+- Đảm bảo tính ổn định: Việc sửa lỗi góp phần vào sự ổn định chung của hệ thống, giảm thiểu nguy cơ treo máy hoặc các hành vi không mong muốn.
+- Duy trì hỗ trợ: Các nhà phát triển phần mềm [bao gồm các bản phân phối Linux] sẽ ngừng hỗ trợ các phiên bản cũ. Cập nhật thường xuyên giúp hệ thống của bạn luôn nằm trong diện được hỗ trợ.
 
-Cập nhật toàn bộ hệ thống Linux định kỳ là một trong những việc làm thiết yếu để giữ cho máy tính/máy chủ của bạn an toàn, ổn định và hoạt động hiệu quả.
+  Tham số hỗ trợ khi chạy qua CLI:
+- --dry-run : Kiểm tra toàn bộ điều kiện an toàn, kho gói và mô phỏng kế hoạch cập nhật mà không thay đổi hệ thống.
+
+  Cập nhật toàn bộ hệ thống Linux định kỳ là một trong những việc làm thiết yếu để giữ cho máy tính/máy chủ của bạn an toàn, ổn định và hoạt động hiệu quả.
 ```
 
 ---
@@ -2928,15 +2939,20 @@ Cập nhật toàn bộ hệ thống Linux định kỳ là một trong những 
 - **Tệp nguồn:** `/etc/wptt/update/update-mariadb`
 
 ```text
-Tính năng Cập nhật MariaDB an toàn [Zero Data Loss] giúp nâng cấp hệ quản trị cơ sở dữ liệu MariaDB lên bản vá mới nhất trong cùng nhánh phiên bản để vá lỗ hổng bảo mật, sửa lỗi và cải thiện hiệu suất truy vấn.
+  Tính năng Cập nhật MariaDB an toàn [Zero Data Loss] giúp nâng cấp hệ quản trị cơ sở dữ liệu MariaDB lên bản vá mới nhất trong cùng nhánh phiên bản để vá lỗ hổng bảo mật, sửa lỗi và cải thiện hiệu suất truy vấn.
 
-Cơ chế bảo vệ dữ liệu nhiều lớp được tích hợp sẵn:
-* Tự động kiểm tra phiên bản: Bỏ qua ngay nếu MariaDB trên máy chủ đã ở bản mới nhất để tránh thao tác dư thừa.
-* Kiểm tra dung lượng ổ cứng trống và tự động sao lưu vật lý toàn bộ Database trước khi tiến hành nâng cấp.
-* Chủ động tạm ngưng tiến trình giám sát [Monit] trong suốt thời gian cập nhật để tránh xung đột khởi động lại dịch vụ.
-* Cơ chế tự phục hồi khi gặp sự cố [Auto-Rollback]: Nếu quá trình nâng cấp bị gián đoạn do đứt mạng hoặc lỗi gói nhị phân, hệ thống sẽ tự động khôi phục lại trạng thái dữ liệu gốc an toàn.
+  Cơ chế bảo vệ dữ liệu nhiều lớp được tích hợp sẵn:
+- Tự động kiểm tra phiên bản: Bỏ qua ngay nếu MariaDB trên máy chủ đã ở bản mới nhất để tránh thao tác dư thừa, đồng thời khóa bảo vệ không cho nhảy nhầm nhánh Major gây lỗi tương thích.
+- Tải trước gói cài đặt [Pre-Download] khi Database vẫn đang hoạt động để giảm tối đa thời gian gián đoạn website xuống chỉ còn vài giây.
+- Kiểm tra dung lượng ổ cứng trống chuẩn POSIX và tự động sao lưu vật lý lạnh toàn bộ Database kèm cấu hình trước khi tiến hành nâng cấp.
+- Chủ động tạm ngưng tiến trình giám sát [Monit] và Socket Activation trong suốt thời gian cập nhật để tránh xung đột khởi động lại dịch vụ.
+- Cơ chế tự phục hồi nguyên tử [Atomic Auto-Rollback]: Tự động khôi phục tức thì bằng hoán đổi Inode (mv -T) hoặc đồng bộ an toàn trên Mountpoint ngay cả khi đứt kết nối SSH (SIGHUP).
 
-Lưu ý quan trọng: Toàn bộ tiến trình diễn ra tự động, vui lòng giữ nguyên kết nối và không tắt cửa sổ Terminal cho đến khi hoàn tất.
+  Tham số hỗ trợ khi chạy qua CLI:
+- --dry-run     : Kiểm tra phiên bản, dung lượng và gói cập nhật mà không thay đổi hệ thống.
+- --allow-major : Cho phép nâng cấp vượt nhánh Major.Minor (mặc định bị chặn để an toàn).
+
+  Lưu ý quan trọng: Toàn bộ tiến trình diễn ra tự động, vui lòng giữ nguyên kết nối và không tắt cửa sổ Terminal cho đến khi hoàn tất.
 ```
 
 ---

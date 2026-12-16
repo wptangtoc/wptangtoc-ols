@@ -1,3 +1,19 @@
+## 🚀 Phiên bản 8.5.0.3
+
+### 🛠️ Tối ưu hệ thống
+- Nâng cấp và cải tiến cơ chế cập nhật máy chủ, giúp quá trình nâng cấp hệ thống diễn ra mượt mà, an toàn và ổn định hơn.
+- Tối ưu hóa tổng thể hiệu năng và độ tin cậy của hệ thống, mang lại trải nghiệm vận hành trơn tru và bền bỉ hơn cho quản trị viên.
+
+### 🐛 Sửa lỗi
+- Khắc phục hàng loạt lỗi tồn đọng trong hệ thống, giúp hạn chế tối đa sự cố phát sinh và đảm bảo máy chủ hoạt động ổn định hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.0.2
 
 ### 🛠️ Tối ưu hệ thống
