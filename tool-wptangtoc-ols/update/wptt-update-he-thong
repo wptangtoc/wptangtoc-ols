@@ -10,87 +10,363 @@ function huong_dan() {
   Nói một cách đơn giản, đây là việc bạn làm mới toàn bộ phần mềm trên máy Linux của mình, đưa nó lên phiên bản mới nhất mà nhà phát triển hoặc cộng đồng Linux cung cấp, giống như việc cập nhật Windows hay macOS.
 
   Mục Đích Chính
-  * Bảo mật [Quan trọng nhất]: Các bản cập nhật thường xuyên vá các lỗ hổng bảo mật mới được phát hiện, giúp bảo vệ hệ thống của bạn khỏi virus, mã độc, và các cuộc tấn công.
-  * Sửa lỗi [Bug Fixes]: Khắc phục các lỗi đã biết trong phần mềm, giúp hệ thống hoạt động ổn định và đáng tin cậy hơn.
-  * Tính năng mới và cải tiến: Cập nhật có thể mang đến các chức năng mới, cải thiện hiệu suất, và hỗ trợ phần cứng tốt hơn.
-  * Đảm bảo tính ổn định: Việc sửa lỗi góp phần vào sự ổn định chung của hệ thống, giảm thiểu nguy cơ treo máy hoặc các hành vi không mong muốn.
-  * Duy trì hỗ trợ: Các nhà phát triển phần mềm [bao gồm các bản phân phối Linux] sẽ ngừng hỗ trợ các phiên bản cũ. Cập nhật thường xuyên giúp hệ thống của bạn luôn nằm trong diện được hỗ trợ.
+- Bảo mật [Quan trọng nhất]: Các bản cập nhật thường xuyên vá các lỗ hổng bảo mật mới được phát hiện, giúp bảo vệ hệ thống của bạn khỏi virus, mã độc, và các cuộc tấn công.
+- Sửa lỗi [Bug Fixes]: Khắc phục các lỗi đã biết trong phần mềm, giúp hệ thống hoạt động ổn định và đáng tin cậy hơn.
+- Tính năng mới và cải tiến: Cập nhật có thể mang đến các chức năng mới, cải thiện hiệu suất, và hỗ trợ phần cứng tốt hơn.
+- Đảm bảo tính ổn định: Việc sửa lỗi góp phần vào sự ổn định chung của hệ thống, giảm thiểu nguy cơ treo máy hoặc các hành vi không mong muốn.
+- Duy trì hỗ trợ: Các nhà phát triển phần mềm [bao gồm các bản phân phối Linux] sẽ ngừng hỗ trợ các phiên bản cũ. Cập nhật thường xuyên giúp hệ thống của bạn luôn nằm trong diện được hỗ trợ.
+
+  Tham số hỗ trợ khi chạy qua CLI:
+- --dry-run : Kiểm tra toàn bộ điều kiện an toàn, kho gói và mô phỏng kế hoạch cập nhật mà không thay đổi hệ thống.
 
   Cập nhật toàn bộ hệ thống Linux định kỳ là một trong những việc làm thiết yếu để giữ cho máy tính/máy chủ của bạn an toàn, ổn định và hoạt động hiệu quả.
 EOF
 }
 
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+set -Eeuo pipefail
+
+if [[ "${EUID:-$(/usr/bin/id -u)}" -ne 0 ]]; then
+  printf 'Lỗi: Script cập nhật hệ thống bắt buộc phải chạy dưới quyền root.\n' >&2
+  exit 1
+fi
+
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+fi
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+: "${ngon_ngu:=vi}"
+if [[ -r /etc/wptt/echo-color ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/echo-color 2>/dev/null
+fi
+
+if ! declare -F _runing >/dev/null 2>&1; then
+  _runing() { printf '[...] %s\n' "$1"; }
+  _rundone() { printf '[OK]  %s\n' "$1"; }
+  _runloi() { printf '[ERR] %s\n' "$1" >&2; }
+fi
+if ! declare -F echoDone >/dev/null 2>&1; then
+  echoDone() { printf '%b[✔] %s%b\n' "${C_GREEN:-}" "$1" "${C_RESET:-}"; }
+fi
+
+: "${C_CYAN:=\e[36m}" "${C_YELLOW:=\e[33m}" "${C_RED:=\e[31m}" "${C_GREEN:=\e[32m}" "${C_RESET:=\e[0m}"
+: "${Website_chinh:=}" "${version_wptangtoc_ols:=}"
 
 # ==============================================================================
-# LỚP KHIÊN 1: KHÓA TIẾN TRÌNH (MUTEX LOCK)
-# Ngăn chặn 2 quản trị viên cùng bấm cập nhật hoặc cronjob chạy đè lên nhau
+# BIẾN TRẠNG THÁI TOÀN CỤC
 # ==============================================================================
-MENU_ROUTE="${1:-}"
+SESSION_ID="$(printf '%(%Y%m%d_%H%M%S)T' -1)_$$"
 LOCK_FILE="/etc/wptt/tmp/wptt_update_system.lock"
-thoat_ve_menu() {
-  flock -u 200 2>/dev/null || true
-  exec 200>&- 2>/dev/null || true
-  /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
-  wptt_quay_ve_menu "$MENU_ROUTE" "$@"
+UPDATE_LOG="/etc/wptt/tmp/wptt_full_update.log"
+
+MENU_ROUTE=""
+DRY_RUN=0
+LOCK_ACQUIRED=0
+MONIT_WAS_RUNNING=0
+TEMP_WORK_DIR=""
+CURRENT_TASK=""
+
+OS_FAMILY="" # debian | rhel
+OS_ID=""
+OS_MAJOR=""
+PKG_MGR=""
+
+# ==============================================================================
+# QUẢN LÝ LOG, DỌN DẸP TRAP & MỞ KHÓA AN TOÀN (KHÔNG XÓA INODE LOCKFILE)
+# ==============================================================================
+init_runtime_workspace() {
+  /bin/mkdir -p /etc/wptt/tmp
+  /bin/chmod 700 /etc/wptt/tmp
+  /bin/chown root:root /etc/wptt/tmp 2>/dev/null || true
+
+  if [[ -L "$LOCK_FILE" ]]; then
+    /bin/rm -f -- "$LOCK_FILE"
+  fi
+  if [[ -L "$UPDATE_LOG" ]]; then
+    /bin/rm -f -- "$UPDATE_LOG"
+  fi
+
+  # Xoay vòng file log nếu vượt quá 5MB để không làm đầy ổ đĩa
+  if [[ -f "$UPDATE_LOG" ]]; then
+    local log_size=0
+    log_size="$(/usr/bin/stat -c '%s' -- "$UPDATE_LOG" 2>/dev/null || printf '0')"
+    if ((log_size > 5242880)); then
+      /bin/mv -f -- "$UPDATE_LOG" "${UPDATE_LOG}.1" 2>/dev/null || true
+    fi
+  fi
+
+  (umask 077 && : >>"$UPDATE_LOG")
+  printf '\n==================== SYSTEM UPDATE SESSION %s ====================\n' "$SESSION_ID" >>"$UPDATE_LOG"
 }
 
-exec 200>"$LOCK_FILE"
-if ! flock -n 200; then
-  _runloi "Hệ thống đang được cập nhật bởi một tiến trình khác! Vui lòng chờ"
-  exec 200>&- 2>/dev/null || true
-  wptt_quay_ve_menu "$MENU_ROUTE" 1 "enter"
-fi
+log_event() {
+  local level="${1:-INFO}"
+  local msg="${2:-}"
+  local ts=""
+  ts="$(printf '%(%F %T)T' -1)"
+  printf '[%s] [%s] [%s] %s\n' "$ts" "$SESSION_ID" "$level" "$msg" >>"$UPDATE_LOG" 2>/dev/null || true
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "$level" "OS Update: ${msg}" 2>/dev/null || true
+  fi
+}
 
-echo "Đang tiến hành cập nhật. Vui lòng đợi"
+release_resources() {
+  if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
+    if ! systemctl is-active --quiet monit 2>/dev/null; then
+      systemctl start monit >>"$UPDATE_LOG" 2>&1 || true
+    fi
+    MONIT_WAS_RUNNING=0
+  fi
+
+  if [[ -n "${TEMP_WORK_DIR:-}" && -d "$TEMP_WORK_DIR" ]]; then
+    case "$TEMP_WORK_DIR" in
+      /etc/wptt/tmp/sysupd_*) /bin/rm -rf -- "${TEMP_WORK_DIR:?}" ;;
+    esac
+    TEMP_WORK_DIR=""
+  fi
+
+  # Chỉ mở khóa và đóng FD 200; KHÔNG xóa $LOCK_FILE để tránh Race Condition tráo Inode của flock
+  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&- 2>/dev/null || true
+    LOCK_ACQUIRED=0
+  fi
+}
+
+on_unexpected_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "$CURRENT_TASK" ]]; then
+    _runloi "$CURRENT_TASK"
+    CURRENT_TASK=""
+  fi
+  release_resources
+  exit "$rc"
+}
+
+on_signal_abort() {
+  local sig_name="$1"
+  local exit_code="$2"
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "$CURRENT_TASK" ]]; then
+    _runloi "$CURRENT_TASK"
+    CURRENT_TASK=""
+  fi
+  log_event "WARN" "Tiến trình cập nhật hệ thống bị ngắt bởi tín hiệu ${sig_name}"
+  release_resources
+  exit "$exit_code"
+}
+
+thoat_ve_menu() {
+  local exit_code="${1:-0}"
+  local wait_mode="${2:-}"
+
+  trap - EXIT INT TERM HUP ERR
+  CURRENT_TASK=""
+  release_resources
+
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    set +e +u
+    # Không treo chờ bấm Enter nếu chạy tự động từ Cronjob (không có TTY)
+    if [[ -n "$wait_mode" && -t 0 ]]; then
+      wptt_quay_ve_menu "$MENU_ROUTE" "$exit_code" "$wait_mode"
+    else
+      wptt_quay_ve_menu "$MENU_ROUTE" "$exit_code"
+    fi
+  fi
+  exit "$exit_code"
+}
 
 # ==============================================================================
-# LỚP KHIÊN 2: KIỂM TRA TIỀN TRẠM (PRE-FLIGHT CHECKS)
+# CÁC HÀM HỆ THỐNG ĐA NỀN TẢNG & GHI FILE NGUYÊN TỬ
 # ==============================================================================
-_runing "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+wptt_atomic_replace_file() {
+  local target_file="${1:?}"
+  local staged_file="${2:?}"
 
-# 2.1 Kiểm tra Internet / Phân giải tên miền
-if ! ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1; then
-  _runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  echo -e "${C_RED:-}Kiểm tra an toàn thất bại: Mất kết nối Internet!${C_RESET:-}"
-  thoat_ve_menu 1 "enter"
-fi
+  [[ -f "$target_file" && ! -L "$target_file" ]] || return 1
+  [[ -f "$staged_file" && -s "$staged_file" ]] || return 1
 
-# 2.2 Kiểm tra Ổ cứng (Disk Space) - Yêu cầu trống tối thiểu 2GB (2048 MB) ở phân vùng gốc
-FREE_SPACE_MB=$(df -m / | awk 'NR==2 {print $4}')
-if [[ "$FREE_SPACE_MB" -lt 2048 ]]; then
-  _runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  echo -e "${C_RED:-}Kiểm tra an toàn thất bại: Ổ cứng / sắp đầy!${C_RESET:-}"
-  echo -e "${C_YELLOW}Hệ thống cần tối thiểu 2GB trống để tải và bung file cập nhật. Hiện tại chỉ còn: ${FREE_SPACE_MB}MB.${C_RESET}"
-  thoat_ve_menu 1 "enter"
-fi
+  local target_dir="" target_dev="" staged_dev="" swap_file=""
+  target_dir="$(/usr/bin/dirname -- "$target_file")"
+  target_dev="$(/usr/bin/stat -c '%d' -- "$target_dir" 2>/dev/null || printf '0')"
+  staged_dev="$(/usr/bin/stat -c '%d' -- "$staged_file" 2>/dev/null || printf '1')"
 
-# 2.3 Kiểm tra Bộ nhớ (RAM Available) - Yêu cầu trống tối thiểu 300MB
-FREE_RAM_MB=$(free -m | awk '/^Mem:/{print $7}')
-if [[ "$FREE_RAM_MB" -lt 300 ]]; then
-  _runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  echo -e "${C_RED:-}Kiểm tra an toàn thất bại: RAM khả dụng quá thấp!${C_RESET:-}"
-  echo -e "${C_YELLOW}Nguy cơ sập hệ thống (OOM Killer). Hiện tại chỉ còn: ${FREE_RAM_MB}MB RAM khả dụng.${C_RESET}"
-  thoat_ve_menu 1 "enter"
-fi
+  if [[ "$target_dev" == "$staged_dev" ]]; then
+    swap_file="$staged_file"
+  else
+    swap_file="$(umask 077 && /bin/mktemp -p "$target_dir" ".${target_file##*/}.wptt.XXXXXX")" || return 1
+    /bin/cp -f -- "$staged_file" "$swap_file" || {
+      /bin/rm -f -- "${swap_file:?}"
+      return 1
+    }
+    /bin/rm -f -- "${staged_file:?}"
+  fi
 
-# 2.4 Kiểm tra Inodes (Số lượng tệp tin khả dụng) - Yêu cầu tối thiểu 15.000 Inodes
-FREE_INODES=$(df -i / | awk 'NR==2 {print $4}')
-if [[ "$FREE_INODES" =~ ^[0-9]+$ ]] && [[ "$FREE_INODES" -lt 15000 ]]; then
-  _runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  echo -e "${C_RED:-}Kiểm tra an toàn thất bại: Cạn kiệt Inodes!${C_RESET:-}"
-  echo -e "${C_YELLOW}Hệ thống cần ít nhất 15.000 Inodes trống để bung các gói cập nhật. Hiện tại chỉ còn: ${FREE_INODES} Inodes.${C_RESET}"
-  echo -e "Gợi ý: Hãy xóa bớt các file rác nhỏ (Session PHP, cache, thư mục log cũ) trước khi cập nhật."
-  thoat_ve_menu 1 "enter"
-fi
+  /bin/chmod --reference="$target_file" -- "$swap_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+  /bin/chown --reference="$target_file" -- "$swap_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+  if command -v chcon >/dev/null 2>&1; then
+    chcon --reference="$target_file" -- "$swap_file" 2>/dev/null || true
+  fi
 
-_rundone "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-echo -e "${C_GREEN:-}Kiểm tra an toàn hệ thống: OK (Disk: ${FREE_SPACE_MB}MB, RAM: ${FREE_RAM_MB}MB)${C_RESET:-}"
+  /bin/mv -Tf -- "$swap_file" "$target_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "$target_file" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
 
-# 2.5 Kiểm tra xung đột phiên bản OpenLiteSpeed giữa gói Repo (rpm/dpkg) và Binary thực tế (lshttpd -v)
+detect_os_environment() {
+  [[ -r /etc/os-release ]] || return 1
+
+  local os_like="" ver_id=""
+  OS_ID="$(awk -F= '/^ID=/{gsub(/["'\'']/, "", $2); print tolower($2)}' /etc/os-release)"
+  os_like="$(awk -F= '/^ID_LIKE=/{gsub(/["'\'']/, "", $2); print tolower($2)}' /etc/os-release)"
+  ver_id="$(awk -F= '/^VERSION_ID=/{gsub(/["'\'']/, "", $2); print $2}' /etc/os-release)"
+  OS_MAJOR="${ver_id%%.*}"
+
+  if [[ "$OS_ID" == "ubuntu" || "$OS_ID" == "debian" || "$os_like" == *"debian"* || "$os_like" == *"ubuntu"* ]]; then
+    OS_FAMILY="debian"
+    PKG_MGR="apt-get"
+    command -v apt-get >/dev/null 2>&1 || return 1
+  else
+    OS_FAMILY="rhel"
+    if command -v dnf >/dev/null 2>&1; then
+      PKG_MGR="dnf"
+    elif command -v yum >/dev/null 2>&1; then
+      PKG_MGR="yum"
+    else
+      return 1
+    fi
+  fi
+  return 0
+}
+
+is_container_env() {
+  if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet 2>/dev/null; then
+    return 0
+  fi
+  [[ -f /.dockerenv || -f /run/.containerenv ]] && return 0
+  return 1
+}
+
+# Kiểm tra cả kết nối HTTPS (TCP 443) lẫn phân giải DNS (không phụ thuộc ICMP ping bị Cloud chặn)
+check_internet_and_dns() {
+  local test_urls=()
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    test_urls=("https://archive.ubuntu.com" "https://deb.debian.org" "https://wptangtoc.com")
+  else
+    test_urls=("https://repo.almalinux.org" "https://dl.rockylinux.org" "https://wptangtoc.com")
+  fi
+
+  local u
+  if command -v curl >/dev/null 2>&1; then
+    for u in "${test_urls[@]}"; do
+      if curl --fail --silent --head --location --connect-timeout 5 --max-time 8 "$u" >/dev/null 2>&1; then
+        return 0
+      fi
+    done
+  fi
+
+  # Dự phòng ICMP nếu các cổng web kiểm tra tạm thời bận nhưng DNS + mạng vẫn thông
+  if command -v ping >/dev/null 2>&1; then
+    if ping -c 1 -W 3 wptangtoc.com >/dev/null 2>&1 || ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Đọc trực tiếp /proc/meminfo bằng Bash built-in (miễn nhiễm Locale, không tốn subshell, hỗ trợ VPS 512MB RAM)
+read_memory_mb_stats() {
+  local key val _unit
+  local mem_avail_kb=0 mem_free_kb=0 buffers_kb=0 cached_kb=0 swap_free_kb=0
+
+  while read -r key val _unit; do
+    case "$key" in
+      MemAvailable:) mem_avail_kb="$val" ;;
+      MemFree:) mem_free_kb="$val" ;;
+      Buffers:) buffers_kb="$val" ;;
+      Cached:) cached_kb="$val" ;;
+      SwapFree:) swap_free_kb="$val" ;;
+    esac
+  done </proc/meminfo
+
+  if ((mem_avail_kb == 0)); then
+    mem_avail_kb=$((mem_free_kb + buffers_kb + cached_kb))
+  fi
+
+  printf '%d|%d\n' "$((mem_avail_kb / 1024))" "$((swap_free_kb / 1024))"
+}
+
+wait_for_os_pkg_lock() {
+  local tries=0
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    if command -v fuser >/dev/null 2>&1; then
+      while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        ((tries > 20)) && return 1
+        sleep 3
+      done
+    fi
+  else
+    while [[ -f /var/run/yum.pid ]] && kill -0 "$(cat /var/run/yum.pid 2>/dev/null || printf '0')" 2>/dev/null; do
+      tries=$((tries + 1))
+      ((tries > 20)) && return 1
+      sleep 3
+    done
+  fi
+  return 0
+}
+
+# Phát hiện chính xác máy chủ có thực sự cần Reboot để nạp Kernel / thư viện C lõi hay không
+check_reboot_required() {
+  is_container_env && return 1
+
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    [[ -f /run/reboot-required || -f /var/run/reboot-required ]] && return 0
+  else
+    if command -v needs-restarting >/dev/null 2>&1; then
+      if ! needs-restarting -r >/dev/null 2>&1; then
+        return 0
+      fi
+      return 1
+    fi
+  fi
+
+  # Dự phòng: so sánh Kernel đang chạy với Kernel mới nhất trong /boot
+  local running_kernel="" latest_vmlinuz=""
+  running_kernel="$(uname -r 2>/dev/null || printf '')"
+  if [[ -n "$running_kernel" && -d /boot ]]; then
+    shopt -s nullglob
+    local vmlinuz_files=(/boot/vmlinuz-*)
+    shopt -u nullglob
+    if ((${#vmlinuz_files[@]} > 0)); then
+      latest_vmlinuz="$(printf '%s\n' "${vmlinuz_files[@]}" | grep -v 'rescue' | sort -V | tail -n 1 || true)"
+      latest_vmlinuz="${latest_vmlinuz#/boot/vmlinuz-}"
+      if [[ -n "$latest_vmlinuz" && "$latest_vmlinuz" != "$running_kernel" ]]; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+# Kiểm tra xung đột phiên bản OpenLiteSpeed giữa gói Repo (rpm/dpkg) và Binary thực tế (lshttpd -v)
 # Nếu người dùng từng nâng cấp thủ công từ mã nguồn/binary, chạy dnf/apt upgrade có thể ghi đè gói Repo làm hỏng hệ thống.
 kiem_tra_xung_dot_ols_repo_binary() {
   local task="Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
@@ -99,31 +375,35 @@ kiem_tra_xung_dot_ols_repo_binary() {
   local repo_ver="" repo_pkg_info="" pkg_mgr=""
   local is_debian=0
 
+  CURRENT_TASK="$task"
   _runing "$task"
 
   if [[ ! -x "$ols_bin" ]]; then
     _rundone "$task"
+    CURRENT_TASK=""
     return 0
   fi
 
-  IFS= read -r bin_line < <("$ols_bin" -v 2>/dev/null) || true
+  IFS= read -r bin_line < <("$ols_bin" -v 2>/dev/null || true) || true
   if [[ "$bin_line" =~ LiteSpeed/([0-9]+(\.[0-9]+)+) ]]; then
     bin_ver="${BASH_REMATCH[1]}"
   fi
 
   if [[ -z "$bin_ver" ]]; then
     _rundone "$task"
+    CURRENT_TASK=""
     return 0
   fi
 
-  if [[ -r /etc/os-release ]] && grep -qiE '^ID(_LIKE)?=.*(ubuntu|debian)' /etc/os-release 2>/dev/null; then
+  if [[ "$OS_FAMILY" == "debian" ]] ||
+    { [[ -r /etc/os-release ]] && grep -qiE '^ID(_LIKE)?=.*(ubuntu|debian)' /etc/os-release 2>/dev/null; }; then
     is_debian=1
   fi
 
   if ((is_debian == 1)) && command -v dpkg-query >/dev/null 2>&1; then
     pkg_mgr="dpkg"
     local dpkg_status="" dpkg_ver="" dpkg_clean=""
-    if IFS=$'\t' read -r dpkg_status dpkg_ver < <(dpkg-query -W -f='${Status}\t${Version}\n' openlitespeed 2>/dev/null); then
+    if IFS=$'\t' read -r dpkg_status dpkg_ver < <(dpkg-query -W -f='${Status}\t${Version}\n' openlitespeed 2>/dev/null || true); then
       if [[ "$dpkg_status" == *" ok installed" && -n "$dpkg_ver" ]]; then
         repo_pkg_info="openlitespeed ${dpkg_ver}"
         dpkg_clean="${dpkg_ver#*:}"
@@ -152,12 +432,13 @@ kiem_tra_xung_dot_ols_repo_binary() {
           repo_pkg_info="${rpm_nvra:-openlitespeed-${rpm_ver}}"
           break
         fi
-      done < <(rpm -q --qf '%{VERSION}\t%{NVRA}\n' openlitespeed 2>/dev/null)
+      done < <(rpm -q --qf '%{VERSION}\t%{NVRA}\n' openlitespeed 2>/dev/null || true)
     fi
   fi
 
   if [[ -n "$repo_ver" && "$repo_ver" != "$bin_ver" ]]; then
     _runloi "$task"
+    CURRENT_TASK=""
     printf '%bCẢNH BÁO NGHIÊM TRỌNG: Phát hiện xung đột phiên bản OpenLiteSpeed giữa Repo và Binary!%b\n' "${C_RED:-}" "${C_RESET:-}"
     printf '  - Phiên bản Repo (%s) ghi nhận   : %b%s%b (%s)\n' "$pkg_mgr" "${C_YELLOW:-}" "$repo_ver" "${C_RESET:-}" "$repo_pkg_info"
     printf '  - Phiên bản thực tế (lshttpd -v) : %b%s%b\n' "${C_YELLOW:-}" "$bin_ver" "${C_RESET:-}"
@@ -166,124 +447,494 @@ kiem_tra_xung_dot_ols_repo_binary() {
     printf '\n%bĐã HỦY quá trình cập nhật hệ thống để bảo vệ an toàn máy chủ!%b\n' "${C_RED:-}" "${C_RESET:-}"
     printf 'Vui lòng KHÔNG chạy dnf upgrade / apt upgrade lúc này và xem hướng dẫn xử lý tại:\n'
     printf '%bhttps://wptangtoc.com/cap-nhat-bi-loi/%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+    local warn_msg="Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (${pkg_mgr}: ${repo_ver}) != Binary (${bin_ver})"
+    printf '[%(%F %T)T] [%s] [WARN] %s\n' -1 "$SESSION_ID" "$warn_msg" >>"$UPDATE_LOG" 2>/dev/null || true
     if declare -F wptt_logs >/dev/null 2>&1; then
-      wptt_logs "WARN" "Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (${pkg_mgr}: ${repo_ver}) != Binary (${bin_ver})"
+      wptt_logs "WARN" "$warn_msg" 2>/dev/null || true
     fi
     return 1
   fi
 
   _rundone "$task"
+  CURRENT_TASK=""
   return 0
 }
 
-if ! kiem_tra_xung_dot_ols_repo_binary; then
-  thoat_ve_menu 1 "enter"
-fi
+# ==============================================================================
+# CÁC TÁC VỤ CHUYÊN BIỆT: GPG/REPO, WPTANGTOC CORE & BẢO TRÌ DỊCH VỤ
+# ==============================================================================
+prepare_repos_and_gpg_keys() {
+  [[ "$OS_FAMILY" == "rhel" ]] || return 0
 
-# ==============================================================================
-# XỬ LÝ GPG KEYS VÀ REPO (TƯƠNG THÍCH NGƯỢC)
-# ==============================================================================
-# Update GPG AlmaLinux
-if grep -q "AlmaLinux 8" /etc/*release 2>/dev/null; then
-  if rpm -q gpg-pubkey-ced7258b-6525146f | grep -q 'not installed'; then
-    dnf -y clean packages >/dev/null 2>&1
-    rpm --import https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux
+  # 1. Tự động sửa GPG Key mới cho AlmaLinux 8 (tải qua curl có timeout, kiểm tra hợp lệ trước khi import)
+  if [[ "$OS_ID" == "almalinux" && "$OS_MAJOR" == "8" ]]; then
+    if ! rpm -q gpg-pubkey-ced7258b-6525146f >/dev/null 2>&1; then
+      local alma_key_file="${TEMP_WORK_DIR}/RPM-GPG-KEY-AlmaLinux"
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        "$PKG_MGR" -y clean packages >>"$UPDATE_LOG" 2>&1 || true
+        if curl --fail --silent --show-error --location --connect-timeout 8 --max-time 15 \
+          "https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux" -o "$alma_key_file" >>"$UPDATE_LOG" 2>&1 &&
+          grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$alma_key_file" 2>/dev/null; then
+          rpm --import "$alma_key_file" >>"$UPDATE_LOG" 2>&1 || true
+        fi
+      fi
+    fi
   fi
-fi
 
-# Update GPG LiteSpeed
-if [[ -f /etc/yum.repos.d/litespeed.repo ]]; then
-  os_major_version=$(grep '^VERSION_ID=' /etc/os-release | cut -d '"' -f 2 | cut -d '.' -f 1)
-  if [[ "$os_major_version" == "10" ]]; then
-    sed -i 's|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-litespeed|gpgkey=https://rpms.litespeedtech.com/centos/RPM-GPG-KEY-litespeed2025|g' /etc/yum.repos.d/litespeed.repo
+  # 2. Cập nhật nguyên tử đường dẫn GPG Key của LiteSpeed Repo (chỉ sửa khi còn dùng đường dẫn file:// cũ)
+  local ls_repo="/etc/yum.repos.d/litespeed.repo"
+  if [[ -f "$ls_repo" && ! -L "$ls_repo" ]] &&
+    grep -qF 'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-litespeed' "$ls_repo" 2>/dev/null; then
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      local new_ls_key="https://rpms.litespeedtech.com/centos/RPM-GPG-KEY-litespeed"
+      [[ "$OS_MAJOR" == "10" ]] && new_ls_key="https://rpms.litespeedtech.com/centos/RPM-GPG-KEY-litespeed2025"
+
+      local staged_ls="${TEMP_WORK_DIR}/litespeed.repo.staged"
+      sed "s|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-litespeed|gpgkey=${new_ls_key}|g" "$ls_repo" >"$staged_ls"
+      wptt_atomic_replace_file "$ls_repo" "$staged_ls" || true
+    fi
+  fi
+
+  # 3. Chuyển kho Archive cho các nhánh MariaDB 10.0 - 10.5 đã EOL
+  local mdb_repo="/etc/yum.repos.d/MariaDB.repo"
+  if [[ -f "$mdb_repo" ]] && ! grep -qF "archive.mariadb.org" "$mdb_repo" 2>/dev/null; then
+    if grep -qE "10\.[0-5]/" "$mdb_repo" 2>/dev/null && [[ -f /etc/wptt/db/repo-mariadb-fix-eol ]]; then
+      printf '%bĐang tối ưu hóa Repository MariaDB EOL trước khi cập nhật...%b\n' "${C_YELLOW}" "${C_RESET}"
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        /bin/bash /etc/wptt/db/repo-mariadb-fix-eol >>"$UPDATE_LOG" 2>&1 200>&- || true
+      fi
+    fi
+  fi
+}
+
+update_wptangtoc_core_if_available() {
+  [[ -x /etc/wptt/wptt-update2 || -f /etc/wptt/wptt-update2 ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+
+  local safe_domain="${Website_chinh//[^a-zA-Z0-9._-]/}"
+  local remote_ver=""
+  remote_ver="$(curl --proto '=https' --tlsv1.2 --fail --silent --location \
+    --connect-timeout 8 --max-time 15 --retry 2 --retry-delay 1 \
+    "https://wptangtoc.com/share/version-wptangtoc-ols.txt?domain-update=${safe_domain}" 2>/dev/null || true)"
+  remote_ver="${remote_ver//[[:space:]]/}"
+
+  # Bắt buộc khớp chuẩn x.y.z(.w) để chống tải nhầm trang lỗi HTML/CDN
+  if [[ -n "$remote_ver" && "$remote_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ && "$remote_ver" != "$version_wptangtoc_ols" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '%b[DRY-RUN] Phát hiện bản cập nhật WPTangToc OLS Core mới: %s ➜ %s%b\n' \
+        "${C_CYAN}" "${version_wptangtoc_ols:-unknown}" "$remote_ver" "${C_RESET}"
+      return 0
+    fi
+
+    local task_core="Cập nhật WPTangToc OLS Core lên phiên bản ${remote_ver}"
+    CURRENT_TASK="$task_core"
+    _runing "$task_core"
+    if /bin/bash /etc/wptt/wptt-update2 200>&-; then
+      _rundone "$task_core"
+      CURRENT_TASK=""
+      # Nạp lại core-functions vừa cập nhật để có ngay các hàm migration mới nhất trong bộ nhớ
+      if [[ -r /etc/wptt/core-functions ]]; then
+        # shellcheck source=/dev/null
+        . /etc/wptt/core-functions 2>/dev/null || true
+      fi
+      if [[ -r /etc/wptt/echo-color ]]; then
+        # shellcheck source=/dev/null
+        . /etc/wptt/echo-color 2>/dev/null || true
+      fi
+    else
+      _runloi "$task_core"
+      CURRENT_TASK=""
+      log_event "WARN" "Cập nhật WPTangToc Core (${remote_ver}) không hoàn tất, tiếp tục cập nhật OS."
+    fi
+  fi
+}
+
+reload_openlitespeed_safely() {
+  [[ -x /usr/local/lsws/bin/lswsctrl ]] || return 0
+
+  local task_ols="Đồng bộ cấu hình và tải lại mượt mà (Graceful Reload) OpenLiteSpeed"
+  CURRENT_TASK="$task_ols"
+  _runing "$task_ols"
+
+  # Tự động đồng bộ External App Socket sang /usr/local/lsws/extapp-sock/ nếu OLS >= 1.9.5
+  if declare -F wptt_migrate_ols_extapp_sock_configs >/dev/null 2>&1; then
+    wptt_migrate_ols_extapp_sock_configs >>"$UPDATE_LOG" 2>&1 || true
+  fi
+
+  if [[ -x /usr/local/lsws/bin/openlitespeed ]]; then
+    if ! /usr/local/lsws/bin/openlitespeed -t >>"$UPDATE_LOG" 2>&1; then
+      _runloi "$task_ols"
+      CURRENT_TASK=""
+      log_event "ERROR" "Kiểm tra cú pháp openlitespeed -t thất bại, giữ nguyên tiến trình OLS đang chạy!"
+      printf '%b⚠️ Cảnh báo: Cấu hình OpenLiteSpeed có lỗi cú pháp (xem %s). Đã giữ nguyên tiến trình đang chạy để tránh sập web.%b\n' \
+        "${C_YELLOW}" "$UPDATE_LOG" "${C_RESET}"
+      return 1
+    fi
+  fi
+
+  # Đóng FD 200 (200>&-) để daemon OpenLiteSpeed không kế thừa file lock của trình cập nhật
+  if /usr/local/lsws/bin/lswsctrl status >/dev/null 2>&1; then
+    /usr/local/lsws/bin/lswsctrl reload >>"$UPDATE_LOG" 2>&1 200>&- ||
+      /usr/local/lsws/bin/lswsctrl restart >>"$UPDATE_LOG" 2>&1 200>&- || true
   else
-    sed -i 's|gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-litespeed|gpgkey=https://rpms.litespeedtech.com/centos/RPM-GPG-KEY-litespeed|g' /etc/yum.repos.d/litespeed.repo
+    /usr/local/lsws/bin/lswsctrl start >>"$UPDATE_LOG" 2>&1 200>&- || true
   fi
-fi
 
-# Fix MariaDB Repo Archive
-if [[ -f /etc/yum.repos.d/MariaDB.repo ]] && ! grep -q "archive.mariadb.org" /etc/yum.repos.d/MariaDB.repo; then
-  if grep -qE "10\.[0-5]/" /etc/yum.repos.d/MariaDB.repo; then
-    echo -e "\033[1;33mĐang tối ưu hóa Repository MariaDB trước khi cập nhật...\033[0m"
-    bash /etc/wptt/db/repo-mariadb-fix-eol >/dev/null 2>&1
+  sleep 1
+  if /usr/local/lsws/bin/lswsctrl status >/dev/null 2>&1; then
+    _rundone "$task_ols"
+    CURRENT_TASK=""
+    return 0
   fi
-fi
+
+  _runloi "$task_ols"
+  CURRENT_TASK=""
+  log_event "ERROR" "OpenLiteSpeed không phản hồi sau khi reload/restart!"
+  return 1
+}
 
 # ==============================================================================
-# CẬP NHẬT WPTANGTOC CORE (KIỂM TRA ĐIỀU KIỆN CHẶT CHẼ)
+# LUỒNG ĐIỀU PHỐI CHÍNH (ĐÓNG GÓI TRONG HÀM ĐỂ CHỐNG LỖI SELF-OVERWRITE)
 # ==============================================================================
-wptangtocols_version=$(curl --tlsv1.3 -sL --connect-timeout 10 --max-time 15 "https://wptangtoc.com/share/version-wptangtoc-ols.txt?domain-update=$Website_chinh" 2>/dev/null)
+main() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) DRY_RUN=1 ;;
+      --help | -h)
+        huong_dan
+        exit 0
+        ;;
+      *)
+        if [[ -z "$MENU_ROUTE" ]]; then
+          MENU_ROUTE="$arg"
+        fi
+        ;;
+    esac
+  done
 
-# Bắt buộc định dạng phải là số (VD: 8.1.4.4) để tránh tải nhầm trang HTML báo lỗi của Cloudflare
-if [[ -n "$wptangtocols_version" && "$wptangtocols_version" =~ ^[0-9]+\.[0-9]+ && "$wptangtocols_version" != "$version_wptangtoc_ols" ]]; then
-  if [[ "$wptangtocols_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-    /etc/wptt/wptt-update2
+  init_runtime_workspace
+
+  # ============================================================================
+  # LỚP KHIÊN 1: KHÓA TIẾN TRÌNH (MUTEX LOCK)
+  # ============================================================================
+  (umask 077 && : >>"$LOCK_FILE")
+  exec 200>"$LOCK_FILE"
+  if ! flock -n 200; then
+    _runloi "Hệ thống đang được cập nhật bởi một tiến trình khác! Vui lòng chờ"
+    exec 200>&- 2>/dev/null || true
+    thoat_ve_menu 1 "enter"
   fi
-fi
+  LOCK_ACQUIRED=1
 
-# ==============================================================================
-# LỚP KHIÊN 3: CẬP NHẬT HỆ ĐIỀU HÀNH BẮT MÃ LỖI (DNF/YUM)
-# ==============================================================================
-_runing "Nạp và làm mới thư viện Repository"
-dnf clean all >/dev/null 2>&1
-dnf install epel-release -y >/dev/null 2>&1
-_rundone "Nạp và làm mới thư viện Repository"
+  trap on_unexpected_exit EXIT
+  trap 'on_signal_abort SIGINT 130' INT
+  trap 'on_signal_abort SIGTERM 143' TERM
+  trap 'on_signal_abort SIGHUP 129' HUP
 
-_runing "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
+  TEMP_WORK_DIR="$(umask 077 && /bin/mktemp -d -p "/etc/wptt/tmp" sysupd_XXXXXX)"
 
-ROOT_DEV=$(df -P / | tail -1 | awk '{print $1}')
-BOOT_DEV=$(df -P /boot | awk 'NR==2 {print $1}') # Tối ưu bằng awk NR==2 thay vì tail
+  printf 'Đang tiến hành cập nhật hệ thống. Vui lòng đợi...\n'
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '%b[CHẾ ĐỘ DRY-RUN] Chỉ kiểm tra an toàn và mô phỏng, không thay đổi hệ thống.%b\n' "${C_CYAN}" "${C_RESET}"
+  fi
 
-# Ghi log quá trình DNF ra file tạm để kiểm tra thay vì tắt ngấm bằng /dev/null
-DNF_LOG="/etc/wptt/tmp/wptt_full_update.log"
+  # ============================================================================
+  # LỚP KHIÊN 2: KIỂM TRA TIỀN TRẠM (PRE-FLIGHT CHECKS)
+  # ============================================================================
+  local task_preflight="Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
+  CURRENT_TASK="$task_preflight"
+  _runing "$task_preflight"
 
+  if ! detect_os_environment; then
+    _runloi "$task_preflight"
+    CURRENT_TASK=""
+    printf '%bKiểm tra an toàn thất bại: Không nhận diện được hệ điều hành hoặc trình quản lý gói!%b\n' "${C_RED}" "${C_RESET}"
+    thoat_ve_menu 1 "enter"
+  fi
 
-DNF_EXIT='0'
-if grep -q "Ubuntu" /etc/*release 2>/dev/null; then
-	#apt-mark hold ubuntu những kernel không cần update hold trước đó rồi
-	env DEBIAN_FRONTEND=noninteractive apt-get update -y >"$DNF_LOG" 2>&1
-	env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y >"$DNF_LOG" 2>&1
-	DNF_EXIT=$?
-else
-	if [[ "$ROOT_DEV" != "$BOOT_DEV" ]]; then
-		dnf update -y --exclude=kernel* --exclude=grub2* --exclude=shim* --exclude=centos-release* --exclude=redhat-release* --exclude=almalinux-release* --exclude=rocky-release* --exclude=microcode_ctl >"$DNF_LOG" 2>&1
-		DNF_EXIT=$?
-	else
-		dnf update -y >"$DNF_LOG" 2>&1
-		DNF_EXIT=$?
-	fi
-fi
+  if ! check_internet_and_dns; then
+    _runloi "$task_preflight"
+    CURRENT_TASK=""
+    printf '%bKiểm tra an toàn thất bại: Mất kết nối Internet hoặc lỗi phân giải DNS (/etc/resolv.conf)!%b\n' "${C_RED}" "${C_RESET}"
+    thoat_ve_menu 1 "enter"
+  fi
 
-if [[ $DNF_EXIT -ne 0 ]]; then
-  _runloi "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
-  echo -e "${C_RED:-}Nâng cấp hệ thống thất bại (Exit Code: $DNF_EXIT)!${C_RESET:-}"
-  echo -e "${C_RED}Vui lòng kiểm tra log tại $DNF_LOG để xem chi tiết lỗi Repository.${C_RESET}"
-  thoat_ve_menu 1 "enter"
-fi
-_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
+  local free_root_mb=0 free_cache_mb=0
+  free_root_mb="$(LC_ALL=C df -Pm -- / 2>/dev/null | awk 'NR==2 {print $4}')"
+  free_cache_mb="$(LC_ALL=C df -Pm -- /var/cache 2>/dev/null | awk 'NR==2 {print $4}')"
+  [[ "$free_root_mb" =~ ^[0-9]+$ ]] || free_root_mb=0
+  [[ "$free_cache_mb" =~ ^[0-9]+$ ]] || free_cache_mb="$free_root_mb"
 
-# ==============================================================================
-# BẢO TRÌ & KHỞI ĐỘNG LẠI DỊCH VỤ
-# ==============================================================================
-rm -rf -- /var/lib/sss/db/* || true
-systemctl restart sssd >/dev/null 2>&1
+  if ((free_root_mb < 2048)) || ((free_cache_mb < 1536)); then
+    _runloi "$task_preflight"
+    CURRENT_TASK=""
+    printf '%bKiểm tra an toàn thất bại: Ổ cứng không đủ dung lượng trống!%b\n' "${C_RED}" "${C_RESET}"
+    printf '%bCần tối thiểu 2048MB trống tại / (hiện có %sMB) và 1536MB tại /var/cache (hiện có %sMB).%b\n' \
+      "${C_YELLOW}" "$free_root_mb" "$free_cache_mb" "${C_RESET}"
+    thoat_ve_menu 1 "enter"
+  fi
 
-/etc/wptt/update/wptt-wp-cli
-/etc/wptt/update/update-mariadb
-# Tự động đồng bộ External App Socket sang /usr/local/lsws/extapp-sock/ nếu OpenLiteSpeed vừa nâng cấp lên >= 1.9.5
-if declare -F wptt_migrate_ols_extapp_sock_configs >/dev/null 2>&1; then
-  wptt_migrate_ols_extapp_sock_configs >/dev/null 2>&1 || true
-fi
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+  local mem_stats="" avail_ram_mb=0 free_swap_mb=0
+  mem_stats="$(read_memory_mb_stats)"
+  IFS='|' read -r avail_ram_mb free_swap_mb <<<"$mem_stats"
 
-echoDone "cập nhật thành công hệ thống"
-wptt_logs "INFO" "Cập nhật toàn bộ hệ thống"
+  # Tối ưu cho cả VPS 512MB RAM có Swap: yêu cầu RAM khả dụng >= 150MB và tổng (RAM khả dụng + Swap trống) >= 350MB
+  if ((avail_ram_mb < 150)) || ((avail_ram_mb + free_swap_mb < 350)); then
+    _runloi "$task_preflight"
+    CURRENT_TASK=""
+    printf '%bKiểm tra an toàn thất bại: Bộ nhớ khả dụng quá thấp, nguy cơ kích hoạt OOM Killer!%b\n' "${C_RED}" "${C_RESET}"
+    printf '%bHiện tại chỉ còn %sMB RAM khả dụng và %sMB Swap trống (cần tổng cộng >= 350MB).%b\n' \
+      "${C_YELLOW}" "$avail_ram_mb" "$free_swap_mb" "${C_RESET}"
+    thoat_ve_menu 1 "enter"
+  fi
 
-# Mở khóa
-flock -u 200
-exec 200>&-
-rm -f -- "$LOCK_FILE"
+  # Kiểm tra Inodes (Bỏ qua an toàn khi total_inodes == 0 trên các filesystem động như Btrfs)
+  local inode_line="" total_inodes=0 free_inodes=0
+  inode_line="$(LC_ALL=C df -Pi -- / 2>/dev/null | awk 'NR==2 {print $2 "|" $4}')"
+  IFS='|' read -r total_inodes free_inodes <<<"$inode_line"
+  if [[ "$total_inodes" =~ ^[0-9]+$ && "$free_inodes" =~ ^[0-9]+$ ]] &&
+    ((total_inodes > 0 && free_inodes < 15000)); then
+    _runloi "$task_preflight"
+    CURRENT_TASK=""
+    printf '%bKiểm tra an toàn thất bại: Cạn kiệt Inodes (%s Inodes trống, cần tối thiểu 15.000)!%b\n' \
+      "${C_RED}" "$free_inodes" "${C_RESET}"
+    printf 'Gợi ý: Hãy dọn bớt file rác nhỏ (Session PHP, cache cũ, thư mục log) trước khi cập nhật.\n'
+    thoat_ve_menu 1 "enter"
+  fi
 
-# Hỏi ý kiến Reboot thay vì tự động khởi động lại sập web khách (Tùy chọn UX)
-echo -e "\n${C_YELLOW}Hệ thống khởi động lại máy chủ để nạp Kernel/Thư viện mới.${C_RESET}"
-/etc/wptt/service/reboot-server
+  if ! wait_for_os_pkg_lock; then
+    _runloi "$task_preflight"
+    CURRENT_TASK=""
+    printf '%bKiểm tra an toàn thất bại: Trình quản lý gói (%s/dpkg/rpm) đang bị tiến trình nền khác khóa!%b\n' \
+      "${C_RED}" "$PKG_MGR" "${C_RESET}"
+    thoat_ve_menu 1 "enter"
+  fi
+
+  _rundone "$task_preflight"
+  CURRENT_TASK=""
+  printf '%bKiểm tra an toàn hệ thống: OK (OS: %s %s | Disk: %sMB | RAM: %sMB | Swap: %sMB)%b\n' \
+    "${C_GREEN}" "$OS_ID" "$OS_MAJOR" "$free_root_mb" "$avail_ram_mb" "$free_swap_mb" "${C_RESET}"
+
+  # ============================================================================
+  # LỚP KHIÊN 2.5: CHỐNG XUNG ĐỘT OPENLITESPEED (REPO VS BINARY)
+  # ============================================================================
+  if ! kiem_tra_xung_dot_ols_repo_binary; then
+    thoat_ve_menu 1 "enter"
+  fi
+
+  # ============================================================================
+  # XỬ LÝ GPG KEYS, REPOSITORY & CẬP NHẬT WPTANGTOC CORE
+  # ============================================================================
+  prepare_repos_and_gpg_keys
+  update_wptangtoc_core_if_available
+
+  # ============================================================================
+  # LỚP KHIÊN 3: CẬP NHẬT GÓI HỆ ĐIỀU HÀNH (TÁCH RIÊNG MARIADB CHO ZERO DATA LOSS)
+  # ============================================================================
+  local has_safe_mariadb_updater=0
+  [[ -f /etc/wptt/update/update-mariadb ]] && has_safe_mariadb_updater=1
+
+  local task_repo="Nạp và làm mới thư viện Repository (${PKG_MGR})"
+  CURRENT_TASK="$task_repo"
+  _runing "$task_repo"
+
+  local repo_ok=1
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$UPDATE_LOG" 2>&1; then
+      repo_ok=0
+    fi
+  else
+    "$PKG_MGR" clean expire-cache >>"$UPDATE_LOG" 2>&1 || true
+    if [[ "$DRY_RUN" -eq 0 ]] && ! rpm -q epel-release >/dev/null 2>&1; then
+      "$PKG_MGR" install -y epel-release >>"$UPDATE_LOG" 2>&1 || true
+    fi
+    if ! LC_ALL=C "$PKG_MGR" makecache >>"$UPDATE_LOG" 2>&1; then
+      repo_ok=0
+    fi
+  fi
+
+  if [[ "$repo_ok" -ne 1 ]]; then
+    _runloi "$task_repo"
+    CURRENT_TASK=""
+    printf '%bLàm mới danh sách Repository thất bại! Vui lòng kiểm tra chi tiết tại %s%b\n' \
+      "${C_RED}" "$UPDATE_LOG" "${C_RESET}"
+    tail -n 12 "$UPDATE_LOG" 2>/dev/null || true
+    thoat_ve_menu 1 "enter"
+  fi
+  _rundone "$task_repo"
+  CURRENT_TASK=""
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '\n%b--- KẾT QUẢ KIỂM TRA MÔ PHỎNG (--dry-run) ---%b\n' "${C_CYAN}" "${C_RESET}"
+    if [[ "$OS_FAMILY" == "debian" ]]; then
+      LC_ALL=C apt-get -s upgrade 2>/dev/null | grep -E '^(Inst |Conf |[0-9]+ upgraded)' | tail -n 20 || true
+    else
+      local check_rc=0
+      LC_ALL=C "$PKG_MGR" check-update >>"$UPDATE_LOG" 2>&1 || check_rc=$?
+      printf '  • Trạng thái kho gói %s: mã kiểm tra %s (100 = có bản cập nhật mới, 0 = đã mới nhất)\n' "$PKG_MGR" "$check_rc"
+    fi
+    if [[ "$has_safe_mariadb_updater" -eq 1 ]]; then
+      /bin/bash /etc/wptt/update/update-mariadb --dry-run 200>&- || true
+    fi
+    thoat_ve_menu 0 "enter"
+  fi
+
+  # Tạm ngưng Monit trong lúc nâng cấp gói hệ thống để tránh xung đột tự khởi động lại dịch vụ
+  if systemctl is-active --quiet monit 2>/dev/null; then
+    systemctl stop monit >>"$UPDATE_LOG" 2>&1 || true
+    MONIT_WAS_RUNNING=1
+  fi
+
+  local task_os="Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
+  CURRENT_TASK="$task_os"
+  _runing "$task_os"
+
+  local pkg_exit=0
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    # Khóa tạm các gói MariaDB chưa được hold để giao toàn quyền cho update-mariadb xử lý Cold Backup
+    local -a temp_held_mdb=()
+    if [[ "$has_safe_mariadb_updater" -eq 1 ]]; then
+      local -a currently_held=()
+      mapfile -t currently_held < <(apt-mark showhold 2>/dev/null || true)
+      local mpkg
+      while IFS= read -r mpkg; do
+        [[ -n "$mpkg" ]] || continue
+        if ! printf '%s\n' "${currently_held[@]+"${currently_held[@]}"}" | grep -qxF -- "$mpkg"; then
+          temp_held_mdb+=("$mpkg")
+        fi
+      done < <(dpkg-query -W -f='${Package}\t${db:Status-Abbrev}\n' 2>/dev/null |
+        awk '$2 ~ /^ii/ && $1 ~ /^(mariadb-(server|client|common|backup)|galera-[0-9]+)/ {print $1}')
+
+      if ((${#temp_held_mdb[@]} > 0)); then
+        apt-mark hold "${temp_held_mdb[@]}" >>"$UPDATE_LOG" 2>&1 || true
+      fi
+    fi
+
+    ionice -c2 -n7 nice -n 10 env \
+      LC_ALL=C \
+      DEBIAN_FRONTEND=noninteractive \
+      NEEDRESTART_MODE=a \
+      NEEDRESTART_SUSPEND=1 \
+      apt-get upgrade -y \
+      -o Dpkg::Options::="--force-confdef" \
+      -o Dpkg::Options::="--force-confold" >>"$UPDATE_LOG" 2>&1 200>&- || pkg_exit=$?
+
+    if ((${#temp_held_mdb[@]} > 0)); then
+      apt-mark unhold "${temp_held_mdb[@]}" >>"$UPDATE_LOG" 2>&1 || true
+    fi
+  else
+    local root_dev="" boot_dev="" free_boot_mb=9999
+    root_dev="$(LC_ALL=C df -P -- / 2>/dev/null | awk 'NR==2 {print $1}')"
+    if [[ -d /boot ]]; then
+      boot_dev="$(LC_ALL=C df -P -- /boot 2>/dev/null | awk 'NR==2 {print $1}')"
+      free_boot_mb="$(LC_ALL=C df -Pm -- /boot 2>/dev/null | awk 'NR==2 {print $4}')"
+      [[ "$free_boot_mb" =~ ^[0-9]+$ ]] || free_boot_mb=9999
+    else
+      boot_dev="$root_dev"
+    fi
+
+    local -a dnf_cmd=("$PKG_MGR" update -y)
+
+    # Nhường toàn bộ gói MariaDB cho update-mariadb (Cold Backup + Schema Upgrade + Atomic Rollback)
+    if [[ "$has_safe_mariadb_updater" -eq 1 ]]; then
+      dnf_cmd+=(
+        "--exclude=MariaDB*"
+        "--exclude=mariadb*"
+        "--exclude=galera*"
+      )
+    fi
+
+    # Bảo vệ Bootloader/Kernel khi /boot nằm trên phân vùng riêng, thiếu dung lượng (<200MB) hoặc trong Container
+    if [[ "$root_dev" != "$boot_dev" ]] || ((free_boot_mb < 200)) || is_container_env; then
+      log_event "INFO" "Áp dụng chế độ bảo vệ Kernel/Bootloader (root_dev=${root_dev}, boot_dev=${boot_dev}, boot_free=${free_boot_mb}MB)"
+      dnf_cmd+=(
+        "--exclude=kernel*"
+        "--exclude=grub2*"
+        "--exclude=shim*"
+        "--exclude=centos-release*"
+        "--exclude=redhat-release*"
+        "--exclude=almalinux-release*"
+        "--exclude=rocky-release*"
+        "--exclude=microcode_ctl"
+      )
+    fi
+
+    ionice -c2 -n7 nice -n 10 "${dnf_cmd[@]}" >>"$UPDATE_LOG" 2>&1 200>&- || pkg_exit=$?
+  fi
+
+  if [[ "$pkg_exit" -ne 0 ]]; then
+    _runloi "$task_os"
+    CURRENT_TASK=""
+    log_event "ERROR" "Nâng cấp gói hệ điều hành thất bại với mã lỗi ${pkg_exit}"
+    printf '%bNâng cấp hệ thống thất bại (Exit Code: %s)!%b\n' "${C_RED}" "$pkg_exit" "${C_RESET}"
+    printf '%bTrích xuất các dòng lỗi cuối từ %s:%b\n' "${C_YELLOW}" "$UPDATE_LOG" "${C_RESET}"
+    tail -n 15 "$UPDATE_LOG" 2>/dev/null || true
+    thoat_ve_menu 1 "enter"
+  fi
+  _rundone "$task_os"
+  CURRENT_TASK=""
+
+  # ============================================================================
+  # BẢO TRÌ DỊCH VỤ, CẬP NHẬT WP-CLI, MARIADB AN TOÀN & TẢI LẠI OPENLITESPEED
+  # ============================================================================
+  # Chỉ làm sạch bộ đệm SSSD khi dịch vụ sssd thực sự đang hoạt động trên máy chủ
+  if systemctl is-active --quiet sssd 2>/dev/null; then
+    if command -v sss_cache >/dev/null 2>&1; then
+      sss_cache -E >>"$UPDATE_LOG" 2>&1 || true
+    else
+      systemctl stop sssd >>"$UPDATE_LOG" 2>&1 || true
+      /bin/rm -rf -- /var/lib/sss/db/*.ldb >>"$UPDATE_LOG" 2>&1 || true
+    fi
+    systemctl restart sssd >>"$UPDATE_LOG" 2>&1 || true
+  fi
+
+  if [[ -f /etc/wptt/update/wptt-wp-cli ]]; then
+    local task_wpcli="Kiểm tra và cập nhật công cụ WP-CLI"
+    CURRENT_TASK="$task_wpcli"
+    _runing "$task_wpcli"
+    if /bin/bash /etc/wptt/update/wptt-wp-cli 200>&-; then
+      _rundone "$task_wpcli"
+    else
+      _runloi "$task_wpcli"
+      log_event "WARN" "Cập nhật WP-CLI trả về mã lỗi khác 0"
+    fi
+    CURRENT_TASK=""
+  fi
+
+  # Bật lại Monit trước khi gọi update-mariadb để update-mariadb tự quản lý vòng đời Monit chuẩn xác
+  if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
+    systemctl start monit >>"$UPDATE_LOG" 2>&1 || true
+    MONIT_WAS_RUNNING=0
+  fi
+
+  if [[ "$has_safe_mariadb_updater" -eq 1 ]]; then
+    if ! /bin/bash /etc/wptt/update/update-mariadb 200>&-; then
+      log_event "WARN" "Tiến trình update-mariadb trả về mã khác 0 (xem /var/log/wptt/update-mariadb.log)"
+    fi
+  fi
+
+  reload_openlitespeed_safely || true
+
+  echoDone "Cập nhật thành công toàn bộ hệ thống"
+  log_event "INFO" "Hoàn tất cập nhật toàn bộ hệ thống Linux thành công"
+
+  # Giải phóng khóa tiến trình trước khi chuyển sang bước hỏi Reboot hoặc quay về Menu
+  release_resources
+
+  # Chỉ gợi ý Reboot khi hệ thống thực sự có thay đổi Kernel / thư viện C lõi
+  if check_reboot_required; then
+    printf '\n%b⚠️ Phát hiện Kernel hoặc thư viện hệ thống lõi vừa được nâng cấp — Khuyến nghị khởi động lại máy chủ.%b\n' \
+      "${C_YELLOW}" "${C_RESET}"
+    if [[ -t 0 && -f /etc/wptt/service/reboot-server ]]; then
+      /bin/bash /etc/wptt/service/reboot-server "$MENU_ROUTE"
+    fi
+  else
+    printf '\n%b✓ Không có thay đổi Kernel yêu cầu khởi động lại — Máy chủ tiếp tục vận hành Zero-Downtime.%b\n' \
+      "${C_GREEN}" "${C_RESET}"
+  fi
+
+  thoat_ve_menu 0 "enter"
+}
+
+main "$@"; exit $?

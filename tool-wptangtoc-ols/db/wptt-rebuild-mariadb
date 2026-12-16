@@ -1,245 +1,1181 @@
 #!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @email: giatuan@wptangtoc.com
+# @since: 2026
 
 function huong_dan() {
   cat <<'EOF'
-  🛠️ TÍNH NĂNG: REBUILD & TỐI ƯU HÓA MARIADB (AUTO-TUNING)
-  Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để khắc phục triệt để các lỗi Crash Database liên tục, lỗi file Core hệ thống hoặc tình trạng máy chủ sụt giảm hiệu năng sau một thời gian dài hoạt động.
+  🛠️ TÍNH NĂNG: REBUILD & TỐI ƯU HÓA MARIADB (DISASTER RECOVERY & AUTO-TUNING)
+  Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để khắc phục triệt để các lỗi Crash Database liên tục, hỏng file nhị phân Core hệ thống, lệch quyền Socket hoặc tình trạng máy chủ sụt giảm hiệu năng sau thời gian dài hoạt động.
 
-  ⚠️ TÍNH NĂNG NÀY RẤT AN TOÀN - KHÔNG XÓA DATABASE CỦA BẠN!
-  Quy trình Rebuild chỉ can thiệp vào "Động cơ" (Phần mềm MariaDB), hoàn toàn không chạm tới "Hàng hóa" (Dữ liệu Website của bạn).
+  ⚠️ TÍNH NĂNG NÀY AN TOÀN TUYỆT ĐỐI - KHÔNG XÓA DATABASE CỦA BẠN!
+  Quy trình Rebuild chỉ làm mới "Động cơ" (Gói phần mềm & Cấu hình MariaDB), hoàn toàn không xóa hay ghi đè "Hàng hóa" (Dữ liệu Website trong /var/lib/mysql).
 
-  🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE (TỰ ĐỘNG 100%):
-  ➜ Bước 1: Dừng an toàn dịch vụ và Gỡ cài đặt sạch sẽ Core MariaDB cũ.
-  ➜ Bước 2: Tải và cài đặt mới lại Core MariaDB (Giữ nguyên phiên bản).
-  ➜ Bước 3 (Auto-Tuning): Phân tích linh kiện phần cứng (RAM/CPU) hiện tại của máy chủ để tự động tiêm cấu hình tối ưu nhất vào file `my.cnf`. (Ví dụ: Tự động chia RAM cho `innodb_buffer_pool`, tối ưu Cache).
-  ➜ Bước 4 (Hardening): Tự động bật tính năng `skip-networking` để tắt cổng TCP, ép MariaDB chỉ chạy trên Unix Socket để tăng tốc độ và bảo mật.
-  ➜ Bước 5: Chạy tiến trình Tái cấu trúc (Upgrade Schema) để đồng bộ dữ liệu.
+  🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE 6 LỚP PHÒNG VỆ:
+  ➜ Bước 1 (Pre-Download): Tải và xác thực trước gói cài đặt MariaDB vào bộ đệm cục bộ trước khi dừng dịch vụ — nếu mất mạng hoặc kho gói lỗi, hệ thống hủy an toàn không gây gián đoạn.
+  ➜ Bước 2 (Safe Stop & Snapshot): Tạm ngưng Monit/Socket, xả sạch bộ đệm InnoDB (Clean Flush) và sao lưu dự phòng toàn bộ cấu hình /etc hiện tại.
+  ➜ Bước 3 (Transactional Reinstall): Cài đặt làm mới đồng bộ toàn bộ gói Core MariaDB giữ nguyên phiên bản hiện hành, không làm gãy các gói phụ thuộc.
+  ➜ Bước 4 (Self-Healing & Auto-Tuning): Tự động sửa quyền thư mục Socket/Datadir/SELinux, tính toán thuần Bash cấu hình my.cnf tối ưu theo đúng phân khúc RAM/CPU (từ VPS 512MB đến Server lớn).
+  ➜ Bước 5 (Network Hardening): Bảo toàn chính xác cổng Remote Database nếu đang mở từ xa; ngược lại tự động khóa chặt bằng `skip-networking` (chỉ giao tiếp qua Unix Socket tốc độ cao).
+  ➜ Bước 6 (Schema & Table Check): Kiểm tra kết nối SQL thực tế, tự động Rollback cấu hình nếu xung đột và chạy `mariadb-upgrade` làm mới bảng hệ thống.
+
+  Tham số hỗ trợ qua CLI:
+  - --dry-run : Chẩn đoán phiên bản, gói cài đặt, trạng thái mạng và thông số RAM/CPU tối ưu dự kiến mà không thay đổi hệ thống.
 EOF
 }
 
-. /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UI Xác nhận
-wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+set -Eeuo pipefail
 
-clear
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_YELLOW}QUẢN LÝ DATABASE ➜ Rebuild (Sửa chữa & Tối ưu) MariaDB${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-
-checkmaria=$(mariadbd --version 2>/dev/null | cut -f4 -d " " | grep '^1' | cut -f1-2 -d '.' | cut -f1 -d '-')
-if [[ -z "$checkmaria" ]]; then
-  checkmaria=$(mysqld --version 2>/dev/null | cut -f4 -d " " | grep '^1' | cut -f1-2 -d '.' | cut -f1 -d '-')
+if [[ "${EUID:-$(/usr/bin/id -u)}" -ne 0 ]]; then
+  printf 'Lỗi: Công cụ Rebuild MariaDB bắt buộc phải chạy dưới quyền root.\n' >&2
+  exit 1
 fi
 
-if [[ -z "$checkmaria" ]]; then
-  echo -e "${C_RED}❌ Lỗi: Không thể nhận diện được phiên bản MariaDB trên hệ thống!${C_RESET}"
-  sleep 3
-  wptt_quay_ve_menu "${1:-}" 1
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+fi
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+: "${ngon_ngu:=vi}"
+if [[ -r /etc/wptt/echo-color ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/echo-color 2>/dev/null
 fi
 
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-left_text "Phiên bản hiện tại : ${C_GREEN}MariaDB $checkmaria${C_RESET}" 2
-left_text "Mục đích Rebuild   : Sửa lỗi crash, làm mới file Core, khôi phục lại" 2
-left_text "                     hiệu suất và tự động cấu hình lại theo phần cứng." 2
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-left_text "${C_YELLOW}Lưu ý: Tính năng này KHÔNG làm mất dữ liệu (Database) của bạn!${C_RESET}" 2
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-
-# ==============================================================================
-# XÁC NHẬN CHÓT
-# ==============================================================================
-if ! wptt_xac_nhan "Bạn có chắc chắn muốn tiến hành Rebuild hệ thống MariaDB không?" "" "" "Đồng ý Rebuild" "Hủy thao tác"; then
-  wptt_quay_ve_menu "${1:-}" 0
+if ! declare -F _runing >/dev/null 2>&1; then
+  _runing() { printf '[...] %s\n' "$1"; }
+  _rundone() { printf '[OK]  %s\n' "$1"; }
+  _runloi() { printf '[ERR] %s\n' "$1" >&2; }
+fi
+if ! declare -F print_border_top >/dev/null 2>&1; then
+  print_border_top() { printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${1:-}" "${C_RESET:-}"; }
+  print_border_mid() { printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${1:-}" "${C_RESET:-}"; }
+  print_border_bot() { printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${1:-}" "${C_RESET:-}"; }
+  center_text() { printf '  %b\n' "$1"; }
+  left_text() { printf '  %b\n' "$1"; }
 fi
 
-# Lưu giữ cấu hình Remote DB hiện tại (nếu có) trước khi gỡ/cài lại gói MariaDB
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  duong_dan_cau_hinh_mariadb="/etc/mysql/mariadb.conf.d/50-server.cnf"
-  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
-else
-  duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/mariadb-server.cnf"
-  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/server.cnf"
-fi
-
-existing_remote_port=""
-existing_bind_address=""
-if [[ -f "$duong_dan_cau_hinh_mariadb" ]]; then
-  existing_remote_port=$(grep -iE '^[[:space:]]*port[[:space:]]*=' "$duong_dan_cau_hinh_mariadb" | tail -n 1 | grep -oE '[0-9]+' || true)
-  existing_bind_address=$(grep -iE '^[[:space:]]*bind-address[[:space:]]*=' "$duong_dan_cau_hinh_mariadb" | tail -n 1 | awk -F'=' '{gsub(/[[:space:]]/, "", $2); print $2}' || true)
-fi
-
-echo ""
-_runing "Dừng dịch vụ MariaDB Server"
-systemctl stop mariadb.service >/dev/null 2>&1
-_rundone "Dừng dịch vụ MariaDB Server"
+: "${C_CYAN:=\e[36m}" "${C_YELLOW:=\e[33m}" "${C_RED:=\e[31m}" "${C_GREEN:=\e[32m}" "${C_BOLD_WHITE:=\e[1;97m}" "${C_RESET:=\e[0m}"
+: "${database_admin_username:=wordpressadmin}" "${database_admin_password:=}"
 
 # ==============================================================================
-# GỠ CÀI ĐẶT & CÀI ĐẶT LẠI CORE MARIADB
+# BIẾN TRẠNG THÁI TOÀN CỤC
 # ==============================================================================
-_runing "Rebuild (Gỡ & Cài lại) gói phần mềm MariaDB $checkmaria"
+SESSION_ID="$(printf '%(%Y%m%d_%H%M%S)T' -1)_$$"
+LOG_DIR="/var/log/wptt"
+REBUILD_LOG="${LOG_DIR}/rebuild-mariadb.log"
 
-# KHÁNH VY FIX: Sửa lỗi dùng lệnh 'yum' trên Ubuntu
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-mark unhold mariadb-server mariadb-client >/dev/null 2>&1 # mở khóa
-  apt-get remove -y mariadb-server mariadb-client >/dev/null 2>&1
-  apt-get install -y mariadb-server mariadb-client >/dev/null 2>&1
-  apt-mark hold mariadb-server mariadb-client >/dev/null 2>&1 # khóa lại chống update OS
-else
-  # Xuyên thủng exclude trong dnf.conf
-  yum remove -y "MariaDB-server" "MariaDB-client" --disableexcludes=all >/dev/null 2>&1
-  yum install -y "MariaDB-server" "MariaDB-client" --disableexcludes=all >/dev/null 2>&1
-fi
-_rundone "Rebuild (Gỡ & Cài lại) gói phần mềm MariaDB $checkmaria"
+MENU_CALLER=""
+DRY_RUN=0
 
-# ==============================================================================
-# TÍNH TOÁN THÔNG SỐ TỐI ƯU THEO PHẦN CỨNG (RAM/CPU)
-# ==============================================================================
-_runing "Phân tích phần cứng và tính toán cấu hình tối ưu"
-work_cpucore='1024'
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-tong_ram_byte=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
-rong_ram_mb=$(echo "scale=0;${tong_ram_byte}/1024" | bc)
-[[ -z "$rong_ram_mb" ]] && rong_ram_mb="2048"
+OS_FAMILY="" # debian | rhel
+OS_ID=""
+OS_MAJOR=""
+PKG_MGR=""
+MARIADB_SVC="mariadb.service"
+SQL_BIN=""
+MARIADB_SERIES=""
 
-tong_ram_mb_db=$(echo "scale=0;${rong_ram_mb}/4" | bc)
-tong_ram_gb=$((rong_ram_mb / 1024))
-[[ $tong_ram_gb -eq 0 ]] && tong_ram_gb=1
+DATADIR="/var/lib/mysql"
+REAL_DATADIR="/var/lib/mysql"
 
-db_table_size=$((tong_ram_gb * 64))
-buffer_db=$((rong_ram_mb / 6))
-max_connections=$((64 * tong_ram_gb))
+PREV_REMOTE_ACTIVE=0
+PREV_PORT="3306"
+PREV_BIND_ADDR="0.0.0.0"
 
-if ((cpucore > 2)); then
-  query_cache_type=0
-  query_cache_size=0
-else
-  query_cache_type=1
-  query_cache_size='50M'
-fi
+TEMP_CNF_ROOT=""
+SESSION_TMP_DIR=""
+ETC_BACKUP_READY=0
+MONIT_WAS_RUNNING=0
+SOCKET_UNIT=""
+SOCKET_WAS_ACTIVE=0
+APT_UNHELD=0
+CURRENT_TASK=""
 
-# Nhận diện đường dẫn file config chuẩn
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  duong_dan_cau_hinh_mariadb="/etc/mysql/mariadb.conf.d/50-server.cnf"
-  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/mysql/my.cnf"
-else
-  duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/mariadb-server.cnf"
-  [[ ! -f "$duong_dan_cau_hinh_mariadb" ]] && duong_dan_cau_hinh_mariadb="/etc/my.cnf.d/server.cnf"
-fi
+declare -a MARIADB_PKGS=()
+declare -a HELD_MARIADB_PKGS=()
 
 # ==============================================================================
-# BẢO TỒN TEMPLATE GỐC VÀ TIÊM CẤU HÌNH VÀO BẰNG SED
+# QUẢN LÝ LOG, DỌN DẸP BẢO MẬT & THOÁT AN TOÀN QUA EXEC
 # ==============================================================================
-# Đảm bảo file cấu hình tồn tại (Nếu yum làm mất, tạo lại bộ khung)
-if [[ ! -s "$duong_dan_cau_hinh_mariadb" ]]; then
-  cat <<EOF >"$duong_dan_cau_hinh_mariadb"
+init_workspace_and_log() {
+  /bin/mkdir -p -m 700 /etc/wptt/tmp "$LOG_DIR"
+  /bin/chown root:root /etc/wptt/tmp "$LOG_DIR" 2>/dev/null || true
+
+  if [[ -f "$REBUILD_LOG" && ! -L "$REBUILD_LOG" ]]; then
+    local sz=0
+    sz="$(/usr/bin/stat -c '%s' -- "$REBUILD_LOG" 2>/dev/null || printf '0')"
+    if ((sz > 5242880)); then
+      /bin/mv -f -- "$REBUILD_LOG" "${REBUILD_LOG}.1" 2>/dev/null || true
+    fi
+  fi
+  (umask 077 && : >>"$REBUILD_LOG")
+  printf '\n==================== REBUILD MARIADB SESSION %s ====================\n' "$SESSION_ID" >>"$REBUILD_LOG"
+
+  SESSION_TMP_DIR="$(umask 077 && /bin/mktemp -d -p "/etc/wptt/tmp" rebuild_mdb_XXXXXX)"
+}
+
+log_detail() {
+  local level="${1:-INFO}"
+  local msg="${2:-}"
+  local ts=""
+  ts="$(printf '%(%F %T)T' -1)"
+  printf '[%s] [%s] [%s] %s\n' "$ts" "$SESSION_ID" "$level" "$msg" >>"$REBUILD_LOG" 2>/dev/null || true
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "$level" "Rebuild MariaDB: ${msg}" 2>/dev/null || true
+  fi
+}
+
+restore_apt_hold_if_needed() {
+  if [[ "$OS_FAMILY" == "debian" && "$APT_UNHELD" -eq 1 ]]; then
+    if ((${#HELD_MARIADB_PKGS[@]} > 0)); then
+      apt-mark hold "${HELD_MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 || true
+    else
+      apt-mark hold mariadb-server mariadb-client >>"$REBUILD_LOG" 2>&1 || true
+    fi
+    APT_UNHELD=0
+  fi
+}
+
+restore_watchdogs() {
+  if [[ "$SOCKET_WAS_ACTIVE" -eq 1 && -n "$SOCKET_UNIT" ]]; then
+    systemctl start "$SOCKET_UNIT" >>"$REBUILD_LOG" 2>&1 || true
+    SOCKET_WAS_ACTIVE=0
+  fi
+  if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
+    if ! systemctl is-active --quiet monit 2>/dev/null; then
+      systemctl start monit >>"$REBUILD_LOG" 2>&1 || true
+    fi
+    MONIT_WAS_RUNNING=0
+  fi
+}
+
+cleanup_ephemeral_files() {
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    case "$TEMP_CNF_ROOT" in
+      /etc/wptt/tmp/wptt_db_*.cnf) /bin/rm -f -- "${TEMP_CNF_ROOT:?}" ;;
+    esac
+    TEMP_CNF_ROOT=""
+  fi
+  if [[ -n "${SESSION_TMP_DIR:-}" && -d "$SESSION_TMP_DIR" ]]; then
+    case "$SESSION_TMP_DIR" in
+      /etc/wptt/tmp/rebuild_mdb_*) /bin/rm -rf -- "${SESSION_TMP_DIR:?}" ;;
+    esac
+    SESSION_TMP_DIR=""
+  fi
+}
+
+# Phải tiêu hủy TEMP_CNF_ROOT trước khi gọi wptt_quay_ve_menu vì lệnh exec không chạy trap EXIT
+wptt_safe_exit_menu() {
+  local exit_code="${1:-0}"
+  local wait_mode="${2:-}"
+
+  trap - EXIT INT TERM HUP ERR
+  CURRENT_TASK=""
+  restore_apt_hold_if_needed
+  restore_watchdogs
+  cleanup_ephemeral_files
+
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    set +e +u
+    if [[ -n "$wait_mode" && -t 0 ]]; then
+      wptt_quay_ve_menu "$MENU_CALLER" "$exit_code" "$wait_mode"
+    else
+      wptt_quay_ve_menu "$MENU_CALLER" "$exit_code"
+    fi
+  fi
+  exit "$exit_code"
+}
+
+on_unexpected_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "$CURRENT_TASK" ]]; then
+    _runloi "$CURRENT_TASK"
+    CURRENT_TASK=""
+  fi
+  restore_apt_hold_if_needed
+  restore_watchdogs
+  cleanup_ephemeral_files
+  exit "$rc"
+}
+
+on_signal_abort() {
+  local sig_name="$1"
+  local code="$2"
+  log_detail "WARN" "Tiến trình Rebuild MariaDB bị ngắt bởi tín hiệu ${sig_name}"
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "$CURRENT_TASK" ]]; then
+    _runloi "$CURRENT_TASK"
+    CURRENT_TASK=""
+  fi
+  restore_apt_hold_if_needed
+  restore_watchdogs
+  cleanup_ephemeral_files
+  exit "$code"
+}
+
+# ==============================================================================
+# GHI FILE NGUYÊN TỬ, TẠO FILE XÁC THỰC 0600 & NHẬN DIỆN ĐA NỀN TẢNG
+# ==============================================================================
+wptt_atomic_write_file() {
+  local target_file="${1:?}"
+  local staged_file="${2:?}"
+  local default_mode="${3:-0644}"
+
+  [[ -f "$staged_file" && -s "$staged_file" ]] || return 1
+  [[ ! -L "$target_file" ]] || return 1
+
+  local target_dir=""
+  target_dir="$(/usr/bin/dirname -- "$target_file")"
+  /bin/mkdir -p -- "$target_dir"
+
+  local target_dev="" staged_dev="" swap_file=""
+  target_dev="$(/usr/bin/stat -c '%d' -- "$target_dir" 2>/dev/null || printf '0')"
+  staged_dev="$(/usr/bin/stat -c '%d' -- "$staged_file" 2>/dev/null || printf '1')"
+
+  if [[ "$target_dev" == "$staged_dev" ]]; then
+    swap_file="$staged_file"
+  else
+    swap_file="$(umask 077 && /bin/mktemp -p "$target_dir" ".${target_file##*/}.wptt.XXXXXX")" || return 1
+    /bin/cp -f -- "$staged_file" "$swap_file" || {
+      /bin/rm -f -- "${swap_file:?}"
+      return 1
+    }
+    /bin/rm -f -- "${staged_file:?}"
+  fi
+
+  if [[ -f "$target_file" ]]; then
+    /bin/chmod --reference="$target_file" -- "$swap_file" || true
+    /bin/chown --reference="$target_file" -- "$swap_file" || true
+    if command -v chcon >/dev/null 2>&1; then
+      chcon --reference="$target_file" -- "$swap_file" 2>/dev/null || true
+    fi
+  else
+    /bin/chmod "$default_mode" -- "$swap_file"
+    /bin/chown root:root -- "$swap_file"
+  fi
+
+  /bin/sync "$swap_file" 2>/dev/null || true
+  /bin/mv -Tf -- "$swap_file" "$target_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "$target_file" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+create_secure_auth_cnf() {
+  local db_user="${1:-wordpressadmin}"
+  local db_pass="${2:-}"
+
+  local esc_user="${db_user//\\/\\\\}"
+  esc_user="${esc_user//\"/\\\"}"
+  local esc_pass="${db_pass//\\/\\\\}"
+  esc_pass="${esc_pass//\"/\\\"}"
+
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    /bin/rm -f -- "${TEMP_CNF_ROOT:?}"
+  fi
+  TEMP_CNF_ROOT="$(umask 077 && /bin/mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)" || return 1
+
+  # Không đặt host=localhost để luôn kết nối qua Unix Domain Socket kể cả khi bật skip-networking
+  printf '[client]\nuser="%s"\npassword="%s"\n\n[mariadb]\nuser="%s"\npassword="%s"\n\n[mysqladmin]\nuser="%s"\npassword="%s"\n\n[mariadb-admin]\nuser="%s"\npassword="%s"\n\n[mariadb-upgrade]\nuser="%s"\npassword="%s"\n\n[mysql_upgrade]\nuser="%s"\npassword="%s"\n' \
+    "$esc_user" "$esc_pass" \
+    "$esc_user" "$esc_pass" \
+    "$esc_user" "$esc_pass" \
+    "$esc_user" "$esc_pass" \
+    "$esc_user" "$esc_pass" \
+    "$esc_user" "$esc_pass" >"$TEMP_CNF_ROOT"
+}
+
+detect_os_and_mariadb_packages() {
+  [[ -r /etc/os-release ]] || return 1
+
+  local os_like="" ver_id=""
+  OS_ID="$(awk -F= '/^ID=/{gsub(/["'\'']/, "", $2); print tolower($2)}' /etc/os-release)"
+  os_like="$(awk -F= '/^ID_LIKE=/{gsub(/["'\'']/, "", $2); print tolower($2)}' /etc/os-release)"
+  ver_id="$(awk -F= '/^VERSION_ID=/{gsub(/["'\'']/, "", $2); print $2}' /etc/os-release)"
+  OS_MAJOR="${ver_id%%.*}"
+
+  if ! systemctl list-unit-files mariadb.service >/dev/null 2>&1 &&
+    systemctl list-unit-files mysql.service >/dev/null 2>&1; then
+    MARIADB_SVC="mysql.service"
+  fi
+
+  if [[ "$OS_ID" == "ubuntu" || "$OS_ID" == "debian" || "$os_like" == *"debian"* || "$os_like" == *"ubuntu"* ]]; then
+    OS_FAMILY="debian"
+    PKG_MGR="apt-get"
+    command -v apt-get >/dev/null 2>&1 || return 1
+
+    mapfile -t MARIADB_PKGS < <(
+      dpkg-query -W -f='${Package}\t${db:Status-Abbrev}\n' 2>/dev/null |
+        awk '$2 ~ /^(ii|iU|iF|iH)/ && $1 ~ /^mariadb-(server|client|common|backup)(-core)?(-[0-9.]+)?$/ {print $1}'
+    )
+    if ((${#MARIADB_PKGS[@]} == 0)); then
+      MARIADB_PKGS=("mariadb-server" "mariadb-client" "mariadb-common")
+    fi
+
+    mapfile -t HELD_MARIADB_PKGS < <(
+      apt-mark showhold 2>/dev/null | grep -E '^(mariadb|mysql-common|libmariadb|galera)' || true
+    )
+  else
+    OS_FAMILY="rhel"
+    if command -v dnf >/dev/null 2>&1; then
+      PKG_MGR="dnf"
+    elif command -v yum >/dev/null 2>&1; then
+      PKG_MGR="yum"
+    else
+      return 1
+    fi
+
+    if rpm -q MariaDB-server >/dev/null 2>&1 || [[ -f /etc/yum.repos.d/MariaDB.repo ]]; then
+      mapfile -t MARIADB_PKGS < <(
+        rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^MariaDB-(server|client|common|shared|backup)$' || true
+      )
+      if ((${#MARIADB_PKGS[@]} == 0)); then
+        MARIADB_PKGS=("MariaDB-server" "MariaDB-client" "MariaDB-common" "MariaDB-shared")
+      fi
+    elif rpm -q mariadb-server >/dev/null 2>&1; then
+      mapfile -t MARIADB_PKGS < <(
+        rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^mariadb(-server|-common|-errmsg|-backup)?$' || true
+      )
+    else
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# Nhận diện nhánh phiên bản MariaDB đa tầng (hoạt động được ngay cả khi binary mariadbd đang bị lỗi/mất!)
+detect_mariadb_series_resilient() {
+  local bin_candidate ver_out=""
+  for bin_candidate in \
+    "$(command -v mariadbd 2>/dev/null || true)" \
+    /usr/sbin/mariadbd \
+    /usr/libexec/mariadbd \
+    "$(command -v mysqld 2>/dev/null || true)" \
+    /usr/sbin/mysqld \
+    /usr/libexec/mysqld; do
+    if [[ -n "$bin_candidate" && -x "$bin_candidate" ]]; then
+      ver_out="$("$bin_candidate" --version 2>/dev/null || true)"
+      if [[ "$ver_out" =~ ([0-9]+\.[0-9]+)\.[0-9]+-MariaDB ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+      fi
+    fi
+  done
+
+  # Dự phòng tầng 2: Đọc từ cơ sở dữ liệu dpkg / rpm nếu binary trên đĩa bị hỏng
+  local pkg_ver=""
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    pkg_ver="$(LC_ALL=C dpkg-query -W -f='${Version}' mariadb-server 2>/dev/null || true)"
+  else
+    pkg_ver="$(rpm -q --qf '%{VERSION}' MariaDB-server 2>/dev/null || rpm -q --qf '%{VERSION}' mariadb-server 2>/dev/null || true)"
+  fi
+  pkg_ver="${pkg_ver#*:}"
+  if [[ "$pkg_ver" =~ ^([0-9]+\.[0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+
+  # Dự phòng tầng 3: Đọc từ cấu hình Repository
+  local repo_ver=""
+  if [[ -f /etc/yum.repos.d/MariaDB.repo ]]; then
+    repo_ver="$(grep -Eo '[0-9]+\.[0-9]+' /etc/yum.repos.d/MariaDB.repo 2>/dev/null | head -n 1 || true)"
+  elif [[ -d /etc/apt/sources.list.d ]]; then
+    repo_ver="$(grep -hEo 'mariadb/[repo/]*[0-9]+\.[0-9]+' /etc/apt/sources.list.d/*.list* 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+' | head -n 1 || true)"
+  fi
+  if [[ -n "$repo_ver" ]]; then
+    printf '%s' "$repo_ver"
+    return 0
+  fi
+
+  return 1
+}
+
+wait_for_pkg_manager_lock() {
+  local tries=0
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    if command -v fuser >/dev/null 2>&1; then
+      while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        ((tries > 15)) && return 1
+        sleep 2
+      done
+    fi
+  else
+    while [[ -f /var/run/yum.pid ]] && kill -0 "$(cat /var/run/yum.pid 2>/dev/null || printf '0')" 2>/dev/null; do
+      tries=$((tries + 1))
+      ((tries > 15)) && return 1
+      sleep 2
+    done
+  fi
+  return 0
+}
+
+detect_server_cnf_path() {
+  local candidate
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    for candidate in /etc/mysql/mariadb.conf.d/50-server.cnf /etc/mysql/my.cnf; do
+      if [[ -f "$candidate" && ! -L "$candidate" ]]; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    done
+    printf '/etc/mysql/mariadb.conf.d/50-server.cnf'
+  else
+    for candidate in /etc/my.cnf.d/server.cnf /etc/my.cnf.d/mariadb-server.cnf /etc/my.cnf; do
+      if [[ -f "$candidate" && ! -L "$candidate" ]]; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    done
+    printf '/etc/my.cnf.d/server.cnf'
+  fi
+}
+
+# Đọc chuẩn xác theo section [mysqld]/[mariadbd]/[server] để KHÔNG mở nhầm TCP trên Ubuntu/Debian mặc định (127.0.0.1)
+inspect_existing_config() {
+  local cnf_file="$1"
+  [[ -f "$cnf_file" && ! -L "$cnf_file" ]] || return 0
+
+  local parsed=""
+  parsed="$(awk '
+    BEGIN { in_srv = 0; skip_net = 0; skip_seen = 0; port = ""; bind_addr = ""; ddir = "" }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || line ~ /^[#;]/) next
+      if (line ~ /^\[[^]]+\]/) {
+        sec = tolower(line)
+        sub(/^\[/, "", sec); sub(/\].*$/, "", sec)
+        in_srv = (sec == "mysqld" || sec == "mariadbd" || sec == "server") ? 1 : 0
+        next
+      }
+      if (!in_srv) next
+      sub(/[[:space:]]+[#;].*$/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      low = tolower(line)
+      if (low ~ /^skip[-_]networking([[:space:]]*(=[[:space:]]*(1|on|true|yes))?)?$/) {
+        skip_net = 1; skip_seen = 1
+      } else if (low ~ /^skip[-_]networking[[:space:]]*=[[:space:]]*(0|off|false|no)$/) {
+        skip_net = 0; skip_seen = 1
+      } else if (low ~ /^port[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        if (val ~ /^[0-9]+$/) port = val
+      } else if (low ~ /^bind[-_]address[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        bind_addr = val
+      } else if (low ~ /^datadir[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        ddir = val
+      }
+    }
+    END {
+      remote_on = 0
+      if (skip_net == 0 && bind_addr != "" && bind_addr != "127.0.0.1" && bind_addr != "::1" && tolower(bind_addr) != "localhost") {
+        remote_on = 1
+      }
+      printf "%d|%s|%s|%s\n", remote_on, port, bind_addr, ddir
+    }
+  ' "$cnf_file")"
+
+  local cfg_ddir=""
+  IFS='|' read -r PREV_REMOTE_ACTIVE PREV_PORT PREV_BIND_ADDR cfg_ddir <<<"$parsed"
+  [[ -z "$PREV_PORT" ]] && PREV_PORT="3306"
+  [[ -z "$PREV_BIND_ADDR" ]] && PREV_BIND_ADDR="0.0.0.0"
+  if [[ -n "$cfg_ddir" && -d "${cfg_ddir%/}" ]]; then
+    DATADIR="${cfg_ddir%/}"
+  fi
+}
+
+# ==============================================================================
+# AUTO-HEALING REPO, TÍNH TOÁN CẤU HÌNH RAM/CPU THUẦN BASH & SELF-HEALING QUYỀN
+# ==============================================================================
+auto_heal_mariadb_repos() {
+  [[ "$OS_FAMILY" == "rhel" ]] || return 0
+
+  if [[ "$OS_ID" == "almalinux" && "$OS_MAJOR" == "8" ]]; then
+    if ! rpm -q gpg-pubkey-ced7258b-6525146f >/dev/null 2>&1; then
+      local key_tmp="${SESSION_TMP_DIR}/RPM-GPG-KEY-AlmaLinux"
+      if curl --fail --silent --location --connect-timeout 6 --max-time 12 \
+        "https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux" -o "$key_tmp" >>"$REBUILD_LOG" 2>&1 &&
+        grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$key_tmp" 2>/dev/null; then
+        rpm --import "$key_tmp" >>"$REBUILD_LOG" 2>&1 || true
+      fi
+    fi
+  fi
+
+  local mdb_repo="/etc/yum.repos.d/MariaDB.repo"
+  if [[ -f "$mdb_repo" ]] && ! grep -qF "archive.mariadb.org" "$mdb_repo" 2>/dev/null; then
+    if grep -qE "10\.[0-5]/" "$mdb_repo" 2>/dev/null && [[ -f /etc/wptt/db/repo-mariadb-fix-eol ]]; then
+      /bin/bash /etc/wptt/db/repo-mariadb-fix-eol >>"$REBUILD_LOG" 2>&1 || true
+    fi
+  fi
+}
+
+# Tính toán thông số theo phân khúc phần cứng thực tế (Thuần Bash, không cần bc, an toàn tuyệt đối cho VPS 512MB RAM)
+calculate_hardware_tuning() {
+  local key val _unit mem_total_kb=0
+  while read -r key val _unit; do
+    if [[ "$key" == "MemTotal:" ]]; then
+      mem_total_kb="$val"
+      break
+    fi
+  done </proc/meminfo
+
+  local ram_mb=$((mem_total_kb / 1024))
+  ((ram_mb < 256)) && ram_mb=512
+
+  local innodb_bp_mb=128 key_buf_mb=16 tmp_tbl_mb=32 max_conn=60 tbl_open=800 thread_cache=24 max_pkt_mb=64
+
+  if ((ram_mb <= 768)); then
+    # Chế độ chống OOM cho VPS 512MB RAM
+    innodb_bp_mb=96
+    key_buf_mb=8
+    tmp_tbl_mb=16
+    max_conn=40
+    tbl_open=400
+    thread_cache=16
+    max_pkt_mb=64
+  elif ((ram_mb <= 1536)); then
+    # Phân khúc VPS 1GB RAM
+    innodb_bp_mb=256
+    key_buf_mb=16
+    tmp_tbl_mb=32
+    max_conn=75
+    tbl_open=1000
+    thread_cache=32
+    max_pkt_mb=64
+  else
+    # Phân khúc VPS >= 2GB RAM (giới hạn trần tmp_table_size 256M tránh tràn RAM theo từng kết nối)
+    local ram_gb=$((ram_mb / 1024))
+    ((ram_gb < 1)) && ram_gb=1
+
+    innodb_bp_mb=$((ram_mb / 4))
+    key_buf_mb=32
+    ((ram_gb >= 8)) && key_buf_mb=64
+
+    tmp_tbl_mb=$((ram_gb * 32))
+    ((tmp_tbl_mb < 64)) && tmp_tbl_mb=64
+    ((tmp_tbl_mb > 256)) && tmp_tbl_mb=256
+
+    max_conn=$((ram_gb * 64))
+    ((max_conn < 100)) && max_conn=100
+    ((max_conn > 1000)) && max_conn=1000
+
+    tbl_open=$((ram_gb * 1000))
+    ((tbl_open < 2000)) && tbl_open=2000
+    ((tbl_open > 8000)) && tbl_open=8000
+
+    thread_cache=64
+    ((ram_gb >= 8)) && thread_cache=128
+    max_pkt_mb=128
+  fi
+
+  printf '%d|%d|%d|%d|%d|%d|%d|%d\n' \
+    "$ram_mb" "$innodb_bp_mb" "$key_buf_mb" "$tmp_tbl_mb" "$max_conn" "$tbl_open" "$thread_cache" "$max_pkt_mb"
+}
+
+write_tuned_mariadb_config() {
+  local target_cnf="$1"
+  local stats="" ram_mb bp_mb key_mb tmp_mb max_conn tbl_open thr_cache pkt_mb
+  stats="$(calculate_hardware_tuning)"
+  IFS='|' read -r ram_mb bp_mb key_mb tmp_mb max_conn tbl_open thr_cache pkt_mb <<<"$stats"
+
+  local net_block="skip-networking"
+  if [[ "$PREV_REMOTE_ACTIVE" -eq 1 ]]; then
+    net_block="$(printf 'port = %s\nbind-address = %s' "$PREV_PORT" "$PREV_BIND_ADDR")"
+  fi
+
+  local staged_cnf="${SESSION_TMP_DIR}/mariadb_tuned.cnf.staged"
+
+  if [[ -f "$target_cnf" && -s "$target_cnf" ]]; then
+    # Bảo toàn nguyên vẹn socket, pid-file, basedir và các include gốc của OS;
+    # chỉ dọn sạch tham số trùng lặp (kể cả dòng thụt lề) và tiêm đúng 1 lần duy nhất dưới [mysqld] đầu tiên
+    awk -v net_cfg="$net_block" \
+      -v bp="${bp_mb}M" -v kb="${key_mb}M" -v tt="${tmp_mb}M" \
+      -v mc="$max_conn" -v toc="$tbl_open" -v tc="$thr_cache" -v mp="${pkt_mb}M" '
+      BEGIN { in_srv = 0; injected = 0 }
+      {
+        raw = $0
+        trimmed = raw
+        sub(/^[[:space:]]+/, "", trimmed)
+
+        if (trimmed ~ /^\[[^]]+\]/) {
+          sec = tolower(trimmed)
+          sub(/^\[/, "", sec); sub(/\].*$/, "", sec)
+          in_srv = (sec == "mysqld" || sec == "mariadbd" || sec == "server") ? 1 : 0
+          print raw
+          if (sec == "mysqld" && !injected) {
+            print "# --- WPTangToc OLS Enterprise Rebuild Auto-Tuning ---"
+            print net_cfg
+            print "skip-log-bin"
+            print "skip-name-resolve"
+            print "innodb_file_per_table = 1"
+            printf "innodb_buffer_pool_size = %s\n", bp
+            printf "key_buffer_size = %s\n", kb
+            printf "table_open_cache = %s\n", toc
+            printf "tmp_table_size = %s\n", tt
+            printf "max_heap_table_size = %s\n", tt
+            printf "max_connections = %s\n", mc
+            printf "thread_cache_size = %s\n", tc
+            printf "max_allowed_packet = %s\n", mp
+            print "wait_timeout = 60"
+            print "interactive_timeout = 60"
+            injected = 1
+          }
+          next
+        }
+
+        if (trimmed == "# --- WPTangToc OLS Enterprise Rebuild Auto-Tuning ---") next
+
+        if (in_srv && trimmed != "" && trimmed !~ /^[#;]/) {
+          low = tolower(trimmed)
+          sub(/[[:space:]]+[#;].*$/, "", low)
+          if (low ~ /^(skip[-_]networking|port[[:space:]]*=|bind[-_]address|skip[-_]log[-_]bin|log[-_]bin|skip[-_]name[-_]resolve|innodb_file_per_table|innodb_buffer_pool_size|key_buffer_size|table[-_]open[-_]cache|table_cache|tmp_table_size|max_heap_table_size|max_connections|thread_cache_size|max_allowed_packet|wait_timeout|interactive_timeout|query_cache)/) {
+            next
+          }
+        }
+        print raw
+      }
+      END {
+        if (!injected) {
+          print "\n[mysqld]"
+          print "# --- WPTangToc OLS Enterprise Rebuild Auto-Tuning ---"
+          print net_cfg
+          print "skip-log-bin"
+          print "skip-name-resolve"
+          print "innodb_file_per_table = 1"
+          printf "innodb_buffer_pool_size = %s\n", bp
+          printf "key_buffer_size = %s\n", kb
+          printf "table_open_cache = %s\n", toc
+          printf "tmp_table_size = %s\n", tt
+          printf "max_heap_table_size = %s\n", tt
+          printf "max_connections = %s\n", mc
+          printf "thread_cache_size = %s\n", tc
+          printf "max_allowed_packet = %s\n", mp
+          print "wait_timeout = 60"
+          print "interactive_timeout = 60"
+        }
+      }
+    ' "$target_cnf" >"$staged_cnf"
+  else
+    cat >"$staged_cnf" <<EOF
+# WPTangToc OLS - Enterprise Rebuilt MariaDB ${MARIADB_SERIES} Configuration (RAM: ${ram_mb}MB)
 [server]
+
 [mysqld]
+datadir = ${REAL_DATADIR}
+${net_block}
+skip-log-bin
+skip-name-resolve
+innodb_file_per_table = 1
+innodb_buffer_pool_size = ${bp_mb}M
+key_buffer_size = ${key_mb}M
+table_open_cache = ${tbl_open}
+tmp_table_size = ${tmp_mb}M
+max_heap_table_size = ${tmp_mb}M
+max_connections = ${max_conn}
+thread_cache_size = ${thr_cache}
+max_allowed_packet = ${pkt_mb}M
+wait_timeout = 60
+interactive_timeout = 60
+
 [galera]
+
 [embedded]
+
 [mariadb]
-[mariadb-${checkmaria}]
+
+[mariadb-${MARIADB_SERIES}]
 EOF
-fi
+  fi
 
-# Dọn sạch các biến cũ (nếu có) để tránh Duplicate
-sed -i '/^table_open_cache/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^key_buffer_size/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^innodb_buffer_pool_size/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^max_connections/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^query_cache/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^tmp_table_size/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^max_heap_table_size/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^thread_cache_size/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^max_allowed_packet/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^wait_timeout/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^interactive_timeout/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^skip-log-bin/d' "$duong_dan_cau_hinh_mariadb"
-sed -i '/^skip-networking/d' "$duong_dan_cau_hinh_mariadb"
+  wptt_atomic_write_file "$target_cnf" "$staged_cnf" "0644"
+}
 
-# Bảo toàn cấu hình Remote DB nếu đang mở cổng từ xa; ngược lại bật skip-networking
-if [[ -n "$existing_remote_port" || -n "$existing_bind_address" ]]; then
-  sed -i '/^port[[:space:]]*=/d' "$duong_dan_cau_hinh_mariadb"
-  sed -i '/^bind-address[[:space:]]*=/d' "$duong_dan_cau_hinh_mariadb"
-  net_config=""
-  [[ -n "$existing_remote_port" ]] && net_config+="port=${existing_remote_port}\n"
-  [[ -n "$existing_bind_address" ]] && net_config+="bind-address=${existing_bind_address}\n"
-  C_CONFIG="skip-log-bin\n${net_config}table_open_cache = 2000\nkey_buffer_size = ${buffer_db}M\ninnodb_buffer_pool_size = ${tong_ram_mb_db}M\nmax_connections = $max_connections\ntmp_table_size = ${db_table_size}M\nmax_heap_table_size = ${db_table_size}M\nthread_cache_size = 81\nmax_allowed_packet = 64M\nwait_timeout = 60\ninteractive_timeout = 60"
-else
-  # Đóng gói cấu hình tối ưu thành 1 khối (Sử dụng table_open_cache chuẩn)
-  C_CONFIG="skip-log-bin\nskip-networking\ntable_open_cache = 2000\nkey_buffer_size = ${buffer_db}M\ninnodb_buffer_pool_size = ${tong_ram_mb_db}M\nmax_connections = $max_connections\ntmp_table_size = ${db_table_size}M\nmax_heap_table_size = ${db_table_size}M\nthread_cache_size = 81\nmax_allowed_packet = 64M\nwait_timeout = 60\ninteractive_timeout = 60"
-fi
+# Tự sửa các lỗi môi trường vật lý phổ biến khiến MariaDB bị crash (quyền thư mục Socket, Datadir, SELinux, file Socket mồ côi)
+heal_mariadb_runtime_permissions() {
+  if id -u mysql >/dev/null 2>&1; then
+    local run_dir
+    for run_dir in /run/mysqld /var/run/mysqld /run/mariadb /var/run/mariadb; do
+      if [[ "$OS_FAMILY" == "debian" && "$run_dir" == *"/mysqld" ]] || [[ -d "$run_dir" ]]; then
+        /bin/mkdir -p -m 755 -- "$run_dir"
+        /bin/chown mysql:mysql -- "$run_dir" 2>/dev/null || true
+      fi
+    done
 
-# Chỉ chèn query cache nếu version nhỏ hơn 10.8
-lowest_version=$(printf '%s\n%s\n' "10.8" "$checkmaria" | sort -V | head -n1)
-if [[ "$lowest_version" != "10.8" ]]; then
-  C_CONFIG="$C_CONFIG\nquery_cache_type = $query_cache_type\nquery_cache_limit = 2M\nquery_cache_min_res_unit = 2k\nquery_cache_size = $query_cache_size"
-fi
+    if [[ -d "$REAL_DATADIR" ]]; then
+      /bin/chown mysql:mysql -- "$REAL_DATADIR" 2>/dev/null || true
+      find "$REAL_DATADIR" -mindepth 1 -maxdepth 2 -exec /bin/chown -h mysql:mysql -- {} + >>"$REBUILD_LOG" 2>&1 || true
+    fi
+  fi
 
-# Tiêm khối cấu hình vào ngay dưới thẻ [mysqld] bằng SED
-sed -i "/\[mysqld\]/a $C_CONFIG" "$duong_dan_cau_hinh_mariadb"
-_rundone "Phân tích phần cứng và tính toán cấu hình tối ưu"
+  # Dọn file socket mồ côi nếu tiến trình MariaDB đã dừng hoàn toàn
+  if ! pgrep -x "mariadbd" >/dev/null 2>&1 && ! pgrep -x "mysqld" >/dev/null 2>&1; then
+    local stale_sock
+    for stale_sock in /var/lib/mysql/mysql.sock /run/mysqld/mysqld.sock /tmp/mysql.sock; do
+      if [[ -S "$stale_sock" ]]; then
+        /bin/rm -f -- "$stale_sock" 2>/dev/null || true
+      fi
+    done
+  fi
+
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -Rv /etc/my* "$REAL_DATADIR" /run/mysqld /run/mariadb >>"$REBUILD_LOG" 2>&1 || true
+  fi
+}
+
+stop_mariadb_cleanly_or_reclaim() {
+  if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
+    if [[ -n "$SQL_BIN" && -f "${TEMP_CNF_ROOT:-}" ]] && command -v timeout >/dev/null 2>&1; then
+      timeout 25 "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
+        "SET GLOBAL innodb_fast_shutdown = 1; FLUSH TABLES;" >>"$REBUILD_LOG" 2>&1 || true
+    fi
+  fi
+
+  systemctl stop "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+
+  local i
+  for i in {1..25}; do
+    if ! systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
+      ! pgrep -x "mariadbd" >/dev/null 2>&1 &&
+      ! pgrep -x "mysqld" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ((i == 18)); then
+      # Thu hồi tiến trình zombie/treo do crash trước đó đang giữ khóa ibdata1/aria_log_control
+      pkill -TERM -x "mariadbd" 2>/dev/null || true
+      pkill -TERM -x "mysqld" 2>/dev/null || true
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+wait_for_sql_ready() {
+  local max_tries="${1:-25}"
+  local probe_bin=""
+  if command -v mariadb >/dev/null 2>&1; then
+    probe_bin="$(command -v mariadb)"
+  elif command -v mysql >/dev/null 2>&1; then
+    probe_bin="$(command -v mysql)"
+  else
+    return 1
+  fi
+
+  local i res=""
+  for ((i = 1; i <= max_tries; i++)); do
+    res="$("$probe_bin" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)"
+    if [[ "$res" == "1" ]]; then
+      SQL_BIN="$probe_bin"
+      return 0
+    fi
+    # Dự phòng trường hợp tài khoản root MariaDB xác thực qua unix_socket hệ điều hành
+    res="$("$probe_bin" --no-defaults -u root -NBe "SELECT 1;" 2>/dev/null || true)"
+    if [[ "$res" == "1" ]]; then
+      printf '[client]\nuser="root"\n\n[mariadb]\nuser="root"\n\n[mysqladmin]\nuser="root"\n\n[mariadb-admin]\nuser="root"\n\n[mariadb-upgrade]\nuser="root"\n\n[mysql_upgrade]\nuser="root"\n' >"$TEMP_CNF_ROOT"
+      SQL_BIN="$probe_bin"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+rollback_etc_snapshot_if_needed() {
+  [[ "$ETC_BACKUP_READY" -eq 1 && -d "${SESSION_TMP_DIR}/etc_bak" ]] || return 0
+  local item
+  for item in my.cnf my.cnf.d mysql; do
+    if [[ -e "${SESSION_TMP_DIR}/etc_bak/${item}" ]]; then
+      /bin/cp -a -- "${SESSION_TMP_DIR}/etc_bak/${item}" "/etc/" >>"$REBUILD_LOG" 2>&1 || true
+    fi
+  done
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -Rv /etc/my* /etc/mysql >>"$REBUILD_LOG" 2>&1 || true
+  fi
+}
 
 # ==============================================================================
-# KHỞI ĐỘNG VÀ TÁI CẤU TRÚC (UPGRADE SCHEMA)
+# LUỒNG THỰC THI CHÍNH (MAIN)
 # ==============================================================================
-_runing "Khởi động lại MariaDB"
-systemctl enable mariadb.service >/dev/null 2>&1
-systemctl start mariadb.service >/dev/null 2>&1
+main() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) DRY_RUN=1 ;;
+      --help | -h)
+        huong_dan
+        exit 0
+        ;;
+      *)
+        if [[ -z "$MENU_CALLER" ]]; then
+          MENU_CALLER="$arg"
+        fi
+        ;;
+    esac
+  done
 
-if ! systemctl is-active --quiet mariadb; then
-  _runloi "Khởi động lại MariaDB"
-  echo -e "${C_RED:-}Khởi động MariaDB thất bại${C_RESET:-}"
-  _runloi "Khởi động lại MariaDB"
-  echo -e "${C_RED:-}MariaDB không thể khởi động sau khi Rebuild${C_RESET:-}"
-  journalctl -u mariadb.service --no-pager | tail -n 10
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-_rundone "Khởi động lại MariaDB"
+  init_workspace_and_log
+  trap on_unexpected_exit EXIT
+  trap 'on_signal_abort SIGINT 130' INT
+  trap 'on_signal_abort SIGTERM 143' TERM
+  trap 'on_signal_abort SIGHUP 129' HUP
 
-_runing "Chạy tái cấu trúc (Upgrade Schema) để làm mới lõi dữ liệu"
-password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
-[[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
+  clear
+  echo ""
+  print_border_top "$C_CYAN"
+  center_text "${C_YELLOW}QUẢN LÝ DATABASE ➜ Rebuild (Sửa chữa & Tối ưu) MariaDB${C_RESET}" "$C_CYAN"
+  print_border_bot "$C_CYAN"
+  echo ""
 
-TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-chmod 600 "$TEMP_CNF_ROOT" # Chỉ root mới có quyền đọc
+  if ! detect_os_and_mariadb_packages; then
+    printf '%b❌ Lỗi: Không nhận diện được gói cài đặt MariaDB hoặc trình quản lý gói trên máy chủ!%b\n' "${C_RED}" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
 
-# Ghi thông tin xác thực vào file tạm ẩn (Tuyệt đối KHÔNG có host=localhost)
-cat >"$TEMP_CNF_ROOT" <<EOF
-[client]
-user="${database_admin_username}"
-password="${password_database_root}"
+  if ! MARIADB_SERIES="$(detect_mariadb_series_resilient)"; then
+    printf '%b❌ Lỗi: Không thể xác định nhánh phiên bản MariaDB trên hệ thống!%b\n' "${C_RED}" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
 
-[mysqladmin]
-user="${database_admin_username}"
-password="${password_database_root}"
+  if command -v mariadb >/dev/null 2>&1; then
+    SQL_BIN="$(command -v mariadb)"
+  elif command -v mysql >/dev/null 2>&1; then
+    SQL_BIN="$(command -v mysql)"
+  fi
 
-[mariadb-upgrade]
-user="${database_admin_username}"
-password="${password_database_root}"
+  local db_root_pass=""
+  if declare -F wptt_giai_ma >/dev/null 2>&1 && [[ -n "$database_admin_password" ]]; then
+    db_root_pass="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+  fi
+  [[ -z "$db_root_pass" ]] && db_root_pass="$database_admin_password"
+  create_secure_auth_cnf "${database_admin_username:-wordpressadmin}" "$db_root_pass"
+  unset db_root_pass database_admin_password
 
-[mysql_upgrade]
-user="${database_admin_username}"
-password="${password_database_root}"
-EOF
+  local duong_dan_cau_hinh_mariadb=""
+  duong_dan_cau_hinh_mariadb="$(detect_server_cnf_path)"
+  inspect_existing_config "$duong_dan_cau_hinh_mariadb"
 
+  local svc_state_label="${C_RED}Đang dừng / Crash (Chế độ Cứu hộ)${C_RESET}"
+  if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
+    svc_state_label="${C_GREEN}Đang hoạt động (Active)${C_RESET}"
+    if [[ -n "$SQL_BIN" ]]; then
+      local live_ddir=""
+      live_ddir="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT @@datadir;" 2>/dev/null || true)"
+      live_ddir="${live_ddir%/}"
+      [[ -n "$live_ddir" && -d "$live_ddir" ]] && DATADIR="$live_ddir"
+    fi
+  fi
+  REAL_DATADIR="$(/usr/bin/readlink -f -- "$DATADIR" 2>/dev/null || printf '%s' "$DATADIR")"
 
-if command -v mariadb-upgrade >/dev/null 2>&1; then
-  mariadb-upgrade --defaults-extra-file="$TEMP_CNF_ROOT" --force >/dev/null 2>&1
-elif command -v mysql_upgrade >/dev/null 2>&1; then
-  mysql_upgrade --defaults-extra-file="$TEMP_CNF_ROOT" --force >/dev/null 2>&1
-fi
-rm -f "${TEMP_CNF_ROOT:?}"
-_rundone "Chạy tái cấu trúc (Upgrade Schema) để làm mới lõi dữ liệu"
+  local net_posture_label="Unix Socket + Skip-Networking (Khóa cổng TCP bảo mật)"
+  if [[ "$PREV_REMOTE_ACTIVE" -eq 1 ]]; then
+    net_posture_label="Bảo toàn Remote Database (${PREV_BIND_ADDR}:${PREV_PORT})"
+  fi
 
-# BẢNG BÁO CÁO THÀNH CÔNG
-echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_BOLD_WHITE}HOÀN TẤT REBUILD MARIADB${C_RESET}"
-echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-left_text "Dịch vụ Database đã được làm mới, tối ưu hóa RAM/CPU và kích hoạt" 2
-echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+  print_border_top "$C_CYAN"
+  left_text "Phiên bản MariaDB  : ${C_GREEN}MariaDB ${MARIADB_SERIES}${C_RESET} (${OS_ID} ${OS_MAJOR})" 2 "$C_CYAN"
+  left_text "Trạng thái dịch vụ : ${svc_state_label}" 2 "$C_CYAN"
+  left_text "Chế độ mạng TCP    : ${C_BOLD_WHITE}${net_posture_label}${C_RESET}" 2 "$C_CYAN"
+  left_text "Mục đích Rebuild   : Tải mới gói Core nhị phân, sửa quyền Socket/SELinux," 2 "$C_CYAN"
+  left_text "                     tự động tối ưu my.cnf theo RAM/CPU và đồng bộ Schema." 2 "$C_CYAN"
+  print_border_mid "$C_CYAN"
+  left_text "${C_YELLOW}Lưu ý: Tuyệt đối KHÔNG xóa dữ liệu Database (${REAL_DATADIR}) của bạn!${C_RESET}" 2 "$C_CYAN"
+  print_border_bot "$C_CYAN"
+  echo ""
 
-wptt_logs "INFO" "Rebuild mariadb $checkmaria"
+  # Kiểm tra tiền điều kiện ổ cứng và khóa trình quản lý gói
+  local free_root_mb=0 free_cache_mb=0
+  free_root_mb="$(LC_ALL=C df -Pm -- / 2>/dev/null | awk 'NR==2 {print $4}')"
+  free_cache_mb="$(LC_ALL=C df -Pm -- /var/cache 2>/dev/null | awk 'NR==2 {print $4}')"
+  [[ "$free_root_mb" =~ ^[0-9]+$ ]] || free_root_mb=0
+  [[ "$free_cache_mb" =~ ^[0-9]+$ ]] || free_cache_mb="$free_root_mb"
 
-wptt_quay_ve_menu "${1:-}" 0
+  if ((free_root_mb < 512)) || ((free_cache_mb < 512)); then
+    printf '%b❌ Lỗi: Ổ cứng quá đầy (/ còn %sMB, /var/cache còn %sMB; cần tối thiểu 512MB trống để tải gói Rebuild)!%b\n' \
+      "${C_RED}" "$free_root_mb" "$free_cache_mb" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  if ! wait_for_pkg_manager_lock; then
+    printf '%b❌ Lỗi: Trình quản lý gói (%s/dpkg/rpm) đang bị tiến trình khác khóa. Vui lòng thử lại sau ít phút!%b\n' \
+      "${C_RED}" "$PKG_MGR" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    local preview="" p_ram p_bp p_kb p_tt p_mc p_toc p_tc p_mp
+    preview="$(calculate_hardware_tuning)"
+    IFS='|' read -r p_ram p_bp p_kb p_tt p_mc p_toc p_tc p_mp <<<"$preview"
+    printf '%b--- KẾT QUẢ CHẨN ĐOÁN MÔ PHỎNG (--dry-run) ---%b\n' "${C_CYAN}" "${C_RESET}"
+    printf '  • Các gói sẽ làm mới      : %s\n' "${MARIADB_PKGS[*]}"
+    printf '  • File cấu hình mục tiêu  : %s\n' "$duong_dan_cau_hinh_mariadb"
+    printf '  • Thư mục dữ liệu bảo vệ  : %s\n' "$REAL_DATADIR"
+    printf '  • Chế độ mạng sau Rebuild : %s\n' "$net_posture_label"
+    printf '  • Thông số Auto-Tuning    : RAM=%sMB | innodb_buffer_pool=%sM | key_buffer=%sM | tmp_table=%sM | max_conn=%s\n' \
+      "$p_ram" "$p_bp" "$p_kb" "$p_tt" "$p_mc"
+    wptt_safe_exit_menu 0 "enter"
+  fi
+
+  if ! wptt_xac_nhan "Bạn có chắc chắn muốn tiến hành Rebuild hệ thống MariaDB ${MARIADB_SERIES} không?" "" "" "Đồng ý Rebuild" "Hủy thao tác"; then
+    wptt_safe_exit_menu 0
+  fi
+
+  echo ""
+  log_detail "INFO" "Bắt đầu Rebuild MariaDB ${MARIADB_SERIES} (packages: ${MARIADB_PKGS[*]})"
+
+  # ============================================================================
+  # BƯỚC 1: TẢI TRƯỚC GÓI CÀI ĐẶT VÀO BỘ ĐỆM (PRE-DOWNLOAD TRƯỚC KHI DỪNG DB)
+  # ============================================================================
+  local task_predl="Tải và xác thực trước gói cài đặt MariaDB ${MARIADB_SERIES} từ Repository"
+  CURRENT_TASK="$task_predl"
+  _runing "$task_predl"
+
+  auto_heal_mariadb_repos
+
+  local predl_ok=0
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 || true
+    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$REBUILD_LOG" 2>&1 &&
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        --reinstall --download-only --allow-change-held-packages \
+        "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      predl_ok=1
+    fi
+  else
+    "$PKG_MGR" clean expire-cache >>"$REBUILD_LOG" 2>&1 || true
+    if LC_ALL=C "$PKG_MGR" reinstall -y --downloadonly --disableexcludes=all \
+      "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 ||
+      LC_ALL=C "$PKG_MGR" install -y --downloadonly --disableexcludes=all \
+        "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      predl_ok=1
+    fi
+  fi
+
+  if [[ "$predl_ok" -ne 1 ]]; then
+    _runloi "$task_predl"
+    CURRENT_TASK=""
+    log_detail "ERROR" "Tải trước gói MariaDB thất bại. Hệ thống giữ nguyên hiện trạng, không gỡ gói đang có."
+    printf '%b❌ Không thể tải gói MariaDB từ Repository (xem chi tiết tại %s).%b\n' "${C_RED}" "$REBUILD_LOG" "${C_RESET}"
+    printf '%bHệ thống đã chặn sớm an toàn — Gói MariaDB hiện tại không bị gỡ bỏ!%b\n' "${C_GREEN}" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  _rundone "$task_predl"
+  CURRENT_TASK=""
+
+  # ============================================================================
+  # BƯỚC 2: SAO LƯU CẤU HÌNH /ETC, TẠM NGƯNG WATCHDOG & DỪNG SẠCH MARIADB
+  # ============================================================================
+  /bin/mkdir -p -m 700 "${SESSION_TMP_DIR}/etc_bak"
+  local cfg_item
+  for cfg_item in /etc/my.cnf /etc/my.cnf.d /etc/mysql; do
+    if [[ -e "$cfg_item" ]]; then
+      /bin/cp -a -- "$cfg_item" "${SESSION_TMP_DIR}/etc_bak/" >>"$REBUILD_LOG" 2>&1 || true
+    fi
+  done
+  ETC_BACKUP_READY=1
+
+  if systemctl is-active --quiet monit 2>/dev/null; then
+    systemctl stop monit >>"$REBUILD_LOG" 2>&1 || true
+    MONIT_WAS_RUNNING=1
+  fi
+  local sock_cand
+  for sock_cand in mariadb.socket mysql.socket; do
+    if systemctl is-active --quiet "$sock_cand" 2>/dev/null; then
+      SOCKET_UNIT="$sock_cand"
+      systemctl stop "$SOCKET_UNIT" >>"$REBUILD_LOG" 2>&1 || true
+      SOCKET_WAS_ACTIVE=1
+      break
+    fi
+  done
+
+  local task_stop="Dừng sạch tiến trình MariaDB Server và giải phóng khóa bộ nhớ"
+  CURRENT_TASK="$task_stop"
+  _runing "$task_stop"
+  if stop_mariadb_cleanly_or_reclaim; then
+    _rundone "$task_stop"
+    CURRENT_TASK=""
+  else
+    _runloi "$task_stop"
+    CURRENT_TASK=""
+    printf '%b❌ Không thể dừng tiến trình mariadbd đang bị treo cứng ở mức nhân Kernel. Vui lòng kiểm tra dmesg!%b\n' \
+      "${C_RED}" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  # ============================================================================
+  # BƯỚC 3: CÀI ĐẶT LÀM MỚI (TRANSACTIONAL REINSTALL) CORE MARIADB
+  # ============================================================================
+  local task_reinstall="Rebuild (Làm mới toàn bộ gói nhị phân) MariaDB ${MARIADB_SERIES}"
+  CURRENT_TASK="$task_reinstall"
+  _runing "$task_reinstall"
+
+  local reinstall_ok=0
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    if ((${#HELD_MARIADB_PKGS[@]} > 0)); then
+      apt-mark unhold "${HELD_MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 || true
+      APT_UNHELD=1
+    fi
+    # --force-confmiss tự tái tạo file cấu hình mặc định nếu trước đó quản trị viên lỡ tay xóa mất
+    if ionice -c2 -n7 nice -n 10 env \
+      LC_ALL=C \
+      DEBIAN_FRONTEND=noninteractive \
+      NEEDRESTART_MODE=a \
+      NEEDRESTART_SUSPEND=1 \
+      apt-get install -y --reinstall --allow-change-held-packages \
+      -o Dpkg::Options::="--force-confmiss" \
+      -o Dpkg::Options::="--force-confdef" \
+      -o Dpkg::Options::="--force-confold" \
+      "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      reinstall_ok=1
+    fi
+    restore_apt_hold_if_needed
+    # Debian/Ubuntu có thể tự khởi động dịch vụ ngay trong postinst script, dừng lại để áp cấu hình mới chuẩn xác
+    systemctl stop "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+  else
+    if ionice -c2 -n7 nice -n 10 env LC_ALL=C "$PKG_MGR" reinstall -y --disableexcludes=all \
+      "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 ||
+      ionice -c2 -n7 nice -n 10 env LC_ALL=C "$PKG_MGR" install -y --disableexcludes=all \
+        "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      reinstall_ok=1
+    fi
+  fi
+
+  if [[ "$reinstall_ok" -ne 1 ]]; then
+    _runloi "$task_reinstall"
+    CURRENT_TASK=""
+    rollback_etc_snapshot_if_needed
+    systemctl daemon-reload >>"$REBUILD_LOG" 2>&1 || true
+    systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+    printf '%b❌ Lỗi khi cài đặt lại gói phần mềm MariaDB! Xem chi tiết tại: %s%b\n' "${C_RED}" "$REBUILD_LOG" "${C_RESET}"
+    tail -n 12 "$REBUILD_LOG" 2>/dev/null || true
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  _rundone "$task_reinstall"
+  CURRENT_TASK=""
+
+  # ============================================================================
+  # BƯỚC 4: TỰ SỬA QUYỀN MÔI TRƯỜNG & GHI NGUYÊN TỬ CẤU HÌNH AUTO-TUNING
+  # ============================================================================
+  local task_tune="Phân tích phần cứng, sửa quyền Socket/SELinux và tối ưu my.cnf"
+  CURRENT_TASK="$task_tune"
+  _runing "$task_tune"
+
+  duong_dan_cau_hinh_mariadb="$(detect_server_cnf_path)"
+  heal_mariadb_runtime_permissions
+
+  if write_tuned_mariadb_config "$duong_dan_cau_hinh_mariadb"; then
+    _rundone "$task_tune"
+    CURRENT_TASK=""
+  else
+    _runloi "$task_tune"
+    CURRENT_TASK=""
+    rollback_etc_snapshot_if_needed
+    printf '%b❌ Không thể ghi file cấu hình tối ưu vào %s!%b\n' "${C_RED}" "$duong_dan_cau_hinh_mariadb" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  # ============================================================================
+  # BƯỚC 5: KHỞI ĐỘNG LẠI MARIADB (CÓ AUTO-ROLLBACK CẤU HÌNH NẾU LỖI)
+  # ============================================================================
+  local task_start="Khởi động lại và kiểm tra kết nối dịch vụ MariaDB"
+  CURRENT_TASK="$task_start"
+  _runing "$task_start"
+
+  systemctl daemon-reload >>"$REBUILD_LOG" 2>&1 || true
+  systemctl enable "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+
+  local started_ok=0
+  if systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 &&
+    systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
+    wait_for_sql_ready 20; then
+    started_ok=1
+  else
+    log_detail "WARN" "MariaDB chưa khởi động được với cấu hình mới, thử khôi phục cấu hình /etc trước đó..."
+    rollback_etc_snapshot_if_needed
+    heal_mariadb_runtime_permissions
+    if systemctl restart "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 &&
+      systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
+      wait_for_sql_ready 15; then
+      started_ok=2
+    fi
+  fi
+
+  if [[ "$started_ok" -eq 0 ]]; then
+    _runloi "$task_start"
+    CURRENT_TASK=""
+    log_detail "ERROR" "MariaDB không thể khởi động sau khi Rebuild (có thể do hỏng tablespace trong ${REAL_DATADIR})"
+    printf '%b❌ MariaDB không thể khởi động sau khi Rebuild. Trích xuất nhật ký lỗi từ Systemd:%b\n' "${C_RED}" "${C_RESET}"
+    journalctl -u "$MARIADB_SVC" --no-pager -n 15 2>/dev/null || true
+    printf '\n%bChi tiết đầy đủ được lưu tại: %s%b\n' "${C_YELLOW}" "$REBUILD_LOG" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  _rundone "$task_start"
+  CURRENT_TASK=""
+
+  if [[ "$started_ok" -eq 2 ]]; then
+    printf '%b⚠️ Lưu ý: Đã tự động giữ lại file cấu hình cũ do có tùy chỉnh riêng xung đột với template mới.%b\n' \
+      "${C_YELLOW}" "${C_RESET}"
+  fi
+
+  # ============================================================================
+  # BƯỚC 6: ĐỒNG BỘ & KIỂM TRA BẢNG HỆ THỐNG (UPGRADE SCHEMA)
+  # ============================================================================
+  local task_schema="Chạy tái cấu trúc (Upgrade Schema) và rà soát bảng hệ thống"
+  CURRENT_TASK="$task_schema"
+  _runing "$task_schema"
+
+  local upg_bin=""
+  if command -v mariadb-upgrade >/dev/null 2>&1; then
+    upg_bin="$(command -v mariadb-upgrade)"
+  elif command -v mysql_upgrade >/dev/null 2>&1; then
+    upg_bin="$(command -v mysql_upgrade)"
+  fi
+
+  local schema_ok=0
+  if [[ -n "$upg_bin" ]] &&
+    ionice -c2 -n7 nice -n 10 "$upg_bin" --defaults-extra-file="$TEMP_CNF_ROOT" --force >>"$REBUILD_LOG" 2>&1; then
+    schema_ok=1
+    _rundone "$task_schema"
+  else
+    _runloi "$task_schema"
+    log_detail "WARN" "Lệnh ${upg_bin:-mariadb-upgrade} trả về mã lỗi (kiểm tra quyền Admin DB hoặc bảng lỗi trong ${REBUILD_LOG})"
+    printf '%b⚠️ Cảnh báo: MariaDB đã chạy bình thường nhưng bước mariadb-upgrade báo lỗi xác thực hoặc bảng hỏng (xem %s).%b\n' \
+      "${C_YELLOW}" "$REBUILD_LOG" "${C_RESET}"
+  fi
+  CURRENT_TASK=""
+
+  local final_ver=""
+  final_ver="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT VERSION();" 2>/dev/null || printf '%s' "$MARIADB_SERIES")"
+
+  restore_watchdogs
+  log_detail "INFO" "Hoàn tất Rebuild MariaDB ${final_ver} (schema_ok=${schema_ok})"
+
+  echo ""
+  print_border_top "$C_GREEN"
+  center_text "${C_BOLD_WHITE}HOÀN TẤT REBUILD & TỐI ƯU HÓA MARIADB${C_RESET}" "$C_GREEN"
+  print_border_mid "$C_GREEN"
+  left_text "Phiên bản hoạt động : ${C_YELLOW}MariaDB ${final_ver}${C_RESET}" 2 "$C_GREEN"
+  left_text "Chế độ bảo mật mạng : ${C_BOLD_WHITE}${net_posture_label}${C_RESET}" 2 "$C_GREEN"
+  left_text "Dịch vụ Database đã được làm mới nhị phân, sửa quyền và tối ưu RAM/CPU." 2 "$C_GREEN"
+  left_text "Nhật ký kỹ thuật    : ${REBUILD_LOG}" 2 "$C_GREEN"
+  print_border_bot "$C_GREEN"
+  echo ""
+
+  if [[ "$schema_ok" -ne 1 ]]; then
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  wptt_safe_exit_menu 0 "enter"
+}
+
+main "$@"

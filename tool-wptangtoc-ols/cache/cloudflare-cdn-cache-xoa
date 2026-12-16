@@ -17,10 +17,34 @@ fi
 KEY=""
 EMAIL=""
 
-# 1. THỬ LẤY KEY TỪ WORDPRESS PLUGIN (NẾU CÓ)
+# 1. THỬ LẤY KEY TỪ WORDPRESS PLUGIN (NẾU CÓ) — Hạ quyền xuống user vhost, không chạy --allow-root
 if [[ -d "/usr/local/lsws/$domain/html/wp-content/plugins/cloudflare" ]]; then
-  KEY=$(wp option get cloudflare_api_key --path="/usr/local/lsws/$domain/html" --allow-root 2>/dev/null || true)
-  EMAIL=$(wp option get cloudflare_api_email --path="/usr/local/lsws/$domain/html" --allow-root 2>/dev/null || true)
+  unset User_name_vhost phien_ban_php_domain_thuc_thi
+  if declare -F wptt_load_vhost_conf >/dev/null 2>&1; then
+    wptt_load_vhost_conf "$domain" 2>/dev/null || true
+  fi
+  if [[ -f /etc/wptt/php/php-cli-domain-config ]]; then
+    # shellcheck source=/dev/null
+    . /etc/wptt/php/php-cli-domain-config "$domain" 2>/dev/null || true
+  fi
+
+  runuser_bin="$(command -v runuser 2>/dev/null || true)"
+  if [[ -n "$runuser_bin" && -n "${User_name_vhost:-}" && "$User_name_vhost" != "root" ]] && id -u "$User_name_vhost" >/dev/null 2>&1; then
+    wp_cmd=()
+    if [[ -n "${phien_ban_php_domain_thuc_thi:-}" && -x "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" && -f "/usr/local/bin/wp" ]]; then
+      wp_cmd=("$runuser_bin" -u "$User_name_vhost" -- "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" /usr/local/bin/wp)
+    else
+      wp_bin="$(command -v wp 2>/dev/null || true)"
+      if [[ -n "$wp_bin" ]]; then
+        wp_cmd=("$runuser_bin" -u "$User_name_vhost" -- "$wp_bin")
+      fi
+    fi
+
+    if ((${#wp_cmd[@]} > 0)); then
+      KEY="$(timeout 15 "${wp_cmd[@]}" option get cloudflare_api_key --path="/usr/local/lsws/$domain/html" --skip-plugins --skip-themes 2>/dev/null || true)"
+      EMAIL="$(timeout 15 "${wp_cmd[@]}" option get cloudflare_api_email --path="/usr/local/lsws/$domain/html" --skip-plugins --skip-themes 2>/dev/null || true)"
+    fi
+  fi
 fi
 
 # 2. NẾU KHÔNG CÓ TỪ PLUGIN, LẤY TỪ FILE CONFIG WPTANGTOC
@@ -44,6 +68,46 @@ if [[ -z "$KEY" || -z "$EMAIL" ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
+# Chặn ký tự xuống dòng, dấu ngoặc kép hoặc backslash có thể chèn chỉ thị vào file cấu hình curl -K
+if [[ "$EMAIL" == *$'\n'* || "$EMAIL" == *$'\r'* || "$EMAIL" == *'"'* || "$EMAIL" == *\\* || \
+  "$KEY" == *$'\n'* || "$KEY" == *$'\r'* || "$KEY" == *'"'* || "$KEY" == *\\* ]]; then
+  _runloi "Xoá cache cloudflare"
+  printf '%b❌ Thông tin xác thực Cloudflare chứa ký tự không hợp lệ cho %s.%b\n' "${C_RED:-}" "$domain" "${C_RESET:-}" >&2
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+cf_curl_cfg=""
+cleanup_cf_tmp() {
+  if [[ -n "${cf_curl_cfg:-}" && -f "$cf_curl_cfg" ]]; then
+    /bin/rm -f -- "${cf_curl_cfg:?}"
+  fi
+}
+trap cleanup_cf_tmp EXIT
+trap 'cleanup_cf_tmp; exit 130' INT
+trap 'cleanup_cf_tmp; exit 143' TERM HUP
+
+# Tạo file cấu hình curl quyền 0600 ngay từ đầu để tránh lộ X-Auth-Key qua CLI (ps /proc)
+(
+  umask 077
+  mkdir -p /etc/wptt/tmp 2>/dev/null || true
+)
+cf_curl_cfg="$(
+  umask 077
+  mktemp -p "/etc/wptt/tmp" wptt_cf_XXXXXX.cfg
+)"
+if [[ -z "$cf_curl_cfg" || ! -f "$cf_curl_cfg" ]]; then
+  _runloi "Xoá cache cloudflare"
+  printf '%b❌ Không thể tạo file cấu hình tạm an toàn cho curl.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+chmod 600 "$cf_curl_cfg"
+cat >"$cf_curl_cfg" <<EOF
+header = "X-Auth-Email: ${EMAIL}"
+header = "X-Auth-Key: ${KEY}"
+header = "Content-Type: application/json"
+EOF
+unset KEY EMAIL raw_key cloudflare_tmp_key
+
 wptt_status_ma_loi='0'
 cf_net_error=0
 
@@ -55,10 +119,8 @@ function dns_coudflare_xac_thuc_zones() {
   local resp="" curl_rc=0 zone_id=""
 
   resp="$(curl -sS --connect-timeout 5 --max-time 15 --retry 2 --retry-delay 1 \
-    -X GET "https://api.cloudflare.com/client/v4/zones?name=$target_domain" \
-    -H "X-Auth-Email: $EMAIL" \
-    -H "X-Auth-Key: $KEY" \
-    -H "Content-Type: application/json" 2>/dev/null)" || curl_rc=$?
+    -K "$cf_curl_cfg" \
+    -X GET "https://api.cloudflare.com/client/v4/zones?name=$target_domain" 2>/dev/null)" || curl_rc=$?
 
   if ((curl_rc != 0)); then
     return 2
@@ -103,10 +165,8 @@ done
 if [[ -n "$zones" ]]; then
   purge_curl_rc=0
   api_response="$(curl -sS --connect-timeout 5 --max-time 15 --retry 2 --retry-delay 1 \
+    -K "$cf_curl_cfg" \
     -X POST "https://api.cloudflare.com/client/v4/zones/$zones/purge_cache" \
-    -H "X-Auth-Email: $EMAIL" \
-    -H "X-Auth-Key: $KEY" \
-    -H "Content-Type: application/json" \
     --data '{"purge_everything":true}' 2>/dev/null)" || purge_curl_rc=$?
 
   if ((purge_curl_rc != 0)); then
@@ -142,6 +202,8 @@ else
   wptt_status_ma_loi='1'
 fi
 
+cleanup_cf_tmp
+trap - EXIT INT TERM HUP
 wptt_quay_ve_menu "${1:-}" "${wptt_status_ma_loi:-0}"
 
 

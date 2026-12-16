@@ -2,33 +2,72 @@
 . /etc/wptt/core-functions 2>/dev/null
 
 wptt_load_main_conf
-if [[ -f "/etc/letsencrypt/live/${Website_chinh}/cert.pem" ]]; then
-sed -i -e '/^listener/,/^}$/d' /usr/local/lsws/admin/conf/admin_config.conf
-echo "listener adminListener{
-  address               *:19019
-  secure                1
-  keyFile               /etc/letsencrypt/live/${Website_chinh}/privkey.pem
-  certFile              /etc/letsencrypt/live/${Website_chinh}/cert.pem
-  certChain             0
-  CACertFile            /etc/letsencrypt/live/${Website_chinh}/chain.pem
-  clientVerify          0
-}" >> /usr/local/lsws/admin/conf/admin_config.conf
-chown lsadm:lsadm /usr/local/lsws/admin/conf/admin_config.conf
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+[[ -n "${Website_chinh:-}" ]] || exit 0
+
+admin_conf="/usr/local/lsws/admin/conf/admin_config.conf"
+admin_port=""
+admin_bind="*"
+if [[ -f "$admin_conf" ]]; then
+  admin_addr=$(awk '/^[[:space:]]*address[[:space:]]+/ {print $2; exit}' "$admin_conf")
+  if [[ "$admin_addr" =~ ^\[ANY\]:([0-9]+)$ ]]; then
+    admin_bind="[ANY]"
+    admin_port="${BASH_REMATCH[1]}"
+  elif [[ "$admin_addr" =~ :([0-9]+)$ ]]; then
+    admin_port="${BASH_REMATCH[1]}"
+  fi
+fi
+if [[ ! "$admin_port" =~ ^[0-9]+$ ]] || ((10#$admin_port < 1 || 10#$admin_port > 65535)); then
+  admin_port="${port_webgui_openlitespeed:-19019}"
+fi
+if [[ ! "$admin_port" =~ ^[0-9]+$ ]] || ((10#$admin_port < 1 || 10#$admin_port > 65535)); then
+  admin_port=19019
+else
+  admin_port=$((10#$admin_port))
 fi
 
 thu_muc_ssl_tra_phi="/usr/local/lsws/${Website_chinh}/ssl"
-if [[ -d $thu_muc_ssl_tra_phi ]];then
-sed -i -e '/^listener/,/^}$/d' /usr/local/lsws/admin/conf/admin_config.conf
-echo "listener adminListener{
-  address               *:19019
-  secure                1
-  keyFile               /usr/local/lsws/${Website_chinh}/ssl/${Website_chinh}.key
-  certFile              /usr/local/lsws/${Website_chinh}/ssl/cert.crt
-  certChain             0
-  CACertFile            /usr/local/lsws/${Website_chinh}/ssl/ca_bundle.crt
-  clientVerify          0
-}" >> /usr/local/lsws/admin/conf/admin_config.conf
-chown lsadm:lsadm /usr/local/lsws/admin/conf/admin_config.conf
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+paid_key="${thu_muc_ssl_tra_phi}/${Website_chinh}.key"
+paid_cert="${thu_muc_ssl_tra_phi}/cert.crt"
+paid_ca="${thu_muc_ssl_tra_phi}/ca_bundle.crt"
+
+le_dir="/etc/letsencrypt/live/${Website_chinh}"
+le_key="${le_dir}/privkey.pem"
+le_cert="${le_dir}/cert.pem"
+le_chain="${le_dir}/chain.pem"
+le_fullchain="${le_dir}/fullchain.pem"
+
+ssl_key=""
+ssl_cert=""
+ssl_ca=""
+
+if [[ -s "$paid_key" && -s "$paid_cert" ]]; then
+  ssl_key="$paid_key"
+  ssl_cert="$paid_cert"
+  [[ -s "$paid_ca" ]] && ssl_ca="$paid_ca"
+elif [[ -s "$le_key" && -s "$le_cert" ]]; then
+  ssl_key="$le_key"
+  ssl_cert="$le_cert"
+  [[ -s "$le_chain" ]] && ssl_ca="$le_chain"
+elif [[ -s "$le_key" && -s "$le_fullchain" ]]; then
+  ssl_key="$le_key"
+  ssl_cert="$le_fullchain"
+fi
+
+if [[ -n "$ssl_key" && -n "$ssl_cert" && -f "$admin_conf" ]]; then
+  sed -i -e '/^listener adminListener/,/^}$/d' "$admin_conf"
+  {
+    printf 'listener adminListener{\n'
+    printf '  address               %s:%s\n' "$admin_bind" "$admin_port"
+    printf '  secure                1\n'
+    printf '  keyFile               %s\n' "$ssl_key"
+    printf '  certFile              %s\n' "$ssl_cert"
+    printf '  certChain             0\n'
+    if [[ -n "$ssl_ca" ]]; then
+      printf '  CACertFile            %s\n' "$ssl_ca"
+    fi
+    printf '  clientVerify          0\n'
+    printf '}\n'
+  } >>"$admin_conf"
+  chown lsadm:lsadm "$admin_conf"
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
 fi

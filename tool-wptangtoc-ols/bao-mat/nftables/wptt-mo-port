@@ -18,42 +18,67 @@ if [[ -f /etc/wptt/.wptt.conf ]]; then wptt_load_main_conf 2>/dev/null; fi
 if [[ -f /etc/wptt/echo-color ]]; then . /etc/wptt/echo-color 2>/dev/null; fi
 
 # ==============================================================================
-# HÀM 1: TỰ ĐỘNG KHỞI TẠO / NÂNG CẤP SET LÊN INTERVAL (AUTO-HEAL)
+# HÀM 1: TỰ ĐỘNG KHỞI TẠO / MIGRATE SET LÊN INTERVAL (KHÔNG FLUSH RULESET)
 # ==============================================================================
-wptt_ensure_nft_ready() {
-  local need_init=0
-  if ! nft list set inet filter tcp_ports >/dev/null 2>&1; then
-    need_init=1
-  elif ! nft list set inet filter udp_ports >/dev/null 2>&1; then
-    need_init=1
-  elif ! nft list table inet blackblock >/dev/null 2>&1; then
-    need_init=1
-  elif ! nft list set inet filter tcp_ports 2>/dev/null | grep -q "flags interval"; then
-    # Tự động nâng cấp Set cũ lên flags interval để hỗ trợ mở dải port (7000-8000)
-    need_init=1
-  fi
+wptt_extract_set_elements() {
+  local set_name="$1"
+  nft -n list set inet filter "$set_name" 2>/dev/null | awk '
+    /elements[ \t]*=[ \t]*\{/ {
+      in_e = 1
+      sub(/.*elements[ \t]*=[ \t]*\{[ \t]*/, "")
+    }
+    in_e {
+      if (index($0, "}") > 0) {
+        sub(/[ \t]*\}.*/, "")
+        in_e = 0
+      }
+      gsub(/,/, " ")
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^[0-9]+(-[0-9]+)?$/) {
+          out = (out == "") ? $i : out ", " $i
+        }
+      }
+    }
+    END { print out }
+  '
+}
 
-  if ((need_init == 1)); then
+wptt_ensure_nft_ready() {
+  # Chỉ gọi setup-nftables khi máy chưa cài nft hoặc chưa có bất kỳ ruleset nào
+  if ! command -v nft >/dev/null 2>&1; then
     if [[ -f /etc/wptt/bao-mat/nftables/wptt-setup-nftables ]]; then
       /bin/bash /etc/wptt/bao-mat/nftables/wptt-setup-nftables >/dev/null 2>&1 || true
     fi
+    command -v nft >/dev/null 2>&1 || return 1
+  fi
 
-    # Nếu file setup cũ chưa có flags interval, tự động nâng cấp trực tiếp trong Kernel
-    if ! nft list set inet filter tcp_ports 2>/dev/null | grep -q "flags interval"; then
-      local cur_ssh="${port_ssh:-}"
-      if [[ -z "$cur_ssh" || ! "$cur_ssh" =~ ^[0-9]+$ ]]; then
-        cur_ssh="$(awk '/^[ \t]*[Pp]ort[ \t]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null)"
-      fi
-      [[ -z "$cur_ssh" || ! "$cur_ssh" =~ ^[0-9]+$ ]] && cur_ssh=22
-      local tcp_init="80, 443"
-      ((10#$cur_ssh != 80 && 10#$cur_ssh != 443)) && tcp_init="${cur_ssh}, ${tcp_init}"
+  local need_blackblock=0
+  local need_filter_migrate=0
+  local filter_exists=0
 
-      nft -f - >/dev/null 2>&1 <<EOF || return 1
-table inet blackblock
-delete table inet blackblock
-table inet filter
-delete table inet filter
+  if ! nft list table inet blackblock >/dev/null 2>&1; then
+    need_blackblock=1
+  fi
 
+  if nft list table inet filter >/dev/null 2>&1; then
+    filter_exists=1
+  fi
+
+  if ((filter_exists == 0)) ||
+    ! nft list set inet filter tcp_ports >/dev/null 2>&1 ||
+    ! nft list set inet filter udp_ports >/dev/null 2>&1 ||
+    ! nft list set inet filter tcp_ports 2>/dev/null | grep -q "flags interval" ||
+    ! nft list set inet filter udp_ports 2>/dev/null | grep -q "flags interval"; then
+    need_filter_migrate=1
+  fi
+
+  if ((need_blackblock == 0 && need_filter_migrate == 0)); then
+    return 0
+  fi
+
+  # Tạo riêng bảng inet blackblock nếu thiếu (tuyệt đối không chạm vào các bảng khác)
+  if ((need_blackblock == 1)); then
+    nft -f - >/dev/null 2>&1 <<'EOF' || return 1
 table inet blackblock {
 	set blackaction_v4 {
 		type ipv4_addr
@@ -71,19 +96,73 @@ table inet blackblock {
 		ip6 saddr @blackaction_v6 counter drop
 	}
 }
+EOF
+  fi
 
-table inet filter {
+  # Migrate bảng inet filter sang flags interval; auto-merge mà vẫn giữ nguyên các port cũ và bảng blackblock
+  if ((need_filter_migrate == 1)); then
+    local tcp_elements=""
+    local udp_elements=""
+    local had_tcp_set=0
+    local had_udp_set=0
+
+    if nft list set inet filter tcp_ports >/dev/null 2>&1; then
+      had_tcp_set=1
+      tcp_elements="$(wptt_extract_set_elements tcp_ports)"
+    fi
+    if nft list set inet filter udp_ports >/dev/null 2>&1; then
+      had_udp_set=1
+      udp_elements="$(wptt_extract_set_elements udp_ports)"
+    fi
+
+    # Nếu chưa có set tcp_ports hoặc rỗng, tự động bảo vệ SSH + 80, 443
+    if ((had_tcp_set == 0)) || [[ -z "$tcp_elements" ]]; then
+      local cur_ssh="${port_ssh:-}"
+      if [[ -z "$cur_ssh" || ! "$cur_ssh" =~ ^[0-9]+$ ]]; then
+        cur_ssh="$(awk '/^[ \t]*[Pp]ort[ \t]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null)"
+      fi
+      if [[ -z "$cur_ssh" || ! "$cur_ssh" =~ ^[0-9]+$ ]] || ((10#$cur_ssh < 1 || 10#$cur_ssh > 65535)); then
+        cur_ssh=22
+      fi
+      tcp_elements="80, 443"
+      ((10#$cur_ssh != 80 && 10#$cur_ssh != 443)) && tcp_elements="${cur_ssh}, ${tcp_elements}"
+      if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        local active_session_port="${SSH_CONNECTION##* }"
+        if [[ "$active_session_port" =~ ^[0-9]+$ ]] &&
+          ((10#$active_session_port >= 1 && 10#$active_session_port <= 65535 &&
+            10#$active_session_port != 10#$cur_ssh && 10#$active_session_port != 80 && 10#$active_session_port != 443)); then
+          tcp_elements="${active_session_port}, ${tcp_elements}"
+        fi
+      fi
+    fi
+
+    if ((had_udp_set == 0)); then
+      udp_elements="443"
+    fi
+
+    local delete_filter_block=""
+    if ((filter_exists == 1)); then
+      delete_filter_block=$'table inet filter\ndelete table inet filter\n'
+    fi
+
+    local tcp_elem_line=""
+    local udp_elem_line=""
+    [[ -n "$tcp_elements" ]] && tcp_elem_line=$'\t\telements = { '"${tcp_elements}"$' }'
+    [[ -n "$udp_elements" ]] && udp_elem_line=$'\t\telements = { '"${udp_elements}"$' }'
+
+    nft -f - >/dev/null 2>&1 <<EOF || return 1
+${delete_filter_block}table inet filter {
 	set tcp_ports {
 		type inet_service
 		flags interval
 		auto-merge
-		elements = { ${tcp_init} }
+${tcp_elem_line}
 	}
 	set udp_ports {
 		type inet_service
 		flags interval
 		auto-merge
-		elements = { 443 }
+${udp_elem_line}
 	}
 	chain input {
 		type filter hook input priority 0; policy drop;
@@ -104,8 +183,9 @@ table inet filter {
 	}
 }
 EOF
-    fi
   fi
+
+  wptt_nft_save_persistent >/dev/null 2>&1 || true
   return 0
 }
 

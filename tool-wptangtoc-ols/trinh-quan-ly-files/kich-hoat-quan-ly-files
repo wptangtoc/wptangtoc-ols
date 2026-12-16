@@ -155,9 +155,14 @@ if [[ ! -f "$pathcheck" ]]; then
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
-if [[ -d "/usr/local/lsws/$NAME/html/quan-ly-files" ]]; then
+if [[ -e "/usr/local/lsws/$NAME/html/quan-ly-files" || -L "/usr/local/lsws/$NAME/html/quan-ly-files" ]]; then
   echo -e "\n${C_YELLOW}Bạn đã kích hoạt trình quản lý files cho website này rồi!${C_RESET}"
   sleep 2
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+if [[ ! -d "/usr/local/lsws/$NAME/html" || -L "/usr/local/lsws/$NAME/html" ]]; then
+  echo -e "\n${C_RED}Lỗi: Thư mục /usr/local/lsws/$NAME/html không hợp lệ!${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
@@ -167,19 +172,24 @@ fi
 echo ""
 TASK_FM_DL="Tải và xác thực GPG FileManager cho website $NAME"
 _runing "$TASK_FM_DL"
+
+# Nạp thông tin vhost (User_name_vhost) trước khi sinh mật khẩu mới để tránh bị ghi đè biến
+wptt_load_vhost_conf "$NAME"
 password_quan_ly_file=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)
 user_quan_ly_file=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)
 
-if ! cd /usr/local/lsws/"$NAME"/html; then
-  _runloi "$TASK_FM_DL"
-  echo -e "\n${C_RED}Lỗi: Không thể truy cập thư mục /usr/local/lsws/$NAME/html${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1
-fi
+# Tạo vùng tạm an toàn thuộc sở hữu root (700) trong /etc/wptt/tmp thay vì thao tác trong html/ của vhost
+/bin/mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+fm_tmp_dir="$(/bin/mktemp -d /etc/wptt/tmp/fm_XXXXXX)"
+cleanup_fm_tmp() {
+  [[ -n "${fm_tmp_dir:-}" && -d "$fm_tmp_dir" ]] && /bin/rm -rf -- "${fm_tmp_dir:?}"
+}
+trap cleanup_fm_tmp EXIT INT TERM HUP
 
-fm_zip="quan-ly-files.zip"
-rm -f "${fm_zip:?}" "${fm_zip:?}.sig" #clean truớc khi download
+fm_zip="$fm_tmp_dir/quan-ly-files.zip"
 
-# Định nghĩa 3 trạm tải chiến lược
+# Định nghĩa 2 trạm tải chiến lược
 URL_1="https://wptangtoc.com/share/quan-ly-files.zip"
 URL_2="https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/main/quan-ly-files.zip"
 
@@ -230,36 +240,75 @@ for url in "$URL_1" "$URL_2"; do
       echo -e "\n${C_RED}❌ CẢNH BÁO BẢO MẬT: Chữ ký GPG không hợp lệ hoặc thiếu Public Key! Bỏ qua nguồn tải này.${C_RESET}"
     fi
   fi
-  rm -f "${fm_zip:?}" "${fm_zip:?}.sig" # Nếu lỗi, GPG sai hoặc file hỏng, xóa đi để thử link tiếp theo
+  /bin/rm -f -- "${fm_zip:?}" "${fm_zip:?}.sig" # Nếu lỗi, GPG sai hoặc file hỏng, xóa đi để thử link tiếp theo
 done
 
 if [[ $success_download -eq 0 ]]; then
   _runloi "$TASK_FM_DL"
+  cleanup_fm_tmp
   echo -e "\n${C_RED}Tải hoặc xác thực FileManager thất bại! Vui lòng kiểm tra lại mạng hoặc khóa GPG.${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
 echo -en "\033[1A\033[2K\r" # Xóa nốt dòng trống để UI khít lại
 
-unzip -oq "$fm_zip"
-rm -f "${fm_zip:?}" "${fm_zip:?}.sig"
+/bin/mkdir -p "$fm_tmp_dir/extracted"
+if ! unzip -oq "$fm_zip" -d "$fm_tmp_dir/extracted"; then
+  _runloi "$TASK_FM_DL"
+  cleanup_fm_tmp
+  echo -e "\n${C_RED}Lỗi: Giải nén FileManager thất bại!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+/bin/rm -f -- "${fm_zip:?}" "${fm_zip:?}.sig" "$fm_tmp_dir/extracted/quan-ly-files/ma-hoa-wptangtoc.php"
 _rundone "$TASK_FM_DL"
 
 TASK_FM_INSTALL="Cài đặt FileManager cho website $NAME"
 _runing "$TASK_FM_INSTALL"
+if [[ ! -d "$fm_tmp_dir/extracted/quan-ly-files" ]]; then
+  _runloi "$TASK_FM_INSTALL"
+  cleanup_fm_tmp
+  echo -e "\n${C_RED}Lỗi: Không tìm thấy thư mục quan-ly-files sau khi giải nén.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
 wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "password_dang_nhap_quan_ly_file_cap_2" "delete"
 wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "id_dang_nhap_quan_ly_file_cap_2" "delete"
 wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "id_quan_ly_files" "delete"
 wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "password_quan_ly_file" "delete"
 
-mkdir -p /usr/local/lsws/"$NAME"/passwd
-if ! cd /usr/local/lsws/"$NAME"/html/quan-ly-files; then
+/bin/mkdir -p "/usr/local/lsws/$NAME/passwd"
+if [[ -L "/usr/local/lsws/$NAME/passwd" ]]; then
   _runloi "$TASK_FM_INSTALL"
-  echo -e "\n${C_RED}Lỗi: Không tìm thấy thư mục /usr/local/lsws/$NAME/html/quan-ly-files sau khi giải nén.${C_RESET}"
+  cleanup_fm_tmp
+  echo -e "\n${C_RED}Lỗi bảo mật: /usr/local/lsws/$NAME/passwd là symlink!${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1
 fi
-php ma-hoa-wptangtoc.php "$user_quan_ly_file" "$password_quan_ly_file"
-rm -f ma-hoa-wptangtoc.php
+
+# Tính hash mật khẩu qua stdin (không truyền user/pass qua CLI và không chạy PHP trong html/ của vhost)
+fm_pass_hash="$(printf '%s' "$password_quan_ly_file" | php -r 'echo password_hash(stream_get_contents(STDIN), PASSWORD_DEFAULT);')"
+if [[ -z "$fm_pass_hash" ]]; then
+  _runloi "$TASK_FM_INSTALL"
+  cleanup_fm_tmp
+  echo -e "\n${C_RED}Lỗi: Không thể mã hóa mật khẩu FileManager.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+(
+  umask 077
+  /bin/rm -f -- "/usr/local/lsws/$NAME/passwd/.password-giatuan.json" "/usr/local/lsws/$NAME/passwd/.user-giatuan.json"
+  printf '%s' "$fm_pass_hash" >"/usr/local/lsws/$NAME/passwd/.password-giatuan.json"
+  printf '%s' "$user_quan_ly_file" >"/usr/local/lsws/$NAME/passwd/.user-giatuan.json"
+)
+
+# Phân quyền cho user vhost trước khi di chuyển vào html/
+chown -hR "$User_name_vhost:$User_name_vhost" "$fm_tmp_dir/extracted/quan-ly-files"
+if ! /bin/mv -- "$fm_tmp_dir/extracted/quan-ly-files" "/usr/local/lsws/$NAME/html/quan-ly-files"; then
+  _runloi "$TASK_FM_INSTALL"
+  cleanup_fm_tmp
+  echo -e "\n${C_RED}Lỗi: Không thể di chuyển FileManager vào /usr/local/lsws/$NAME/html/quan-ly-files.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+cleanup_fm_tmp
 
 # MÃ HÓA LỚP 2 VÀ GHI VÀO FILE CONFIG BẰNG DẤU NHÁY ĐƠN
 enc_id_fm=$(wptt_ma_hoa "$user_quan_ly_file")

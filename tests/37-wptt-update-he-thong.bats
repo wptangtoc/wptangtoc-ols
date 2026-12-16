@@ -24,6 +24,8 @@ setup() {
   export FAKE_LSWS="$TEST_TMP/lsws"
   export FAKE_ETC="$TEST_TMP/etc"
   export FAKE_SSS="$TEST_TMP/var/lib/sss/db"
+  export FAKE_MEMINFO="$TEST_TMP/meminfo"
+  export FAKE_BOOT="$TEST_TMP/boot"
   export LOCK_FILE="$FAKE_WPTT/tmp/wptt_update_system.lock"
 
   mkdir -p \
@@ -32,19 +34,30 @@ setup() {
     "$FAKE_WPTT/service" \
     "$FAKE_LSWS/bin" \
     "$FAKE_ETC/yum.repos.d" \
-    "$FAKE_SSS"
+    "$FAKE_SSS" \
+    "$FAKE_BOOT"
 
   : >"$CALLS_LOG"
   : >"$WPTT_LOG"
 
   # Tạo bản sandbox của wptt-update-he-thong trỏ toàn bộ đường dẫn hệ thống vào $TEST_TMP
+  # và giữ $MOCK_BIN_DIR ở đầu PATH để các lệnh mock hoạt động trong môi trường không cần root
   sed \
+    -e "s|^export PATH=\"/usr/local/sbin:|export PATH=\"${MOCK_BIN_DIR}:/usr/local/sbin:|g" \
+    -e 's|if \[\[ "\${EUID:-\$(/usr/bin/id -u)}" -ne 0 \]\]; then|if false; then|g' \
     -e "s|/etc/wptt|${FAKE_WPTT}|g" \
     -e "s|/usr/local/lsws|${FAKE_LSWS}|g" \
     -e "s|/etc/os-release|${FAKE_ETC}/os-release|g" \
     -e "s|/etc/\*release|${FAKE_ETC}/*release|g" \
     -e "s|/etc/yum.repos.d|${FAKE_ETC}/yum.repos.d|g" \
     -e "s|/var/lib/sss/db|${FAKE_SSS}|g" \
+    -e "s|/proc/meminfo|${FAKE_MEMINFO}|g" \
+    -e "s|/boot|${FAKE_BOOT}|g" \
+    -e "s|/.dockerenv|${TEST_TMP}/.dockerenv|g" \
+    -e "s|/run/.containerenv|${TEST_TMP}/.containerenv|g" \
+    -e "s|/var/run/yum.pid|${TEST_TMP}/yum.pid|g" \
+    -e "s|/run/reboot-required|${TEST_TMP}/reboot-required|g" \
+    -e "s|/var/run/reboot-required|${TEST_TMP}/var-reboot-required|g" \
     "$SRC_SCRIPT" >"$SANDBOX_SCRIPT"
   chmod 755 "$SANDBOX_SCRIPT"
 
@@ -171,30 +184,50 @@ EOF
   chmod 755 "$FAKE_LSWS/bin/lshttpd"
 }
 
+assert_lock_released() {
+  flock -n "$LOCK_FILE" true
+}
+
 mock_preflight_healthy() {
   local free_disk_mb="${1:-10240}"
   local free_ram_mb="${2:-2048}"
   local free_inodes="${3:-100000}"
   local root_dev="${4:-/dev/vda1}"
   local boot_dev="${5:-/dev/vda1}"
+  local free_swap_mb="${6:-512}"
+
+  cat >"$FAKE_MEMINFO" <<EOF
+MemTotal:        4194304 kB
+MemFree:         1048576 kB
+MemAvailable:    $((free_ram_mb * 1024)) kB
+Buffers:          131072 kB
+Cached:           524288 kB
+SwapTotal:       1048576 kB
+SwapFree:        $((free_swap_mb * 1024)) kB
+EOF
 
   wptt_mock_bin "ping" 'exit 0'
   wptt_mock_bin "df" "
-case \"\$1\" in
-  -m)
-    printf 'Filesystem 1M-blocks Used Available Use%% Mounted on\n'
-    printf '%s 50000 10000 %s 20%% /\n' '${root_dev}' '${free_disk_mb}'
+flag=\"\${1:-}\"
+target=\"\${@: -1}\"
+case \"\$flag\" in
+  -m|-Pm)
+    printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n'
+    if [[ \"\$target\" == */boot ]]; then
+      printf '%s 1000 100 900 10%% /boot\n' '${boot_dev}'
+    else
+      printf '%s 50000 10000 %s 20%% %s\n' '${root_dev}' '${free_disk_mb}' \"\$target\"
+    fi
     ;;
-  -i)
+  -i|-Pi)
     printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\n'
     printf '%s 200000 10000 %s 5%% /\n' '${root_dev}' '${free_inodes}'
     ;;
   -P)
-    if [[ \"\${2:-}\" == \"/boot\" ]]; then
-      printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+    if [[ \"\$target\" == */boot ]]; then
       printf '%s 1000000 100000 900000 10%% /boot\n' '${boot_dev}'
     else
-      printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
       printf '%s 50000000 10000000 40000000 20%% /\n' '${root_dev}'
     fi
     ;;
@@ -211,6 +244,10 @@ mock_default_system_cmds() {
   wptt_mock_bin "systemctl" "printf 'systemctl %s\n' \"\$*\" >>'${CALLS_LOG}'; exit 0"
   wptt_mock_bin "dnf" "printf 'dnf %s\n' \"\$*\" >>'${CALLS_LOG}'; exit 0"
   wptt_mock_bin "apt-get" "printf 'apt-get %s\n' \"\$*\" >>'${CALLS_LOG}'; exit 0"
+  wptt_mock_bin "apt-mark" 'exit 0'
+  wptt_mock_bin "fuser" 'exit 1'
+  wptt_mock_bin "systemd-detect-virt" 'exit 1'
+  wptt_mock_bin "needs-restarting" 'exit 0'
 }
 
 # ==============================================================================
@@ -250,14 +287,15 @@ mock_default_system_cmds() {
 # 3. LỚP KHIÊN 2: PRE-FLIGHT CHECKS (INTERNET, DISK, RAM, INODES)
 # ==============================================================================
 
-@test "Update-OS 3. [Pre-flight] Hủy cập nhật khi mất kết nối Internet và dọn sạch lock" {
+@test "Update-OS 3. [Pre-flight] Hủy cập nhật khi mất kết nối Internet và giải phóng lock" {
+  wptt_mock_bin "curl" 'exit 1'
   wptt_mock_bin "ping" 'exit 1'
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
   wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
   wptt_assert_output_contains "Mất kết nối Internet"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
   run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
   [ "$status" -ne 0 ]
 }
@@ -268,20 +306,20 @@ mock_default_system_cmds() {
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
   wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_output_contains "Ổ cứng / sắp đầy"
+  wptt_assert_output_contains "Ổ cứng không đủ dung lượng trống"
   wptt_assert_output_contains "1024MB"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 }
 
-@test "Update-OS 5. [Pre-flight] Hủy cập nhật khi RAM khả dụng dưới 300MB" {
+@test "Update-OS 5. [Pre-flight] Hủy cập nhật khi RAM khả dụng dưới 150MB" {
   mock_preflight_healthy 10240 128 100000
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
   wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_output_contains "RAM khả dụng quá thấp"
+  wptt_assert_output_contains "Bộ nhớ khả dụng quá thấp"
   wptt_assert_output_contains "128MB"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 }
 
 @test "Update-OS 6. [Pre-flight] Hủy cập nhật khi cạn kiệt Inodes dưới 15000" {
@@ -292,7 +330,7 @@ mock_default_system_cmds() {
   wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
   wptt_assert_output_contains "Cạn kiệt Inodes"
   wptt_assert_output_contains "5000 Inodes"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 }
 
 # ==============================================================================
@@ -311,7 +349,7 @@ mock_default_system_cmds() {
   wptt_assert_output_contains "openlitespeed-1.9.5-2.el9.x86_64"
   wptt_assert_output_contains "1.9.6"
   wptt_assert_output_contains "https://wptangtoc.com/cap-nhat-bi-loi/"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 
   # Tuyệt đối không được chạy dnf hoặc apt-get hay reboot
   run grep -q '^dnf \|^apt-get \|^reboot-server' "$CALLS_LOG"
@@ -334,7 +372,7 @@ mock_default_system_cmds() {
   wptt_assert_output_contains "openlitespeed 1.9.5-3+noble"
   wptt_assert_output_contains "1.9.6"
   wptt_assert_output_contains "https://wptangtoc.com/cap-nhat-bi-loi/"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 
   # Tuyệt đối không được chạy apt-get
   run grep -q '^apt-get \|^reboot-server' "$CALLS_LOG"
@@ -355,7 +393,7 @@ exit 0
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
   wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  run grep -q '^apt-get upgrade -y$' "$CALLS_LOG"
+  run grep -q '^apt-get upgrade -y' "$CALLS_LOG"
   wptt_assert_status 0
 }
 
@@ -388,9 +426,11 @@ exit 1
   wptt_assert_rundone "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
   wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
   wptt_assert_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 
-  run grep -q '^dnf update -y --exclude=kernel\*' "$CALLS_LOG"
+  run grep -q '^dnf update -y .*--exclude=kernel\*' "$CALLS_LOG"
+  wptt_assert_status 0
+  run grep -q '^dnf update -y .*--exclude=MariaDB\*' "$CALLS_LOG"
   wptt_assert_status 0
   run grep -q '^wptt-wp-cli$' "$CALLS_LOG"
   wptt_assert_status 0
@@ -398,9 +438,7 @@ exit 1
   wptt_assert_status 0
   run grep -q '^migrate_ols_extapp_sock$' "$CALLS_LOG"
   wptt_assert_status 0
-  run grep -q '^lswsctrl restart$' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^reboot-server$' "$CALLS_LOG"
+  run grep -q '^lswsctrl reload$' "$CALLS_LOG"
   wptt_assert_status 0
 }
 
@@ -411,8 +449,10 @@ exit 1
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
-  run grep -q '^dnf update -y$' "$CALLS_LOG"
+  run grep -q '^dnf update -y' "$CALLS_LOG"
   wptt_assert_status 0
+  run grep -q -- '--exclude=kernel\*' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
 }
 
 @test "Update-OS 13. [Ubuntu Happy Path] Chạy apt-get update & apt-get upgrade khi phiên bản OLS khớp" {
@@ -423,13 +463,13 @@ exit 1
   wptt_assert_status 0
   wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
   wptt_assert_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 
-  run grep -q '^apt-get update -y$' "$CALLS_LOG"
+  run grep -q '^apt-get update$' "$CALLS_LOG"
   wptt_assert_status 0
-  run grep -q '^apt-get upgrade -y$' "$CALLS_LOG"
+  run grep -q '^apt-get upgrade -y' "$CALLS_LOG"
   wptt_assert_status 0
-  run grep -q '^lswsctrl restart$' "$CALLS_LOG"
+  run grep -q '^lswsctrl reload$' "$CALLS_LOG"
   wptt_assert_status 0
 }
 
@@ -449,9 +489,9 @@ exit 0
   wptt_assert_status 1
   wptt_assert_runloi "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
   wptt_assert_output_contains "Exit Code: 100"
-  [ ! -f "$LOCK_FILE" ]
+  assert_lock_released
 
-  # Không được restart OLS hay gọi reboot khi OS update lỗi
-  run grep -q '^lswsctrl restart$\|^reboot-server$' "$CALLS_LOG"
+  # Không được reload/restart OLS hay gọi reboot khi OS update lỗi
+  run grep -q '^lswsctrl reload$\|^lswsctrl restart$\|^reboot-server$' "$CALLS_LOG"
   [ "$status" -ne 0 ]
 }
