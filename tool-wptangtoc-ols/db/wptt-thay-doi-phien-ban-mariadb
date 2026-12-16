@@ -20,7 +20,7 @@ function huong_dan() {
   ➜ 5. Phục sinh Dữ liệu (Auto-Restore & Schema Upgrade): Khôi phục toàn bộ User/Password/Grants, nạp lại dữ liệu nguyên vẹn và đồng bộ bảng hệ thống (mariadb-upgrade).
 
   Tham số hỗ trợ qua CLI:
-  - --dry-run : Kiểm tra phiên bản LTS, dung lượng đĩa, danh sách Database và thông số tối ưu dự kiến mà không thay đổi hệ thống.
+- --dry-run : Kiểm tra phiên bản LTS, dung lượng đĩa, danh sách Database và thông số tối ưu dự kiến mà không thay đổi hệ thống.
 
   ⚠️ CẢNH BÁO QUAN TRỌNG:
 - Thời gian gián đoạn (Downtime): Toàn bộ website sẽ tạm ngưng kết nối cơ sở dữ liệu trong khoảng 2 đến 10 phút tùy thuộc vào tổng dung lượng Database.
@@ -46,7 +46,7 @@ if [[ -r /etc/wptt/core-functions ]]; then
   # shellcheck source=/dev/null
   . /etc/wptt/core-functions 2>/dev/null
 fi
-if declare -F wptt_load_main_conf >/dev/null 2>/dev/null; then
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
   wptt_load_main_conf 2>/dev/null || true
 fi
 : "${ngon_ngu:=vi}"
@@ -115,6 +115,7 @@ MONIT_WAS_RUNNING=0
 SOCKET_UNIT=""
 SOCKET_WAS_ACTIVE=0
 CRITICAL_PHASE=0
+TARGET_INSTALLED=0
 ROLLBACK_RUNNING=0
 CURRENT_TASK=""
 
@@ -226,7 +227,6 @@ wptt_safe_exit_menu() {
 # ==============================================================================
 # CÁC HÀM TIỆN ÍCH AN TOÀN: ĐỌC CONFIG KEY=VALUE, ATOMIC WRITE & COMPARE VERSION
 # ==============================================================================
-# Đọc file .conf phụ (như subfolder WordPress) không dùng source/eval để chống RCE
 wptt_read_kv_safe() {
   local conf_file="${1:-}"
   local target_key="${2:-}"
@@ -309,7 +309,6 @@ wptt_atomic_write_file() {
   return 0
 }
 
-# Trả về 0 nếu phiên bản $1 >= $2 (thuần Bash, không cần gọi sort -V subshell)
 version_ge() {
   local v1="${1:-0.0}"
   local v2="${2:-0.0}"
@@ -330,6 +329,8 @@ version_ge() {
   ((10#$b1 >= 10#$b2))
 }
 
+# QUAN TRỌNG: Nhóm [client] CHỈ chứa user/password vì mariadb-upgrade cũng đọc [client]
+# và sẽ báo lỗi "unknown variable 'max_allowed_packet=512M'" nếu đặt tham số riêng của mysql/mysqldump vào [client].
 create_secure_admin_cnf() {
   local db_user="${1:-wordpressadmin}"
   local db_pass="${2:-}"
@@ -344,8 +345,9 @@ create_secure_admin_cnf() {
   fi
   TEMP_CNF_ROOT="$(umask 077 && /bin/mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)" || return 1
 
-  # Không ép host=localhost để ưu tiên Unix Domain Socket kể cả khi bật skip-networking
-  printf '[client]\nuser="%s"\npassword="%s"\nmax_allowed_packet=512M\ndefault-character-set=utf8mb4\n\n[mariadb]\nuser="%s"\npassword="%s"\n\n[mysqldump]\nuser="%s"\npassword="%s"\nquick\nquote-names\nmax_allowed_packet=512M\n\n[mariadb-dump]\nuser="%s"\npassword="%s"\nquick\nquote-names\nmax_allowed_packet=512M\n\n[mariadb-upgrade]\nuser="%s"\npassword="%s"\n\n[mysql_upgrade]\nuser="%s"\npassword="%s"\n' \
+  printf '[client]\nuser="%s"\npassword="%s"\n\n[mysql]\nmax_allowed_packet=512M\ndefault-character-set=utf8mb4\n\n[mariadb]\nuser="%s"\npassword="%s"\nmax_allowed_packet=512M\ndefault-character-set=utf8mb4\n\n[mysqldump]\nuser="%s"\npassword="%s"\nquick\nquote-names\nmax_allowed_packet=512M\n\n[mariadb-dump]\nuser="%s"\npassword="%s"\nquick\nquote-names\nmax_allowed_packet=512M\n\n[mysqladmin]\nuser="%s"\npassword="%s"\n\n[mariadb-admin]\nuser="%s"\npassword="%s"\n\n[mariadb-upgrade]\nuser="%s"\npassword="%s"\n\n[mysql_upgrade]\nuser="%s"\npassword="%s"\n' \
+    "$esc_user" "$esc_pass" \
+    "$esc_user" "$esc_pass" \
     "$esc_user" "$esc_pass" \
     "$esc_user" "$esc_pass" \
     "$esc_user" "$esc_pass" \
@@ -410,7 +412,6 @@ wait_for_pkg_lock() {
   return 0
 }
 
-# Lấy nhánh Major.Minor của binary mariadbd vừa cài trên đĩa (hỗ trợ cả MariaDB 10.x, 11.x, 12.x+)
 detect_installed_binary_series() {
   local bin_candidate ver_out=""
   for bin_candidate in \
@@ -497,7 +498,6 @@ capture_previous_network_posture() {
 
 stop_mariadb_completely() {
   if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
-    # Shutdown sạch toàn bộ Redo Log & Change Buffer của InnoDB trước khi chuyển đổi Major Version
     if command -v timeout >/dev/null 2>&1 && [[ -n "$SQL_BIN" && -f "${TEMP_CNF_ROOT:-}" ]]; then
       timeout 30 "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
         "SET GLOBAL innodb_fast_shutdown = 0; FLUSH TABLES;" >>"$SWITCH_LOG" 2>&1 ||
@@ -588,8 +588,9 @@ emergency_rollback() {
   trap - EXIT INT TERM HUP ERR
 
   if [[ -n "$CURRENT_TASK" ]]; then
-    _runloi "$CURRENT_TASK"
+    local failed_task="$CURRENT_TASK"
     CURRENT_TASK=""
+    _runloi "$failed_task" || true
   fi
 
   log_detail "ERROR" "Kích hoạt Emergency Auto-Rollback. Nguyên nhân: ${reason}"
@@ -617,15 +618,17 @@ emergency_rollback() {
       done
     fi
 
-    # Cài lại gói MariaDB cũ nếu gói đã bị gỡ bỏ ở Bước 2
-    if ! detect_installed_binary_series >/dev/null 2>&1; then
+    if ! detect_installed_binary_series >/dev/null 2>&1 || [[ "$TARGET_INSTALLED" -eq 1 ]]; then
       if [[ "$OS_FAMILY" == "debian" ]]; then
+        apt-mark unhold mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 || true
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get purge -y "mariadb-*" "galera-*" >>"$SWITCH_LOG" 2>&1 || true
         LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
           -o Dpkg::Options::="--force-confdef" \
           -o Dpkg::Options::="--force-confold" \
           mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 || true
         systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
       else
+        LC_ALL=C "$PKG_MGR" remove -y "mariadb*" "MariaDB*" "galera*" --disableexcludes=all >>"$SWITCH_LOG" 2>&1 || true
         LC_ALL=C "$PKG_MGR" clean all >>"$SWITCH_LOG" 2>&1 || true
         LC_ALL=C "$PKG_MGR" install -y MariaDB-server MariaDB-client --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 ||
           LC_ALL=C "$PKG_MGR" install -y mariadb-server mariadb --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 || true
@@ -633,7 +636,6 @@ emergency_rollback() {
       fi
     fi
 
-    # Hoán trả dữ liệu gốc từ Cold Snapshot
     if [[ "$DATADIR_IS_MOUNT_OR_LINK" -eq 0 ]]; then
       if [[ -e "$REAL_DATADIR" ]]; then
         /bin/rm -rf -- "${REAL_DATADIR:?}" >>"$SWITCH_LOG" 2>&1 || true
@@ -662,12 +664,14 @@ emergency_rollback() {
       fi
       printf '%b[OK] ĐÃ KHÔI PHỤC HOÀN TOÀN MARIADB %s VÀ TOÀN BỘ WEBSITE!%b\n' "${C_GREEN}" "$CURRENT_SERIES" "${C_RESET}"
     else
-      _runloi "$task_rb"
+      _runloi "$task_rb" || true
       printf '%b[CẢNH BÁO] Chưa thể tự khởi động lại MariaDB. Toàn bộ bản sao lưu SQL nguyên vẹn nằm tại: %s%b\n' \
         "${C_RED}" "${BACKUP_SESSION_DIR:-$BACKUP_BASE_DIR}" "${C_RESET}"
     fi
   else
-    restore_repo_snapshot
+    if [[ "$TARGET_INSTALLED" -eq 0 ]]; then
+      restore_repo_snapshot
+    fi
     if ! systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
       systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
     fi
@@ -686,12 +690,18 @@ on_trap_signal_or_err() {
   if [[ "$CRITICAL_PHASE" -eq 1 ]]; then
     emergency_rollback "Nhận tín hiệu ${sig_name} tại dòng ${line_no}"
   else
+    set +e
     trap - EXIT INT TERM HUP ERR
+    log_detail "ERROR" "Dừng kịch bản ngoài giai đoạn lõi do ${sig_name} tại dòng ${line_no}"
     if [[ -n "$CURRENT_TASK" ]]; then
-      _runloi "$CURRENT_TASK"
+      local interrupted_task="$CURRENT_TASK"
       CURRENT_TASK=""
+      _runloi "$interrupted_task" || true
     fi
-    restore_repo_snapshot
+    # Chỉ hoàn trả Repo cũ nếu chưa cài gói MariaDB mới lên máy
+    if [[ "$TARGET_INSTALLED" -eq 0 ]]; then
+      restore_repo_snapshot
+    fi
     restore_watchdogs
     cleanup_ephemeral_secrets
     exit 1
@@ -743,7 +753,6 @@ except Exception:
   return 1
 }
 
-# Kiểm chứng trước kho gói cho đúng HĐH + Kiến trúc CPU TRƯỚC KHI gỡ bỏ MariaDB cũ
 preverify_and_stage_target_repo() {
   local target_ver="$1"
   /bin/mkdir -p -m 700 "${SESSION_TMP_DIR}/repo_bak"
@@ -819,7 +828,6 @@ EOF
 
     /bin/chmod 700 -- "$setup_bin"
 
-    # Chạy cấu hình thử repo và kiểm tra Candidate ngay lập tức; nếu OS không được hỗ trợ thì hoàn trả /etc/apt ngay
     if ! "$setup_bin" --mariadb-server-version="mariadb-${target_ver}" --skip-maxscale --skip-tools >>"$SWITCH_LOG" 2>&1; then
       restore_repo_snapshot
       return 1
@@ -849,7 +857,6 @@ discover_databases_and_vhost_mapping() {
   local filepath domain
   shopt -s nullglob
 
-  # 1. Ánh xạ Website chính từ /etc/wptt/vhost/.*.conf (truyền ĐẦY ĐỦ đường dẫn file!)
   for filepath in /etc/wptt/vhost/.*.conf; do
     [[ -f "$filepath" && ! -L "$filepath" ]] || continue
     domain="${filepath##*/}"
@@ -867,7 +874,6 @@ discover_databases_and_vhost_mapping() {
     fi
   done
 
-  # 2. Ánh xạ thêm toàn bộ Subfolder WordPress (/etc/wptt/<domain>-wptt/.*.conf) không dùng source
   local sub_dir sub_conf sub_db sub_name parent_dom
   for sub_dir in /etc/wptt/*-wptt; do
     [[ -d "$sub_dir" && ! -L "$sub_dir" ]] || continue
@@ -887,8 +893,20 @@ discover_databases_and_vhost_mapping() {
   done
   shopt -u nullglob
 
-  # 3. Truy vấn TRỰC TIẾP toàn bộ Database người dùng đang có trên MariaDB (đảm bảo 0% bỏ sót)
-  mapfile -t ALL_USER_DBS < <(
+  # Lấy toàn bộ Database người dùng; riêng schema 'test' mặc định chỉ giữ lại nếu thực sự có bảng hoặc routine bên trong
+  ALL_USER_DBS=()
+  local raw_db test_obj_count=""
+  while IFS= read -r raw_db; do
+    [[ -n "$raw_db" ]] || continue
+    if [[ "$raw_db" == "test" && -z "${DB_DOMAIN_MAP[test]:-}" ]]; then
+      test_obj_count="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
+        "SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='test') + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='test');" 2>/dev/null || printf '0')"
+      if [[ "$test_obj_count" == "0" ]]; then
+        continue
+      fi
+    fi
+    ALL_USER_DBS+=("$raw_db")
+  done < <(
     "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
       "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('mysql','information_schema','performance_schema','sys') ORDER BY SCHEMA_NAME;"
   )
@@ -943,8 +961,8 @@ dump_single_database_verified() {
   _runing "$task_dump"
 
   if [[ ! "$db_name" =~ ^[a-zA-Z0-9_$-]+$ ]]; then
-    _runloi "$task_dump"
     CURRENT_TASK=""
+    _runloi "$task_dump" || true
     log_detail "ERROR" "Tên Database chứa ký tự bất thường không an toàn: ${db_name}"
     return 1
   fi
@@ -1002,14 +1020,14 @@ dump_single_database_verified() {
   fi
 
   if [[ "$integrity_ok" -ne 1 ]]; then
-    _runloi "$task_dump"
     CURRENT_TASK=""
+    _runloi "$task_dump" || true
     log_detail "ERROR" "Dump Database ${db_name} thất bại hoặc thiếu footer 'Dump completed' (rc=${dump_rc})"
     return 1
   fi
 
-  _rundone "$task_dump"
   CURRENT_TASK=""
+  _rundone "$task_dump"
   return 0
 }
 
@@ -1031,7 +1049,6 @@ calculate_hardware_tuning() {
   local innodb_bp_mb=128 key_buf_mb=16 tmp_tbl_mb=32 max_conn=60 tbl_open=800 thread_cache=24 max_pkt_mb=64
 
   if ((ram_mb <= 768)); then
-    # Cấu hình chống OOM chuyên biệt cho VPS 512MB RAM
     innodb_bp_mb=96
     key_buf_mb=8
     tmp_tbl_mb=16
@@ -1040,7 +1057,6 @@ calculate_hardware_tuning() {
     thread_cache=16
     max_pkt_mb=64
   elif ((ram_mb <= 1536)); then
-    # Phân khúc VPS 1GB RAM
     innodb_bp_mb=256
     key_buf_mb=16
     tmp_tbl_mb=32
@@ -1049,7 +1065,6 @@ calculate_hardware_tuning() {
     thread_cache=32
     max_pkt_mb=64
   else
-    # Phân khúc VPS >= 2GB RAM (kẹp trần tmp_table_size 256M để chống bom RAM per-connection)
     local ram_gb=$((ram_mb / 1024))
     ((ram_gb < 1)) && ram_gb=1
 
@@ -1097,8 +1112,6 @@ apply_optimized_mariadb_config() {
   local staged_cnf="${SESSION_TMP_DIR}/server.cnf.staged"
 
   if [[ "$OS_FAMILY" == "debian" && -f "$cnf_path" ]]; then
-    # Trên Ubuntu/Debian: giữ nguyên pid-file, socket (/run/mysqld/mysqld.sock), basedir, datadir của gói gốc;
-    # chỉ thay thế sạch các tham số hiệu năng bên dưới [mysqld]
     awk -v net_cfg="$net_block" \
       -v bp="${bp_mb}M" -v kb="${key_mb}M" -v tt="${tmp_mb}M" \
       -v mc="$max_conn" -v toc="$tbl_open" -v tc="$thr_cache" -v mp="${pkt_mb}M" '
@@ -1139,7 +1152,7 @@ apply_optimized_mariadb_config() {
         if (in_srv && trimmed != "" && trimmed !~ /^[#;]/) {
           low = tolower(trimmed)
           sub(/[[:space:]]+[#;].*$/, "", low)
-          if (low ~ /^(skip[-_]networking|port|bind[-_]address|skip[-_]log[-_]bin|log[-_]bin|skip[-_]name[-_]resolve|character[-_]set[-_]server|collation[-_]server|innodb_file_per_table|innodb_buffer_pool_size|key_buffer_size|table_open_cache|tmp_table_size|max_heap_table_size|max_connections|thread_cache_size|max_allowed_packet|wait_timeout|interactive_timeout|query_cache)/) {
+          if (low ~ /^(skip[-_]networking|port[[:space:]]*=|bind[-_]address|skip[-_]log[-_]bin|log[-_]bin|skip[-_]name[-_]resolve|character[-_]set[-_]server|collation[-_]server|innodb_file_per_table|innodb_buffer_pool_size|key_buffer_size|table_open_cache|tmp_table_size|max_heap_table_size|max_connections|thread_cache_size|max_allowed_packet|wait_timeout|interactive_timeout|query_cache)/) {
             next
           }
         }
@@ -1222,7 +1235,6 @@ reconcile_single_wptt_db_account() {
   local sql_user="${db_user//\\/\\\\}"
   sql_user="${sql_user//\'/\\\'}"
 
-  # Cấp quyền qua STDIN, tuyệt đối không truyền mật khẩu lên tham số dòng lệnh -e
   "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" >>"$SWITCH_LOG" 2>&1 <<SQL
 CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
 CREATE USER IF NOT EXISTS '${sql_user}'@'localhost' IDENTIFIED BY '${sql_pass}';
@@ -1230,7 +1242,6 @@ ALTER USER '${sql_user}'@'localhost' IDENTIFIED BY '${sql_pass}';
 GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${sql_user}'@'localhost';
 SQL
 
-  # Nếu trước khi chuyển đổi phiên bản User này đang bật Remote Database ('%'), tự động khôi phục luôn
   if [[ "${REMOTE_ENABLED_USERS[$db_user]:-0}" -eq 1 ]]; then
     "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" >>"$SWITCH_LOG" 2>&1 <<SQL
 CREATE USER IF NOT EXISTS '${sql_user}'@'%' IDENTIFIED BY '${sql_pass}';
@@ -1282,7 +1293,6 @@ restore_all_users_and_wptt_accounts() {
   "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "FLUSH PRIVILEGES;" >>"$SWITCH_LOG" 2>&1 || true
 }
 
-# Tự động dịch ngược Collation uca1400 (MariaDB >= 11.2) về unicode_520_ci khi người dùng HẠ CẤP xuống 10.6 / 10.11
 import_sql_stream_to_db() {
   local db_name="$1"
   local need_downgrade_collation=0
@@ -1311,12 +1321,12 @@ import_single_database_verified() {
   CURRENT_TASK="$task_imp"
   _runing "$task_imp"
 
-  "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
-    "CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;" >>"$SWITCH_LOG" 2>&1 || {
-    _runloi "$task_imp"
+  if ! "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
+    "CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;" >>"$SWITCH_LOG" 2>&1; then
     CURRENT_TASK=""
+    _runloi "$task_imp" || true
     return 1
-  }
+  fi
 
   local db_dir="${BACKUP_SESSION_DIR}/db_${db_name}"
   local rc=1
@@ -1329,14 +1339,14 @@ import_single_database_verified() {
   fi
 
   if [[ "$rc" -ne 0 ]]; then
-    _runloi "$task_imp"
     CURRENT_TASK=""
+    _runloi "$task_imp" || true
     log_detail "ERROR" "Import SQL cho Database ${db_name} thất bại (mã lỗi ${rc})"
     return 1
   fi
 
-  _rundone "$task_imp"
   CURRENT_TASK=""
+  _rundone "$task_imp"
   return 0
 }
 
@@ -1401,7 +1411,6 @@ main() {
     wptt_safe_exit_menu 1 "enter"
   fi
 
-  # Xác thực kết nối quản trị SQL thực tế ngay từ đầu
   local admin_user="${database_admin_username:-wordpressadmin}"
   local admin_pass=""
   admin_pass="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
@@ -1445,7 +1454,7 @@ main() {
   echo ""
 
   # ============================================================================
-  # RÀO CHẮN DUNG LƯỢNG Ổ CỨNG CHUẨN POSIX TRÊN CẢ PHÂN VÙNG BACKUP & DATADIR
+  # RÀO CHẮN DUNG LƯỢNG Ổ CỨNG CHUẨN POSIX
   # ============================================================================
   /bin/mkdir -p -m 700 /usr/local/backup-website
   local datadir_parent=""
@@ -1488,7 +1497,7 @@ main() {
   fi
 
   # ============================================================================
-  # LẤY DANH SÁCH PHIÊN BẢN LTS TỪ MARIADB REST API (CÓ FALLBACK AN TOÀN)
+  # LẤY DANH SÁCH PHIÊN BẢN LTS TỪ MARIADB REST API
   # ============================================================================
   local task_api="Kết nối máy chủ MariaDB để lấy danh sách phiên bản LTS (Stable)"
   CURRENT_TASK="$task_api"
@@ -1498,13 +1507,14 @@ main() {
   local ver_list=""
   if ver_list="$(fetch_mariadb_lts_versions)"; then
     mapfile -t selects <<<"$ver_list"
+    CURRENT_TASK=""
     _rundone "$task_api"
   else
-    _runloi "$task_api"
+    CURRENT_TASK=""
+    _runloi "$task_api" || true
     printf '%b⚠️ API MariaDB.org phản hồi chậm, chuyển sang danh sách nhánh LTS chính thức dự phòng.%b\n' "${C_YELLOW}" "${C_RESET}"
     selects=("10.6" "10.11" "11.4" "11.8")
   fi
-  CURRENT_TASK=""
   echo ""
 
   if ((${#selects[@]} == 0)); then
@@ -1570,12 +1580,12 @@ main() {
   CURRENT_TASK="$task_precheck"
   _runing "$task_precheck"
   if preverify_and_stage_target_repo "$TARGET_SERIES"; then
-    _rundone "$task_precheck"
     CURRENT_TASK=""
+    _rundone "$task_precheck"
     printf '%b✓ Kho lưu trữ hợp lệ: %s%b\n' "${C_GREEN}" "$RESOLVED_REPO_DESC" "${C_RESET}"
   else
-    _runloi "$task_precheck"
     CURRENT_TASK=""
+    _runloi "$task_precheck" || true
     printf '\n%b❌ KHO GÓI KHÔNG HỖ TRỢ: Nhánh MariaDB %s hiện không có gói chính thức cho %s %s (%s)!%b\n' \
       "${C_RED}" "$TARGET_SERIES" "$OS_ID" "$OS_VER_MAJOR" "$CPU_ARCH_REPO" "${C_RESET}"
     printf '%bHệ thống đã chặn sớm an toàn — Database hiện tại (%s) hoàn toàn chưa bị can thiệp.%b\n' \
@@ -1619,11 +1629,11 @@ main() {
   CURRENT_TASK="$task_grants"
   _runing "$task_grants"
   if export_all_users_and_grants; then
+    CURRENT_TASK=""
     _rundone "$task_grants"
-    CURRENT_TASK=""
   else
-    _runloi "$task_grants"
     CURRENT_TASK=""
+    _runloi "$task_grants" || true
     restore_repo_snapshot
     wptt_safe_exit_menu 1 "enter"
   fi
@@ -1661,7 +1671,6 @@ main() {
   log_detail "INFO" "Bắt đầu chuyển đổi lõi MariaDB ${CURRENT_SERIES} -> ${TARGET_SERIES}"
   CRITICAL_PHASE=1
 
-  # Ngắt Socket Activation để không request PHP nào tự đánh thức DB giữa lúc chuyển đổi
   local sock_cand
   for sock_cand in mariadb.socket mysql.socket; do
     if systemctl is-active --quiet "$sock_cand" 2>/dev/null; then
@@ -1672,7 +1681,6 @@ main() {
     fi
   done
 
-  # Sao lưu cấu hình /etc và danh sách gói hold hiện tại để sẵn sàng Rollback
   /bin/mkdir -p -m 700 "${SESSION_TMP_DIR}/etc_bak"
   local etc_item
   for etc_item in /etc/my.cnf /etc/my.cnf.d /etc/mysql; do
@@ -1691,12 +1699,11 @@ main() {
   _runing "$task_remove"
 
   if ! stop_mariadb_completely; then
-    _runloi "$task_remove"
     CURRENT_TASK=""
+    _runloi "$task_remove" || true
     emergency_rollback "Không thể dừng sạch tiến trình mariadbd/mysqld cũ"
   fi
 
-  # Hoán đổi nguyên tử thư mục dữ liệu sang Cold Snapshot (tốn 0 byte và 1ms trên cùng phân vùng)
   COLD_SNAPSHOT_DIR="${datadir_parent}/mysql_wptt_switch_cold_${SESSION_ID}"
   if [[ "$DATADIR_IS_MOUNT_OR_LINK" -eq 0 ]]; then
     /bin/mv -T -- "$REAL_DATADIR" "$COLD_SNAPSHOT_DIR" >>"$SWITCH_LOG" 2>&1 ||
@@ -1736,8 +1743,8 @@ main() {
       "$PKG_MGR" module disable mariadb -y >>"$SWITCH_LOG" 2>&1 || true
     fi
   fi
-  _rundone "$task_remove"
   CURRENT_TASK=""
+  _rundone "$task_remove"
 
   local task_install="Tải và cài đặt MariaDB ${TARGET_SERIES} từ kho chính hãng"
   CURRENT_TASK="$task_install"
@@ -1745,7 +1752,6 @@ main() {
 
   local install_ok=0
   if [[ "$OS_FAMILY" == "debian" ]]; then
-    # --force-confmiss & --force-confnew đảm bảo dpkg tái tạo đầy đủ /etc/mysql/my.cnf và 50-server.cnf (socket chuẩn)
     if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1 &&
       LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
         -o Dpkg::Options::="--force-confmiss" \
@@ -1764,12 +1770,13 @@ main() {
   local installed_series=""
   installed_series="$(detect_installed_binary_series || true)"
   if [[ "$install_ok" -ne 1 || "$installed_series" != "$TARGET_SERIES" ]]; then
-    _runloi "$task_install"
     CURRENT_TASK=""
+    _runloi "$task_install" || true
     emergency_rollback "Phiên bản cài đặt thực tế (${installed_series:-none}) không khớp với yêu cầu (${TARGET_SERIES})"
   fi
-  _rundone "$task_install"
+  TARGET_INSTALLED=1
   CURRENT_TASK=""
+  _rundone "$task_install"
 
   # ============================================================================
   # CẤU HÌNH TỐI ƯU MY.CNF, KHỞI TẠO SYSTEM DB & TÀI KHOẢN QUẢN TRỊ
@@ -1780,11 +1787,11 @@ main() {
   CURRENT_TASK="$task_tune"
   _runing "$task_tune"
   if apply_optimized_mariadb_config "$TARGET_SERIES"; then
+    CURRENT_TASK=""
     _rundone "$task_tune"
-    CURRENT_TASK=""
   else
-    _runloi "$task_tune"
     CURRENT_TASK=""
+    _runloi "$task_tune" || true
     emergency_rollback "Không thể ghi file cấu hình tối ưu cho MariaDB ${TARGET_SERIES}"
   fi
 
@@ -1811,11 +1818,11 @@ main() {
     /bin/chown -hR mysql:mysql "$REAL_DATADIR"
 
     if [[ "$init_ok" -eq 1 ]]; then
+      CURRENT_TASK=""
       _rundone "$task_initdb"
-      CURRENT_TASK=""
     else
-      _runloi "$task_initdb"
       CURRENT_TASK=""
+      _runloi "$task_initdb" || true
       emergency_rollback "Khởi tạo mariadb-install-db cho MariaDB ${TARGET_SERIES} thất bại"
     fi
   fi
@@ -1828,11 +1835,11 @@ main() {
   if systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 &&
     systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
     wait_for_sql_ping "socket_root" 20; then
+    CURRENT_TASK=""
     _rundone "$task_start"
-    CURRENT_TASK=""
   else
-    _runloi "$task_start"
     CURRENT_TASK=""
+    _runloi "$task_start" || true
     journalctl -u "$MARIADB_SVC" --no-pager -n 20 >>"$SWITCH_LOG" 2>&1 || true
     emergency_rollback "Dịch vụ MariaDB ${TARGET_SERIES} không thể khởi động sau khi cài đặt"
   fi
@@ -1851,7 +1858,6 @@ main() {
     drop_root_sql="DROP USER IF EXISTS 'root'@'localhost', 'root'@'127.0.0.1', 'root'@'::1';"
   fi
 
-  # Dùng --no-defaults -u root kết nối thẳng qua unix_socket, tránh bị nhiễu bởi /root/.my.cnf cũ
   if ! "$SQL_BIN" --no-defaults -u root >>"$SWITCH_LOG" 2>&1 <<SQL; then
 FLUSH PRIVILEGES;
 CREATE USER IF NOT EXISTS '${sql_admin_user}'@'localhost' IDENTIFIED BY '${sql_admin_pass}';
@@ -1863,8 +1869,8 @@ DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
 ${drop_root_sql}
 FLUSH PRIVILEGES;
 SQL
-    _runloi "$task_sec"
     CURRENT_TASK=""
+    _runloi "$task_sec" || true
     emergency_rollback "Không thể khởi tạo tài khoản quản trị ${admin_user} trên MariaDB ${TARGET_SERIES}"
   fi
 
@@ -1876,25 +1882,24 @@ SQL
     cnf_pass="${cnf_pass//\"/\\\"}"
     (
       umask 077
-      printf '[client]\nhost = localhost\nuser = "%s"\npassword = "%s"\n\n[mysql_upgrade]\nhost = localhost\nuser = "%s"\npassword = "%s"\n\n[mariadb-upgrade]\nhost = localhost\nuser = "%s"\npassword = "%s"\n' \
+      printf '[client]\nuser = "%s"\npassword = "%s"\n\n[mysql_upgrade]\nuser = "%s"\npassword = "%s"\n\n[mariadb-upgrade]\nuser = "%s"\npassword = "%s"\n' \
         "$cnf_user" "$cnf_pass" "$cnf_user" "$cnf_pass" "$cnf_user" "$cnf_pass" >"$staged_deb"
     )
     wptt_atomic_write_file "/etc/mysql/debian.cnf" "$staged_deb" "0600" || true
   fi
 
   if ! wait_for_sql_ping "admin" 10; then
-    _runloi "$task_sec"
     CURRENT_TASK=""
+    _runloi "$task_sec" || true
     emergency_rollback "Không thể xác thực lại bằng tài khoản quản trị ${admin_user} sau khi cấu hình"
   fi
-  _rundone "$task_sec"
   CURRENT_TASK=""
+  _rundone "$task_sec"
   unset admin_pass sql_admin_pass database_admin_password
 
   # ============================================================================
   # BƯỚC 3: KHÔI PHỤC USER/GRANTS & NẠP LẠI TOÀN BỘ DATABASE
   # ============================================================================
-  # Nếu ổ cứng không đủ chứa đồng thời Cold Snapshot + Datadir mới đầy đủ, giải phóng Cold Snapshot ngay trước khi Import SQL
   if [[ "$COLD_SNAPSHOT_READY" -eq 1 && -d "$COLD_SNAPSHOT_DIR" ]] && is_safe_cold_snapshot "$COLD_SNAPSHOT_DIR"; then
     local free_before_import=0
     free_before_import="$(LC_ALL=C df -Pm -- "$datadir_parent" 2>/dev/null | awk 'NR==2 {print $4}')"
@@ -1906,7 +1911,6 @@ SQL
     fi
   fi
 
-  # Từ thời điểm lõi MariaDB mới đã chạy ổn định, tắt tự động rollback gói nhị phân để bảo vệ tiến trình Import SQL
   CRITICAL_PHASE=0
 
   echo ""
@@ -1919,8 +1923,8 @@ SQL
   CURRENT_TASK="$task_restore_users"
   _runing "$task_restore_users"
   restore_all_users_and_wptt_accounts
-  _rundone "$task_restore_users"
   CURRENT_TASK=""
+  _rundone "$task_restore_users"
 
   local restore_failed=0
   local -a failed_restore_dbs=()
@@ -1932,7 +1936,6 @@ SQL
     fi
   done
 
-  # Chạy lại đồng bộ quyền lần nữa sau Import SQL để đảm bảo mọi bảng/routine vừa nạp khớp 100% quyền
   restore_all_users_and_wptt_accounts
 
   # ============================================================================
@@ -1951,31 +1954,34 @@ SQL
   if [[ -n "$upg_bin" ]] &&
     ionice -c2 -n7 nice -n 10 "$upg_bin" --defaults-extra-file="$TEMP_CNF_ROOT" --force >>"$SWITCH_LOG" 2>&1; then
     upg_ok=1
+    CURRENT_TASK=""
     _rundone "$task_upg"
   else
-    _runloi "$task_upg"
+    CURRENT_TASK=""
+    _runloi "$task_upg" || true
     log_detail "WARN" "Công cụ ${upg_bin:-mariadb-upgrade} trả về cảnh báo (xem ${SWITCH_LOG})"
+    printf '%b⚠️ Chi tiết cảnh báo từ mariadb-upgrade:%b\n' "${C_YELLOW}" "${C_RESET}"
+    tail -n 5 "$SWITCH_LOG" 2>/dev/null || true
   fi
-  CURRENT_TASK=""
 
   local task_final="Khởi động lại dịch vụ MariaDB lần cuối và kiểm tra kết nối"
   CURRENT_TASK="$task_final"
   _runing "$task_final"
   systemctl restart "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
   if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_sql_ping "admin" 20; then
+    CURRENT_TASK=""
     _rundone "$task_final"
   else
-    _runloi "$task_final"
+    CURRENT_TASK=""
+    _runloi "$task_final" || true
     printf '%b❌ Cảnh báo: MariaDB chưa phản hồi sau lần restart cuối. Kiểm tra ngay: %s%b\n' \
       "${C_RED}" "$SWITCH_LOG" "${C_RESET}"
     wptt_safe_exit_menu 1 "enter"
   fi
-  CURRENT_TASK=""
 
   local final_running_ver=""
   final_running_ver="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT VERSION();" 2>/dev/null || printf '%s' "$TARGET_SERIES")"
 
-  # Chỉ xóa bản sao lưu tạm khi 100% Database đều nạp thành công và Schema đồng bộ sạch
   if [[ "$COLD_SNAPSHOT_READY" -eq 1 && -d "$COLD_SNAPSHOT_DIR" ]] && is_safe_cold_snapshot "$COLD_SNAPSHOT_DIR"; then
     ionice -c3 nice -n 19 /bin/rm -rf -- "${COLD_SNAPSHOT_DIR:?}" >>"$SWITCH_LOG" 2>&1 || true
     COLD_SNAPSHOT_READY=0
@@ -1985,14 +1991,14 @@ SQL
     /bin/rm -rf -- "${BACKUP_SESSION_DIR:?}" >>"$SWITCH_LOG" 2>&1 || true
     rmdir "$BACKUP_BASE_DIR" 2>/dev/null || true
   else
-    printf '\n%b⚠️ CẢNH BÁO: Có lỗi khi khôi phục một số Database (%s).%b\n' \
+    printf '\n%b⚠️ CẢNH BÁO: Có cảnh báo khi khôi phục/kiểm tra bảng (%s).%b\n' \
       "${C_RED}" "${failed_restore_dbs[*]:-mariadb-upgrade}" "${C_RESET}"
     printf '%bToàn bộ bản sao lưu SQL gốc được giữ an toàn tuyệt đối tại: %s%b\n\n' \
       "${C_YELLOW}" "$BACKUP_SESSION_DIR" "${C_RESET}"
   fi
 
   restore_watchdogs
-  log_detail "INFO" "Hoàn tất chuyển đổi MariaDB: ${CURRENT_FULL_VER} -> ${final_running_ver} (restore_failed=${restore_failed})"
+  log_detail "INFO" "Hoàn tất chuyển đổi MariaDB: ${CURRENT_FULL_VER} -> ${final_running_ver} (restore_failed=${restore_failed}, upg_ok=${upg_ok})"
 
   echo ""
   print_border_top "$C_GREEN"

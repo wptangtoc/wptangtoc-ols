@@ -13,7 +13,7 @@ function huong_dan() {
 - Tải trước gói cài đặt [Pre-Download] khi Database vẫn đang hoạt động để giảm tối đa thời gian gián đoạn website xuống chỉ còn vài giây.
 - Kiểm tra dung lượng ổ cứng trống chuẩn POSIX và tự động sao lưu vật lý lạnh toàn bộ Database kèm cấu hình trước khi tiến hành nâng cấp.
 - Chủ động tạm ngưng tiến trình giám sát [Monit] và Socket Activation trong suốt thời gian cập nhật để tránh xung đột khởi động lại dịch vụ.
-- Cơ chế tự phục hồi nguyên tử [Atomic Auto-Rollback]: Tự động khôi phục tức thì bằng hoán đổi Inode (mv -T) hoặc đồng bộ an toàn trên Mountpoint ngay cả khi đứt kết nối SSH (SIGHUP).
+- Cơ chế tự phục hồi nguyên tử [Atomic Auto-Rollback]: Tự động khôi phục tức thì bằng hoán đổi Inode (mv -T) hoặc đồng bộ an toàn trên Mountpoint (kèm hạ cấp gói nhị phân nếu bản mới lỗi) ngay cả khi đứt kết nối SSH (SIGHUP).
 
   Tham số hỗ trợ khi chạy qua CLI:
 - --dry-run     : Kiểm tra phiên bản, dung lượng và gói cập nhật mà không thay đổi hệ thống.
@@ -53,7 +53,7 @@ if ! declare -F _runing >/dev/null 2>&1; then
   _runloi() { printf '[ERR] %s\n' "$1" >&2; }
 fi
 : "${C_CYAN:=\e[36m}" "${C_YELLOW:=\e[33m}" "${C_RED:=\e[31m}" "${C_GREEN:=\e[32m}" "${C_BOLD_WHITE:=\e[1;97m}" "${C_RESET:=\e[0m}"
-: "${database_admin_username:=root}" "${database_admin_password:=}"
+: "${database_admin_username:=wordpressadmin}" "${database_admin_password:=}"
 
 # =========================================================
 # BIẾN TRẠNG THÁI GIAO DỊCH TOÀN CỤC
@@ -69,9 +69,11 @@ ALLOW_MAJOR=0
 OS_FAMILY=""        # debian | rhel
 PKG_MGR=""          # apt-get | dnf | yum
 SERVER_PKG=""       # mariadb-server | MariaDB-server
+CURRENT_SERVER_VER="none"
 MARIADB_SVC="mariadb.service"
 SQL_BIN=""
 UPGRADE_BIN=""
+MARIADB_SOCKET=""
 
 DATADIR="/var/lib/mysql"
 REAL_DATADIR="/var/lib/mysql"
@@ -87,6 +89,7 @@ MONIT_WAS_RUNNING=0
 SOCKET_UNIT=""
 SOCKET_WAS_ACTIVE=0
 APT_UNHELD=0
+PKG_TOUCHED=0
 ROLLBACK_ARMED=0
 ROLLBACK_IN_PROGRESS=0
 
@@ -100,7 +103,6 @@ init_upgrade_log() {
   /bin/mkdir -p -m 700 /etc/wptt/tmp "$LOG_DIR"
   /bin/chown root:root /etc/wptt/tmp "$LOG_DIR" 2>/dev/null || true
 
-  # Rotate gọn nếu file log vượt quá 5MB để bảo vệ ổ cứng
   if [[ -f "$UPGRADE_LOG" && ! -L "$UPGRADE_LOG" ]]; then
     local log_size=0
     log_size="$(/usr/bin/stat -c '%s' -- "$UPGRADE_LOG" 2>/dev/null || printf '0')"
@@ -128,18 +130,20 @@ cleanup_secrets_and_temp() {
     case "$TEMP_CNF_ROOT" in
       /etc/wptt/tmp/wptt_db_*.cnf) /bin/rm -f -- "${TEMP_CNF_ROOT:?}" ;;
     esac
+    TEMP_CNF_ROOT=""
   fi
   if [[ -n "${CFG_BACKUP_DIR:-}" && -d "$CFG_BACKUP_DIR" ]]; then
     case "$CFG_BACKUP_DIR" in
       /etc/wptt/tmp/mariadb_cfg_*) /bin/rm -rf -- "${CFG_BACKUP_DIR:?}" ;;
     esac
+    CFG_BACKUP_DIR=""
   fi
 }
 
 restore_apt_hold_if_needed() {
   if [[ "$OS_FAMILY" == "debian" && "$APT_UNHELD" -eq 1 ]]; then
     if ((${#HELD_MARIADB_PKGS[@]} > 0)); then
-      apt-mark hold "${HELD_MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1 || true
+      apt-mark hold "${HELD_MARIADB_PKGS[@]+"${HELD_MARIADB_PKGS[@]}"}" >>"$UPGRADE_LOG" 2>&1 || true
     fi
     APT_UNHELD=0
   fi
@@ -169,7 +173,6 @@ wptt_safe_exit_menu() {
 
   if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
     set +e +u
-    # Chỉ chờ bấm Enter khi có terminal tương tác để không treo cron/CI
     if [[ -n "$wait_mode" && -t 0 ]]; then
       wptt_quay_ve_menu "$MENU_CALLER" "$exit_code" "$wait_mode"
     else
@@ -217,7 +220,6 @@ is_safe_datadir_path() {
 # =========================================================
 stop_mariadb_cleanly() {
   if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
-    # Ép InnoDB flush sạch dirty pages trước khi tắt lạnh để bảo toàn Redo Log
     if command -v timeout >/dev/null 2>&1; then
       timeout 25 "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
         "SET GLOBAL innodb_fast_shutdown = 1; FLUSH TABLES;" >>"$UPGRADE_LOG" 2>&1 || true
@@ -254,6 +256,13 @@ wait_for_mariadb_sql_ready() {
       SQL_BIN="$probe_bin"
       return 0
     fi
+    if [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]]; then
+      res="$("$probe_bin" --defaults-file="$TEMP_CNF_ROOT" --socket="$MARIADB_SOCKET" -NBe "SELECT 1;" 2>/dev/null || true)"
+      if [[ "$res" == "1" ]]; then
+        SQL_BIN="$probe_bin"
+        return 0
+      fi
+    fi
     sleep 2
   done
   return 1
@@ -266,6 +275,9 @@ restore_etc_configs() {
   for item in my.cnf my.cnf.d mysql; do
     if [[ -e "${CFG_BACKUP_DIR}/${item}" ]]; then
       rel_target="/etc/${item}"
+      if [[ -d "${CFG_BACKUP_DIR}/${item}" && ! -L "$rel_target" ]]; then
+        /bin/rm -rf -- "$rel_target" >>"$UPGRADE_LOG" 2>&1 || true
+      fi
       /bin/cp -a -- "${CFG_BACKUP_DIR}/${item}" "/etc/" >>"$UPGRADE_LOG" 2>&1 || true
       if command -v restorecon >/dev/null 2>&1 && [[ -e "$rel_target" ]]; then
         restorecon -Rv "$rel_target" >>"$UPGRADE_LOG" 2>&1 || true
@@ -280,7 +292,6 @@ restore_etc_configs() {
 auto_rollback() {
   local reason="${1:-Lỗi bất ngờ hoặc kết nối bị ngắt (ERR/SIGINT/SIGTERM/SIGHUP)}"
 
-  # Chống gọi đệ quy tuyệt đối
   if [[ "$ROLLBACK_IN_PROGRESS" -eq 1 ]]; then
     return 0
   fi
@@ -322,7 +333,6 @@ auto_rollback() {
 
     local rb_ok=0
     if [[ "$DATADIR_IS_MOUNT_OR_LINK" -eq 0 ]]; then
-      # Hoán đổi Inode nguyên tử O(1) trên cùng phân vùng: không bao giờ tồn tại khoảnh khắc mất dữ liệu
       failed_dir="${REAL_DATADIR}_wptt_failed_${SESSION_ID}"
       if [[ -e "$REAL_DATADIR" ]]; then
         /bin/mv -T -- "$REAL_DATADIR" "$failed_dir" >>"$UPGRADE_LOG" 2>&1 || true
@@ -333,7 +343,6 @@ auto_rollback() {
         /bin/mv -T -- "$failed_dir" "$REAL_DATADIR" >>"$UPGRADE_LOG" 2>&1 || true
       fi
     else
-      # Chế độ an toàn cho Mountpoint riêng / Symlink: giữ nguyên mountpoint, chép thẳng ruột bằng "${BACKUP_DIR}/."
       if is_safe_datadir_path "$REAL_DATADIR"; then
         find "$REAL_DATADIR" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf -- {} + >>"$UPGRADE_LOG" 2>&1
         if ionice -c2 -n7 nice -n 10 /bin/cp -a -- "${BACKUP_DIR}/." "${REAL_DATADIR}/" >>"$UPGRADE_LOG" 2>&1; then
@@ -350,10 +359,9 @@ auto_rollback() {
     if [[ "$rb_ok" -eq 1 ]]; then
       _rundone "$task_rb"
     else
-      _runloi "$task_rb"
+      _runloi "$task_rb" || true
     fi
   else
-    # Sự cố xảy ra trước khi sao lưu hoàn tất: dữ liệu gốc chưa bị chạm tới, chỉ dọn bản sao lưu dở dang
     if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] && is_safe_backup_path "$BACKUP_DIR"; then
       printf '%b[*] Đang dọn dẹp thư mục sao lưu chưa hoàn chỉnh: %s%b\n' "${C_YELLOW}" "$BACKUP_DIR" "${C_RESET}"
       ionice -c3 nice -n 19 /bin/rm -rf -- "${BACKUP_DIR:?}" >>"$UPGRADE_LOG" 2>&1 || true
@@ -365,11 +373,33 @@ auto_rollback() {
   systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
   systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
 
+  local revived_ok=0
   if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_mariadb_sql_ready 15; then
+    revived_ok=1
+  elif [[ "$PKG_TOUCHED" -eq 1 && "$CURRENT_SERVER_VER" != "none" ]]; then
+    # Dự phòng tầng 2: Nếu gói nhị phân mới vừa cài bị lỗi ABI/Crash, tự động lùi gói nhị phân về phiên bản cũ
+    log_detail "WARN" "Gói nhị phân mới không khởi động được với dữ liệu gốc, thử hạ cấp gói về ${CURRENT_SERVER_VER}..."
+    systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+    if [[ "$OS_FAMILY" == "debian" ]]; then
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages \
+        -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+        "${SERVER_PKG}=${CURRENT_SERVER_VER}" >>"$UPGRADE_LOG" 2>&1 || true
+    else
+      LC_ALL=C "$PKG_MGR" history undo last -y --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 ||
+        LC_ALL=C "$PKG_MGR" downgrade -y "${SERVER_PKG}-${CURRENT_SERVER_VER}" --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 || true
+    fi
+    restore_etc_configs
+    systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
+    systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+    if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_mariadb_sql_ready 15; then
+      revived_ok=1
+    fi
+  fi
+
+  if [[ "$revived_ok" -eq 1 ]]; then
     _rundone "$task_revive"
     log_detail "INFO" "Auto-Rollback thành công, MariaDB đã hoạt động ổn định trở lại."
 
-    # Chỉ dọn dữ liệu tạm sau khi đã xác nhận 100% MariaDB sống và trả lời truy vấn SQL
     if [[ -n "$failed_dir" && -d "$failed_dir" && "$failed_dir" == *"_wptt_failed_"* ]]; then
       ionice -c3 nice -n 19 /bin/rm -rf -- "${failed_dir:?}" >>"$UPGRADE_LOG" 2>&1 || true
     fi
@@ -378,7 +408,7 @@ auto_rollback() {
     fi
     printf '%b[OK] ĐÃ KHÔI PHỤC THÀNH CÔNG! Toàn bộ Website và Database đang hoạt động bình thường.%b\n' "${C_GREEN}" "${C_RESET}"
   else
-    _runloi "$task_revive"
+    _runloi "$task_revive" || true
     log_detail "ERROR" "MariaDB chưa thể khởi động sau Auto-Rollback. Giữ nguyên bản dữ liệu dự phòng để kiểm tra."
     printf '%b[LỖI NGHIÊM TRỌNG] MariaDB không thể khởi động lại. Toàn bộ dữ liệu gốc vẫn được giữ an toàn tại %s%b\n' "${C_RED}" "$REAL_DATADIR" "${C_RESET}"
     printf '%bChi tiết kỹ thuật đã được ghi tại: %s%b\n' "${C_YELLOW}" "$UPGRADE_LOG" "${C_RESET}"
@@ -400,6 +430,8 @@ on_critical_signal_or_err() {
 # =========================================================
 # CÁC HÀM KIỂM TRA TIỀN ĐIỀU KIỆN (PREFLIGHT)
 # =========================================================
+# Tối giản tuyệt đối [client]: mọi công cụ (mariadb, mariadb-upgrade, mysqladmin) đều đọc [client]
+# và không bao giờ văng lỗi unknown variable trên bất kỳ phiên bản MariaDB nào.
 create_secure_auth_cnf() {
   local db_user="$1"
   local db_pass="$2"
@@ -410,16 +442,12 @@ create_secure_auth_cnf() {
   esc_pass="${db_pass//\\/\\\\}"
   esc_pass="${esc_pass//\"/\\\"}"
 
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    /bin/rm -f -- "${TEMP_CNF_ROOT:?}"
+  fi
   TEMP_CNF_ROOT="$(umask 077 && /bin/mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)" || return 1
 
-  # Không đặt host=localhost để luôn ưu tiên Unix Domain Socket kể cả khi bật skip-networking
-  printf '[client]\nuser="%s"\npassword="%s"\n\n[mariadb]\nuser="%s"\npassword="%s"\n\n[mysqladmin]\nuser="%s"\npassword="%s"\n\n[mariadb-admin]\nuser="%s"\npassword="%s"\n\n[mariadb-upgrade]\nuser="%s"\npassword="%s"\n\n[mysql_upgrade]\nuser="%s"\npassword="%s"\n' \
-    "$esc_user" "$esc_pass" \
-    "$esc_user" "$esc_pass" \
-    "$esc_user" "$esc_pass" \
-    "$esc_user" "$esc_pass" \
-    "$esc_user" "$esc_pass" \
-    "$esc_user" "$esc_pass" >"$TEMP_CNF_ROOT"
+  printf '[client]\nuser="%s"\npassword="%s"\n' "$esc_user" "$esc_pass" >"$TEMP_CNF_ROOT"
 }
 
 detect_os_and_packages() {
@@ -434,9 +462,10 @@ detect_os_and_packages() {
     PKG_MGR="apt-get"
     SERVER_PKG="mariadb-server"
 
+    # Bao gồm cả mariadb-plugin-*, mariadb-server-core, libmariadb*, galera-* để không gãy ràng buộc version (=)
     mapfile -t MARIADB_PKGS < <(
       dpkg-query -W -f='${Package}\t${db:Status-Abbrev}\n' 2>/dev/null |
-        awk '$2 ~ /^ii/ && $1 ~ /^(mariadb-(server|client|common|backup)|libmariadb[0-9]+|galera-[0-9]+)/ {print $1}'
+        awk '$2 ~ /^ii/ && $1 ~ /^(mariadb-|libmariadb|galera-|mysql-common$)/ {print $1}'
     )
     if ((${#MARIADB_PKGS[@]} == 0)); then
       MARIADB_PKGS=("mariadb-server" "mariadb-client")
@@ -455,12 +484,19 @@ detect_os_and_packages() {
       return 1
     fi
 
+    # Tự động sửa kho Archive nếu máy đang dùng nhánh MariaDB 10.0-10.5 EOL
+    if [[ -f /etc/yum.repos.d/MariaDB.repo ]] && ! grep -qF "archive.mariadb.org" /etc/yum.repos.d/MariaDB.repo 2>/dev/null; then
+      if grep -qE "10\.[0-5]/" /etc/yum.repos.d/MariaDB.repo 2>/dev/null && [[ -f /etc/wptt/db/repo-mariadb-fix-eol ]]; then
+        /bin/bash /etc/wptt/db/repo-mariadb-fix-eol >>"$UPGRADE_LOG" 2>&1 || true
+      fi
+    fi
+
     if rpm -q MariaDB-server >/dev/null 2>&1; then
       SERVER_PKG="MariaDB-server"
-      mapfile -t MARIADB_PKGS < <(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^MariaDB-' || true)
+      mapfile -t MARIADB_PKGS < <(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^(MariaDB-|galera)' || true)
     elif rpm -q mariadb-server >/dev/null 2>&1; then
       SERVER_PKG="mariadb-server"
-      mapfile -t MARIADB_PKGS < <(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^mariadb(-|$)' || true)
+      mapfile -t MARIADB_PKGS < <(rpm -qa --qf '%{NAME}\n' 2>/dev/null | grep -E '^(mariadb(-|$)|galera)' || true)
     else
       return 1
     fi
@@ -560,25 +596,29 @@ main() {
 
   if ! create_secure_auth_cnf "$database_admin_username" "$db_root_pass"; then
     unset db_root_pass database_admin_password
-    _runloi "$task_auth"
+    _runloi "$task_auth" || true
     printf '%b[LỖI] Không thể tạo file xác thực an toàn trong /etc/wptt/tmp!%b\n' "${C_RED}" "${C_RESET}"
     wptt_safe_exit_menu 1 "enter"
   fi
-  unset db_root_pass database_admin_password
 
   local auth_ok=0
   if [[ "$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)" == "1" ]]; then
     auth_ok=1
-  elif [[ "$("$SQL_BIN" -NBe "SELECT 1;" 2>/dev/null || true)" == "1" ]]; then
-    # Dự phòng trường hợp tài khoản root MariaDB dùng unix_socket thuần của hệ điều hành
-    printf '[client]\nuser="root"\n\n[mariadb]\nuser="root"\n\n[mysqladmin]\nuser="root"\n\n[mariadb-admin]\nuser="root"\n\n[mariadb-upgrade]\nuser="root"\n\n[mysql_upgrade]\nuser="root"\n' >"$TEMP_CNF_ROOT"
+  elif [[ "$database_admin_username" != "root" && -n "$db_root_pass" ]] &&
+    create_secure_auth_cnf "root" "$db_root_pass" &&
+    [[ "$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)" == "1" ]]; then
+    auth_ok=1
+  elif [[ "$("$SQL_BIN" --no-defaults -u root -NBe "SELECT 1;" 2>/dev/null || true)" == "1" ]]; then
+    # Dự phòng trường hợp tài khoản root MariaDB xác thực qua unix_socket hệ điều hành
+    printf '[client]\nuser="root"\n' >"$TEMP_CNF_ROOT"
     if [[ "$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)" == "1" ]]; then
       auth_ok=1
     fi
   fi
+  unset db_root_pass database_admin_password
 
   if [[ "$auth_ok" -ne 1 ]]; then
-    _runloi "$task_auth"
+    _runloi "$task_auth" || true
     log_detail "ERROR" "Xác thực tài khoản quản trị MariaDB thất bại ở bước Preflight."
     printf '%b[LỖI] Không thể xác thực tài khoản quản trị MariaDB. Vui lòng đồng bộ lại mật khẩu Admin DB trước khi nâng cấp!%b\n' "${C_RED}" "${C_RESET}"
     wptt_safe_exit_menu 1 "enter"
@@ -586,6 +626,7 @@ main() {
 
   local running_ver_before=""
   running_ver_before="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT VERSION();" 2>/dev/null || printf 'unknown')"
+  MARIADB_SOCKET="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT @@socket;" 2>/dev/null || printf '')"
   local queried_datadir=""
   queried_datadir="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT @@datadir;" 2>/dev/null || printf '/var/lib/mysql')"
   queried_datadir="${queried_datadir%/}"
@@ -593,7 +634,7 @@ main() {
   REAL_DATADIR="$(/usr/bin/readlink -f -- "$DATADIR" 2>/dev/null || printf '%s' "$DATADIR")"
 
   if ! is_safe_datadir_path "$REAL_DATADIR"; then
-    _runloi "$task_auth"
+    _runloi "$task_auth" || true
     log_detail "ERROR" "Đường dẫn datadir không hợp lệ hoặc nằm trong vùng cấm: ${REAL_DATADIR}"
     printf '%b[LỖI] Đường dẫn datadir (%s) không hợp lệ!%b\n' "${C_RED}" "$REAL_DATADIR" "${C_RESET}"
     wptt_safe_exit_menu 1 "enter"
@@ -609,50 +650,80 @@ main() {
   _runing "$task_repo"
 
   if ! detect_os_and_packages; then
-    _runloi "$task_repo"
+    _runloi "$task_repo" || true
     printf '%b[LỖI] Không nhận diện được gói cài đặt MariaDB hoặc trình quản lý gói trên hệ điều hành này!%b\n' "${C_RED}" "${C_RESET}"
     wptt_safe_exit_menu 1 "enter"
   fi
 
   if ! wait_for_pkg_manager_lock; then
-    _runloi "$task_repo"
+    _runloi "$task_repo" || true
     printf '%b[LỖI] Trình quản lý gói (%s/dpkg/rpm) đang bị tiến trình khác chiếm giữ. Vui lòng thử lại sau ít phút!%b\n' "${C_RED}" "$PKG_MGR" "${C_RESET}"
     wptt_safe_exit_menu 1 "enter"
   fi
 
   local update_available=0
   local current_pkg_ver="none"
+  local server_cand_ver=""
   local candidate_pkg_ver="none"
 
   if [[ "$OS_FAMILY" == "debian" ]]; then
     if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$UPGRADE_LOG" 2>&1; then
-      _runloi "$task_repo"
+      _runloi "$task_repo" || true
       printf '%b[LỖI] Không thể cập nhật danh sách gói (apt-get update thất bại). Kiểm tra kết nối mạng hoặc chữ ký GPG của Repository!%b\n' "${C_RED}" "${C_RESET}"
       wptt_safe_exit_menu 1 "enter"
     fi
 
     current_pkg_ver="$(LC_ALL=C dpkg-query -W -f='${Version}' "$SERVER_PKG" 2>/dev/null || printf 'none')"
-    candidate_pkg_ver="$(LC_ALL=C apt-cache policy "$SERVER_PKG" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+    CURRENT_SERVER_VER="$current_pkg_ver"
+    # Không gọi exit sớm trong awk để tránh lỗi SIGPIPE (141) khi bật pipefail
+    server_cand_ver="$(LC_ALL=C apt-cache policy "$SERVER_PKG" 2>/dev/null | awk '/Candidate:/ && !f {print $2; f=1}' || true)"
 
-    if [[ "$current_pkg_ver" != "none" && -n "$candidate_pkg_ver" && "$candidate_pkg_ver" != "(none)" ]]; then
-      if dpkg --compare-versions "$candidate_pkg_ver" gt "$current_pkg_ver"; then
+    if [[ "$current_pkg_ver" != "none" && -n "$server_cand_ver" && "$server_cand_ver" != "(none)" ]]; then
+      if dpkg --compare-versions "$server_cand_ver" gt "$current_pkg_ver"; then
         update_available=1
+        candidate_pkg_ver="$server_cand_ver"
       fi
+    fi
+
+    # Kiểm tra thêm các gói phụ trợ (mariadb-client, libmariadb, galera...) nếu gói server chính không đổi
+    if [[ "$update_available" -eq 0 ]]; then
+      local sub_pkg sub_cur sub_cand
+      for sub_pkg in "${MARIADB_PKGS[@]}"; do
+        [[ "$sub_pkg" == "$SERVER_PKG" ]] && continue
+        sub_cur="$(LC_ALL=C dpkg-query -W -f='${Version}' "$sub_pkg" 2>/dev/null || printf 'none')"
+        sub_cand="$(LC_ALL=C apt-cache policy "$sub_pkg" 2>/dev/null | awk '/Candidate:/ && !f {print $2; f=1}' || true)"
+        if [[ "$sub_cur" != "none" && -n "$sub_cand" && "$sub_cand" != "(none)" ]] &&
+          dpkg --compare-versions "$sub_cand" gt "$sub_cur"; then
+          update_available=1
+          candidate_pkg_ver="${current_pkg_ver} (+${sub_pkg})"
+          server_cand_ver="$current_pkg_ver"
+          break
+        fi
+      done
     fi
   else
     "$PKG_MGR" clean expire-cache >>"$UPGRADE_LOG" 2>&1 || true
     current_pkg_ver="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$SERVER_PKG" 2>/dev/null || printf 'none')"
+    CURRENT_SERVER_VER="$current_pkg_ver"
 
-    local check_rc=0
-    LC_ALL=C "$PKG_MGR" check-update "${MARIADB_PKGS[@]}" --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 || check_rc=$?
+    # Thu thập output check-update trong 1 lần gọi duy nhất (tránh gọi lại trong pipeline làm văng mã 100 dưới pipefail)
+    local check_rc=0 check_out=""
+    check_out="$(LC_ALL=C "$PKG_MGR" -q check-update "${MARIADB_PKGS[@]}" --disableexcludes=all 2>&1)" || check_rc=$?
+    printf '%s\n' "$check_out" >>"$UPGRADE_LOG"
 
     if [[ "$check_rc" -eq 100 ]]; then
       update_available=1
-      candidate_pkg_ver="$(LC_ALL=C "$PKG_MGR" check-update "$SERVER_PKG" --disableexcludes=all 2>/dev/null |
-        awk -v pkg="$SERVER_PKG" '$1 ~ "^" pkg "(\\.|$)" {print $2; exit}')"
-      [[ -z "$candidate_pkg_ver" ]] && candidate_pkg_ver="new-patch"
+      server_cand_ver="$(awk -v pkg="$SERVER_PKG" '$1 ~ "^" pkg "(\\.|$)" && !f {print $2; f=1}' <<<"$check_out" || true)"
+      if [[ -n "$server_cand_ver" ]]; then
+        candidate_pkg_ver="$server_cand_ver"
+      else
+        local first_sub_pkg=""
+        first_sub_pkg="$(awk 'NF >= 2 && $1 !~ /^(Last|Obsoleting|Security)/ && !f {print $1 "=" $2; f=1}' <<<"$check_out" || true)"
+        candidate_pkg_ver="${current_pkg_ver}${first_sub_pkg:+ (+${first_sub_pkg})}"
+        server_cand_ver="$current_pkg_ver"
+      fi
     elif [[ "$check_rc" -ne 0 ]]; then
-      _runloi "$task_repo"
+      _runloi "$task_repo" || true
       printf '%b[LỖI] Kiểm tra Repository thất bại (mã lỗi %s). Vui lòng xem chi tiết tại %s!%b\n' "${C_RED}" "$check_rc" "$UPGRADE_LOG" "${C_RESET}"
       wptt_safe_exit_menu 1 "enter"
     fi
@@ -666,10 +737,10 @@ main() {
     wptt_safe_exit_menu 0 "enter"
   fi
 
-  # Chốt chặn bảo vệ không cho nhảy nhầm nhánh Major.Minor (VD: 10.11 nhảy lên 11.4) nếu không có --allow-major
+  # Chốt chặn bảo vệ không cho nhảy nhầm nhánh Major.Minor trên gói SERVER_PKG nếu không có --allow-major
   local cur_series="" cand_series=""
   cur_series="$(extract_series "$current_pkg_ver" || true)"
-  cand_series="$(extract_series "$candidate_pkg_ver" || true)"
+  cand_series="$(extract_series "$server_cand_ver" || true)"
   if [[ -n "$cur_series" && -n "$cand_series" && "$cur_series" != "$cand_series" && "$ALLOW_MAJOR" -ne 1 ]]; then
     log_detail "WARN" "Chặn nâng cấp vượt nhánh Major.Minor (${cur_series} -> ${cand_series})."
     printf '%b[CẢNH BÁO AN TOÀN] Phát hiện Repository trỏ sang nhánh phiên bản lớn khác (%s ➜ %s)!%b\n' \
@@ -679,7 +750,7 @@ main() {
     wptt_safe_exit_menu 1 "enter"
   fi
 
-  # 4. Kiểm tra dung lượng ổ cứng chuẩn POSIX trên đúng phân vùng chứa bản sao lưu và bộ nhớ đệm gói
+  # 4. Kiểm tra dung lượng ổ cứng chuẩn POSIX (bọc || true chống lỗi du trả mã 1 khi DB đang xóa bảng tạm)
   local task_space="Kiểm tra dung lượng ổ cứng cho bản sao lưu vật lý và bộ đệm gói"
   _runing "$task_space"
 
@@ -688,9 +759,9 @@ main() {
   BACKUP_DIR="${backup_parent_dir}/mysql_wptt_backup_${SESSION_ID}"
 
   local db_size_mb=0 free_backup_mb=0 free_cache_mb=0 required_mb=0
-  db_size_mb="$(LC_ALL=C du -sm -- "$REAL_DATADIR" 2>/dev/null | awk '{print $1}')"
-  free_backup_mb="$(LC_ALL=C df -Pm -- "$backup_parent_dir" 2>/dev/null | awk 'NR==2 {print $4}')"
-  free_cache_mb="$(LC_ALL=C df -Pm -- /var/cache 2>/dev/null | awk 'NR==2 {print $4}')"
+  db_size_mb="$(LC_ALL=C du -sm -- "$REAL_DATADIR" 2>/dev/null | awk '{print $1}' || true)"
+  free_backup_mb="$(LC_ALL=C df -Pm -- "$backup_parent_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  free_cache_mb="$(LC_ALL=C df -Pm -- /var/cache 2>/dev/null | awk 'NR==2 {print $4}' || true)"
 
   [[ "$db_size_mb" =~ ^[0-9]+$ ]] || db_size_mb=0
   [[ "$free_backup_mb" =~ ^[0-9]+$ ]] || free_backup_mb=0
@@ -707,7 +778,7 @@ main() {
   fi
 
   if ((free_backup_mb < required_mb)) || ((free_cache_mb < 512)); then
-    _runloi "$task_space"
+    _runloi "$task_space" || true
     log_detail "ERROR" "Thiếu dung lượng đĩa: DB=${db_size_mb}MB, Cần=${required_mb}MB, Trống=${free_backup_mb}MB (Cache trống=${free_cache_mb}MB)."
     printf '%b[LỖI NGHIÊM TRỌNG] Ổ cứng không đủ dung lượng an toàn! Cần tối thiểu %s MB trống tại %s (hiện có %s MB).%b\n' \
       "${C_RED}" "$required_mb" "$backup_parent_dir" "$free_backup_mb" "${C_RESET}"
@@ -745,7 +816,7 @@ main() {
   fi
 
   if [[ "$dl_ok" -ne 1 ]]; then
-    _runloi "$task_predl"
+    _runloi "$task_predl" || true
     log_detail "ERROR" "Tải trước gói cài đặt thất bại. MariaDB vẫn đang chạy bình thường, không gây gián đoạn."
     printf '%b[LỖI] Không thể tải gói MariaDB từ Repository (MariaDB hiện tại chưa bị dừng, website vẫn an toàn). Xem log: %s%b\n' \
       "${C_RED}" "$UPGRADE_LOG" "${C_RESET}"
@@ -765,7 +836,6 @@ main() {
 
   log_detail "INFO" "Bắt đầu nâng cấp giao dịch: ${current_pkg_ver} -> ${candidate_pkg_ver} (Datadir: ${REAL_DATADIR})"
 
-  # Sao lưu cấu hình /etc trước khi trình quản lý gói can thiệp
   CFG_BACKUP_DIR="$(umask 077 && /bin/mktemp -d -p "/etc/wptt/tmp" mariadb_cfg_XXXXXX)"
   local cfg_item
   for cfg_item in /etc/my.cnf /etc/my.cnf.d /etc/mysql; do
@@ -775,11 +845,11 @@ main() {
   done
   CFG_BACKUP_READY=1
 
-  # Tạm ngưng Monit và Socket Activation để không tiến trình nào tự đánh thức MariaDB khi đang sao lưu
   if systemctl is-active --quiet monit 2>/dev/null; then
     systemctl stop monit >>"$UPGRADE_LOG" 2>&1 || true
     MONIT_WAS_RUNNING=1
   fi
+  local sock_candidate
   for sock_candidate in mariadb.socket mysql.socket; do
     if systemctl is-active --quiet "$sock_candidate" 2>/dev/null; then
       SOCKET_UNIT="$sock_candidate"
@@ -795,7 +865,7 @@ main() {
   if stop_mariadb_cleanly; then
     _rundone "$task_stop"
   else
-    _runloi "$task_stop"
+    _runloi "$task_stop" || true
     auto_rollback "Không thể dừng sạch toàn bộ tiến trình mariadbd/mysqld trong thời gian an toàn"
   fi
 
@@ -808,7 +878,7 @@ main() {
     BACKUP_READY=1
     _rundone "$task_backup"
   else
-    _runloi "$task_backup"
+    _runloi "$task_backup" || true
     auto_rollback "Sao lưu vật lý lạnh thất bại hoặc bản sao lưu không toàn vẹn"
   fi
 
@@ -816,19 +886,22 @@ main() {
   local task_pkg="[3/5] Cài đặt gói nhị phân MariaDB phiên bản mới (${candidate_pkg_ver})"
   _runing "$task_pkg"
   local pkg_ok=0
+  PKG_TOUCHED=1
+
   if [[ "$OS_FAMILY" == "debian" ]]; then
     if ((${#HELD_MARIADB_PKGS[@]} > 0)); then
-      apt-mark unhold "${HELD_MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1 || true
+      apt-mark unhold "${HELD_MARIADB_PKGS[@]+"${HELD_MARIADB_PKGS[@]}"}" >>"$UPGRADE_LOG" 2>&1 || true
       APT_UNHELD=1
     fi
-    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    if LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 \
+      apt-get install -y \
       --only-upgrade --allow-change-held-packages \
       -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" \
       "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1; then
       pkg_ok=1
+      restore_apt_hold_if_needed
     fi
-    restore_apt_hold_if_needed
   else
     if LC_ALL=C "$PKG_MGR" update -y --disableexcludes=all \
       "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1; then
@@ -839,7 +912,7 @@ main() {
   if [[ "$pkg_ok" -eq 1 ]]; then
     _rundone "$task_pkg"
   else
-    _runloi "$task_pkg"
+    _runloi "$task_pkg" || true
     auto_rollback "Trình quản lý gói (${PKG_MGR}) gặp lỗi khi giải nén/cài đặt MariaDB mới"
   fi
 
@@ -848,7 +921,7 @@ main() {
   _runing "$task_schema"
   systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
   if ! systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || ! wait_for_mariadb_sql_ready 30; then
-    _runloi "$task_schema"
+    _runloi "$task_schema" || true
     auto_rollback "MariaDB phiên bản mới không khởi động được hoặc không phản hồi truy vấn SQL"
   fi
 
@@ -857,14 +930,27 @@ main() {
   elif command -v mysql_upgrade >/dev/null 2>&1; then
     UPGRADE_BIN="$(command -v mysql_upgrade)"
   else
-    _runloi "$task_schema"
+    _runloi "$task_schema" || true
     auto_rollback "Không tìm thấy công cụ mariadb-upgrade / mysql_upgrade sau khi cài gói mới"
   fi
 
+  local schema_upgraded=0
   if ionice -c2 -n7 nice -n 10 "$UPGRADE_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" --force >>"$UPGRADE_LOG" 2>&1; then
+    schema_upgraded=1
+  else
+    # Tự chữa lành nếu /etc/my.cnf hoặc /root/.my.cnf của máy chủ chứa biến lạ (VD: max_allowed_packet) dưới [client]
+    log_detail "WARN" "${UPGRADE_BIN##*/} với --defaults-extra-file gặp lỗi, thử lại chế độ cô lập --defaults-file..."
+    local -a iso_upg_cmd=("$UPGRADE_BIN" "--defaults-file=${TEMP_CNF_ROOT}" "--force")
+    [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]] && iso_upg_cmd+=("--socket=${MARIADB_SOCKET}")
+    if ionice -c2 -n7 nice -n 10 "${iso_upg_cmd[@]}" >>"$UPGRADE_LOG" 2>&1; then
+      schema_upgraded=1
+    fi
+  fi
+
+  if [[ "$schema_upgraded" -eq 1 ]]; then
     _rundone "$task_schema"
   else
-    _runloi "$task_schema"
+    _runloi "$task_schema" || true
     auto_rollback "Lệnh ${UPGRADE_BIN##*/} trả về mã lỗi khi kiểm tra/nâng cấp bảng hệ thống"
   fi
 
@@ -875,14 +961,17 @@ main() {
   if ! systemctl restart "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 ||
     ! systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null ||
     ! wait_for_mariadb_sql_ready 20; then
-    _runloi "$task_final"
+    _runloi "$task_final" || true
     auto_rollback "MariaDB không vượt qua bài kiểm tra sức khỏe ở lần khởi động lại cuối cùng"
   fi
 
   local running_ver_after=""
   running_ver_after="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT VERSION();" 2>/dev/null || printf '')"
+  if [[ -z "$running_ver_after" && -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]]; then
+    running_ver_after="$("$SQL_BIN" --defaults-file="$TEMP_CNF_ROOT" --socket="$MARIADB_SOCKET" -NBe "SELECT VERSION();" 2>/dev/null || printf '')"
+  fi
   if [[ -z "$running_ver_after" ]]; then
-    _runloi "$task_final"
+    _runloi "$task_final" || true
     auto_rollback "Không thể đọc phiên bản SQL thực tế sau khi khởi động lại"
   fi
   _rundone "$task_final"

@@ -1748,7 +1748,7 @@ Lưu ý: Chỉ nên sử dụng khi hệ thống thực sự bị treo, vì vi�
   ➜ 5. Phục sinh Dữ liệu (Auto-Restore & Schema Upgrade): Khôi phục toàn bộ User/Password/Grants, nạp lại dữ liệu nguyên vẹn và đồng bộ bảng hệ thống (mariadb-upgrade).
 
   Tham số hỗ trợ qua CLI:
-  - --dry-run : Kiểm tra phiên bản LTS, dung lượng đĩa, danh sách Database và thông số tối ưu dự kiến mà không thay đổi hệ thống.
+- --dry-run : Kiểm tra phiên bản LTS, dung lượng đĩa, danh sách Database và thông số tối ưu dự kiến mà không thay đổi hệ thống.
 
   ⚠️ CẢNH BÁO QUAN TRỌNG:
 - Thời gian gián đoạn (Downtime): Toàn bộ website sẽ tạm ngưng kết nối cơ sở dữ liệu trong khoảng 2 đến 10 phút tùy thuộc vào tổng dung lượng Database.
@@ -1764,21 +1764,21 @@ Lưu ý: Chỉ nên sử dụng khi hệ thống thực sự bị treo, vì vi�
 - **Tệp nguồn:** `/etc/wptt/db/wptt-rebuild-mariadb`
 
 ```text
-🛠️ TÍNH NĂNG: REBUILD & TỐI ƯU HÓA MARIADB (DISASTER RECOVERY & AUTO-TUNING)
-Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để khắc phục triệt để các lỗi Crash Database liên tục, hỏng file nhị phân Core hệ thống, lệch quyền Socket hoặc tình trạng máy chủ sụt giảm hiệu năng sau thời gian dài hoạt động.
+  🛠️ TÍNH NĂNG: REBUILD & TỐI ƯU HÓA MARIADB (DISASTER RECOVERY & AUTO-TUNING)
+  Rebuild (Xây dựng lại) MariaDB là giải pháp mạnh mẽ nhất để khắc phục triệt để các lỗi Crash Database liên tục, hỏng file nhị phân Core hệ thống, kẹt file tc.log sau sự cố OOM/mất điện, lệch quyền Socket hoặc sụt giảm hiệu năng sau thời gian dài hoạt động.
 
-⚠️ TÍNH NĂNG NÀY AN TOÀN TUYỆT ĐỐI - KHÔNG XÓA DATABASE CỦA BẠN!
-Quy trình Rebuild chỉ làm mới "Động cơ" (Gói phần mềm & Cấu hình MariaDB), hoàn toàn không xóa hay ghi đè "Hàng hóa" (Dữ liệu Website trong /var/lib/mysql).
+  ⚠️ TÍNH NĂNG NÀY AN TOÀN TUYỆT ĐỐI - KHÔNG XÓA DATABASE CỦA BẠN!
+  Quy trình Rebuild chỉ làm mới "Động cơ" (Gói phần mềm & Cấu hình MariaDB), hoàn toàn không xóa hay ghi đè "Hàng hóa" (Dữ liệu Website trong /var/lib/mysql).
 
-🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE 6 LỚP PHÒNG VỆ:
-➜ Bước 1 (Pre-Download): Tải và xác thực trước gói cài đặt MariaDB vào bộ đệm cục bộ trước khi dừng dịch vụ — nếu mất mạng hoặc kho gói lỗi, hệ thống hủy an toàn không gây gián đoạn.
-➜ Bước 2 (Safe Stop & Snapshot): Tạm ngưng Monit/Socket, xả sạch bộ đệm InnoDB (Clean Flush) và sao lưu dự phòng toàn bộ cấu hình /etc hiện tại.
-➜ Bước 3 (Transactional Reinstall): Cài đặt làm mới đồng bộ toàn bộ gói Core MariaDB giữ nguyên phiên bản hiện hành, không làm gãy các gói phụ thuộc.
-➜ Bước 4 (Self-Healing & Auto-Tuning): Tự động sửa quyền thư mục Socket/Datadir/SELinux, tính toán thuần Bash cấu hình my.cnf tối ưu theo đúng phân khúc RAM/CPU (từ VPS 512MB đến Server lớn).
-➜ Bước 5 (Network Hardening): Bảo toàn chính xác cổng Remote Database nếu đang mở từ xa; ngược lại tự động khóa chặt bằng `skip-networking` (chỉ giao tiếp qua Unix Socket tốc độ cao).
-➜ Bước 6 (Schema & Table Check): Kiểm tra kết nối SQL thực tế, tự động Rollback cấu hình nếu xung đột và chạy `mariadb-upgrade` làm mới bảng hệ thống.
+  🚀 QUY TRÌNH REBUILD CHUẨN ENTERPRISE 6 LỚP PHÒNG VỆ:
+  ➜ Bước 1 (Pre-Download): Tải và xác thực trước gói cài đặt MariaDB (cả gói cài lại lẫn gói lõi bị thiếu) vào bộ đệm cục bộ trước khi dừng dịch vụ.
+  ➜ Bước 2 (Safe Stop & Snapshot): Tạm ngưng Monit/Socket, xả sạch bộ đệm InnoDB (Clean Flush) và sao lưu dự phòng toàn bộ cấu hình /etc hiện tại.
+  ➜ Bước 3 (Transactional Reinstall): Làm mới đồng bộ toàn bộ gói Core & Plugin MariaDB giữ nguyên phiên bản hiện hành.
+  ➜ Bước 4 (Self-Healing & Auto-Tuning): Tự sửa quyền Socket/PID/Datadir/SELinux, tự chữa đứt gãy LD_PRELOAD (jemalloc), nâng LimitNOFILE=65535 và tính toán thuần Bash cấu hình my.cnf theo RAM/CPU (từ VPS 512MB đến Server lớn).
+  ➜ Bước 5 (Crash Recovery & Network Hardening): Tự động cách ly tc.log hỏng nếu kẹt khởi động, bảo toàn cổng Remote Database hoặc khóa chặt bằng `skip-networking`.
+  ➜ Bước 6 (Schema & Table Check): Đồng bộ debian.cnf (Ubuntu/Debian), kiểm tra kết nối SQL thực tế và chạy `mariadb-upgrade` có cơ chế cô lập chống lỗi biến lạ.
 
-Tham số hỗ trợ qua CLI:
+  Tham số hỗ trợ qua CLI:
 - --dry-run : Chẩn đoán phiên bản, gói cài đặt, trạng thái mạng và thông số RAM/CPU tối ưu dự kiến mà không thay đổi hệ thống.
 ```
 
@@ -2946,7 +2946,7 @@ Lợi ích cốt lõi:
 - Tải trước gói cài đặt [Pre-Download] khi Database vẫn đang hoạt động để giảm tối đa thời gian gián đoạn website xuống chỉ còn vài giây.
 - Kiểm tra dung lượng ổ cứng trống chuẩn POSIX và tự động sao lưu vật lý lạnh toàn bộ Database kèm cấu hình trước khi tiến hành nâng cấp.
 - Chủ động tạm ngưng tiến trình giám sát [Monit] và Socket Activation trong suốt thời gian cập nhật để tránh xung đột khởi động lại dịch vụ.
-- Cơ chế tự phục hồi nguyên tử [Atomic Auto-Rollback]: Tự động khôi phục tức thì bằng hoán đổi Inode (mv -T) hoặc đồng bộ an toàn trên Mountpoint ngay cả khi đứt kết nối SSH (SIGHUP).
+- Cơ chế tự phục hồi nguyên tử [Atomic Auto-Rollback]: Tự động khôi phục tức thì bằng hoán đổi Inode (mv -T) hoặc đồng bộ an toàn trên Mountpoint (kèm hạ cấp gói nhị phân nếu bản mới lỗi) ngay cả khi đứt kết nối SSH (SIGHUP).
 
   Tham số hỗ trợ khi chạy qua CLI:
 - --dry-run     : Kiểm tra phiên bản, dung lượng và gói cập nhật mà không thay đổi hệ thống.

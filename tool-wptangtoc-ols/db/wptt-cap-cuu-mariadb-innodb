@@ -1,137 +1,2130 @@
 #!/bin/bash
-. /etc/wptt/core-functions 2>/dev/null
-# Tính năng: Cấp cứu tự động MariaDB sau thảm họa sập RAM (OOM Killer) hoặc lỗi cấu hình.
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @email: giatuan@wptangtoc.com
+# @since: 2026
 
-# Khai báo màu sắc cho thông báo thêm phần rực rỡ
-C_GREEN='\033[1;32m'
-C_RED='\033[1;31m'
-C_YELLOW='\033[1;33m'
-C_CYAN='\033[1;36m'
-C_RESET='\033[0m'
+function huong_dan() {
+  cat <<'EOF'
+  🚑 TÍNH NĂNG: CẤP CỨU & PHỤC HỒI THẢM HỌA MARIADB / INNODB TỪ A ĐẾN Z
 
-clear
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-echo -e "${C_CYAN}│${C_RESET} ${C_YELLOW}WPTANGTOC: CẤP CỨU MARIADB TỰ ĐỘNG${C_RESET}                         ${C_CYAN}│${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+  Công cụ cứu hộ tự động đa tầng dành cho các sự cố sập Database nghiêm trọng nhất:
+  sập RAM (OOM Killer), mất điện đột ngột, đầy 100% ổ cứng, cấu hình my.cnf sai lệch,
+  kẹt file điều phối tc.log / Aria log, hoặc hỏng sâu cấu trúc InnoDB (ibdata1, Redo/Undo Log, rách trang B-Tree).
 
-# ==============================================================================
-# BƯỚC 1: CẦM MÁU - Dừng mọi tiến trình MariaDB đang kẹt
-# ==============================================================================
-echo -e "${C_CYAN}[Bước 1]${C_RESET} Đang ép dừng dịch vụ MariaDB..."
-systemctl stop mariadb 2>/dev/null
-pkill -9 mariadbd 2>/dev/null # Bắn bỏ các tiến trình thây ma nếu systemctl không tắt được
+  🚀 PHÁC ĐỒ CẤP CỨU TỰ ĐỘNG 7 TẦNG (ÍT XÂM LẤN NHẤT ➜ TÁI TẠO LÕI INNODB):
+  ➜ Tầng 0: Chẩn đoán pháp y từ Journal/Error Log, đóng băng Monit/Socket & giải phóng đĩa khẩn cấp.
+  ➜ Tầng 1: Phẫu thuật cấu hình rác, gỡ rào bộ nhớ Systemd (LimitAS/MemoryMax), sửa quyền Socket/SELinux & chuẩn hóa RAM.
+  ➜ Tầng 2: Cách ly có sao lưu các file điều phối hỏng (tc.log, ib_buffer_pool, aria_log) không ảnh hưởng Redo Log.
+  ➜ Tầng 3: Khởi động chế độ cách ly bộ đệm InnoDB & tự động rà soát sửa bảng (mariadb-check --auto-repair).
+  ➜ Tầng 4: Leo thang innodb_force_recovery từ cấp 1 đến cấp 6 (kèm khóa cứng skip-networking bảo mật).
+  ➜ Tầng 5: Trích xuất dữ liệu khẩn cấp — tự động chuyển sang Phẫu thuật Cứu từng Bảng (Per-Table Salvage) nếu có bảng rách B-Tree làm sập tiến trình dump giữa chừng.
+  ➜ Tầng 6: Gỡ bỏ cờ cấp cứu, khởi tạo mới 100% lõi ibdata1/ib_logfile0 sạch, khôi phục toàn bộ Website/Subfolder/Grants và đồng bộ Schema.
 
-
-# ==============================================================================
-# BƯỚC 2: PHẪU THUẬT CẤU HÌNH RÁC (Tiêu diệt cấu hình ngáo 8TB & Cờ cấp cứu)
-# ==============================================================================
-echo -e "${C_CYAN}[Bước 2]${C_RESET} Quét và tiêu diệt cấu hình rác gây ngẽn RAM..."
-
-# Tìm và xóa toàn bộ các dòng chứa "innodb_force_recovery" và buffer pool cũ trên cả RHEL lẫn Ubuntu
-for cnf_target in /etc/my.cnf /etc/my.cnf.d /etc/mysql/mariadb.conf.d; do
-  [[ -e "$cnf_target" ]] || continue
-  find "$cnf_target" -type f -exec sed -i -E '/innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size/Id' {} + 2>/dev/null || true
-done
-
-
-# ==============================================================================
-# BƯỚC 3: KÊ ĐƠN THUỐC MỚI (Tự động tính toán RAM chuẩn cho VPS, an toàn từ 512MB RAM)
-# ==============================================================================
-total_ram_kb=0
-while IFS=': ' read -r k v _; do
-  if [[ "$k" == "MemTotal" ]]; then
-    total_ram_kb="$v"
-    break
-  fi
-done </proc/meminfo
-total_ram_mb=$((total_ram_kb / 1024))
-
-if (( total_ram_mb < 1024 )); then
-  POOL_SIZE_VAL="128M"
-elif (( total_ram_mb < 2048 )); then
-  POOL_SIZE_VAL="256M"
-else
-  POOL_SIZE_VAL="$((total_ram_mb / 2))M"
-fi
-
-echo -e "   ${C_GREEN}➜ Phát hiện hệ thống có ${total_ram_mb}MB RAM. Thiết lập Buffer Pool: ${POOL_SIZE_VAL}${C_RESET}"
-
-# Xác định thư mục cấu hình MariaDB theo OS (Ubuntu/Debian vs RHEL/AlmaLinux)
-if [[ -d /etc/mysql/mariadb.conf.d ]]; then
-  mariadb_conf_dir="/etc/mysql/mariadb.conf.d"
-else
-  mariadb_conf_dir="/etc/my.cnf.d"
-  mkdir -p "$mariadb_conf_dir"
-fi
-
-# Đóng gói cấu hình quyền lực cao nhất để ép MariaDB nghe lời
-cat > "${mariadb_conf_dir}/zz_wptt_ram_fix.cnf" <<EOF
-[mysqld]
-innodb_buffer_pool_size = ${POOL_SIZE_VAL}
+  Tham số hỗ trợ khi chạy qua CLI:
+  - --dry-run : Chẩn đoán nguyên nhân sập MariaDB, kiểm tra RAM/Disk/Config mà không thay đổi hệ thống.
+  - --auto    : Chạy cấp cứu tự động không hỏi xác nhận (dùng khi gọi từ CLI khẩn cấp).
 EOF
+}
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+set -Eeuo pipefail
 
-# ==============================================================================
-# BƯỚC 4: THÁO GỠ VÒNG KIM CÔ CỦA SYSTEMD
-# ==============================================================================
-echo -e "👉 ${C_CYAN}[Bước 4]${C_RESET} Phá bỏ các rào cản RAM ảo của Kernel/Systemd..."
-
-# Tạo thư mục dự phòng thay vì xóa vĩnh viễn (Phòng hờ rủi ro)
-mkdir -p /var/lib/wptt_mariadb_systemd_backup
-# Di dời các file Drop-in (thường chứa LimitAS, oom-protect) cản trở MariaDB xin RAM
-mv /etc/systemd/system/mariadb.service.d/*.conf /var/lib/wptt_mariadb_systemd_backup/ 2>/dev/null
-
-# Cực kỳ quan trọng: Bắt Linux nạp lại thiết lập để nhận diện đã gỡ giới hạn
-systemctl daemon-reload
-
-
-# ==============================================================================
-# BƯỚC 5: ĐẢM BẢO QUYỀN SỞ HỮU
-# ==============================================================================
-echo -e "${C_CYAN}[Bước 5]${C_RESET} Cấp lại quyền sở hữu thư mục Database..."
-# Nếu root lỡ chui vào tạo file, đổi về mysql:mysql để MariaDB có quyền đọc/ghi
-chown -hR mysql:mysql /var/lib/mysql
-
-
-# ==============================================================================
-# BƯỚC 6: SỐC ĐIỆN HỒI SINH (LẦN 1)
-# ==============================================================================
-echo -e "${C_CYAN}[Bước 6]${C_RESET} Đang kích hoạt lại MariaDB..."
-systemctl start mariadb
-
-# Kiểm tra xem nó đã "sống" chưa
-if systemctl is-active --quiet mariadb; then
-    echo -e "\n${C_GREEN}✅ TUYỆT VỜI! MariaDB đã sống dậy và khôi phục dữ liệu thành công!${C_RESET}\n"
-    exit 0
+if [[ "${EUID:-$(/usr/bin/id -u)}" -ne 0 ]]; then
+  printf 'Lỗi: Công cụ cấp cứu MariaDB bắt buộc phải chạy dưới quyền root.\n' >&2
+  exit 1
 fi
 
-
-# ==============================================================================
-# BƯỚC 7: KỊCH BẢN TỒI TỆ NHẤT (FILE LOG BỊ HỎNG DO OOM)
-# Nếu Lần 1 thất bại, 99% là file nhật ký (ib_logfile) đã bị hỏng rách lúc sập RAM.
-# ==============================================================================
-echo -e "\n${C_YELLOW}⚠️ Khởi động Lần 1 thất bại (File Log có thể đã hỏng)! Bắt đầu Kịch Bản Khẩn Cấp...${C_RESET}"
-
-systemctl stop mariadb 2>/dev/null
-
-# Tạo thư mục tạm theo thời gian thực để dọn rác
-DIR_BACKUP="/var/lib/wptt_mariadb_logs_$(date +%s)"
-mkdir -p "$DIR_BACKUP"
-
-echo -e "Đang cách ly các file Log bị hỏng vào: $DIR_BACKUP"
-# Chuyển toàn bộ các file tạm, file ghi dở của InnoDB ra chỗ khác để nó tự tái tạo
-mv /var/lib/mysql/ib_logfile* "$DIR_BACKUP"/ 2>/dev/null
-mv /var/lib/mysql/tc.log "$DIR_BACKUP"/ 2>/dev/null
-mv /var/lib/mysql/aria_log* "$DIR_BACKUP"/ 2>/dev/null
-mv /var/lib/mysql/ib_buffer_pool "$DIR_BACKUP"/ 2>/dev/null
-
-# Sốc điện lần 2 (Không còn file log cũ, MariaDB buộc phải sinh file mới tinh)
-echo -e "Đang kích hoạt lại MariaDB (Lần 2)..."
-systemctl start mariadb
-
-if systemctl is-active --quiet mariadb; then
-    echo -e "\n${C_GREEN}✅ THÀNH CÔNG! MariaDB đã tự tái tạo File Log mới và hoạt động trơn tru!${C_RESET}\n"
-else
-    echo -e "\n${C_RED}❌ CẤP CỨU THẤT BẠI! Cấu trúc Core Data (ibdata1) có thể đã tổn thương nặng.${C_RESET}"
-    echo -e "Vui lòng chạy lệnh sau để tìm bệnh chính xác: ${C_YELLOW}journalctl -u mariadb -n 50 --no-pager${C_RESET}\n"
+if ((BASH_VERSINFO[0] < 4)); then
+  printf 'Lỗi: Công cụ yêu cầu Bash phiên bản từ 4.0 trở lên.\n' >&2
+  exit 1
 fi
+
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+fi
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+: "${ngon_ngu:=vi}"
+if [[ -r /etc/wptt/echo-color ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/echo-color 2>/dev/null
+fi
+
+if ! declare -F _runing >/dev/null 2>&1; then
+  _runing() { printf '[...] %s\n' "$1"; }
+  _rundone() { printf '[OK]  %s\n' "$1"; }
+  _runloi() { printf '[ERR] %s\n' "$1" >&2; }
+fi
+if ! declare -F print_border_top >/dev/null 2>&1; then
+  print_border_top() { printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${1:-}" "${C_RESET:-}"; }
+  print_border_mid() { printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${1:-}" "${C_RESET:-}"; }
+  print_border_bot() { printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${1:-}" "${C_RESET:-}"; }
+  center_text() { printf '  %b\n' "$1"; }
+  left_text() { printf '  %b\n' "$1"; }
+fi
+
+: "${C_CYAN:=\033[1;36m}" "${C_YELLOW:=\033[1;33m}" "${C_RED:=\033[1;31m}" "${C_GREEN:=\033[1;32m}" "${C_BOLD_WHITE:=\033[1;97m}" "${C_RESET:=\033[0m}"
+: "${database_admin_username:=wordpressadmin}" "${database_admin_password:=}"
+
+# ==============================================================================
+# BIẾN TRẠNG THÁI CỨU HỘ TOÀN CỤC
+# ==============================================================================
+SESSION_ID="$(printf '%(%Y%m%d_%H%M%S)T' -1)_$$"
+LOG_DIR="/var/log/wptt"
+RESCUE_LOG="${LOG_DIR}/rescue-mariadb.log"
+LOCK_FILE="/etc/wptt/tmp/wptt_rescue_mariadb.lock"
+
+MENU_CALLER=""
+DRY_RUN=0
+AUTO_CONFIRM=0
+LOCK_ACQUIRED=0
+
+OS_FAMILY="" # debian | rhel
+OS_ID=""
+OS_MAJOR=""
+MARIADB_SVC="mariadb.service"
+MARIADB_CONF_DIR=""
+PRIMARY_SERVER_CNF=""
+EPHEMERAL_RESCUE_CNF=""
+MARIADB_SERIES="10.11"
+MARIADB_SOCKET=""
+
+SQL_BIN=""
+DUMP_BIN=""
+CHECK_BIN=""
+UPGRADE_BIN=""
+
+DATADIR="/var/lib/mysql"
+REAL_DATADIR="/var/lib/mysql"
+DATADIR_IS_MOUNT_OR_LINK=0
+
+PREV_REMOTE_ACTIVE=0
+PREV_PORT="3306"
+PREV_BIND_ADDR="0.0.0.0"
+STUCK_FORCE_RECOVERY_IN_CNF=0
+
+ADMIN_DB_USER=""
+ADMIN_DB_PASS=""
+AUTH_USING_UNIX_SOCKET=0
+RECOVERY_SKIP_GRANTS=0
+ACTIVE_FORCE_LEVEL=0
+
+TEMP_CNF_ROOT=""
+SESSION_TMP_DIR=""
+VAULT_BASE_DIR="/var/lib/wptt_mariadb_rescue"
+SESSION_VAULT_DIR=""
+RESCUE_DUMP_DIR=""
+CRASHED_DATADIR_ARCHIVE=""
+
+MONIT_WAS_RUNNING=0
+SOCKET_UNIT=""
+SOCKET_WAS_ACTIVE=0
+CURRENT_TASK=""
+
+FORENSIC_SUMMARY=""
+FORENSIC_ARIA_HIT=0
+RESCUED_AT_STAGE=""
+
+declare -a RESCUED_DBS=()
+declare -a PARTIAL_SALVAGED_TABLES=()
+declare -a FAILED_SALVAGED_DBS=()
+declare -A DB_DOMAIN_MAP=()
+declare -A REMOTE_ENABLED_USERS=()
+
+# ==============================================================================
+# QUẢN LÝ LOG, KHÓA MUTEX, DỌN CỜ CẤP CỨU TẠM & THOÁT AN TOÀN QUA EXEC
+# ==============================================================================
+init_rescue_workspace() {
+  /bin/mkdir -p -m 700 /etc/wptt/tmp "$LOG_DIR" "$VAULT_BASE_DIR"
+  /bin/chown root:root /etc/wptt/tmp "$LOG_DIR" "$VAULT_BASE_DIR" 2>/dev/null || true
+
+  if [[ -L "$LOCK_FILE" ]]; then
+    /bin/rm -f -- "$LOCK_FILE"
+  fi
+  if [[ -f "$RESCUE_LOG" && ! -L "$RESCUE_LOG" ]]; then
+    local sz=0
+    sz="$(/usr/bin/stat -c '%s' -- "$RESCUE_LOG" 2>/dev/null || printf '0')"
+    if ((sz > 5242880)); then
+      /bin/mv -f -- "$RESCUE_LOG" "${RESCUE_LOG}.1" 2>/dev/null || true
+    fi
+  fi
+  (umask 077 && : >>"$RESCUE_LOG")
+  printf '\n==================== MARIADB RESCUE SESSION %s ====================\n' "$SESSION_ID" >>"$RESCUE_LOG"
+
+  SESSION_TMP_DIR="$(umask 077 && /bin/mktemp -d -p "/etc/wptt/tmp" rescue_mdb_XXXXXX)"
+}
+
+log_detail() {
+  local level="${1:-INFO}"
+  local msg="${2:-}"
+  local ts=""
+  ts="$(printf '%(%F %T)T' -1)"
+  printf '[%s] [%s] [%s] %s\n' "$ts" "$SESSION_ID" "$level" "$msg" >>"$RESCUE_LOG" 2>/dev/null || true
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "$level" "Rescue MariaDB: ${msg}" 2>/dev/null || true
+  fi
+}
+
+is_safe_datadir_path() {
+  local p="${1:-}"
+  [[ -n "$p" && "$p" == /* && -d "$p" ]] || return 1
+  case "$p" in
+    /|/bin*|/boot*|/dev*|/etc*|/home|/lib*|/opt|/proc*|/root*|/run*|/sbin*|/srv|/sys*|/tmp*|/usr|/usr/bin*|/usr/lib*|/usr/local|/usr/sbin*|/var|/var/lib|/var/log*|/var/run*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+remove_ephemeral_rescue_cnf() {
+  if [[ -n "${EPHEMERAL_RESCUE_CNF:-}" && -f "$EPHEMERAL_RESCUE_CNF" && ! -L "$EPHEMERAL_RESCUE_CNF" ]]; then
+    case "$EPHEMERAL_RESCUE_CNF" in
+      */zz_wptt_innodb_rescue.cnf) /bin/rm -f -- "${EPHEMERAL_RESCUE_CNF:?}" ;;
+    esac
+  fi
+  RECOVERY_SKIP_GRANTS=0
+  ACTIVE_FORCE_LEVEL=0
+}
+
+restore_watchdogs() {
+  if [[ "$SOCKET_WAS_ACTIVE" -eq 1 && -n "$SOCKET_UNIT" ]]; then
+    systemctl start "$SOCKET_UNIT" >>"$RESCUE_LOG" 2>&1 200>&- || true
+    SOCKET_WAS_ACTIVE=0
+  fi
+  if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
+    if ! systemctl is-active --quiet monit 2>/dev/null; then
+      systemctl start monit >>"$RESCUE_LOG" 2>&1 200>&- || true
+    fi
+    MONIT_WAS_RUNNING=0
+  fi
+}
+
+release_all_resources() {
+  # Tuyệt đối không bao giờ để sót file cấu hình tạm chứa innodb_force_recovery / skip-grant-tables
+  remove_ephemeral_rescue_cnf
+  ADMIN_DB_PASS=""
+  unset database_admin_password
+
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    case "$TEMP_CNF_ROOT" in
+      /etc/wptt/tmp/wptt_db_*.cnf) /bin/rm -f -- "${TEMP_CNF_ROOT:?}" ;;
+    esac
+    TEMP_CNF_ROOT=""
+  fi
+  if [[ -n "${SESSION_TMP_DIR:-}" && -d "$SESSION_TMP_DIR" ]]; then
+    case "$SESSION_TMP_DIR" in
+      /etc/wptt/tmp/rescue_mdb_*) /bin/rm -rf -- "${SESSION_TMP_DIR:?}" ;;
+    esac
+    SESSION_TMP_DIR=""
+  fi
+  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&- 2>/dev/null || true
+    LOCK_ACQUIRED=0
+  fi
+}
+
+wptt_safe_exit_menu() {
+  local exit_code="${1:-0}"
+  local wait_mode="${2:-}"
+
+  trap - EXIT INT TERM HUP ERR
+  CURRENT_TASK=""
+  restore_watchdogs
+  release_all_resources
+
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    set +e +u
+    if [[ -n "$wait_mode" && -t 0 && "$AUTO_CONFIRM" -eq 0 ]]; then
+      wptt_quay_ve_menu "$MENU_CALLER" "$exit_code" "$wait_mode"
+    else
+      wptt_quay_ve_menu "$MENU_CALLER" "$exit_code"
+    fi
+  fi
+  exit "$exit_code"
+}
+
+on_unexpected_exit() {
+  local rc=$?
+  set +e
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "$CURRENT_TASK" ]]; then
+    local failed_task="$CURRENT_TASK"
+    CURRENT_TASK=""
+    _runloi "$failed_task" || true
+  fi
+  # Nếu thoát bất ngờ khi đang bật cờ force_recovery tạm, dừng lại để không treo DB ở chế độ hỏng nửa vời
+  if [[ "$ACTIVE_FORCE_LEVEL" -gt 0 || "$RECOVERY_SKIP_GRANTS" -eq 1 ]]; then
+    remove_ephemeral_rescue_cnf
+    systemctl stop "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 || true
+  fi
+  restore_watchdogs
+  release_all_resources
+  exit "$rc"
+}
+
+on_signal_abort() {
+  local sig_name="$1"
+  local exit_code="$2"
+  set +e
+  trap - EXIT INT TERM HUP ERR
+  log_detail "WARN" "Tiến trình cứu hộ bị ngắt bởi tín hiệu ${sig_name}"
+  if [[ -n "$CURRENT_TASK" ]]; then
+    local interrupted_task="$CURRENT_TASK"
+    CURRENT_TASK=""
+    _runloi "$interrupted_task" || true
+  fi
+  if [[ "$ACTIVE_FORCE_LEVEL" -gt 0 || "$RECOVERY_SKIP_GRANTS" -eq 1 ]]; then
+    remove_ephemeral_rescue_cnf
+    systemctl stop "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 || true
+  fi
+  restore_watchdogs
+  release_all_resources
+  exit "$exit_code"
+}
+
+# ==============================================================================
+# CÁC HÀM NỀN TẢNG: GHI NGUYÊN TỬ, PARSER KEY=VALUE AN TOÀN & TẠO AUTH CNF
+# ==============================================================================
+wptt_atomic_write_file() {
+  local target_file="${1:?}"
+  local staged_file="${2:?}"
+  local default_mode="${3:-0644}"
+
+  [[ -f "$staged_file" && -s "$staged_file" ]] || return 1
+  [[ ! -L "$target_file" ]] || return 1
+
+  local target_dir=""
+  target_dir="$(/usr/bin/dirname -- "$target_file")"
+  /bin/mkdir -p -- "$target_dir"
+
+  local target_dev="" staged_dev="" swap_file=""
+  target_dev="$(/usr/bin/stat -c '%d' -- "$target_dir" 2>/dev/null || printf '0')"
+  staged_dev="$(/usr/bin/stat -c '%d' -- "$staged_file" 2>/dev/null || printf '1')"
+
+  if [[ "$target_dev" == "$staged_dev" ]]; then
+    swap_file="$staged_file"
+  else
+    swap_file="$(umask 077 && /bin/mktemp -p "$target_dir" ".${target_file##*/}.wptt.XXXXXX")" || return 1
+    /bin/cp -f -- "$staged_file" "$swap_file" || {
+      /bin/rm -f -- "${swap_file:?}"
+      return 1
+    }
+    /bin/rm -f -- "${staged_file:?}"
+  fi
+
+  if [[ -f "$target_file" ]]; then
+    /bin/chmod --reference="$target_file" -- "$swap_file" || true
+    /bin/chown --reference="$target_file" -- "$swap_file" || true
+    if command -v chcon >/dev/null 2>&1; then
+      chcon --reference="$target_file" -- "$swap_file" 2>/dev/null || true
+    fi
+  else
+    /bin/chmod "$default_mode" -- "$swap_file"
+    /bin/chown root:root -- "$swap_file"
+  fi
+
+  /bin/sync "$swap_file" 2>/dev/null || true
+  /bin/mv -Tf -- "$swap_file" "$target_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "$target_file" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+wptt_read_kv_safe() {
+  local conf_file="${1:-}"
+  local target_key="${2:-}"
+  [[ -n "$conf_file" && -f "$conf_file" && ! -L "$conf_file" ]] || return 1
+
+  local file_uid=""
+  file_uid="$(/usr/bin/stat -c '%u' -- "$conf_file" 2>/dev/null || printf '1')"
+  [[ "$file_uid" == "0" ]] || return 1
+
+  local line k v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "${line:0:1}" == "#" || "$line" != *"="* ]] && continue
+    k="${line%%=*}"
+    v="${line#*=}"
+    k="${k%"${k##*[![:space:]]}"}"
+    v="${v%$'\r'}"
+    [[ "$k" == "$target_key" ]] || continue
+    if [[ "$v" == \"*\" && "${#v}" -ge 2 ]]; then
+      v="${v#\"}"
+      v="${v%\"}"
+    elif [[ "$v" == \'*\' && "${#v}" -ge 2 ]]; then
+      v="${v#\'}"
+      v="${v%\'}"
+    fi
+    printf '%s' "$v"
+    return 0
+  done <"$conf_file"
+  return 1
+}
+
+# Chỉ đặt user & password trong [client] để tương thích 100% với cả mariadb, mariadb-check, mariadb-upgrade
+create_secure_auth_cnf() {
+  local db_user="${1:-wordpressadmin}"
+  local db_pass="${2:-}"
+  local no_pass_mode="${3:-0}"
+
+  local esc_user="${db_user//\\/\\\\}"
+  esc_user="${esc_user//\"/\\\"}"
+  local esc_pass="${db_pass//\\/\\\\}"
+  esc_pass="${esc_pass//\"/\\\"}"
+
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    /bin/rm -f -- "${TEMP_CNF_ROOT:?}"
+  fi
+  TEMP_CNF_ROOT="$(umask 077 && /bin/mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)" || return 1
+
+  if [[ "$no_pass_mode" -eq 1 ]]; then
+    printf '[client]\nuser="%s"\n' "$esc_user" >"$TEMP_CNF_ROOT"
+  else
+    printf '[client]\nuser="%s"\npassword="%s"\n' "$esc_user" "$esc_pass" >"$TEMP_CNF_ROOT"
+  fi
+}
+
+# ==============================================================================
+# NHẬN DIỆN MÔI TRƯỜNG OS, CÔNG CỤ MARIADB & CHẨN ĐOÁN PHÁP Y (FORENSICS)
+# ==============================================================================
+detect_os_and_mariadb_env() {
+  [[ -r /etc/os-release ]] || return 1
+
+  local os_like="" ver_id=""
+  OS_ID="$(awk -F= '/^ID=/{gsub(/["'\'']/, "", $2); print tolower($2)}' /etc/os-release)"
+  os_like="$(awk -F= '/^ID_LIKE=/{gsub(/["'\'']/, "", $2); print tolower($2)}' /etc/os-release)"
+  ver_id="$(awk -F= '/^VERSION_ID=/{gsub(/["'\'']/, "", $2); print $2}' /etc/os-release)"
+  OS_MAJOR="${ver_id%%.*}"
+
+  if ! systemctl list-unit-files mariadb.service >/dev/null 2>&1 &&
+    systemctl list-unit-files mysql.service >/dev/null 2>&1; then
+    MARIADB_SVC="mysql.service"
+  fi
+
+  if [[ "$OS_ID" == "ubuntu" || "$OS_ID" == "debian" || "$os_like" == *"debian"* || "$os_like" == *"ubuntu"* ]]; then
+    OS_FAMILY="debian"
+    MARIADB_CONF_DIR="/etc/mysql/mariadb.conf.d"
+    [[ -d "$MARIADB_CONF_DIR" ]] || MARIADB_CONF_DIR="/etc/mysql/conf.d"
+    /bin/mkdir -p -m 755 -- "$MARIADB_CONF_DIR"
+    if [[ -f /etc/mysql/mariadb.conf.d/50-server.cnf ]]; then
+      PRIMARY_SERVER_CNF="/etc/mysql/mariadb.conf.d/50-server.cnf"
+    elif [[ -f /etc/mysql/my.cnf ]]; then
+      PRIMARY_SERVER_CNF="/etc/mysql/my.cnf"
+    else
+      PRIMARY_SERVER_CNF="${MARIADB_CONF_DIR}/50-server.cnf"
+    fi
+  else
+    OS_FAMILY="rhel"
+    MARIADB_CONF_DIR="/etc/my.cnf.d"
+    /bin/mkdir -p -m 755 -- "$MARIADB_CONF_DIR"
+    if [[ -f /etc/my.cnf.d/server.cnf ]]; then
+      PRIMARY_SERVER_CNF="/etc/my.cnf.d/server.cnf"
+    elif [[ -f /etc/my.cnf.d/mariadb-server.cnf ]]; then
+      PRIMARY_SERVER_CNF="/etc/my.cnf.d/mariadb-server.cnf"
+    else
+      PRIMARY_SERVER_CNF="/etc/my.cnf.d/server.cnf"
+    fi
+  fi
+  EPHEMERAL_RESCUE_CNF="${MARIADB_CONF_DIR}/zz_wptt_innodb_rescue.cnf"
+
+  if command -v mariadb >/dev/null 2>&1; then
+    SQL_BIN="$(command -v mariadb)"
+  elif command -v mysql >/dev/null 2>&1; then
+    SQL_BIN="$(command -v mysql)"
+  else
+    return 1
+  fi
+
+  if command -v mariadb-dump >/dev/null 2>&1; then
+    DUMP_BIN="$(command -v mariadb-dump)"
+  elif command -v mysqldump >/dev/null 2>&1; then
+    DUMP_BIN="$(command -v mysqldump)"
+  fi
+
+  if command -v mariadb-check >/dev/null 2>&1; then
+    CHECK_BIN="$(command -v mariadb-check)"
+  elif command -v mysqlcheck >/dev/null 2>&1; then
+    CHECK_BIN="$(command -v mysqlcheck)"
+  fi
+
+  if command -v mariadb-upgrade >/dev/null 2>&1; then
+    UPGRADE_BIN="$(command -v mariadb-upgrade)"
+  elif command -v mysql_upgrade >/dev/null 2>&1; then
+    UPGRADE_BIN="$(command -v mysql_upgrade)"
+  fi
+
+  local bin_cand ver_out=""
+  for bin_cand in "$(command -v mariadbd 2>/dev/null || true)" /usr/sbin/mariadbd /usr/libexec/mariadbd "$(command -v mysqld 2>/dev/null || true)" /usr/sbin/mysqld; do
+    if [[ -n "$bin_cand" && -x "$bin_cand" ]]; then
+      ver_out="$("$bin_cand" --version 2>/dev/null || true)"
+      if [[ "$ver_out" =~ ([0-9]+\.[0-9]+)\.[0-9]+-MariaDB ]]; then
+        MARIADB_SERIES="${BASH_REMATCH[1]}"
+        break
+      fi
+    fi
+  done
+  return 0
+}
+
+inspect_all_existing_configs() {
+  local -a cnf_list=()
+  local cdir cfile
+  for cfile in /etc/my.cnf /etc/mysql/my.cnf; do
+    [[ -f "$cfile" && ! -L "$cfile" ]] && cnf_list+=("$cfile")
+  done
+  shopt -s nullglob
+  for cdir in /etc/my.cnf.d /etc/mysql/conf.d /etc/mysql/mariadb.conf.d; do
+    [[ -d "$cdir" ]] || continue
+    for cfile in "$cdir"/*.cnf; do
+      [[ -f "$cfile" && ! -L "$cfile" ]] && cnf_list+=("$cfile")
+    done
+  done
+  shopt -u nullglob
+
+  ((${#cnf_list[@]} > 0)) || return 0
+
+  local parsed=""
+  parsed="$(awk '
+    BEGIN { in_srv = 0; skip_net = 0; port = ""; bind_addr = ""; ddir = ""; sock = ""; stuck_fr = 0 }
+    FNR == 1 { in_srv = 0 }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || line ~ /^[#;]/) next
+      if (line ~ /^\[[^]]+\]/) {
+        sec = tolower(line)
+        sub(/^\[/, "", sec); sub(/\].*$/, "", sec)
+        in_srv = (sec == "mysqld" || sec == "mariadbd" || sec == "server" || sec ~ /^mariadb/) ? 1 : 0
+        next
+      }
+      if (!in_srv) next
+      sub(/[[:space:]]+[#;].*$/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      low = tolower(line)
+      if (low ~ /^skip[-_]networking([[:space:]]*(=[[:space:]]*(1|on|true|yes))?)?$/) {
+        skip_net = 1
+      } else if (low ~ /^skip[-_]networking[[:space:]]*=[[:space:]]*(0|off|false|no)$/) {
+        skip_net = 0
+      } else if (low ~ /^port[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        if (val ~ /^[0-9]+$/) port = val
+      } else if (low ~ /^bind[-_]address[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        bind_addr = val
+      } else if (low ~ /^datadir[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        ddir = val
+      } else if (low ~ /^socket[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        sock = val
+      } else if (low ~ /^innodb_force_recovery[[:space:]]*=/) {
+        val = line; sub(/^[^=]+=[[:space:]]*/, "", val); gsub(/["'\''[:space:]]/, "", val)
+        if (val ~ /^[1-6]$/) stuck_fr = val
+      }
+    }
+    END {
+      remote_on = 0
+      if (skip_net == 0 && bind_addr != "" && bind_addr != "127.0.0.1" && bind_addr != "::1" && tolower(bind_addr) != "localhost") {
+        remote_on = 1
+      }
+      printf "%d|%s|%s|%s|%s|%d\n", remote_on, port, bind_addr, ddir, sock, stuck_fr
+    }
+  ' "${cnf_list[@]}")"
+
+  local cfg_ddir="" cfg_sock=""
+  IFS='|' read -r PREV_REMOTE_ACTIVE PREV_PORT PREV_BIND_ADDR cfg_ddir cfg_sock STUCK_FORCE_RECOVERY_IN_CNF <<<"$parsed"
+  [[ -z "$PREV_PORT" ]] && PREV_PORT="3306"
+  [[ -z "$PREV_BIND_ADDR" ]] && PREV_BIND_ADDR="0.0.0.0"
+  [[ -n "$cfg_sock" ]] && MARIADB_SOCKET="$cfg_sock"
+
+  if [[ -n "$cfg_ddir" ]]; then
+    local resolved=""
+    resolved="$(/usr/bin/readlink -f -- "${cfg_ddir%/}" 2>/dev/null || printf '')"
+    if is_safe_datadir_path "$resolved"; then
+      DATADIR="${cfg_ddir%/}"
+      REAL_DATADIR="$resolved"
+    fi
+  fi
+  if ! is_safe_datadir_path "$REAL_DATADIR"; then
+    DATADIR="/var/lib/mysql"
+    REAL_DATADIR="$(/usr/bin/readlink -f -- "/var/lib/mysql" 2>/dev/null || printf '/var/lib/mysql')"
+  fi
+
+  if [[ -L "$DATADIR" ]] || (command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$REAL_DATADIR" 2>/dev/null); then
+    DATADIR_IS_MOUNT_OR_LINK=1
+  fi
+}
+
+read_ram_and_swap_mb() {
+  local key val _unit total_kb=0 avail_kb=0 free_kb=0 buf_kb=0 cache_kb=0 swap_free_kb=0
+  while read -r key val _unit; do
+    case "$key" in
+      MemTotal:) total_kb="$val" ;;
+      MemAvailable:) avail_kb="$val" ;;
+      MemFree:) free_kb="$val" ;;
+      Buffers:) buf_kb="$val" ;;
+      Cached:) cache_kb="$val" ;;
+      SwapFree:) swap_free_kb="$val" ;;
+    esac
+  done </proc/meminfo
+  ((avail_kb == 0)) && avail_kb=$((free_kb + buf_kb + cache_kb))
+  printf '%d|%d|%d\n' "$((total_kb / 1024))" "$((avail_kb / 1024))" "$((swap_free_kb / 1024))"
+}
+
+analyze_crash_forensics() {
+  local -a reasons=()
+  local journal_tail="" kern_tail="" err_file_tail="" combined=""
+
+  journal_tail="$(journalctl -u "$MARIADB_SVC" --no-pager -n 120 2>/dev/null || true)"
+  kern_tail="$(journalctl -k --no-pager -n 120 2>/dev/null || dmesg 2>/dev/null | tail -n 120 || true)"
+
+  local err_cand
+  shopt -s nullglob
+  for err_cand in /var/log/mariadb/mariadb.log /var/log/mysql/error.log "${REAL_DATADIR}"/*.err; do
+    if [[ -f "$err_cand" && ! -L "$err_cand" ]]; then
+      err_file_tail+=$'\n'"$(tail -n 80 "$err_cand" 2>/dev/null || true)"
+    fi
+  done
+  shopt -u nullglob
+
+  combined="${journal_tail}"$'\n'"${kern_tail}"$'\n'"${err_file_tail}"
+
+  local free_data_mb=0 total_ino=0 free_ino=0
+  free_data_mb="$(LC_ALL=C df -Pm -- "$REAL_DATADIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  [[ "$free_data_mb" =~ ^[0-9]+$ ]] || free_data_mb=9999
+  IFS='|' read -r total_ino free_ino < <(LC_ALL=C df -Pi -- "$REAL_DATADIR" 2>/dev/null | awk 'NR==2 {print $2 "|" $4}' || printf '0|99999')
+  [[ "$total_ino" =~ ^[0-9]+$ ]] || total_ino=0
+  [[ "$free_ino" =~ ^[0-9]+$ ]] || free_ino=99999
+
+  if ((free_data_mb < 100)) || [[ "$combined" == *"No space left on device"* || "$combined" == *"Errcode: 28"* || "$combined" == *"errno: 28"* ]]; then
+    reasons+=("Đầy ổ cứng nghiêm trọng (Trống ${free_data_mb}MB - Lỗi Errcode 28)")
+  fi
+  if ((total_ino > 0 && free_ino < 1000)); then
+    reasons+=("Cạn kiệt Inodes trên phân vùng dữ liệu (Còn ${free_ino} Inodes)")
+  fi
+  if [[ "$combined" =~ (Out\ of\ memory.*(mariadbd|mysqld)|oom-kill.*(mariadbd|mysqld)|Cannot\ allocate\ memory|mmap\(.*\)\ failed) ]]; then
+    reasons+=("Sập RAM / OOM Killer hoặc Buffer Pool vượt quá bộ nhớ vật lý")
+  fi
+  if [[ "$STUCK_FORCE_RECOVERY_IN_CNF" -gt 0 ]]; then
+    reasons+=("Đang bị kẹt cờ cấp cứu innodb_force_recovery=${STUCK_FORCE_RECOVERY_IN_CNF} trong cấu hình")
+  fi
+  if [[ "$combined" =~ (unknown\ variable|unknown\ option|Failed\ to\ parse) ]]; then
+    reasons+=("Lỗi cú pháp hoặc tham số rác không hợp lệ trong my.cnf")
+  fi
+  if [[ -f "${REAL_DATADIR}/tc.log" && ! -s "${REAL_DATADIR}/tc.log" ]] ||
+    [[ "$combined" == *"Can't init tc log"* || "$combined" == *"Bad magic header in tc log"* ]]; then
+    reasons+=("Hỏng file điều phối giao dịch 2 pha (tc.log rỗng hoặc vỡ header)")
+  fi
+  if [[ "$combined" =~ (Aria\ engine.*failed|aria_log_control|Aria\ recovery\ failed) ]]; then
+    FORENSIC_ARIA_HIT=1
+    reasons+=("Hỏng nhật ký bảng hệ thống Aria (aria_log_control)")
+  fi
+  if [[ "$combined" =~ (Database\ page\ corruption|InnoDB:\ Corruption|page\ LSN|Upgrade\ after\ a\ crash\ is\ not\ supported|ibdata1|fut0lst|Assertion\ failure.*innodb|InnoDB:\ Plugin\ initialization\ aborted) ]]; then
+    reasons+=("Tổn thương cấu trúc lõi InnoDB (Trang B-Tree / Undo / Redo Log / ibdata1)")
+  fi
+  if [[ "$combined" =~ (Permission\ denied|Bind\ on\ unix\ socket|Can\'t\ create/write\ to\ file) ]]; then
+    reasons+=("Sai quyền sở hữu thư mục Database / Socket hoặc bị chặn bởi SELinux")
+  fi
+
+  if ((${#reasons[@]} == 0)); then
+    FORENSIC_SUMMARY="Tiến trình MariaDB dừng bất thường (Chưa rõ dấu vết log, cần rà soát tuần tự)"
+  else
+    local IFS='; '
+    FORENSIC_SUMMARY="${reasons[*]}"
+  fi
+  log_detail "INFO" "Kết quả chẩn đoán pháp y: ${FORENSIC_SUMMARY}"
+}
+
+# ==============================================================================
+# CÁC HÀM KẾT NỐI SQL, DỪNG AN TOÀN & KIỂM TRA CHẾ ĐỘ ĐỌC/GHI CHUẨN
+# ==============================================================================
+detect_active_socket() {
+  local s_cand
+  for s_cand in "${MARIADB_SOCKET:-}" /var/lib/mysql/mysql.sock /run/mysqld/mysqld.sock /run/mariadb/mariadb.sock /tmp/mysql.sock; do
+    if [[ -n "$s_cand" && -S "$s_cand" ]]; then
+      MARIADB_SOCKET="$s_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_sql_scalar() {
+  local query="$1"
+  local out=""
+
+  if [[ "$RECOVERY_SKIP_GRANTS" -eq 1 ]]; then
+    detect_active_socket || true
+    local -a sg_cmd=("$SQL_BIN" "--no-defaults" "-u" "root" "-NBe" "$query")
+    [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]] && sg_cmd+=("--socket=${MARIADB_SOCKET}")
+    out="$("${sg_cmd[@]}" 2>/dev/null || true)"
+    printf '%s' "$out"
+    return 0
+  fi
+
+  out="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "$query" 2>/dev/null || true)"
+  if [[ -z "$out" ]]; then
+    detect_active_socket || true
+    if [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]]; then
+      out="$("$SQL_BIN" --defaults-file="$TEMP_CNF_ROOT" --socket="$MARIADB_SOCKET" -NBe "$query" 2>/dev/null || true)"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+wait_for_sql_ready() {
+  local max_tries="${1:-20}"
+  local i res=""
+
+  for ((i = 1; i <= max_tries; i++)); do
+    if [[ "$RECOVERY_SKIP_GRANTS" -eq 1 ]]; then
+      res="$(run_sql_scalar "SELECT 1;")"
+      [[ "$res" == "1" ]] && return 0
+      sleep 1
+      continue
+    fi
+
+    res="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)"
+    if [[ "$res" == "1" ]]; then
+      detect_active_socket || true
+      return 0
+    fi
+
+    detect_active_socket || true
+    if [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]]; then
+      res="$("$SQL_BIN" --defaults-file="$TEMP_CNF_ROOT" --socket="$MARIADB_SOCKET" -NBe "SELECT 1;" 2>/dev/null || true)"
+      if [[ "$res" == "1" ]]; then
+        return 0
+      fi
+    fi
+
+    if [[ "$ADMIN_DB_USER" != "root" && -n "$ADMIN_DB_PASS" ]]; then
+      create_secure_auth_cnf "root" "$ADMIN_DB_PASS" 0
+      res="$("$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)"
+      if [[ "$res" == "1" ]]; then
+        ADMIN_DB_USER="root"
+        detect_active_socket || true
+        return 0
+      fi
+      create_secure_auth_cnf "$ADMIN_DB_USER" "$ADMIN_DB_PASS" 0
+    fi
+
+    res="$("$SQL_BIN" --no-defaults -u root -NBe "SELECT 1;" 2>/dev/null || true)"
+    if [[ "$res" == "1" ]]; then
+      ADMIN_DB_USER="root"
+      AUTH_USING_UNIX_SOCKET=1
+      create_secure_auth_cnf "root" "" 1
+      detect_active_socket || true
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Không bắn SIGKILL (-9) mù quáng: đợi tắt êm qua SIGTERM trước, chỉ SIGKILL khi tiến trình thực sự treo cứng
+stop_mariadb_safely() {
+  systemctl stop "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&- || true
+
+  local i
+  for i in {1..15}; do
+    if ! systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
+      ! pgrep -x "mariadbd" >/dev/null 2>&1 &&
+      ! pgrep -x "mysqld" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ((i == 8)); then
+      pkill -TERM -x "mariadbd" 2>/dev/null || true
+      pkill -TERM -x "mysqld" 2>/dev/null || true
+    fi
+    sleep 1
+  done
+
+  log_detail "WARN" "Tiến trình mariadbd/mysqld bị treo cứng quá 15 giây, buộc thu hồi bằng SIGKILL"
+  pkill -KILL -x "mariadbd" 2>/dev/null || true
+  pkill -KILL -x "mysqld" 2>/dev/null || true
+  sleep 2
+  return 0
+}
+
+# Xác nhận MariaDB thực sự sống ổn định, không tự sập sau 3 giây và đang ở chế độ Đọc/Ghi (innodb_force_recovery = 0)
+start_and_verify_writable_mariadb() {
+  remove_ephemeral_rescue_cnf
+  systemctl reset-failed "$MARIADB_SVC" >/dev/null 2>&1 || true
+  systemctl start "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&- || return 1
+
+  wait_for_sql_ready 20 || return 1
+
+  # Đợi thêm 3 giây để chắc chắn luồng purge nền của InnoDB không bị crash trễ
+  sleep 3
+  systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null || return 1
+  [[ "$(run_sql_scalar "SELECT 1;")" == "1" ]] || return 1
+
+  local fr_val=""
+  fr_val="$(run_sql_scalar "SELECT @@innodb_force_recovery;")"
+  [[ "$fr_val" == "0" ]]
+}
+
+run_online_table_repair() {
+  [[ -n "$CHECK_BIN" ]] || return 0
+  local task_chk="Rà soát và tự động sửa lỗi bảng hệ thống / MyISAM / Aria"
+  CURRENT_TASK="$task_chk"
+  _runing "$task_chk"
+
+  local -a chk_cmd=("$CHECK_BIN" "--defaults-extra-file=${TEMP_CNF_ROOT}" "--all-databases" "--auto-repair" "--force")
+  if ! "${chk_cmd[@]}" >>"$RESCUE_LOG" 2>&1; then
+    detect_active_socket || true
+    if [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]]; then
+      "$CHECK_BIN" --defaults-file="$TEMP_CNF_ROOT" --socket="$MARIADB_SOCKET" --all-databases --auto-repair --force >>"$RESCUE_LOG" 2>&1 || true
+    fi
+  fi
+
+  CURRENT_TASK=""
+  _rundone "$task_chk"
+}
+
+# ==============================================================================
+# TẦNG 0 & TẦNG 1: DỌN ĐĨA KHẨN CẤP, PHẪU THUẬT MY.CNF, GỠ RÀO SYSTEMD & SỬA QUYỀN
+# ==============================================================================
+reclaim_emergency_disk_space_if_full() {
+  local free_root=0 free_data=0
+  free_root="$(LC_ALL=C df -Pm -- / 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  free_data="$(LC_ALL=C df -Pm -- "$REAL_DATADIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  [[ "$free_root" =~ ^[0-9]+$ ]] || free_root=9999
+  [[ "$free_data" =~ ^[0-9]+$ ]] || free_data=9999
+
+  if ((free_root >= 150 && free_data >= 150)); then
+    return 0
+  fi
+
+  local task_vac="Ổ cứng cạn kiệt (${free_data}MB trống) — Giải phóng bộ đệm log hệ thống khẩn cấp"
+  CURRENT_TASK="$task_vac"
+  _runing "$task_vac"
+
+  journalctl --vacuum-size=50M >>"$RESCUE_LOG" 2>&1 || true
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    apt-get clean >>"$RESCUE_LOG" 2>&1 || true
+  else
+    if command -v dnf >/dev/null 2>&1; then
+      dnf clean packages >>"$RESCUE_LOG" 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum clean packages >>"$RESCUE_LOG" 2>&1 || true
+    fi
+  fi
+  find /etc/wptt/tmp -maxdepth 1 -type f -name 'wptt_db_*.cnf' -mtime +1 -delete 2>/dev/null || true
+
+  CURRENT_TASK=""
+  _rundone "$task_vac"
+}
+
+calculate_rescue_ram_profile() {
+  local mem_stats="" total_mb=512 _avail _swap
+  mem_stats="$(read_ram_and_swap_mb)"
+  IFS='|' read -r total_mb _avail _swap <<<"$mem_stats"
+  ((total_mb < 256)) && total_mb=512
+
+  local bp_mb=128 key_mb=16 tmp_mb=32 max_conn=60 perf_schema="ON"
+  if ((total_mb <= 768)); then
+    # VPS 512MB RAM: Giới hạn chặt để chừa RAM cho OpenLiteSpeed + LSPHP + Kernel
+    bp_mb=96
+    key_mb=8
+    tmp_mb=16
+    max_conn=40
+    perf_schema="OFF"
+  elif ((total_mb <= 1536)); then
+    # VPS 1GB RAM
+    bp_mb=256
+    key_mb=16
+    tmp_mb=32
+    max_conn=75
+    perf_schema="OFF"
+  else
+    # VPS >= 2GB RAM: Cấp 25% tổng RAM cho Buffer Pool (tuyệt đối không cấp 50% gây tái phát OOM)
+    local ram_gb=$((total_mb / 1024))
+    ((ram_gb < 1)) && ram_gb=1
+    bp_mb=$((total_mb / 4))
+    key_mb=32
+    tmp_mb=$((ram_gb * 32))
+    ((tmp_mb < 64)) && tmp_mb=64
+    ((tmp_mb > 256)) && tmp_mb=256
+    max_conn=$((ram_gb * 64))
+    ((max_conn < 100)) && max_conn=100
+    ((max_conn > 1000)) && max_conn=1000
+    perf_schema="ON"
+  fi
+
+  printf '%d|%d|%d|%d|%d|%s\n' "$total_mb" "$bp_mb" "$key_mb" "$tmp_mb" "$max_conn" "$perf_schema"
+}
+
+sanitize_and_heal_mariadb_configs() {
+  # 1. Xóa các file override zz_wptt_* cũ để trả quyền điều khiển chuẩn về server.cnf / 50-server.cnf
+  local old_zz
+  shopt -s nullglob
+  for old_zz in \
+    /etc/my.cnf.d/zz_wptt_ram_fix.cnf \
+    /etc/mysql/mariadb.conf.d/zz_wptt_ram_fix.cnf \
+    /etc/mysql/conf.d/zz_wptt_ram_fix.cnf \
+    /etc/my.cnf.d/zz_wptt_innodb_rescue.cnf \
+    /etc/mysql/mariadb.conf.d/zz_wptt_innodb_rescue.cnf \
+    /etc/mysql/conf.d/zz_wptt_innodb_rescue.cnf; do
+    [[ -f "$old_zz" && ! -L "$old_zz" ]] && /bin/rm -f -- "$old_zz"
+  done
+
+  # 2. Quét mọi file .cnf phụ và gỡ bỏ nguyên tử các cờ cấp cứu / buffer pool rác gây xung đột
+  local cdir cfile staged_sub
+  for cfile in /etc/my.cnf /etc/mysql/my.cnf; do
+    if [[ -f "$cfile" && ! -L "$cfile" && "$cfile" != "$PRIMARY_SERVER_CNF" ]]; then
+      if grep -qiE '^[[:space:]]*(innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size)[[:space:]]*=' "$cfile" 2>/dev/null; then
+        staged_sub="${SESSION_TMP_DIR}/clean_${cfile##*/}.$$"
+        awk '
+          tolower($0) ~ /^[[:space:]]*(innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size)[[:space:]]*=/ { next }
+          { print $0 }
+        ' "$cfile" >"$staged_sub"
+        wptt_atomic_write_file "$cfile" "$staged_sub" "0644" || true
+      fi
+    fi
+  done
+
+  for cdir in /etc/my.cnf.d /etc/mysql/conf.d /etc/mysql/mariadb.conf.d; do
+    [[ -d "$cdir" ]] || continue
+    for cfile in "$cdir"/*.cnf; do
+      [[ -f "$cfile" && ! -L "$cfile" && "$cfile" != "$PRIMARY_SERVER_CNF" ]] || continue
+      if grep -qiE '^[[:space:]]*(innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size)[[:space:]]*=' "$cfile" 2>/dev/null; then
+        staged_sub="${SESSION_TMP_DIR}/clean_${cfile##*/}.$$"
+        awk '
+          tolower($0) ~ /^[[:space:]]*(innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size)[[:space:]]*=/ { next }
+          { print $0 }
+        ' "$cfile" >"$staged_sub"
+        wptt_atomic_write_file "$cfile" "$staged_sub" "0644" || true
+      fi
+    done
+  done
+  shopt -u nullglob
+
+  # 3. Tính toán thông số RAM chuẩn chống OOM và ghi nguyên tử vào PRIMARY_SERVER_CNF
+  local profile="" total_mb bp_mb key_mb tmp_mb max_conn perf_schema
+  profile="$(calculate_rescue_ram_profile)"
+  IFS='|' read -r total_mb bp_mb key_mb tmp_mb max_conn perf_schema <<<"$profile"
+
+  local net_block="skip-networking"
+  if [[ "$PREV_REMOTE_ACTIVE" -eq 1 ]]; then
+    net_block="$(printf 'port = %s\nbind-address = %s' "$PREV_PORT" "$PREV_BIND_ADDR")"
+  fi
+
+  local staged_main="${SESSION_TMP_DIR}/primary_server.cnf.staged"
+  if [[ -f "$PRIMARY_SERVER_CNF" && -s "$PRIMARY_SERVER_CNF" ]]; then
+    awk -v net_cfg="$net_block" \
+      -v bp="${bp_mb}M" -v kb="${key_mb}M" -v tt="${tmp_mb}M" \
+      -v mc="$max_conn" -v ps="$perf_schema" '
+      NR == FNR {
+        t = tolower($0); sub(/^[[:space:]]+/, "", t)
+        if (t ~ /^\[mysqld\]([[:space:]]|[#;]|$)/) has_mysqld = 1
+        else if (t ~ /^\[mariadbd\]([[:space:]]|[#;]|$)/) has_mariadbd = 1
+        else if (t ~ /^\[server\]([[:space:]]|[#;]|$)/) has_server = 1
+        next
+      }
+      BEGIN {
+        in_srv = 0; injected = 0; target_sec = "mysqld"
+        if (!has_mysqld) {
+          if (has_mariadbd) target_sec = "mariadbd"
+          else if (has_server) target_sec = "server"
+        }
+      }
+      {
+        raw = $0; trimmed = raw; sub(/^[[:space:]]+/, "", trimmed)
+        if (trimmed ~ /^\[[^]]+\]/) {
+          sec = tolower(trimmed); sub(/^\[/, "", sec); sub(/\].*$/, "", sec)
+          in_srv = (sec == "mysqld" || sec == "mariadbd" || sec == "server") ? 1 : 0
+          print raw
+          if (sec == target_sec && !injected) {
+            print "# --- WPTangToc OLS Enterprise OOM-Safe Tuning ---"
+            print net_cfg
+            print "skip-log-bin"
+            print "skip-name-resolve"
+            print "innodb_file_per_table = 1"
+            printf "innodb_buffer_pool_size = %s\n", bp
+            printf "key_buffer_size = %s\n", kb
+            printf "tmp_table_size = %s\n", tt
+            printf "max_heap_table_size = %s\n", tt
+            printf "max_connections = %s\n", mc
+            if (ps == "OFF") print "performance_schema = OFF"
+            print "max_allowed_packet = 64M"
+            print "wait_timeout = 60"
+            print "interactive_timeout = 60"
+            injected = 1
+          }
+          next
+        }
+        if (trimmed ~ /^# --- WPTangToc OLS Enterprise .* ---$/) next
+        if (in_srv && trimmed != "" && trimmed !~ /^[#;]/) {
+          low = tolower(trimmed); sub(/[[:space:]]+[#;].*$/, "", low)
+          if (low ~ /^(innodb_force_recovery|innodb_buffer_pool_size_max|innodb_buffer_pool_size|innodb_buffer_pool_chunk_size|innodb_purge_threads|skip[-_]grant[-_]tables|skip[-_]networking|port[[:space:]]*=|bind[-_]address|skip[-_]log[-_]bin|skip[-_]name[-_]resolve|key_buffer_size|tmp_table_size|max_heap_table_size|max_connections|performance_schema|max_allowed_packet|wait_timeout|interactive_timeout|query_cache)/) {
+            next
+          }
+        }
+        print raw
+      }
+      END {
+        if (!injected) {
+          print "\n[mysqld]"
+          print "# --- WPTangToc OLS Enterprise OOM-Safe Tuning ---"
+          print net_cfg
+          print "skip-log-bin"
+          print "skip-name-resolve"
+          print "innodb_file_per_table = 1"
+          printf "innodb_buffer_pool_size = %s\n", bp
+          printf "key_buffer_size = %s\n", kb
+          printf "tmp_table_size = %s\n", tt
+          printf "max_heap_table_size = %s\n", tt
+          printf "max_connections = %s\n", mc
+          if (ps == "OFF") print "performance_schema = OFF"
+          print "max_allowed_packet = 64M"
+          print "wait_timeout = 60"
+          print "interactive_timeout = 60"
+        }
+      }
+    ' "$PRIMARY_SERVER_CNF" "$PRIMARY_SERVER_CNF" >"$staged_main"
+  else
+    cat >"$staged_main" <<EOF
+[server]
+
+[mysqld]
+# --- WPTangToc OLS Enterprise OOM-Safe Tuning ---
+datadir = ${REAL_DATADIR}
+${net_block}
+skip-log-bin
+skip-name-resolve
+innodb_file_per_table = 1
+innodb_buffer_pool_size = ${bp_mb}M
+key_buffer_size = ${key_mb}M
+tmp_table_size = ${tmp_mb}M
+max_heap_table_size = ${tmp_mb}M
+max_connections = ${max_conn}
+$([[ "$perf_schema" == "OFF" ]] && printf 'performance_schema = OFF\n')
+max_allowed_packet = 64M
+wait_timeout = 60
+interactive_timeout = 60
+
+[mariadb]
+EOF
+  fi
+
+  wptt_atomic_write_file "$PRIMARY_SERVER_CNF" "$staged_main" "0644"
+}
+
+# Chỉ gỡ bỏ các giới hạn bộ nhớ độc hại (LimitAS, MemoryMax, LD_PRELOAD gãy) trong Systemd drop-in,
+# bảo toàn OOMScoreAdjust và nâng LimitNOFILE=65535
+heal_systemd_memory_cages() {
+  local valid_jemalloc="" cand
+  for cand in /usr/lib64/libjemalloc.so.2 /usr/lib64/libjemalloc.so.1 /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 /usr/lib/aarch64-linux-gnu/libjemalloc.so.2; do
+    if [[ -f "$cand" ]]; then
+      valid_jemalloc="$cand"
+      break
+    fi
+  done
+
+  shopt -s nullglob
+  local dfile staged_d preload_so
+  for dfile in /etc/systemd/system/mariadb.service.d/*.conf /etc/systemd/system/mysql.service.d/*.conf; do
+    [[ -f "$dfile" && ! -L "$dfile" ]] || continue
+    staged_d="${SESSION_TMP_DIR}/dropin_${dfile##*/}.$$"
+    awk '
+      tolower($0) ~ /^[[:space:]]*(limitas|limitdata|limitrss|limitstack|memorymax|memoryhigh|memorylimit|memoryswapmax)[[:space:]]*=/ {
+        print "# [WPTT-RESCUE-DISABLED] " $0
+        next
+      }
+      { print $0 }
+    ' "$dfile" >"$staged_d"
+
+    if grep -qE '^[[:space:]]*Environment=.*LD_PRELOAD=' "$staged_d" 2>/dev/null; then
+      preload_so="$(grep -E '^[[:space:]]*Environment=.*LD_PRELOAD=' "$staged_d" | tail -n 1 | sed -E 's/.*LD_PRELOAD=([^"[:space:]]+).*/\1/' || true)"
+      if [[ -n "$preload_so" && ! -f "$preload_so" ]]; then
+        if [[ -n "$valid_jemalloc" ]]; then
+          sed -i "s|${preload_so}|${valid_jemalloc}|g" "$staged_d"
+        else
+          sed -i -E 's|^([[:space:]]*Environment=.*LD_PRELOAD=.*)|# [WPTT-RESCUE-DISABLED] \1|' "$staged_d"
+        fi
+      fi
+    fi
+    wptt_atomic_write_file "$dfile" "$staged_d" "0644" || true
+  done
+  shopt -u nullglob
+
+  local dropin_dir="/etc/systemd/system/${MARIADB_SVC}.d"
+  /bin/mkdir -p -m 755 -- "$dropin_dir"
+  local lim_staged="${SESSION_TMP_DIR}/wptt-limits.conf.staged"
+  printf '[Service]\nLimitNOFILE=65535\n' >"$lim_staged"
+  wptt_atomic_write_file "${dropin_dir}/wptt-limits.conf" "$lim_staged" "0644" || true
+
+  systemctl daemon-reload >>"$RESCUE_LOG" 2>&1 || true
+}
+
+heal_filesystem_and_selinux() {
+  if id -u mysql >/dev/null 2>&1; then
+    local rdir
+    for rdir in /run/mysqld /var/run/mysqld /run/mariadb /var/run/mariadb; do
+      if [[ "$OS_FAMILY" == "debian" && "$rdir" == *"/mysqld" ]] || [[ -d "$rdir" ]]; then
+        /bin/mkdir -p -m 755 -- "$rdir"
+        /bin/chown mysql:mysql -- "$rdir" 2>/dev/null || true
+      fi
+    done
+
+    if is_safe_datadir_path "$REAL_DATADIR"; then
+      /bin/chown mysql:mysql -- "$REAL_DATADIR" 2>/dev/null || true
+      ionice -c2 -n7 nice -n 10 find "$REAL_DATADIR" -mindepth 1 -maxdepth 2 -not -name 'lost+found' \
+        -exec /bin/chown -h mysql:mysql -- {} + >>"$RESCUE_LOG" 2>&1 || true
+    fi
+  fi
+
+  if ! pgrep -x "mariadbd" >/dev/null 2>&1 && ! pgrep -x "mysqld" >/dev/null 2>&1; then
+    local stale
+    shopt -s nullglob
+    for stale in /var/lib/mysql/mysql.sock /run/mysqld/mysqld.sock /run/mariadb/mariadb.sock /tmp/mysql.sock \
+      /run/mysqld/mysqld.pid /run/mariadb/mariadb.pid "${REAL_DATADIR}"/*.pid; do
+      if [[ -S "$stale" || -f "$stale" ]] && [[ ! -L "$stale" ]]; then
+        /bin/rm -f -- "$stale" 2>/dev/null || true
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -Rv /etc/my* /run/mysqld /run/mariadb >>"$RESCUE_LOG" 2>&1 || true
+    is_safe_datadir_path "$REAL_DATADIR" && restorecon -Rv "$REAL_DATADIR" >>"$RESCUE_LOG" 2>&1 || true
+  fi
+}
+
+# ==============================================================================
+# TẦNG 4, 5, 6: CẤP CỨU INNODB SÂU, PHẪU THUẬT CỨU TỪNG BẢNG & TÁI TẠO SẠCH LÕI
+# ==============================================================================
+write_ephemeral_force_recovery_cnf() {
+  local level="${1:-0}"
+  local use_skip_grants="${2:-0}"
+
+  local staged_er="${SESSION_TMP_DIR}/ephemeral_rescue.cnf"
+  {
+    printf '[mysqld]\n'
+    printf 'skip-networking\n'
+    printf 'innodb_buffer_pool_load_at_startup = OFF\n'
+    printf 'innodb_adaptive_hash_index = OFF\n'
+    printf 'innodb_stats_on_metadata = OFF\n'
+    if ((level >= 1)); then
+      printf 'innodb_force_recovery = %d\n' "$level"
+    fi
+    if ((level >= 2)); then
+      printf 'innodb_purge_threads = 0\n'
+    fi
+    if ((use_skip_grants == 1)); then
+      printf 'skip-grant-tables\n'
+    fi
+  } >"$staged_er"
+
+  wptt_atomic_write_file "$EPHEMERAL_RESCUE_CNF" "$staged_er" "0644"
+  ACTIVE_FORCE_LEVEL="$level"
+  RECOVERY_SKIP_GRANTS="$use_skip_grants"
+}
+
+boot_at_force_recovery_level() {
+  local level="$1"
+  stop_mariadb_safely
+  heal_filesystem_and_selinux
+
+  RECOVERY_SKIP_GRANTS=0
+  if [[ "$AUTH_USING_UNIX_SOCKET" -eq 1 ]]; then
+    create_secure_auth_cnf "root" "" 1
+  else
+    create_secure_auth_cnf "$ADMIN_DB_USER" "$ADMIN_DB_PASS" 0
+  fi
+
+  write_ephemeral_force_recovery_cnf "$level" 0
+  systemctl reset-failed "$MARIADB_SVC" >/dev/null 2>&1 || true
+  if systemctl start "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&-; then
+    if wait_for_sql_ready 15; then
+      log_detail "INFO" "Khởi động cứu hộ thành công tại innodb_force_recovery = ${level}"
+      return 0
+    fi
+
+    # Nếu tiến trình mariadbd đã lên và mở Unix Socket nhưng bảng mysql.global_priv bị hỏng không xác thực được:
+    # Bật dự phòng skip-grant-tables (đã khóa cứng skip-networking 100% nội bộ) để trích xuất dữ liệu
+    if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && detect_active_socket; then
+      log_detail "WARN" "MariaDB đã chạy ở cấp ${level} nhưng lỗi xác thực bảng quyền; chuyển sang chế độ trích xuất cô lập skip-grant-tables"
+      stop_mariadb_safely
+      write_ephemeral_force_recovery_cnf "$level" 1
+      if systemctl start "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&- && wait_for_sql_ready 12; then
+        return 0
+      fi
+    fi
+  fi
+
+  stop_mariadb_safely
+  remove_ephemeral_rescue_cnf
+  return 1
+}
+
+# Tự động hồi sinh lại MariaDB ở cấp force_recovery hiện hành nếu đọc trúng trang B-Tree rách làm mariadbd tự sập giữa lúc dump
+ensure_recovery_instance_alive() {
+  local target_lvl="$1"
+  local target_sg="$2"
+
+  if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && [[ "$(run_sql_scalar "SELECT 1;")" == "1" ]]; then
+    return 0
+  fi
+
+  log_detail "WARN" "Tiến trình mariadbd vừa ngắt do chạm trang hỏng; đang tự động bật lại ở cấp ${target_lvl}..."
+  stop_mariadb_safely
+  heal_filesystem_and_selinux
+  write_ephemeral_force_recovery_cnf "$target_lvl" "$target_sg"
+  systemctl reset-failed "$MARIADB_SVC" >/dev/null 2>&1 || true
+  systemctl start "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&- || return 1
+  wait_for_sql_ready 15
+}
+
+discover_vhost_mapping_and_databases() {
+  local filepath domain
+  shopt -s nullglob
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ -f "$filepath" && ! -L "$filepath" ]] || continue
+    domain="${filepath##*/}"
+    [[ "$domain" == "..conf" || "$domain" == ".conf" ]] && continue
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+    [[ "$domain" == ?*.?* ]] || continue
+
+    DB_Name_web=""
+    wptt_load_vhost_conf "$filepath" 2>/dev/null || continue
+    [[ -n "${DB_Name_web:-}" ]] && DB_DOMAIN_MAP["$DB_Name_web"]="$domain"
+  done
+
+  local sub_dir sub_conf sub_db sub_name parent_dom
+  for sub_dir in /etc/wptt/*-wptt; do
+    [[ -d "$sub_dir" && ! -L "$sub_dir" ]] || continue
+    parent_dom="${sub_dir##*/}"
+    parent_dom="${parent_dom%-wptt}"
+    for sub_conf in "$sub_dir"/.*.conf; do
+      [[ -f "$sub_conf" && ! -L "$sub_conf" ]] || continue
+      sub_name="${sub_conf##*/}"
+      [[ "$sub_name" == "..conf" || "$sub_name" == ".conf" ]] && continue
+      sub_name="${sub_name%.conf}"
+      sub_name="${sub_name#.}"
+      sub_db="$(wptt_read_kv_safe "$sub_conf" "DB_Name_web" || true)"
+      [[ -n "$sub_db" && -z "${DB_DOMAIN_MAP[$sub_db]:-}" ]] && DB_DOMAIN_MAP["$sub_db"]="${parent_dom}/${sub_name}"
+    done
+  done
+  shopt -u nullglob
+
+  RESCUED_DBS=()
+  local raw_db
+  while IFS= read -r raw_db; do
+    [[ -n "$raw_db" ]] || continue
+    case "$raw_db" in
+      mysql | information_schema | performance_schema | sys | "#mysql50#"*) continue ;;
+    esac
+    RESCUED_DBS+=("$raw_db")
+  done < <(run_sql_scalar "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME;")
+
+  # Dự phòng quét trực tiếp thư mục vật lý trong REAL_DATADIR nếu information_schema bị tổn thương
+  if ((${#RESCUED_DBS[@]} == 0)); then
+    local d_path d_name
+    shopt -s nullglob
+    for d_path in "$REAL_DATADIR"/*/; do
+      d_name="${d_path%/}"
+      d_name="${d_name##*/}"
+      case "$d_name" in
+        mysql | performance_schema | sys | lost+found | .* | "#"* ) continue ;;
+      esac
+      [[ "$d_name" =~ ^[a-zA-Z0-9_$-]+$ ]] && RESCUED_DBS+=("$d_name")
+    done
+    shopt -u nullglob
+  fi
+}
+
+export_users_and_grants_best_effort() {
+  local grants_out="${RESCUE_DUMP_DIR}/_rescued_grants.sql"
+  (umask 077 && : >"$grants_out")
+
+  [[ "$RECOVERY_SKIP_GRANTS" -eq 1 ]] && return 0
+
+  local u h esc_u esc_h c_stmt g_line
+  while IFS=$'\t' read -r u h; do
+    [[ -n "$u" && -n "$h" ]] || continue
+    case "$u" in
+      root | mariadb.sys | mysql | mysql.sys | PUBLIC | "$ADMIN_DB_USER") continue ;;
+    esac
+    [[ "$h" == "%" ]] && REMOTE_ENABLED_USERS["$u"]=1
+
+    esc_u="${u//\\/\\\\}"; esc_u="${esc_u//\'/\'\'}"
+    esc_h="${h//\\/\\\\}"; esc_h="${esc_h//\'/\'\'}"
+
+    c_stmt="$(run_sql_scalar "SHOW CREATE USER '${esc_u}'@'${esc_h}';")"
+    if [[ -n "$c_stmt" ]]; then
+      c_stmt="${c_stmt/#CREATE USER /CREATE USER IF NOT EXISTS }"
+      printf '%s;\n' "$c_stmt" >>"$grants_out"
+    fi
+    while IFS= read -r g_line; do
+      [[ -n "$g_line" ]] && printf '%s;\n' "$g_line" >>"$grants_out"
+    done < <(run_sql_scalar "SHOW GRANTS FOR '${esc_u}'@'${esc_h}';")
+  done < <(run_sql_scalar "SELECT User, Host FROM mysql.user WHERE User != '';")
+
+  printf 'FLUSH PRIVILEGES;\n' >>"$grants_out"
+}
+
+run_mysqldump_cmd() {
+  local extra_flags_mode="$1" # tx | lockless | nodata
+  local db_name="$2"
+  local tbl_name="${3:-}"
+
+  local -a cmd=("$DUMP_BIN")
+  if [[ "$RECOVERY_SKIP_GRANTS" -eq 1 ]]; then
+    detect_active_socket || true
+    cmd+=("--no-defaults" "-u" "root")
+    [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]] && cmd+=("--socket=${MARIADB_SOCKET}")
+  else
+    cmd+=("--defaults-extra-file=${TEMP_CNF_ROOT}")
+  fi
+
+  cmd+=("--max-allowed-packet=512M" "--default-character-set=utf8mb4" "--quick" "--hex-blob")
+
+  case "$extra_flags_mode" in
+    tx)
+      cmd+=("--single-transaction" "--routines" "--events" "--triggers")
+      ;;
+    lockless)
+      cmd+=("--skip-lock-tables" "--force")
+      [[ -z "$tbl_name" ]] && cmd+=("--routines" "--triggers")
+      ;;
+    nodata)
+      cmd+=("--skip-lock-tables" "--no-data")
+      ;;
+  esac
+
+  cmd+=("--" "$db_name")
+  [[ -n "$tbl_name" ]] && cmd+=("$tbl_name")
+
+  ionice -c2 -n7 nice -n 10 "${cmd[@]}" 2>>"$RESCUE_LOG"
+}
+
+# Trích xuất 1 Database: tự động chuyển từ Full Dump -> Lockless Dump -> Phẫu thuật Cứu từng Bảng (Per-Table Salvage)
+extract_database_with_surgical_fallback() {
+  local db_name="$1"
+  local active_lvl="$2"
+  local active_sg="$3"
+  local label="${DB_DOMAIN_MAP[$db_name]:-$db_name}"
+  local task_ex="Trích xuất cứu hộ Database: ${label} (${db_name})"
+
+  CURRENT_TASK="$task_ex"
+  _runing "$task_ex"
+
+  if [[ ! "$db_name" =~ ^[a-zA-Z0-9_$-]+$ ]]; then
+    CURRENT_TASK=""
+    _runloi "$task_ex" || true
+    return 1
+  fi
+
+  ensure_recovery_instance_alive "$active_lvl" "$active_sg" || {
+    CURRENT_TASK=""
+    _runloi "$task_ex" || true
+    return 1
+  }
+
+  local db_out_file="${RESCUE_DUMP_DIR}/${db_name}.sql"
+  local use_gzip=0
+  if command -v gzip >/dev/null 2>&1; then
+    use_gzip=1
+    db_out_file="${RESCUE_DUMP_DIR}/${db_name}.sql.gz"
+  fi
+
+  # Thử 1: Dump giao dịch nguyên vẹn (chỉ áp dụng hiệu quả ở cấp force_recovery <= 3)
+  local dump_ok=0 tail_str=""
+  if ((active_lvl <= 3)); then
+    if [[ "$use_gzip" -eq 1 ]]; then
+      if (umask 077 && set -o pipefail && run_mysqldump_cmd "tx" "$db_name" | gzip -c >"$db_out_file") &&
+        [[ -s "$db_out_file" ]] && gzip -t "$db_out_file" >/dev/null 2>&1; then
+        tail_str="$(gzip -dc "$db_out_file" 2>/dev/null | tail -n 5 || true)"
+        [[ "$tail_str" == *"Dump completed"* ]] && dump_ok=1
+      fi
+    else
+      if (umask 077 && run_mysqldump_cmd "tx" "$db_name" >"$db_out_file") && [[ -s "$db_out_file" ]]; then
+        tail_str="$(tail -n 5 "$db_out_file" 2>/dev/null || true)"
+        [[ "$tail_str" == *"Dump completed"* ]] && dump_ok=1
+      fi
+    fi
+  fi
+
+  # Thử 2: Dump chế độ không khóa bảng (Lockless — tương thích với force_recovery 4, 5, 6)
+  if [[ "$dump_ok" -eq 0 ]]; then
+    ensure_recovery_instance_alive "$active_lvl" "$active_sg" || true
+    if [[ "$use_gzip" -eq 1 ]]; then
+      if (umask 077 && set -o pipefail && run_mysqldump_cmd "lockless" "$db_name" | gzip -c >"$db_out_file") &&
+        [[ -s "$db_out_file" ]] && gzip -t "$db_out_file" >/dev/null 2>&1; then
+        tail_str="$(gzip -dc "$db_out_file" 2>/dev/null | tail -n 5 || true)"
+        [[ "$tail_str" == *"Dump completed"* ]] && dump_ok=1
+      fi
+    else
+      if (umask 077 && run_mysqldump_cmd "lockless" "$db_name" >"$db_out_file") && [[ -s "$db_out_file" ]]; then
+        tail_str="$(tail -n 5 "$db_out_file" 2>/dev/null || true)"
+        [[ "$tail_str" == *"Dump completed"* ]] && dump_ok=1
+      fi
+    fi
+  fi
+
+  if [[ "$dump_ok" -eq 1 ]]; then
+    CURRENT_TASK=""
+    _rundone "$task_ex"
+    return 0
+  fi
+
+  # Thử 3: PHẪU THUẬT CỨU TỪNG BẢNG (Per-Table Surgical Salvage)
+  # Khi có 1 bảng rách trang B-Tree làm sập tiến trình mariadbd giữa chừng, tự hồi sinh DB và cứu toàn bộ bảng còn lại!
+  log_detail "WARN" "Dump toàn khối ${db_name} bị ngắt, kích hoạt chế độ Phẫu thuật Cứu từng Bảng (Per-Table Salvage)..."
+  /bin/rm -f -- "$db_out_file"
+  ensure_recovery_instance_alive "$active_lvl" "$active_sg" || {
+    CURRENT_TASK=""
+    _runloi "$task_ex" || true
+    return 1
+  }
+
+  local -a tables=()
+  mapfile -t tables < <(run_sql_scalar "SHOW TABLES FROM \`${db_name}\`;")
+  if ((${#tables[@]} == 0)); then
+    # Database rỗng (0 bảng): tạo file SQL hợp lệ rỗng để tái tạo schema sạch ở Tầng 6
+    (umask 077 && printf '-- Empty database %s\n' "$db_name" >"${RESCUE_DUMP_DIR}/${db_name}.sql")
+    CURRENT_TASK=""
+    _rundone "$task_ex"
+    return 0
+  fi
+
+  local raw_salvage_sql="${RESCUE_DUMP_DIR}/${db_name}.sql"
+  local single_tbl_tmp="${SESSION_TMP_DIR}/tbl_salvage.sql"
+  (umask 077 && printf 'SET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE="NO_AUTO_VALUE_ON_ZERO";\n' >"$raw_salvage_sql")
+
+  local salvaged_count=0 tbl
+  for tbl in "${tables[@]}"; do
+    [[ -n "$tbl" ]] || continue
+    ensure_recovery_instance_alive "$active_lvl" "$active_sg" || break
+
+    if (umask 077 && run_mysqldump_cmd "lockless" "$db_name" "$tbl" >"$single_tbl_tmp") &&
+      grep -q "Dump completed" "$single_tbl_tmp" 2>/dev/null; then
+      /bin/cat -- "$single_tbl_tmp" >>"$raw_salvage_sql"
+      salvaged_count=$((salvaged_count + 1))
+    else
+      # Bảng này làm crash mariadbd khi quét trang dữ liệu: hồi sinh mariadbd và giữ lại khung CREATE TABLE (--no-data)
+      log_detail "WARN" "Bảng ${db_name}.${tbl} bị hỏng trang vật lý nặng; bảo toàn khung cấu trúc bảng (--no-data)"
+      PARTIAL_SALVAGED_TABLES+=("${db_name}.${tbl}")
+      ensure_recovery_instance_alive "$active_lvl" "$active_sg" || break
+      if (umask 077 && run_mysqldump_cmd "nodata" "$db_name" "$tbl" >"$single_tbl_tmp") && [[ -s "$single_tbl_tmp" ]]; then
+        /bin/cat -- "$single_tbl_tmp" >>"$raw_salvage_sql"
+        salvaged_count=$((salvaged_count + 1))
+      fi
+    fi
+    /bin/rm -f -- "$single_tbl_tmp"
+  done
+
+  printf '\nSET FOREIGN_KEY_CHECKS=1;\n' >>"$raw_salvage_sql"
+
+  if ((salvaged_count == 0)); then
+    /bin/rm -f -- "$raw_salvage_sql"
+    CURRENT_TASK=""
+    _runloi "$task_ex" || true
+    return 1
+  fi
+
+  if [[ "$use_gzip" -eq 1 ]]; then
+    gzip -f "$raw_salvage_sql"
+  fi
+
+  CURRENT_TASK=""
+  _rundone "$task_ex"
+  return 0
+}
+
+reconcile_wptt_db_account() {
+  local db_name="$1"
+  local db_user="$2"
+  local raw_pass="$3"
+
+  [[ -n "$db_name" && -n "$db_user" ]] || return 0
+  [[ "$db_name" =~ ^[a-zA-Z0-9_$-]+$ && "$db_user" =~ ^[a-zA-Z0-9_.-]+$ ]] || return 1
+
+  local plain_pass=""
+  if declare -F wptt_giai_ma >/dev/null 2>&1 && [[ -n "$raw_pass" ]]; then
+    plain_pass="$(wptt_giai_ma "$raw_pass" 2>/dev/null || true)"
+  fi
+  [[ -z "$plain_pass" ]] && plain_pass="$raw_pass"
+  [[ -n "$plain_pass" ]] || return 0
+
+  local sql_u="${db_user//\\/\\\\}"; sql_u="${sql_u//\'/\\\'}"
+  local sql_p="${plain_pass//\\/\\\\}"; sql_p="${sql_p//\'/\\\'}"
+
+  "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" >>"$RESCUE_LOG" 2>&1 <<SQL
+CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+CREATE USER IF NOT EXISTS '${sql_u}'@'localhost' IDENTIFIED BY '${sql_p}';
+ALTER USER '${sql_u}'@'localhost' IDENTIFIED BY '${sql_p}';
+GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${sql_u}'@'localhost';
+SQL
+
+  if [[ "${REMOTE_ENABLED_USERS[$db_user]:-0}" -eq 1 || "$PREV_REMOTE_ACTIVE" -eq 1 ]]; then
+    "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" >>"$RESCUE_LOG" 2>&1 <<SQL
+CREATE USER IF NOT EXISTS '${sql_u}'@'%' IDENTIFIED BY '${sql_p}';
+ALTER USER '${sql_u}'@'%' IDENTIFIED BY '${sql_p}';
+GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${sql_u}'@'%';
+SQL
+  fi
+}
+
+rebuild_clean_innodb_and_restore_all() {
+  local datadir_parent=""
+  datadir_parent="$(/usr/bin/dirname -- "$REAL_DATADIR")"
+
+  # 1. Tắt sạch MariaDB và XÓA NGAY cờ cấp cứu innodb_force_recovery / skip-grant-tables
+  stop_mariadb_safely
+  remove_ephemeral_rescue_cnf
+
+  local task_init="Tái tạo sạch động cơ InnoDB mới (ibdata1 & Redo/Undo Log nguyên bản)"
+  CURRENT_TASK="$task_init"
+  _runing "$task_init"
+
+  CRASHED_DATADIR_ARCHIVE="${datadir_parent}/mysql_wptt_crashed_${SESSION_ID}"
+  if [[ "$DATADIR_IS_MOUNT_OR_LINK" -eq 0 ]]; then
+    /bin/mv -T -- "$REAL_DATADIR" "$CRASHED_DATADIR_ARCHIVE" >>"$RESCUE_LOG" 2>&1 || {
+      CURRENT_TASK=""
+      _runloi "$task_init" || true
+      return 1
+    }
+    /bin/chmod 700 -- "$CRASHED_DATADIR_ARCHIVE" 2>/dev/null || true
+    /bin/mkdir -p -m 750 -- "$REAL_DATADIR"
+  else
+    (umask 077 && /bin/mkdir -p -m 700 -- "$CRASHED_DATADIR_ARCHIVE")
+    ionice -c2 -n7 nice -n 10 /bin/cp -a -- "${REAL_DATADIR}/." "${CRASHED_DATADIR_ARCHIVE}/" >>"$RESCUE_LOG" 2>&1 || {
+      CURRENT_TASK=""
+      _runloi "$task_init" || true
+      return 1
+    }
+    find "$REAL_DATADIR" -mindepth 1 -maxdepth 1 -not -name 'lost+found' -exec /bin/rm -rf -- {} + >>"$RESCUE_LOG" 2>&1
+  fi
+
+  /bin/chown -hR mysql:mysql "$REAL_DATADIR"
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -Rv "$REAL_DATADIR" >>"$RESCUE_LOG" 2>&1 || true
+  fi
+
+  local init_ok=0
+  if command -v mariadb-install-db >/dev/null 2>&1; then
+    mariadb-install-db --user=mysql --datadir="$REAL_DATADIR" >>"$RESCUE_LOG" 2>&1 && init_ok=1
+  elif command -v mysql_install_db >/dev/null 2>&1; then
+    mysql_install_db --user=mysql --datadir="$REAL_DATADIR" >>"$RESCUE_LOG" 2>&1 && init_ok=1
+  fi
+  /bin/chown -hR mysql:mysql "$REAL_DATADIR"
+
+  if [[ "$init_ok" -ne 1 ]]; then
+    CURRENT_TASK=""
+    _runloi "$task_init" || true
+    return 1
+  fi
+  CURRENT_TASK=""
+  _rundone "$task_init"
+
+  # 2. Khởi động lõi mới ở chế độ Đọc/Ghi chuẩn (innodb_force_recovery = 0) & phục hồi tài khoản Quản trị
+  local task_boot_clean="Khởi động MariaDB sạch và khôi phục tài khoản Quản trị (${ADMIN_DB_USER})"
+  CURRENT_TASK="$task_boot_clean"
+  _runing "$task_boot_clean"
+
+  systemctl reset-failed "$MARIADB_SVC" >/dev/null 2>&1 || true
+  if ! systemctl start "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&-; then
+    CURRENT_TASK=""
+    _runloi "$task_boot_clean" || true
+    return 1
+  fi
+
+  local root_ready=0 k
+  for k in {1..20}; do
+    if [[ "$("$SQL_BIN" --no-defaults -u root -NBe "SELECT 1;" 2>/dev/null || true)" == "1" ]]; then
+      root_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$root_ready" -ne 1 ]]; then
+    CURRENT_TASK=""
+    _runloi "$task_boot_clean" || true
+    return 1
+  fi
+
+  if [[ -n "$ADMIN_DB_PASS" ]]; then
+    local su="${ADMIN_DB_USER//\\/\\\\}"; su="${su//\'/\\\'}"
+    local sp="${ADMIN_DB_PASS//\\/\\\\}"; sp="${sp//\'/\\\'}"
+    local drop_root=""
+    [[ "$ADMIN_DB_USER" != "root" ]] && drop_root="DROP USER IF EXISTS 'root'@'localhost', 'root'@'127.0.0.1', 'root'@'::1';"
+
+    "$SQL_BIN" --no-defaults -u root >>"$RESCUE_LOG" 2>&1 <<SQL
+FLUSH PRIVILEGES;
+CREATE USER IF NOT EXISTS '${su}'@'localhost' IDENTIFIED BY '${sp}';
+ALTER USER '${su}'@'localhost' IDENTIFIED BY '${sp}';
+GRANT ALL PRIVILEGES ON *.* TO '${su}'@'localhost' WITH GRANT OPTION;
+DELETE FROM mysql.user WHERE User='';
+${drop_root}
+FLUSH PRIVILEGES;
+SQL
+    create_secure_auth_cnf "$ADMIN_DB_USER" "$ADMIN_DB_PASS" 0
+
+    if [[ "$OS_FAMILY" == "debian" && -d /etc/mysql ]]; then
+      local staged_deb="${SESSION_TMP_DIR}/debian.cnf.staged"
+      local cu="${ADMIN_DB_USER//\\/\\\\}"; cu="${cu//\"/\\\"}"
+      local cpw="${ADMIN_DB_PASS//\\/\\\\}"; cpw="${cpw//\"/\\\"}"
+      (umask 077 && printf '[client]\nuser = "%s"\npassword = "%s"\n\n[mysql_upgrade]\nuser = "%s"\npassword = "%s"\n\n[mariadb-upgrade]\nuser = "%s"\npassword = "%s"\n' \
+        "$cu" "$cpw" "$cu" "$cpw" "$cu" "$cpw" >"$staged_deb")
+      wptt_atomic_write_file "/etc/mysql/debian.cnf" "$staged_deb" "0600" || true
+    fi
+  else
+    create_secure_auth_cnf "root" "" 1
+  fi
+
+  if ! wait_for_sql_ready 12; then
+    CURRENT_TASK=""
+    _runloi "$task_boot_clean" || true
+    return 1
+  fi
+  CURRENT_TASK=""
+  _rundone "$task_boot_clean"
+
+  # 3. Khôi phục toàn bộ User/Grants và đối soát lại cấu hình vhost + subfolder của WPTangToc OLS
+  local task_acc="Khôi phục toàn bộ User, Password và đặc quyền Website / Subfolder"
+  CURRENT_TASK="$task_acc"
+  _runing "$task_acc"
+
+  if [[ -s "${RESCUE_DUMP_DIR}/_rescued_grants.sql" ]]; then
+    "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" --force <"${RESCUE_DUMP_DIR}/_rescued_grants.sql" >>"$RESCUE_LOG" 2>&1 || true
+  fi
+
+  local fp
+  shopt -s nullglob
+  for fp in /etc/wptt/vhost/.*.conf; do
+    [[ -f "$fp" && ! -L "$fp" ]] || continue
+    local bn="${fp##*/}"
+    [[ "$bn" == "..conf" || "$bn" == ".conf" ]] && continue
+    DB_Name_web=""; DB_User_web=""; DB_Password_web=""
+    wptt_load_vhost_conf "$fp" 2>/dev/null || continue
+    [[ -n "${DB_Name_web:-}" && -n "${DB_User_web:-}" ]] &&
+      reconcile_wptt_db_account "$DB_Name_web" "$DB_User_web" "${DB_Password_web:-}" || true
+  done
+
+  local sdir sconf sdb suser spass
+  for sdir in /etc/wptt/*-wptt; do
+    [[ -d "$sdir" && ! -L "$sdir" ]] || continue
+    for sconf in "$sdir"/.*.conf; do
+      [[ -f "$sconf" && ! -L "$sconf" ]] || continue
+      sdb="$(wptt_read_kv_safe "$sconf" "DB_Name_web" || true)"
+      suser="$(wptt_read_kv_safe "$sconf" "DB_User_web" || true)"
+      spass="$(wptt_read_kv_safe "$sconf" "DB_Password_web" || true)"
+      [[ -n "$sdb" && -n "$suser" ]] && reconcile_wptt_db_account "$sdb" "$suser" "$spass" || true
+    done
+  done
+  shopt -u nullglob
+  "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "FLUSH PRIVILEGES;" >>"$RESCUE_LOG" 2>&1 || true
+  CURRENT_TASK=""
+  _rundone "$task_acc"
+
+  # 4. Nạp lại toàn bộ dữ liệu SQL vừa cứu hộ vào lõi InnoDB mới
+  local db_item label task_imp imp_ok
+  for db_item in "${RESCUED_DBS[@]+"${RESCUED_DBS[@]}"}"; do
+    [[ -n "$db_item" ]] || continue
+    label="${DB_DOMAIN_MAP[$db_item]:-$db_item}"
+    task_imp="Nạp phục hồi Database vào lõi mới: ${label} (${db_item})"
+    CURRENT_TASK="$task_imp"
+    _runing "$task_imp"
+
+    "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
+      "CREATE DATABASE IF NOT EXISTS \`${db_item}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;" >>"$RESCUE_LOG" 2>&1 || true
+
+    imp_ok=0
+    if [[ -f "${RESCUE_DUMP_DIR}/${db_item}.sql.gz" ]]; then
+      if (set -o pipefail && gzip -dc "${RESCUE_DUMP_DIR}/${db_item}.sql.gz" |
+        ionice -c2 -n7 nice -n 10 "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" --max-allowed-packet=512M "$db_item" >>"$RESCUE_LOG" 2>&1); then
+        imp_ok=1
+      fi
+    elif [[ -f "${RESCUE_DUMP_DIR}/${db_item}.sql" ]]; then
+      if ionice -c2 -n7 nice -n 10 "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" --max-allowed-packet=512M "$db_item" \
+        <"${RESCUE_DUMP_DIR}/${db_item}.sql" >>"$RESCUE_LOG" 2>&1; then
+        imp_ok=1
+      fi
+    fi
+
+    if [[ "$imp_ok" -eq 1 ]]; then
+      CURRENT_TASK=""
+      _rundone "$task_imp"
+    else
+      CURRENT_TASK=""
+      _runloi "$task_imp" || true
+      FAILED_SALVAGED_DBS+=("$db_item")
+    fi
+  done
+
+  "$SQL_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "FLUSH PRIVILEGES;" >>"$RESCUE_LOG" 2>&1 || true
+
+  if [[ -n "$UPGRADE_BIN" ]]; then
+    local task_upg="Đồng bộ chuẩn cấu trúc bảng hệ thống (MariaDB Upgrade)"
+    CURRENT_TASK="$task_upg"
+    _runing "$task_upg"
+    if ionice -c2 -n7 nice -n 10 "$UPGRADE_BIN" --defaults-extra-file="$TEMP_CNF_ROOT" --force >>"$RESCUE_LOG" 2>&1; then
+      CURRENT_TASK=""
+      _rundone "$task_upg"
+    else
+      detect_active_socket || true
+      if [[ -n "$MARIADB_SOCKET" && -S "$MARIADB_SOCKET" ]] &&
+        ionice -c2 -n7 nice -n 10 "$UPGRADE_BIN" --defaults-file="$TEMP_CNF_ROOT" --socket="$MARIADB_SOCKET" --force >>"$RESCUE_LOG" 2>&1; then
+        CURRENT_TASK=""
+        _rundone "$task_upg"
+      else
+        CURRENT_TASK=""
+        _runloi "$task_upg" || true
+      fi
+    fi
+  fi
+
+  stop_mariadb_safely
+  start_and_verify_writable_mariadb
+}
+
+# ==============================================================================
+# ĐIỀU PHỐI THANG CỨU HỘ 7 TẦNG (MAIN)
+# ==============================================================================
+print_rescue_success_report() {
+  local final_ver=""
+  final_ver="$(run_sql_scalar "SELECT VERSION();")"
+  [[ -z "$final_ver" ]] && final_ver="$MARIADB_SERIES"
+
+  restore_watchdogs
+  log_detail "INFO" "Cứu hộ thành công tại [${RESCUED_AT_STAGE}] - MariaDB ${final_ver} (force_recovery=0)"
+
+  echo ""
+  print_border_top "$C_GREEN"
+  center_text "${C_BOLD_WHITE}✅ CẤP CỨU & PHỤC HỒI MARIADB THÀNH CÔNG!${C_RESET}" "$C_GREEN"
+  print_border_mid "$C_GREEN"
+  left_text "Phiên bản hoạt động : ${C_YELLOW}MariaDB ${final_ver} (Chế độ Đọc/Ghi chuẩn)${C_RESET}" 2 "$C_GREEN"
+  left_text "Chẩn đoán ban đầu   : ${C_BOLD_WHITE}${FORENSIC_SUMMARY}${C_RESET}" 2 "$C_GREEN"
+  left_text "Phác đồ cứu sống    : ${C_GREEN}${RESCUED_AT_STAGE}${C_RESET}" 2 "$C_GREEN"
+  if ((${#PARTIAL_SALVAGED_TABLES[@]} > 0)); then
+    print_border_mid "$C_GREEN"
+    left_text "${C_YELLOW}⚠️ Các bảng hỏng vật lý nặng đã được tái tạo khung rỗng để cứu Web:${C_RESET}" 2 "$C_GREEN"
+    left_text "   ${PARTIAL_SALVAGED_TABLES[*]}" 2 "$C_GREEN"
+  fi
+  if [[ -n "$CRASHED_DATADIR_ARCHIVE" && -d "$CRASHED_DATADIR_ARCHIVE" ]]; then
+    print_border_mid "$C_GREEN"
+    left_text "Bản dữ liệu thô trước tái tạo được lưu dự phòng an toàn (0700) tại:" 2 "$C_GREEN"
+    left_text "  ${C_CYAN}${CRASHED_DATADIR_ARCHIVE}${C_RESET}" 2 "$C_GREEN"
+    left_text "Sau khi kiểm tra toàn bộ Website hoạt động tốt, bạn có thể xóa để thu hồi đĩa." 2 "$C_GREEN"
+  fi
+  print_border_mid "$C_GREEN"
+  left_text "Nhật ký kỹ thuật    : ${RESCUE_LOG}" 2 "$C_GREEN"
+  print_border_bot "$C_GREEN"
+  echo ""
+
+  wptt_safe_exit_menu 0 "enter"
+}
+
+main() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) DRY_RUN=1 ;;
+      --auto | -y | --yes) AUTO_CONFIRM=1 ;;
+      --help | -h)
+        huong_dan
+        exit 0
+        ;;
+      *)
+        [[ -z "$MENU_CALLER" ]] && MENU_CALLER="$arg"
+        ;;
+    esac
+  done
+
+  init_rescue_workspace
+
+  (umask 077 && : >>"$LOCK_FILE")
+  exec 200>"$LOCK_FILE"
+  if ! flock -n 200; then
+    _runloi "Một tiến trình cấp cứu MariaDB khác đang chạy! Vui lòng chờ hoàn tất" || true
+    exec 200>&- 2>/dev/null || true
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  LOCK_ACQUIRED=1
+
+  trap on_unexpected_exit EXIT
+  trap 'on_signal_abort SIGINT 130' INT
+  trap 'on_signal_abort SIGTERM 143' TERM
+  trap 'on_signal_abort SIGHUP 129' HUP
+
+  clear
+  echo ""
+  print_border_top "$C_CYAN"
+  center_text "${C_YELLOW}WPTANGTOC OLS ➜ Cấp cứu & Phục hồi Thảm họa MariaDB / InnoDB (A-Z)${C_RESET}" "$C_CYAN"
+  print_border_bot "$C_CYAN"
+  echo ""
+
+  if ! detect_os_and_mariadb_env; then
+    printf '%b❌ Lỗi: Không tìm thấy phần mềm MariaDB trên máy chủ này!%b\n' "${C_RED}" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  ADMIN_DB_USER="${database_admin_username:-wordpressadmin}"
+  ADMIN_DB_PASS=""
+  if declare -F wptt_giai_ma >/dev/null 2>&1 && [[ -n "$database_admin_password" ]]; then
+    ADMIN_DB_PASS="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+  fi
+  [[ -z "$ADMIN_DB_PASS" ]] && ADMIN_DB_PASS="$database_admin_password"
+  create_secure_auth_cnf "$ADMIN_DB_USER" "$ADMIN_DB_PASS" 0
+
+  inspect_all_existing_configs
+  analyze_crash_forensics
+
+  # Kiểm tra xem MariaDB hiện tại có đang sống khỏe mạnh ở chế độ Đọc/Ghi chuẩn không
+  local already_healthy=0
+  if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_sql_ready 3; then
+    if [[ "$(run_sql_scalar "SELECT @@innodb_force_recovery;")" == "0" ]]; then
+      already_healthy=1
+    fi
+  fi
+
+  local mem_info="" total_ram_mb avail_ram_mb free_swap_mb
+  mem_info="$(read_ram_and_swap_mb)"
+  IFS='|' read -r total_ram_mb avail_ram_mb free_swap_mb <<<"$mem_info"
+
+  local st_badge="${C_RED}ĐANG SẬP / LỖI KHỞI ĐỘNG (CẦN CẤP CỨU)${C_RESET}"
+  if [[ "$already_healthy" -eq 1 ]]; then
+    st_badge="${C_GREEN}ĐANG HOẠT ĐỘNG BÌNH THƯỜNG (Active - Read/Write)${C_RESET}"
+  elif systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
+    st_badge="${C_YELLOW}ĐANG KẸT CHẾ ĐỘ CẤP CỨU CHỈ ĐỌC (force_recovery > 0)${C_RESET}"
+  fi
+
+  print_border_top "$C_CYAN"
+  left_text "Trạng thái MariaDB : ${st_badge}" 2 "$C_CYAN"
+  left_text "Phiên bản / HĐH    : ${C_BOLD_WHITE}MariaDB ${MARIADB_SERIES} (${OS_ID} ${OS_MAJOR} - RAM ${total_ram_mb}MB)${C_RESET}" 2 "$C_CYAN"
+  left_text "Thư mục dữ liệu    : ${C_BOLD_WHITE}${REAL_DATADIR}${C_RESET}" 2 "$C_CYAN"
+  left_text "Chẩn đoán Pháp y   : ${C_YELLOW}${FORENSIC_SUMMARY}${C_RESET}" 2 "$C_CYAN"
+  print_border_bot "$C_CYAN"
+  echo ""
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    local prof="" _tm p_bp p_kb p_tt p_mc p_ps
+    prof="$(calculate_rescue_ram_profile)"
+    IFS='|' read -r _tm p_bp p_kb p_tt p_mc p_ps <<<"$prof"
+    printf '%b--- BÁO CÁO CHẨN ĐOÁN PHÁP Y (--dry-run) ---%b\n' "${C_CYAN}" "${C_RESET}"
+    printf '  • Trạng thái khỏe mạnh : %s (1=OK, 0=Cần cứu hộ)\n' "$already_healthy"
+    printf '  • Cờ force_recovery kẹt: %s\n' "$STUCK_FORCE_RECOVERY_IN_CNF"
+    printf '  • RAM khả dụng / Swap  : %s MB / %s MB\n' "$avail_ram_mb" "$free_swap_mb"
+    printf '  • Đơn thuốc RAM dự kiến: innodb_buffer_pool=%sM | tmp_table=%sM | max_conn=%s | perf_schema=%s\n' \
+      "$p_bp" "$p_tt" "$p_mc" "$p_ps"
+    wptt_safe_exit_menu 0 "enter"
+  fi
+
+  # Nếu MariaDB đang khỏe mạnh 100%, ưu tiên rà soát sửa bảng Online không gây Downtime
+  if [[ "$already_healthy" -eq 1 && "$AUTO_CONFIRM" -eq 0 ]]; then
+    if declare -F wptt_xac_nhan >/dev/null 2>&1; then
+      if wptt_xac_nhan \
+        "MariaDB hiện đang hoạt động bình thường (không bị sập)." \
+        "Bạn có muốn chạy Rà soát & Tự sửa lỗi bảng Online (Zero-Downtime) không?" \
+        "(Chọn Hủy nếu bạn không cần can thiệp lúc này)" \
+        "Rà soát & Sửa bảng Online" "Thoát về Menu"; then
+        run_online_table_repair
+        RESCUED_AT_STAGE="Bảo trì Online (Rà soát & tự sửa lỗi bảng không gián đoạn dịch vụ)"
+        print_rescue_success_report
+      else
+        wptt_safe_exit_menu 0
+      fi
+    fi
+  fi
+
+  if [[ "$AUTO_CONFIRM" -eq 0 ]] && declare -F wptt_xac_nhan >/dev/null 2>&1; then
+    if ! wptt_xac_nhan \
+      "Bắt đầu quy trình Cấp cứu Tự động MariaDB / InnoDB 7 Tầng?" \
+      "Hệ thống sẽ tự động sao lưu cấu hình, ưu tiên giải pháp không xâm lấn trước," \
+      "và chỉ tái tạo lõi InnoDB khi cấu trúc ibdata1 thực sự bị tổn thương vật lý." \
+      "Bắt đầu Cấp cứu Ngay" "Hủy thao tác"; then
+      wptt_safe_exit_menu 0
+    fi
+  fi
+
+  echo ""
+  SESSION_VAULT_DIR="${VAULT_BASE_DIR}/session_${SESSION_ID}"
+  (umask 077 && /bin/mkdir -p -m 700 -- "${SESSION_VAULT_DIR}/etc_bak" "${SESSION_VAULT_DIR}/systemd_bak" "${SESSION_VAULT_DIR}/quarantine")
+
+  # ============================================================================
+  # TẦNG 0: ĐÓNG BĂNG WATCHDOG, DỪNG SẠCH TIẾN TRÌNH KẸT & SAO LƯU CẤU HÌNH
+  # ============================================================================
+  local task_s0="[Tầng 0] Đóng băng tiến trình giám sát, dừng sạch MariaDB kẹt và sao lưu cấu hình"
+  CURRENT_TASK="$task_s0"
+  _runing "$task_s0"
+
+  if systemctl is-active --quiet monit 2>/dev/null; then
+    systemctl stop monit >>"$RESCUE_LOG" 2>&1 200>&- || true
+    MONIT_WAS_RUNNING=1
+  fi
+  local sc
+  for sc in mariadb.socket mysql.socket; do
+    if systemctl is-active --quiet "$sc" 2>/dev/null; then
+      SOCKET_UNIT="$sc"
+      systemctl stop "$SOCKET_UNIT" >>"$RESCUE_LOG" 2>&1 200>&- || true
+      SOCKET_WAS_ACTIVE=1
+      break
+    fi
+  done
+
+  stop_mariadb_safely
+
+  local cfg_src
+  for cfg_src in /etc/my.cnf /etc/my.cnf.d /etc/mysql; do
+    [[ -e "$cfg_src" ]] && /bin/cp -a -- "$cfg_src" "${SESSION_VAULT_DIR}/etc_bak/" 2>/dev/null || true
+  done
+  for cfg_src in /etc/systemd/system/mariadb.service.d /etc/systemd/system/mysql.service.d; do
+    [[ -d "$cfg_src" ]] && /bin/cp -a -- "$cfg_src" "${SESSION_VAULT_DIR}/systemd_bak/" 2>/dev/null || true
+  done
+
+  CURRENT_TASK=""
+  _rundone "$task_s0"
+
+  reclaim_emergency_disk_space_if_full
+
+  # ============================================================================
+  # TẦNG 1: PHẪU THUẬT CẤU HÌNH RÁC, GỠ RÀO SYSTEMD, SỬA QUYỀN & CHUẨN HÓA RAM
+  # ============================================================================
+  local task_s1="[Tầng 1] Tiêu diệt cấu hình rác, gỡ rào RAM Systemd, sửa quyền & chuẩn hóa Buffer Pool"
+  CURRENT_TASK="$task_s1"
+  _runing "$task_s1"
+
+  sanitize_and_heal_mariadb_configs
+  heal_systemd_memory_cages
+  heal_filesystem_and_selinux
+
+  CURRENT_TASK=""
+  _rundone "$task_s1"
+
+  local task_try1="[Tầng 1] Kích hoạt hồi sinh MariaDB (Chế độ chuẩn sau khi làm sạch cấu hình)"
+  CURRENT_TASK="$task_try1"
+  _runing "$task_try1"
+  if start_and_verify_writable_mariadb; then
+    CURRENT_TASK=""
+    _rundone "$task_try1"
+    run_online_table_repair
+    RESCUED_AT_STAGE="Tầng 1 (Phẫu thuật cấu hình my.cnf, gỡ rào Systemd & chuẩn hóa RAM chống OOM)"
+    print_rescue_success_report
+  fi
+  CURRENT_TASK=""
+  _runloi "$task_try1" || true
+
+  # ============================================================================
+  # TẦNG 2: CÁCH LY CÓ SAO LƯU NHẬT KÝ ĐIỀU PHỐI HỎNG (TC.LOG, IB_BUFFER_POOL, ARIA)
+  # ============================================================================
+  stop_mariadb_safely
+  local task_s2="[Tầng 2] Cách ly file điều phối hỏng (tc.log, ib_buffer_pool, aria_log) và thử hồi sinh"
+  CURRENT_TASK="$task_s2"
+  _runing "$task_s2"
+
+  local q_dir="${SESSION_VAULT_DIR}/quarantine"
+  if [[ -f "${REAL_DATADIR}/tc.log" && ! -L "${REAL_DATADIR}/tc.log" ]]; then
+    /bin/mv -f -- "${REAL_DATADIR}/tc.log" "${q_dir}/" 2>/dev/null || true
+  fi
+  if [[ -f "${REAL_DATADIR}/ib_buffer_pool" && ! -L "${REAL_DATADIR}/ib_buffer_pool" ]]; then
+    /bin/mv -f -- "${REAL_DATADIR}/ib_buffer_pool" "${q_dir}/" 2>/dev/null || true
+  fi
+
+  # Kiểm tra log mới nhất xem có lỗi Aria không rồi mới cách ly aria_log*
+  local latest_j=""
+  latest_j="$(journalctl -u "$MARIADB_SVC" --no-pager -n 40 2>/dev/null || true)"
+  if [[ "$FORENSIC_ARIA_HIT" -eq 1 || "$latest_j" =~ (Aria|aria_log) ]]; then
+    shopt -s nullglob
+    local afile
+    for afile in "${REAL_DATADIR}"/aria_log_control "${REAL_DATADIR}"/aria_log.*; do
+      [[ -f "$afile" && ! -L "$afile" ]] && /bin/mv -f -- "$afile" "${q_dir}/" 2>/dev/null || true
+    done
+    shopt -u nullglob
+  fi
+
+  heal_filesystem_and_selinux
+  if start_and_verify_writable_mariadb; then
+    CURRENT_TASK=""
+    _rundone "$task_s2"
+    run_online_table_repair
+    RESCUED_AT_STAGE="Tầng 2 (Cách ly file điều phối tc.log / Aria log / Buffer Pool dump bị rách sau OOM)"
+    print_rescue_success_report
+  fi
+  CURRENT_TASK=""
+  _runloi "$task_s2" || true
+
+  # ============================================================================
+  # TẦNG 3: CHẾ ĐỘ KHỞI ĐỘNG CÁCH LY BỘ ĐỆM & CHỈ MỤC BĂM (SAFE-BOOT MODE)
+  # ============================================================================
+  stop_mariadb_safely
+  local task_s3="[Tầng 3] Thử khởi động chế độ cách ly Adaptive Hash Index & luồng nạp đệm InnoDB"
+  CURRENT_TASK="$task_s3"
+  _runing "$task_s3"
+
+  # Tầng 3 cũng cách ly luôn aria_log* nếu Tầng 2 chưa cách ly để loại trừ hoàn toàn kẹt bảng Aria
+  shopt -s nullglob
+  local af2
+  for af2 in "${REAL_DATADIR}"/aria_log_control "${REAL_DATADIR}"/aria_log.*; do
+    [[ -f "$af2" && ! -L "$af2" ]] && /bin/mv -f -- "$af2" "${q_dir}/" 2>/dev/null || true
+  done
+  shopt -u nullglob
+
+  write_ephemeral_force_recovery_cnf 0 0
+  systemctl reset-failed "$MARIADB_SVC" >/dev/null 2>&1 || true
+  if systemctl start "$MARIADB_SVC" >>"$RESCUE_LOG" 2>&1 200>&- && wait_for_sql_ready 15; then
+    sleep 3
+    if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
+      run_online_table_repair
+      stop_mariadb_safely
+      if start_and_verify_writable_mariadb; then
+        CURRENT_TASK=""
+        _rundone "$task_s3"
+        RESCUED_AT_STAGE="Tầng 3 (Khởi động Safe-Boot cách ly bộ đệm bẩn & tái tạo nhật ký Aria)"
+        print_rescue_success_report
+      fi
+    fi
+  fi
+  stop_mariadb_safely
+  remove_ephemeral_rescue_cnf
+  CURRENT_TASK=""
+  _runloi "$task_s3" || true
+
+  # ============================================================================
+  # TẦNG 4: LEO THANG CẤP CỨU SÂU INNODB (INNODB_FORCE_RECOVERY CẤP 1 ➜ CẤP 6)
+  # ============================================================================
+  printf '\n%b⚠️ Cấu trúc lõi InnoDB đã tổn thương vật lý — Kích hoạt Phác đồ Cứu hộ Sâu (Tầng 4 ➜ Tầng 6)...%b\n' \
+    "${C_YELLOW}" "${C_RESET}"
+
+  if [[ ! -f "${REAL_DATADIR}/ibdata1" ]]; then
+    printf '%b❌ Không tìm thấy file lõi %s/ibdata1 để trích xuất dữ liệu!%b\n' "${C_RED}" "$REAL_DATADIR" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  # Kiểm tra dung lượng đĩa cho bước Trích xuất SQL + Tái tạo lõi sạch
+  /bin/mkdir -p -m 700 /usr/local/backup-website
+  local db_size_mb=0 free_dump_mb=0 free_data_mb=0
+  db_size_mb="$(LC_ALL=C du -sm -- "$REAL_DATADIR" 2>/dev/null | awk '{print $1}' || true)"
+  free_dump_mb="$(LC_ALL=C df -Pm -- /usr/local/backup-website 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  free_data_mb="$(LC_ALL=C df -Pm -- "$REAL_DATADIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  [[ "$db_size_mb" =~ ^[0-9]+$ ]] || db_size_mb=0
+  [[ "$free_dump_mb" =~ ^[0-9]+$ ]] || free_dump_mb=0
+  [[ "$free_data_mb" =~ ^[0-9]+$ ]] || free_data_mb=0
+
+  local min_needed_mb=$((db_size_mb + 256))
+  if ((free_dump_mb < min_needed_mb && free_data_mb < min_needed_mb)); then
+    printf '%b❌ LỖI DUNG LƯỢNG: Cần tối thiểu %s MB trống để trích xuất và tái tạo lõi InnoDB (Hiện còn %s MB)!%b\n' \
+      "${C_RED}" "$min_needed_mb" "$free_data_mb" "${C_RESET}"
+    printf '%bDữ liệu gốc trong %s được giữ nguyên 100%%. Hãy dọn bớt file rác rồi chạy lại công cụ này.%b\n' \
+      "${C_YELLOW}" "$REAL_DATADIR" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  local booted_level=0 lvl
+  for lvl in 1 2 3 4 5 6; do
+    local task_fr="[Tầng 4] Dựng InnoDB ở chế độ Cấp cứu Chỉ đọc (innodb_force_recovery = ${lvl})"
+    CURRENT_TASK="$task_fr"
+    _runing "$task_fr"
+    if boot_at_force_recovery_level "$lvl"; then
+      booted_level="$lvl"
+      CURRENT_TASK=""
+      _rundone "$task_fr"
+      break
+    fi
+    CURRENT_TASK=""
+    _runloi "$task_fr" || true
+  done
+
+  # Tầng 4B: Nếu cả cấp 6 vẫn bị chặn sớm bởi header ib_logfile0 rách nát, sao lưu ib_logfile* rồi dựng lại ở cấp 6
+  if ((booted_level == 0)); then
+    local task_4b="[Tầng 4B] Cách ly có sao lưu Redo Log rách header kết hợp innodb_force_recovery = 6"
+    CURRENT_TASK="$task_4b"
+    _runing "$task_4b"
+    (umask 077 && /bin/mkdir -p -m 700 -- "${SESSION_VAULT_DIR}/redo_bak")
+    shopt -s nullglob
+    local rlog
+    for rlog in "${REAL_DATADIR}"/ib_logfile*; do
+      [[ -f "$rlog" && ! -L "$rlog" ]] && /bin/mv -f -- "$rlog" "${SESSION_VAULT_DIR}/redo_bak/" 2>/dev/null || true
+    done
+    shopt -u nullglob
+
+    if boot_at_force_recovery_level 6; then
+      booted_level=6
+      CURRENT_TASK=""
+      _rundone "$task_4b"
+    else
+      # Hoàn trả nguyên vẹn ib_logfile* nếu ngay cả 4B cũng không mở được ibdata1
+      shopt -s nullglob
+      for rlog in "${SESSION_VAULT_DIR}/redo_bak"/ib_logfile*; do
+        /bin/mv -f -- "$rlog" "${REAL_DATADIR}/" 2>/dev/null || true
+      done
+      shopt -u nullglob
+      heal_filesystem_and_selinux
+      CURRENT_TASK=""
+      _runloi "$task_4b" || true
+      printf '\n%b❌ TỔN THƯƠNG VẬT LÝ CỰC NẶNG: System Dictionary trong ibdata1 không thể mở ngay cả ở Cấp độ 6!%b\n' \
+        "${C_RED}" "${C_RESET}"
+      printf '%bToàn bộ dữ liệu gốc tại %s vẫn được bảo toàn nguyên trạng để phục vụ khôi phục từ bản Backup rời (Rclone/Local).%b\n' \
+        "${C_YELLOW}" "$REAL_DATADIR" "${C_RESET}"
+      printf 'Trích xuất 20 dòng lỗi cuối từ nhật ký MariaDB:\n'
+      journalctl -u "$MARIADB_SVC" --no-pager -n 20 2>/dev/null || true
+      wptt_safe_exit_menu 1 "enter"
+    fi
+  fi
+
+  # ============================================================================
+  # TẦNG 5: TRÍCH XUẤT TOÀN BỘ DỮ LIỆU & PHẪU THUẬT CỨU TỪNG BẢNG (PER-TABLE SALVAGE)
+  # ============================================================================
+  local saved_sg="$RECOVERY_SKIP_GRANTS"
+  RESCUE_DUMP_DIR="/usr/local/backup-website/mariadb-innodb-rescue_${SESSION_ID}"
+  (umask 077 && /bin/mkdir -p -m 700 -- "$RESCUE_DUMP_DIR")
+
+  discover_vhost_mapping_and_databases
+  export_users_and_grants_best_effort
+
+  printf '\n%b➜ Đã mở khóa đọc InnoDB tại Cấp độ %d! Bắt đầu trích xuất %d Database sang vùng an toàn...%b\n' \
+    "${C_GREEN}" "$booted_level" "${#RESCUED_DBS[@]}" "${C_RESET}"
+
+  local extract_failures=0 db_target
+  for db_target in "${RESCUED_DBS[@]+"${RESCUED_DBS[@]}"}"; do
+    [[ -n "$db_target" ]] || continue
+    if ! extract_database_with_surgical_fallback "$db_target" "$booted_level" "$saved_sg"; then
+      extract_failures=$((extract_failures + 1))
+    fi
+  done
+
+  if ((${#RESCUED_DBS[@]} > 0 && extract_failures == ${#RESCUED_DBS[@]})); then
+    stop_mariadb_safely
+    remove_ephemeral_rescue_cnf
+    if [[ -d "${SESSION_VAULT_DIR}/redo_bak" ]]; then
+      shopt -s nullglob
+      local rl_back
+      for rl_back in "${SESSION_VAULT_DIR}/redo_bak"/ib_logfile*; do
+        /bin/mv -f -- "$rl_back" "${REAL_DATADIR}/" 2>/dev/null || true
+      done
+      shopt -u nullglob
+    fi
+    printf '\n%b❌ Không thể trích xuất dữ liệu SQL từ lõi hỏng. Đã hủy bước tái tạo để bảo toàn 100%% file .ibd gốc tại %s!%b\n' \
+      "${C_RED}" "$REAL_DATADIR" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+
+  # ============================================================================
+  # TẦNG 6: TÁI TẠO SẠCH ĐỘNG CƠ INNODB MỚI & NẠP PHỤC HỒI TOÀN BỘ WEBSITE
+  # ============================================================================
+  if rebuild_clean_innodb_and_restore_all; then
+    RESCUED_AT_STAGE="Tầng 4-6 (Cứu hộ sâu innodb_force_recovery=${booted_level} ➜ Trích xuất phẫu thuật ➜ Tái tạo mới hoàn toàn lõi InnoDB)"
+    print_rescue_success_report
+  else
+    printf '\n%b❌ Có sự cố ở bước khởi động lõi mới. Toàn bộ bản trích xuất SQL đã cứu nằm an toàn tại: %s%b\n' \
+      "${C_RED}" "$RESCUE_DUMP_DIR" "${C_RESET}"
+    printf '%bVà bản dữ liệu thô gốc được giữ nguyên tại: %s%b\n' "${C_YELLOW}" "${CRASHED_DATADIR_ARCHIVE:-$REAL_DATADIR}" "${C_RESET}"
+    wptt_safe_exit_menu 1 "enter"
+  fi
+}
+
+main "$@"
