@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.5.0.4
+
+## WPTangToc OLS 8.5.0.4
+
+### 🚀 Tính năng mới
+- **Bổ sung máy chủ đo kiểm FPT Telecom**: Hỗ trợ kiểm tra tốc độ internet trực tiếp qua hạ tầng mạng FPT, giúp quản trị viên có thêm dữ liệu đánh giá băng thông thực tế và đa dạng hơn.
+
+### 🐛 Sửa lỗi
+- **Khôi phục tính năng kiểm tra tốc độ mạng VNPT**: Thay thế API VNPT cũ đã ngừng hoạt động bằng giải pháp đo kiểm mới ổn định, đảm bảo tính năng chẩn đoán đường truyền máy chủ hoạt động chính xác và không bị gián đoạn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.0.3
 
 ### 🛠️ Tối ưu hệ thống

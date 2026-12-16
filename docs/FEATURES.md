@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.0.3)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.0.4)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.0.3**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.0.4**.
 
 ---
 
@@ -4477,14 +4477,15 @@ Mục Đích Chính
 - **Tệp nguồn:** `/etc/wptt/wptt-kiemtra`
 
 ```text
-Tính năng Thông tin Webserver cung cấp bảng tổng quan toàn diện và tức thì về cấu hình phần cứng, phiên bản phần mềm cũng như trạng thái vận hành hiện tại của toàn bộ máy chủ WPTangToc OLS.
+  Tính năng Thông tin Webserver cung cấp bảng tổng quan toàn diện và tức thì về cấu hình phần cứng, phiên bản phần mềm cũng như trạng thái vận hành hiện tại của toàn bộ máy chủ WPTangToc OLS.
 
-Những thông tin hữu ích bạn sẽ nắm được ngay:
-* Thông số hạ tầng VPS: Hệ điều hành, phiên bản nhân Linux, số nhân CPU, dung lượng RAM/Swap khả dụng, dung lượng ổ cứng và địa chỉ IP máy chủ.
-* Phiên bản các thành phần cốt lõi: OpenLiteSpeed, MariaDB, phiên bản PHP đang sử dụng, tình trạng các dịch vụ bộ nhớ đệm [Redis/Memcached] và tường lửa bảo mật.
-* Trạng thái sức khỏe dịch vụ: Giúp phát hiện nhanh dịch vụ nào đang dừng, quá tải hoặc cần cập nhật mà không phải gõ hàng loạt lệnh kiểm tra thủ công.
+  Những thông tin hữu ích bạn sẽ nắm được ngay:
+- Thông số hạ tầng VPS: Hệ điều hành, phiên bản nhân Linux, số nhân CPU, dung lượng RAM/Swap khả dụng, dung lượng ổ cứng và địa chỉ IP máy chủ.
+- Phiên bản các thành phần cốt lõi: OpenLiteSpeed, MariaDB, phiên bản PHP đang sử dụng, tình trạng các dịch vụ bộ nhớ đệm [Redis/Memcached] và tường lửa bảo mật.
+- Trạng thái sức khỏe dịch vụ: Giúp phát hiện nhanh dịch vụ nào đang dừng, quá tải hoặc cần cập nhật mà không phải gõ hàng loạt lệnh kiểm tra thủ công.
+- Kiểm tra định tuyến & băng thông: Đo tốc độ Download, Upload và Ping trực tiếp tới 3 nhà mạng lớn tại Việt Nam (VNPT, Viettel, FPT) ở cả 3 miền Bắc - Trung - Nam.
 
-Khi nào nên dùng: Khi mới bàn giao VPS, trước khi nâng cấp phần mềm, hoặc khi cần chụp lại thông số hệ thống để nhờ hỗ trợ kỹ thuật và chẩn đoán sự cố.
+  Khi nào nên dùng: Khi mới bàn giao VPS, trước khi nâng cấp phần mềm, hoặc khi cần chụp lại thông số hệ thống để nhờ hỗ trợ kỹ thuật và chẩn đoán sự cố.
 ```
 
 ---
