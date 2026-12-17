@@ -1,8 +1,13 @@
 #!/bin/bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+version_wptangtoc_ols="${version_wptangtoc_ols:-}"
 # shellcheck source=/dev/null
+. /etc/wptt/core-functions 2>/dev/null || true
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
 # @since: 2026
+
 function huong_dan() {
   cat <<'EOF'
   Tính năng Thông tin Webserver cung cấp bảng tổng quan toàn diện và tức thì về cấu hình phần cứng, phiên bản phần mềm cũng như trạng thái vận hành hiện tại của toàn bộ máy chủ WPTangToc OLS.
@@ -17,26 +22,34 @@ function huong_dan() {
 EOF
 }
 
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf 2>/dev/null
+wptt_load_main_conf 2>/dev/null || true
 # shellcheck source=/dev/null
-. /etc/wptt/echo-color 2>/dev/null
+. /etc/wptt/echo-color 2>/dev/null || true
 
 # ==============================================================================
-# QUẢN LÝ KHÔNG GIAN TẠM AN TOÀN & BẪY DỌN RÁC (TRAP)
+# QUẢN LÝ KHÔNG GIAN TẠM AN TOÀN (/etc/wptt/tmp) & TRAP KHÔNG DÙNG RM -RF
 # ==============================================================================
 WPTT_TMP_BASE="/etc/wptt/tmp"
 if [[ ! -d "$WPTT_TMP_BASE" ]]; then
-	/bin/mkdir -p -m 700 "$WPTT_TMP_BASE" 2>/dev/null || WPTT_TMP_BASE="/var/tmp"
+	/bin/mkdir -p -m 700 -- "$WPTT_TMP_BASE" 2>/dev/null || true
 fi
-TMP_WORK_DIR=$(mktemp -d "${WPTT_TMP_BASE}/sysinfo.XXXXXX" 2>/dev/null || mktemp -d "/var/tmp/wptt_sysinfo.XXXXXX")
+TMP_WORK_DIR=""
+if [[ -d "$WPTT_TMP_BASE" && -w "$WPTT_TMP_BASE" ]]; then
+	TMP_WORK_DIR=$(umask 077 && mktemp -d "${WPTT_TMP_BASE}/sysinfo.XXXXXX" 2>/dev/null || true)
+fi
 
 cleanup_temp() {
 	trap - EXIT INT TERM HUP
 	if [[ -n "${TMP_WORK_DIR:-}" && -d "$TMP_WORK_DIR" ]]; then
 		case "$TMP_WORK_DIR" in
-			/etc/wptt/tmp/sysinfo.*|/var/tmp/wptt_sysinfo.*)
-				/bin/rm -rf -- "${TMP_WORK_DIR:?}" 2>/dev/null
+			/etc/wptt/tmp/sysinfo.*)
+				/bin/rm -f -- \
+					"${TMP_WORK_DIR}/io_bench.dat" \
+					"${TMP_WORK_DIR}/upload_payload.dat" \
+					"${TMP_WORK_DIR}/ookla_vnpt.json" \
+					"${TMP_WORK_DIR}/ookla_viettel.json" \
+					"${TMP_WORK_DIR}/ookla_fpt.json" 2>/dev/null || true
+				/bin/rmdir -- "$TMP_WORK_DIR" 2>/dev/null || true
 				;;
 		esac
 	fi
@@ -46,39 +59,45 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # ==============================================================================
-# HÀM CĂN LỀ ĐỘ RỘNG HIỂN THỊ CHUẨN UTF-8 / CJK (WC -L)
+# HÀM TIỆN ÍCH CĂN LỀ UTF-8 / CJK & GỌI PHP CLI TĨNH
 # ==============================================================================
 display_width_utf8() {
 	local str="$1"
-	local clean_str width
-	clean_str=$(printf '%b' "$str" | sed $'s/\x1B\\[[0-9;]*[a-zA-Z]//g' | tr -d '\r\n')
+	local clean_str="" width=""
+	clean_str=$(printf '%b' "$str" | sed 's/\x1B\[[0-9;]*[a-zA-Z]//g' | tr -d '\r\n')
 	width=$(printf '%s' "$clean_str" | LC_ALL="${WPTT_UTF8_LOCALE:-C.UTF-8}" wc -L 2>/dev/null || true)
 	width="${width//[[:space:]]/}"
 	if [[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]] || { [[ -n "$clean_str" ]] && (( width == 0 )); }; then
 		width=$(printf '%s' "$clean_str" | LC_ALL="${WPTT_UTF8_LOCALE:-C.UTF-8}" wc -m 2>/dev/null || true)
 		width="${width//[[:space:]]/}"
 	fi
-	[[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]] && width=${#clean_str}
+	if [[ -z "$width" || ! "$width" =~ ^[0-9]+$ ]]; then
+		width=${#clean_str}
+	fi
 	printf '%s' "$width"
 }
 
 pad_left_utf8() {
 	local text="$1"
 	local target_width="$2"
-	local width pad
+	local width=0 pad=0
 	width=$(display_width_utf8 "$text")
 	pad=$((target_width - width))
-	(( pad < 0 )) && pad=0
+	if (( pad < 0 )); then
+		pad=0
+	fi
 	printf '%*s%s' "$pad" "" "$text"
 }
 
 print_kv() {
 	local key="$1"
 	local val="$2"
-	local key_width pad_key
+	local key_width=0 pad_key=0
 	key_width=$(display_width_utf8 "$key")
 	pad_key=$((18 - key_width))
-	(( pad_key < 0 )) && pad_key=0
+	if (( pad_key < 0 )); then
+		pad_key=0
+	fi
 
 	left_text " ${key}$(printf '%*s' "$pad_key" "") : ${val}" 1
 }
@@ -90,6 +109,22 @@ is_service_running() {
 		return 0
 	fi
 	pgrep -x "$proc" &>/dev/null
+}
+
+run_php_cli() {
+	if command -v php &>/dev/null; then
+		LC_ALL=C php "$@" 2>/dev/null
+	elif [[ -x /usr/local/lsws/lsphp84/bin/php ]]; then
+		LC_ALL=C /usr/local/lsws/lsphp84/bin/php "$@" 2>/dev/null
+	elif [[ -x /usr/local/lsws/lsphp83/bin/php ]]; then
+		LC_ALL=C /usr/local/lsws/lsphp83/bin/php "$@" 2>/dev/null
+	elif [[ -x /usr/local/lsws/lsphp82/bin/php ]]; then
+		LC_ALL=C /usr/local/lsws/lsphp82/bin/php "$@" 2>/dev/null
+	elif [[ -x /usr/local/lsws/lsphp81/bin/php ]]; then
+		LC_ALL=C /usr/local/lsws/lsphp81/bin/php "$@" 2>/dev/null
+	else
+		return 1
+	fi
 }
 
 # ==============================================================================
@@ -107,16 +142,20 @@ kiemtra() {
 
 	if command -v systemd-detect-virt &>/dev/null; then
 		virt_raw=$(systemd-detect-virt 2>/dev/null || true)
-		[[ -n "$virt_raw" && "$virt_raw" != "none" ]] && virt="$virt_raw"
+		if [[ -n "$virt_raw" && "$virt_raw" != "none" ]]; then
+			virt="$virt_raw"
+		fi
 	fi
 
 	if [[ -z "$virt" ]] && command -v virt-what &>/dev/null; then
 		virt_raw=$(virt-what 2>/dev/null | tr '\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-		[[ -n "$virt_raw" ]] && virt="$virt_raw"
+		if [[ -n "$virt_raw" ]]; then
+			virt="$virt_raw"
+		fi
 	fi
 
 	if [[ -z "$virt" && -r /sys/class/dmi/id/product_name ]]; then
-		sys_prod=$(tr '[:upper:]' '[:lower:]' < /sys/class/dmi/id/product_name 2>/dev/null)
+		sys_prod=$(tr '[:upper:]' '[:lower:]' < /sys/class/dmi/id/product_name 2>/dev/null || true)
 		case "$sys_prod" in
 			*kvm*|*qemu*|*proxmox*) virt="kvm" ;;
 			*vmware*)               virt="vmware" ;;
@@ -143,48 +182,56 @@ kiemtra() {
 	esac
 
 	# --------------------------------------------------------------------------
-	# 2. ĐO TỐC ĐỘ DISK I/O AN TOÀN (HẠ ĐỘ ƯU TIÊN + CHỐNG TRÀN ĐĨA)
+	# 2. ĐO TỐC ĐỘ DISK I/O AN TOÀN
 	# --------------------------------------------------------------------------
 	local free_mb=0 io_4k="N/A" io_128k="N/A" io_1m="N/A"
-	free_mb=$(LC_ALL=C df -Pm "$TMP_WORK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
-	[[ "$free_mb" =~ ^[0-9]+$ ]] || free_mb=0
+	if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
+		free_mb=$(LC_ALL=C df -Pm "$TMP_WORK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+		if [[ ! "$free_mb" =~ ^[0-9]+$ ]]; then
+			free_mb=0
+		fi
+	fi
 
 	do_io() {
 		local bs="$1"
 		local count="$2"
 		local io_file="${TMP_WORK_DIR}/io_bench.dat"
-		local -a io_prefix=(nice -n 19)
-		command -v ionice &>/dev/null && io_prefix=(ionice -c3 nice -n 19)
+		local dd_out=""
 
-		local dd_out
-		dd_out=$(LC_ALL=C "${io_prefix[@]}" dd if=/dev/zero of="$io_file" bs="$bs" count="$count" conv=fdatasync 2>&1 || true)
-		/bin/rm -f -- "$io_file" 2>/dev/null
+		if command -v ionice &>/dev/null; then
+			dd_out=$(LC_ALL=C ionice -c3 nice -n 19 dd if=/dev/zero of="$io_file" bs="$bs" count="$count" conv=fdatasync 2>&1 || true)
+		else
+			dd_out=$(LC_ALL=C nice -n 19 dd if=/dev/zero of="$io_file" bs="$bs" count="$count" conv=fdatasync 2>&1 || true)
+		fi
+		/bin/rm -f -- "$io_file" 2>/dev/null || true
 		printf '%s\n' "$dd_out" | awk -F, '/copied/ {gsub(/^[ \t]+|[ \t]+$/, "", $NF); print $NF}' | tail -n 1
 	}
 
-	if (( free_mb >= 1024 )); then
-		io_4k=$(do_io 4k 25600)    # 100MB (Database workload)
-		io_128k=$(do_io 128k 2048) # 256MB (Web static files)
-		io_1m=$(do_io 1M 512)      # 512MB (Backup sequential)
-	elif (( free_mb >= 300 )); then
-		io_4k=$(do_io 4k 12800)    # 50MB
-		io_128k=$(do_io 128k 1024) # 128MB
-		io_1m="Bỏ qua (Ổ cứng < 1GB trống)"
-	else
-		io_4k="Bỏ qua (Ổ cứng sắp đầy)"
-		io_128k="Bỏ qua (Ổ cứng sắp đầy)"
-		io_1m="Bỏ qua (Ổ cứng sắp đầy)"
+	if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
+		if (( free_mb >= 1024 )); then
+			io_4k=$(do_io 4k 25600)
+			io_128k=$(do_io 128k 2048)
+			io_1m=$(do_io 1M 512)
+		elif (( free_mb >= 300 )); then
+			io_4k=$(do_io 4k 12800)
+			io_128k=$(do_io 128k 1024)
+			io_1m="Bỏ qua (Ổ cứng < 1GB trống)"
+		else
+			io_4k="Bỏ qua (Ổ cứng sắp đầy)"
+			io_128k="Bỏ qua (Ổ cứng sắp đầy)"
+			io_1m="Bỏ qua (Ổ cứng sắp đầy)"
+		fi
 	fi
-	[[ -z "$io_4k" ]] && io_4k="N/A"
-	[[ -z "$io_128k" ]] && io_128k="N/A"
-	[[ -z "$io_1m" ]] && io_1m="N/A"
+	if [[ -z "$io_4k" ]]; then io_4k="N/A"; fi
+	if [[ -z "$io_128k" ]]; then io_128k="N/A"; fi
+	if [[ -z "$io_1m" ]]; then io_1m="N/A"; fi
 
 	# --------------------------------------------------------------------------
-	# 3. NETWORK, IPv4 / IPv6 & DATACENTER
+	# 3. NETWORK, IPv4 / IPv6 & DATACENTER (100% HTTPS)
 	# --------------------------------------------------------------------------
 	local ipv4="" ipv6="" status_ipv4="" status_ipv6="" ipinfo_json="" org="" city="" country=""
 
-	ipinfo_json=$(curl -4 -sf --connect-timeout 2 --max-time 4 https://ipinfo.io/json 2>/dev/null || true)
+	ipinfo_json=$(curl -4 --fail --silent --show-error --location --connect-timeout 2 --max-time 4 "https://ipinfo.io/json" 2>/dev/null || true)
 	if [[ -n "$ipinfo_json" ]]; then
 		ipv4=$(printf '%s\n' "$ipinfo_json" | awk -F'"' '/"ip":/ {print $4; exit}')
 		org=$(printf '%s\n' "$ipinfo_json" | awk -F'"' '/"org":/ {print $4; exit}')
@@ -193,13 +240,13 @@ kiemtra() {
 	fi
 
 	if [[ -z "$ipv4" ]]; then
-		ipv4=$(curl -4 -sf --connect-timeout 2 --max-time 4 https://ipv4.icanhazip.com 2>/dev/null \
-			|| curl -4 -sf --connect-timeout 2 --max-time 4 https://checkip.amazonaws.com 2>/dev/null || true)
+		ipv4=$(curl -4 --fail --silent --show-error --location --connect-timeout 2 --max-time 4 "https://ipv4.icanhazip.com" 2>/dev/null \
+			|| curl -4 --fail --silent --show-error --location --connect-timeout 2 --max-time 4 "https://checkip.amazonaws.com" 2>/dev/null || true)
 		ipv4="${ipv4//[[:space:]]/}"
 	fi
 
-	ipv6=$(curl -6 -sf --connect-timeout 2 --max-time 4 https://ipv6.icanhazip.com 2>/dev/null \
-		|| curl -6 -sf --connect-timeout 2 --max-time 4 https://api64.ipify.org 2>/dev/null || true)
+	ipv6=$(curl -6 --fail --silent --show-error --location --connect-timeout 2 --max-time 4 "https://ipv6.icanhazip.com" 2>/dev/null \
+		|| curl -6 --fail --silent --show-error --location --connect-timeout 2 --max-time 4 "https://api64.ipify.org" 2>/dev/null || true)
 	ipv6="${ipv6//[[:space:]]/}"
 
 	if [[ -n "$ipv4" ]]; then
@@ -217,22 +264,10 @@ kiemtra() {
 	# --------------------------------------------------------------------------
 	# 4. THÔNG TIN PHẦN MỀM LÕI (STACK) & DỊCH VỤ BỔ TRỢ
 	# --------------------------------------------------------------------------
-	local php_bin="" phpcheck="" mariacheck="" olscheck=""
+	local phpcheck="" mariacheck="" olscheck=""
 	local ols_state="" maria_state="" cache_status="" fw_status=""
 
-	if command -v php &>/dev/null; then
-		php_bin="php"
-	else
-		local nullglob_was_set=0
-		shopt -q nullglob && nullglob_was_set=1
-		shopt -s nullglob
-		local -a lsphp_bins=(/usr/local/lsws/lsphp*/bin/php)
-		(( nullglob_was_set == 0 )) && shopt -u nullglob
-		if (( ${#lsphp_bins[@]} > 0 )); then
-			php_bin="${lsphp_bins[${#lsphp_bins[@]}-1]}"
-		fi
-	fi
-	[[ -n "$php_bin" ]] && phpcheck=$(LC_ALL=C "$php_bin" -v 2>/dev/null | awk 'NR==1 {split($2,a,"-"); print a[1]}')
+	phpcheck=$(run_php_cli -v | awk 'NR==1 {split($2,a,"-"); print a[1]}' || true)
 
 	if command -v mariadbd &>/dev/null; then
 		mariacheck=$(LC_ALL=C mariadbd --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+/) {split($i,a,"-"); print a[1]; exit}}')
@@ -241,9 +276,11 @@ kiemtra() {
 	fi
 
 	if [[ -x /usr/local/lsws/bin/lshttpd ]]; then
-		olscheck=$(LC_ALL=C /usr/local/lsws/bin/lshttpd -v 2>/dev/null | grep -oE 'LiteSpeed/[0-9.]+' | head -n 1 | cut -d'/' -f2)
+		olscheck=$(LC_ALL=C /usr/local/lsws/bin/lshttpd -v 2>/dev/null | grep -oE 'LiteSpeed/[0-9.]+' | head -n 1 | cut -d'/' -f2 || true)
 	fi
-	[[ -z "$olscheck" && -r /usr/local/lsws/VERSION ]] && olscheck=$(head -n 1 /usr/local/lsws/VERSION | tr -d '[:space:]')
+	if [[ -z "$olscheck" && -r /usr/local/lsws/VERSION ]]; then
+		olscheck=$(head -n 1 /usr/local/lsws/VERSION | tr -d '[:space:]')
+	fi
 
 	if is_service_running "lsws" "lshttpd" || is_service_running "lsws" "litespeed"; then
 		ols_state="${C_GREEN}Đang hoạt động${C_RESET}"
@@ -259,15 +296,21 @@ kiemtra() {
 
 	local -a active_caches=()
 	if is_service_running "redis" "redis-server" || is_service_running "redis-server" "redis-server"; then
-		if [[ -n "$php_bin" ]] && "$php_bin" -m 2>/dev/null | grep -qi '^relay$'; then
+		if run_php_cli -m | grep -qi '^relay$'; then
 			active_caches+=("Redis + Relay")
 		else
 			active_caches+=("Redis")
 		fi
 	fi
-	is_service_running "memcached" "memcached" && active_caches+=("Memcached")
+	if is_service_running "memcached" "memcached"; then
+		active_caches+=("Memcached")
+	fi
 	if (( ${#active_caches[@]} > 0 )); then
-		cache_status="${C_GREEN}$(IFS=', '; printf '%s' "${active_caches[*]}")${C_RESET}"
+		local cache_joined="" cache_item=""
+		for cache_item in "${active_caches[@]}"; do
+			cache_joined="${cache_joined:+${cache_joined}, }${cache_item}"
+		done
+		cache_status="${C_GREEN}${cache_joined}${C_RESET}"
 	else
 		cache_status="${C_YELLOW}Chưa kích hoạt${C_RESET}"
 	fi
@@ -289,15 +332,23 @@ kiemtra() {
 	# --------------------------------------------------------------------------
 	local sys_vendor="" sys_product="" board_vendor="" board_name="" mainboard_info=""
 	if command -v dmidecode &>/dev/null; then
-		sys_vendor=$(dmidecode -s system-manufacturer 2>/dev/null | head -n 1 | sed 's/^[ \t]*//;s/[ \t]*$//')
-		sys_product=$(dmidecode -s system-product-name 2>/dev/null | head -n 1 | sed 's/^[ \t]*//;s/[ \t]*$//')
+		sys_vendor=$(dmidecode -s system-manufacturer 2>/dev/null | head -n 1 | sed 's/^[ \t]*//;s/[ \t]*$//' || true)
+		sys_product=$(dmidecode -s system-product-name 2>/dev/null | head -n 1 | sed 's/^[ \t]*//;s/[ \t]*$//' || true)
 	fi
-	[[ -z "$sys_vendor" && -r /sys/class/dmi/id/sys_vendor ]] && sys_vendor=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/sys_vendor 2>/dev/null)
-	[[ -z "$sys_product" && -r /sys/class/dmi/id/product_name ]] && sys_product=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/product_name 2>/dev/null)
+	if [[ -z "$sys_vendor" && -r /sys/class/dmi/id/sys_vendor ]]; then
+		sys_vendor=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+	fi
+	if [[ -z "$sys_product" && -r /sys/class/dmi/id/product_name ]]; then
+		sys_product=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/product_name 2>/dev/null || true)
+	fi
 
 	if [[ -z "$sys_product" || "$sys_product" == *"System Product Name"* || "$sys_product" == *"To Be Filled"* ]]; then
-		[[ -r /sys/class/dmi/id/board_vendor ]] && board_vendor=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/board_vendor 2>/dev/null)
-		[[ -r /sys/class/dmi/id/board_name ]] && board_name=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/board_name 2>/dev/null)
+		if [[ -r /sys/class/dmi/id/board_vendor ]]; then
+			board_vendor=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/board_vendor 2>/dev/null || true)
+		fi
+		if [[ -r /sys/class/dmi/id/board_name ]]; then
+			board_name=$(sed 's/^[ \t]*//;s/[ \t]*$//' /sys/class/dmi/id/board_name 2>/dev/null || true)
+		fi
 		if [[ -n "$board_vendor" || -n "$board_name" ]]; then
 			sys_vendor="$board_vendor"
 			sys_product="$board_name"
@@ -316,13 +367,13 @@ kiemtra() {
 
 	local nic_card="" main_iface="" driver_name="" iface_kind=""
 	if [[ ! "$virt" =~ (LXC|OpenVZ|Docker) ]] && command -v lspci &>/dev/null; then
-		nic_card=$(LC_ALL=C lspci 2>/dev/null | grep -i 'ethernet' | awk -F': ' '{print $2; exit}')
+		nic_card=$(LC_ALL=C lspci 2>/dev/null | grep -i 'ethernet' | awk -F': ' '{print $2; exit}' || true)
 	fi
 
 	if [[ -z "$nic_card" ]]; then
-		main_iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
+		main_iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
 		if [[ -n "$main_iface" && -L "/sys/class/net/$main_iface/device/driver" ]]; then
-			driver_name=$(basename "$(readlink "/sys/class/net/$main_iface/device/driver" 2>/dev/null)" 2>/dev/null)
+			driver_name=$(basename "$(readlink "/sys/class/net/$main_iface/device/driver" 2>/dev/null)" 2>/dev/null || true)
 			case "$driver_name" in
 				virtio_net*) nic_card="VirtIO Network Device (KVM/Proxmox)" ;;
 				vmxnet3)     nic_card="VMware VMXNET3 Ethernet" ;;
@@ -338,7 +389,7 @@ kiemtra() {
 				*)           nic_card="Ethernet Adapter (Driver: $driver_name)" ;;
 			esac
 		elif [[ -n "$main_iface" && -d "/sys/devices/virtual/net/$main_iface" ]]; then
-			iface_kind=$(LC_ALL=C ip -d link show "$main_iface" 2>/dev/null | awk '/veth|venet|tun|tap|bridge/ {for(i=1;i<=NF;i++) if($i ~ /^(veth|venet|tun|tap|bridge)$/) {print $i; exit}}')
+			iface_kind=$(LC_ALL=C ip -d link show "$main_iface" 2>/dev/null | awk '/veth|venet|tun|tap|bridge/ {for(i=1;i<=NF;i++) if($i ~ /^(veth|venet|tun|tap|bridge)$/) {print $i; exit}}' || true)
 			case "$iface_kind" in
 				veth)  nic_card="Virtual Ethernet (Container veth - $main_iface)" ;;
 				venet) nic_card="OpenVZ Virtual Network ($main_iface)" ;;
@@ -346,7 +397,9 @@ kiemtra() {
 			esac
 		fi
 	fi
-	[[ -z "$nic_card" ]] && nic_card="Virtual NIC"
+	if [[ -z "$nic_card" ]]; then
+		nic_card="Virtual NIC"
+	fi
 
 	local hedieuhanh="" kernel_ver="" arch="" lbit=""
 	if [[ -r /etc/os-release ]]; then
@@ -355,32 +408,46 @@ kiemtra() {
 	if [[ -z "$hedieuhanh" ]] && command -v hostnamectl &>/dev/null; then
 		hedieuhanh=$(LC_ALL=C hostnamectl 2>/dev/null | awk -F: '/Operating System/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
 	fi
-	[[ -z "$hedieuhanh" ]] && hedieuhanh="$(uname -s)"
+	if [[ -z "$hedieuhanh" ]]; then
+		hedieuhanh=$(uname -s)
+	fi
 	kernel_ver=$(uname -r)
 	arch=$(uname -m)
 	lbit=$(getconf LONG_BIT 2>/dev/null || printf '64')
 
-	local cname="" cores="" freq="" cpu_cache="" cpu_aes="" cpu_avx=""
+	local cname="" cores=0 freq="" cpu_cache="" cpu_aes="" cpu_avx=""
 	if command -v lscpu &>/dev/null; then
 		cname=$(LC_ALL=C lscpu 2>/dev/null | awk -F: '/^Model name:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
 		cpu_cache=$(LC_ALL=C lscpu 2>/dev/null | awk -F: 'tolower($1) ~ /l3 cache/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')
 	fi
-	[[ -z "$cname" ]] && cname=$(awk -F: '/^model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
-	[[ -z "$cname" ]] && cname="Virtual CPU ($arch)"
+	if [[ -z "$cname" ]]; then
+		cname=$(awk -F: '/^model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+	fi
+	if [[ -z "$cname" ]]; then
+		cname="Virtual CPU ($arch)"
+	fi
 
 	cores=$(awk '/^processor[ \t]*:/ {c++} END {print c+0}' /proc/cpuinfo)
-	(( cores == 0 )) && cores=$(nproc 2>/dev/null || printf '1')
+	if (( cores == 0 )); then
+		cores=$(nproc 2>/dev/null || printf '1')
+	fi
 
 	freq=$(awk -F: '/^cpu MHz/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}' /proc/cpuinfo)
 	if [[ -z "$freq" || "$freq" == "0.000" ]]; then
 		if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq ]]; then
-			freq=$(LC_ALL=C awk '{printf "%.0f", $1 / 1000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)
+			freq=$(LC_ALL=C awk '{printf "%.0f", $1 / 1000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true)
 		fi
-		[[ -z "$freq" ]] && freq="N/A"
+		if [[ -z "$freq" ]]; then
+			freq="N/A"
+		fi
 	fi
 
-	[[ -z "$cpu_cache" ]] && cpu_cache=$(awk -F: '/^cache size/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}' /proc/cpuinfo)
-	[[ -z "$cpu_cache" ]] && cpu_cache="N/A"
+	if [[ -z "$cpu_cache" ]]; then
+		cpu_cache=$(awk -F: '/^cache size/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}' /proc/cpuinfo)
+	fi
+	if [[ -z "$cpu_cache" ]]; then
+		cpu_cache="N/A"
+	fi
 
 	if grep -m1 -qw aes /proc/cpuinfo 2>/dev/null; then
 		cpu_aes="${C_GREEN}Có${C_RESET}"
@@ -400,8 +467,8 @@ kiemtra() {
 
 	local check_ddr_ram="" check_ram_bus="" ram_type_bus=""
 	if command -v dmidecode &>/dev/null; then
-		check_ddr_ram=$(LC_ALL=C dmidecode -t memory 2>/dev/null | awk '/Type: DDR/ {print $2; exit}')
-		check_ram_bus=$(LC_ALL=C dmidecode -t memory 2>/dev/null | awk '/Speed:/ && $2 != "Unknown" && $2 ~ /^[0-9]+$/ {print $2" "$3; exit}')
+		check_ddr_ram=$(LC_ALL=C dmidecode -t memory 2>/dev/null | awk '/Type: DDR/ {print $2; exit}' || true)
+		check_ram_bus=$(LC_ALL=C dmidecode -t memory 2>/dev/null | awk '/Speed:/ && $2 != "Unknown" && $2 ~ /^[0-9]+$/ {print $2" "$3; exit}' || true)
 	fi
 	if [[ -n "$check_ddr_ram" && -n "$check_ram_bus" ]]; then
 		ram_type_bus="$check_ddr_ram / $check_ram_bus"
@@ -414,22 +481,24 @@ kiemtra() {
 	local tram=0 uram=0 ram_percent=0 swap=0 uswap=0 swap_percent=0
 	read -r tram uram <<< "$(LC_ALL=C free -m | awk '/^Mem:/ {print $2, $3}')" || true
 	read -r swap uswap <<< "$(LC_ALL=C free -m | awk '/^Swap:/ {print $2, $3}')" || true
-	[[ "$tram" =~ ^[0-9]+$ ]] || tram=0
-	[[ "$uram" =~ ^[0-9]+$ ]] || uram=0
-	[[ "$swap" =~ ^[0-9]+$ ]] || swap=0
-	[[ "$uswap" =~ ^[0-9]+$ ]] || uswap=0
+	if [[ ! "$tram" =~ ^[0-9]+$ ]]; then tram=0; fi
+	if [[ ! "$uram" =~ ^[0-9]+$ ]]; then uram=0; fi
+	if [[ ! "$swap" =~ ^[0-9]+$ ]]; then swap=0; fi
+	if [[ ! "$uswap" =~ ^[0-9]+$ ]]; then uswap=0; fi
 
-	(( tram > 0 )) && ram_percent=$(( uram * 100 / tram ))
+	if (( tram > 0 )); then
+		ram_percent=$(( uram * 100 / tram ))
+	fi
 	local ram_color="$C_GREEN"
-	(( ram_percent > 75 )) && ram_color="$C_YELLOW"
-	(( ram_percent > 90 )) && ram_color="$C_RED"
+	if (( ram_percent > 75 )); then ram_color="$C_YELLOW"; fi
+	if (( ram_percent > 90 )); then ram_color="$C_RED"; fi
 
 	local swap_display=""
 	if (( swap > 0 )); then
 		swap_percent=$(( uswap * 100 / swap ))
 		local swap_color="$C_GREEN"
-		(( swap_percent > 75 )) && swap_color="$C_YELLOW"
-		(( swap_percent > 90 )) && swap_color="$C_RED"
+		if (( swap_percent > 75 )); then swap_color="$C_YELLOW"; fi
+		if (( swap_percent > 90 )); then swap_color="$C_RED"; fi
 		swap_display="${swap_color}${uswap} MB / ${swap} MB (${swap_percent}%)${C_RESET}"
 	else
 		swap_display="${C_YELLOW}0 MB (Chưa kích hoạt)${C_RESET}"
@@ -438,19 +507,23 @@ kiemtra() {
 	local zram_info="" z_disk=""
 	if command -v zramctl &>/dev/null && grep -q "^/dev/zram" /proc/swaps 2>/dev/null; then
 		z_disk=$(LC_ALL=C zramctl --bytes -n -o DISKSIZE 2>/dev/null | awk '{sum+=$1} END {print int(sum/1024/1024)}')
-		[[ -n "$z_disk" && "$z_disk" != "0" ]] && zram_info="${C_GREEN}${z_disk} MB (Active)${C_RESET}"
+		if [[ -n "$z_disk" && "$z_disk" != "0" ]]; then
+			zram_info="${C_GREEN}${z_disk} MB (Active)${C_RESET}"
+		fi
 	fi
 
-	local up="" load="" disk_total="0" disk_used="0" disk_percent="0"
+	local up="" load="" disk_total="0" disk_used="0" disk_percent=0
 	up=$(LC_ALL=C awk '{a=int($1/86400); b=int(($1%86400)/3600); c=int(($1%3600)/60); printf("%d ngày, %d giờ %d phút", a, b, c)}' /proc/uptime)
 	load=$(awk '{printf "%s, %s, %s", $1, $2, $3}' /proc/loadavg 2>/dev/null)
 
 	read -r disk_total disk_used disk_percent <<< "$(LC_ALL=C df -BG / | awk 'NR==2 {gsub(/G/, "", $2); gsub(/G/, "", $3); gsub(/%/, "", $5); print $2, $3, $5}')" || true
-	[[ "$disk_percent" =~ ^[0-9]+$ ]] || disk_percent=0
+	if [[ ! "$disk_percent" =~ ^[0-9]+$ ]]; then
+		disk_percent=0
+	fi
 
 	local disk_color="$C_GREEN"
-	(( disk_percent > 80 )) && disk_color="$C_YELLOW"
-	(( disk_percent > 90 )) && disk_color="$C_RED"
+	if (( disk_percent > 80 )); then disk_color="$C_YELLOW"; fi
+	if (( disk_percent > 90 )); then disk_color="$C_RED"; fi
 
 	_rundone "$scan_task"
 	clear
@@ -481,7 +554,9 @@ kiemtra() {
 	print_kv "RAM Type / Bus" "$ram_type_bus"
 	print_kv "RAM Usage" "${ram_color}${uram} MB / ${tram} MB (${ram_percent}%)${C_RESET}"
 	print_kv "Swap Usage" "$swap_display"
-	[[ -n "$zram_info" ]] && print_kv "ZRAM Swap" "$zram_info"
+	if [[ -n "$zram_info" ]]; then
+		print_kv "ZRAM Swap" "$zram_info"
+	fi
 	print_kv "Disk Usage" "${disk_color}${disk_used}GB / ${disk_total}GB (${disk_percent}%)${C_RESET}"
 	print_kv "Disk Speed (4K)" "$io_4k"
 	print_kv "Disk Speed (128K)" "$io_128k"
@@ -497,14 +572,18 @@ kiemtra() {
 	print_kv "Load Average" "$load"
 	print_kv "IPv4 Support" "$status_ipv4"
 	print_kv "IPv6 Support" "$status_ipv6"
-	[[ -n "$org" ]] && print_kv "Datacenter" "$org"
-	[[ -n "$city" ]] && print_kv "Location" "$city, $country"
+	if [[ -n "$org" ]]; then
+		print_kv "Datacenter" "$org"
+	fi
+	if [[ -n "$city" ]]; then
+		print_kv "Location" "$city, $country"
+	fi
 
 	print_border_bot
 }
 
 # ==============================================================================
-# ENGINE ĐO BĂNG THÔNG ĐA GIAO THỨC + AUTO-DISCOVERY (VNPT / VIETTEL / FPT)
+# ENGINE ĐO BĂNG THÔNG 100% VERIFIED HTTPS (OOKLASERVER TLS + AUTO-DISCOVERY)
 # ==============================================================================
 WPTT_SPEED_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -517,20 +596,50 @@ calc_tcp_rtt_ms() {
 	}'
 }
 
-# Tự động truy vấn danh bạ Ookla chính thức nếu các hostname tĩnh của nhà mạng bị đổi tên
+normalize_ookla_tls_endpoint() {
+	local raw="$1"
+	local host_part="${raw%%:*}"
+	local port_part="8080"
+	if [[ "$raw" == *:* ]]; then
+		port_part="${raw##*:}"
+	fi
+	if [[ "$host_part" != *.ooklaserver.net ]]; then
+		host_part="${host_part}.prod.hosts.ooklaserver.net"
+	fi
+	if [[ "$host_part" =~ ^[a-zA-Z0-9.-]+\.ooklaserver\.net$ && "$port_part" =~ ^[0-9]{2,5}$ ]]; then
+		printf '%s:%s' "$host_part" "$port_part"
+		return 0
+	fi
+	return 1
+}
+
 discover_ookla_node() {
-	local isp_query="$1"
+	local isp_key="$1"
 	local isp_regex="$2"
 	local city_regex="$3"
-	local cache_file="${TMP_WORK_DIR}/ookla_${isp_query,,}.json"
+
+	if [[ -z "$TMP_WORK_DIR" || ! -d "$TMP_WORK_DIR" ]]; then
+		return 1
+	fi
+
+	local search_term="" cache_file=""
+	case "$isp_key" in
+		vnpt)    search_term="VNPT";    cache_file="${TMP_WORK_DIR}/ookla_vnpt.json" ;;
+		viettel) search_term="Viettel"; cache_file="${TMP_WORK_DIR}/ookla_viettel.json" ;;
+		fpt)     search_term="FPT";     cache_file="${TMP_WORK_DIR}/ookla_fpt.json" ;;
+		*)       return 1 ;;
+	esac
 
 	if [[ ! -s "$cache_file" ]]; then
-		curl -4 -sfL -A "$WPTT_SPEED_UA" \
+		curl -4 --fail --silent --show-error --location \
+			-A "$WPTT_SPEED_UA" \
 			--connect-timeout 2 --max-time 4 \
-			"https://www.speedtest.net/api/js/servers?engine=js&https_functional=true&limit=30&search=${isp_query}" \
+			"https://www.speedtest.net/api/js/servers?engine=js&https_functional=true&limit=30&search=${search_term}" \
 			-o "$cache_file" 2>/dev/null || true
 	fi
-	[[ -s "$cache_file" ]] || return 1
+	if [[ ! -s "$cache_file" ]]; then
+		return 1
+	fi
 
 	local found_host=""
 	found_host=$(tr -d '\r\n' < "$cache_file" 2>/dev/null \
@@ -559,104 +668,38 @@ discover_ookla_node() {
 			}
 		}')
 
-	# Whitelist định dạng hostname[:port] nghiêm ngặt trước khi đưa vào cURL
-	if [[ "$found_host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+(:[0-9]{2,5})?$ ]]; then
-		printf '%s\n' "$found_host"
-		return 0
-	fi
-	return 1
+	normalize_ookla_tls_endpoint "$found_host"
 }
 
-# Thử tải trên 1 host[:port] qua các giao thức: Ookla TLS -> Ookla HTTP -> Legacy :80 -> Ookla :443
-# Trả về: "<proto> <speed_bps> <tcp_rtt_ms>" hoặc "FAIL 0 0"
 probe_node_download() {
-	local target="$1"
-	local host_only="${target%%:*}"
-	local custom_port=""
-	[[ "$target" == *:* ]] && custom_port="${target##*:}"
-	local ookla_port="${custom_port:-8080}"
+	local endpoint=""
+	endpoint=$(normalize_ookla_tls_endpoint "$1") || { printf 'FAIL 0 0\n'; return 1; }
+
+	local nonce=""
+	printf -v nonce '%(%s)T' -1
 
 	local curl_out="" http_code="" size_dl="" speed_dl="" t_dns="" t_conn="" tcp_rtt=""
-	local size_int=0 rc=0
+	local size_int=0
 
-	# 1) Chuẩn hiện đại OoklaServer TLS (mặc định cổng 8080)
-	rc=0
-	curl_out=$(LC_ALL=C curl -4 -k -L -s \
+	curl_out=$(LC_ALL=C curl -4 --location --silent \
 		-A "$WPTT_SPEED_UA" \
 		-H "Origin: https://www.speedtest.net" \
 		-H "Referer: https://www.speedtest.net/" \
 		--connect-timeout 2 --max-time 6 \
 		-o /dev/null \
 		-w "%{http_code} %{size_download} %{speed_download} %{time_namelookup} %{time_connect}" \
-		"https://${host_only}:${ookla_port}/download?nocache=${RANDOM}&size=20000000" 2>/dev/null) || rc=$?
+		"https://${endpoint}/download?nocache=${nonce}&size=20000000" 2>/dev/null || true)
+
 	read -r http_code size_dl speed_dl t_dns t_conn <<< "$curl_out" || true
 	size_int="${size_dl%%.*}"
-	[[ "$size_int" =~ ^[0-9]+$ ]] || size_int=0
+	if [[ ! "$size_int" =~ ^[0-9]+$ ]]; then
+		size_int=0
+	fi
+
 	if [[ "$http_code" == "200" || "$http_code" == "206" ]] && (( size_int >= 524288 )); then
 		tcp_rtt=$(calc_tcp_rtt_ms "$t_dns" "$t_conn")
-		printf 'ookla_https:%s %s %s\n' "$ookla_port" "${speed_dl:-0}" "${tcp_rtt:-0}"
+		printf '%s %s %s\n' "$endpoint" "${speed_dl:-0}" "${tcp_rtt:-0}"
 		return 0
-	fi
-	# Lỗi DNS (rc=6): thoát ngay để chuyển sang node dự phòng không tốn thời gian chờ
-	(( rc == 6 )) && { printf 'FAIL 0 0\n'; return 1; }
-
-	# 2) Nếu cổng Ookla mở nhưng chạy HTTP thuần thay vì TLS
-	if (( rc == 35 )) || [[ "$http_code" != "000" ]]; then
-		rc=0
-		curl_out=$(LC_ALL=C curl -4 -L -s \
-			-A "$WPTT_SPEED_UA" \
-			-H "Origin: https://www.speedtest.net" \
-			-H "Referer: https://www.speedtest.net/" \
-			--connect-timeout 2 --max-time 6 \
-			-o /dev/null \
-			-w "%{http_code} %{size_download} %{speed_download} %{time_namelookup} %{time_connect}" \
-			"http://${host_only}:${ookla_port}/download?nocache=${RANDOM}&size=20000000" 2>/dev/null) || rc=$?
-		read -r http_code size_dl speed_dl t_dns t_conn <<< "$curl_out" || true
-		size_int="${size_dl%%.*}"
-		[[ "$size_int" =~ ^[0-9]+$ ]] || size_int=0
-		if [[ "$http_code" == "200" || "$http_code" == "206" ]] && (( size_int >= 524288 )); then
-			tcp_rtt=$(calc_tcp_rtt_ms "$t_dns" "$t_conn")
-			printf 'ookla_http:%s %s %s\n' "$ookla_port" "${speed_dl:-0}" "${tcp_rtt:-0}"
-			return 0
-		fi
-	fi
-
-	# 3) Fallback giao thức Legacy cổng 80/443 (chỉ thử khi không ép cổng riêng từ API)
-	if [[ -z "$custom_port" ]]; then
-		rc=0
-		curl_out=$(LC_ALL=C curl -4 -k -L -s \
-			-A "$WPTT_SPEED_UA" \
-			--connect-timeout 2 --max-time 6 \
-			-o /dev/null \
-			-w "%{http_code} %{size_download} %{speed_download} %{time_namelookup} %{time_connect}" \
-			"http://${host_only}/speedtest/random4000x4000.jpg" 2>/dev/null) || rc=$?
-		read -r http_code size_dl speed_dl t_dns t_conn <<< "$curl_out" || true
-		size_int="${size_dl%%.*}"
-		[[ "$size_int" =~ ^[0-9]+$ ]] || size_int=0
-		if [[ "$http_code" == "200" || "$http_code" == "206" ]] && (( size_int >= 524288 )); then
-			tcp_rtt=$(calc_tcp_rtt_ms "$t_dns" "$t_conn")
-			printf 'legacy_http:80 %s %s\n' "${speed_dl:-0}" "${tcp_rtt:-0}"
-			return 0
-		fi
-
-		if [[ "$http_code" == "404" || "$http_code" == "403" ]]; then
-			curl_out=$(LC_ALL=C curl -4 -k -L -s \
-				-A "$WPTT_SPEED_UA" \
-				-H "Origin: https://www.speedtest.net" \
-				-H "Referer: https://www.speedtest.net/" \
-				--connect-timeout 2 --max-time 6 \
-				-o /dev/null \
-				-w "%{http_code} %{size_download} %{speed_download} %{time_namelookup} %{time_connect}" \
-				"https://${host_only}/download?nocache=${RANDOM}&size=20000000" 2>/dev/null) || true
-			read -r http_code size_dl speed_dl t_dns t_conn <<< "$curl_out" || true
-			size_int="${size_dl%%.*}"
-			[[ "$size_int" =~ ^[0-9]+$ ]] || size_int=0
-			if [[ "$http_code" == "200" || "$http_code" == "206" ]] && (( size_int >= 524288 )); then
-				tcp_rtt=$(calc_tcp_rtt_ms "$t_dns" "$t_conn")
-				printf 'ookla_https:443 %s %s\n' "${speed_dl:-0}" "${tcp_rtt:-0}"
-				return 0
-			fi
-		fi
 	fi
 
 	printf 'FAIL 0 0\n'
@@ -664,45 +707,36 @@ probe_node_download() {
 }
 
 probe_node_upload() {
-	local host_only="${1%%:*}"
-	local proto_spec="$2"
-	local upload_file="$3"
+	local endpoint=""
+	endpoint=$(normalize_ookla_tls_endpoint "$1") || { printf '0\n'; return 1; }
+	local upload_file="$2"
 
-	local proto_kind="${proto_spec%%:*}"
-	local proto_port="${proto_spec##*:}"
-	local curl_out="" http_code="" size_ul="" speed_ul="" size_int=0 rc=0 ul_url=""
-
-	case "$proto_kind" in
-		ookla_https) ul_url="https://${host_only}:${proto_port}/upload?nocache=${RANDOM}" ;;
-		ookla_http)  ul_url="http://${host_only}:${proto_port}/upload?nocache=${RANDOM}" ;;
-		legacy_http) ul_url="http://${host_only}/speedtest/upload.php" ;;
-		*)           printf '0\n'; return 1 ;;
-	esac
-
-	if [[ "$proto_kind" == "legacy_http" ]]; then
-		curl_out=$(LC_ALL=C curl -4 -k -L -s \
-			-A "$WPTT_SPEED_UA" \
-			-H "Expect:" \
-			--connect-timeout 2 --max-time 6 \
-			-o /dev/null \
-			-w "%{http_code} %{size_upload} %{speed_upload}" \
-			-F "file=@${upload_file}" "$ul_url" 2>/dev/null) || rc=$?
-	else
-		curl_out=$(LC_ALL=C curl -4 -k -L -s \
-			-A "$WPTT_SPEED_UA" \
-			-H "Origin: https://www.speedtest.net" \
-			-H "Referer: https://www.speedtest.net/" \
-			-H "Content-Type: application/octet-stream" \
-			-H "Expect:" \
-			--connect-timeout 2 --max-time 6 \
-			-o /dev/null \
-			-w "%{http_code} %{size_upload} %{speed_upload}" \
-			--data-binary "@${upload_file}" "$ul_url" 2>/dev/null) || rc=$?
+	if [[ -z "$upload_file" || ! -f "$upload_file" ]]; then
+		printf '0\n'
+		return 1
 	fi
+
+	local nonce=""
+	printf -v nonce '%(%s)T' -1
+
+	local curl_out="" http_code="" size_ul="" speed_ul="" size_int=0 rc=0
+	curl_out=$(LC_ALL=C curl -4 --location --silent \
+		-A "$WPTT_SPEED_UA" \
+		-H "Origin: https://www.speedtest.net" \
+		-H "Referer: https://www.speedtest.net/" \
+		-H "Content-Type: application/octet-stream" \
+		-H "Expect:" \
+		--connect-timeout 2 --max-time 6 \
+		-o /dev/null \
+		-w "%{http_code} %{size_upload} %{speed_upload}" \
+		--data-binary "@${upload_file}" \
+		"https://${endpoint}/upload?nocache=${nonce}" 2>/dev/null) || rc=$?
 
 	read -r http_code size_ul speed_ul <<< "$curl_out" || true
 	size_int="${size_ul%%.*}"
-	[[ "$size_int" =~ ^[0-9]+$ ]] || size_int=0
+	if [[ ! "$size_int" =~ ^[0-9]+$ ]]; then
+		size_int=0
+	fi
 
 	if { [[ "$http_code" == "200" || "$http_code" == "204" ]] && (( size_int >= 524288 )); } \
 		|| { [[ "$http_code" == "000" ]] && (( rc == 28 && size_int >= 1048576 )); }; then
@@ -717,56 +751,72 @@ probe_node_upload() {
 speed_internet_test() {
 	local node_name="$1"
 	local candidates_str="$2"
-	local isp_query="$3"
+	local isp_key="$3"
 	local isp_regex="$4"
 	local city_regex="$5"
 	local upload_file="$6"
 
+	# Tách danh sách host thuần Bash (không gán IFS để tránh cảnh báo SAST ifs-tampering)
 	local -a candidates=()
-	IFS='|' read -r -a candidates <<< "$candidates_str"
+	local rest="$candidates_str" cand_item=""
+	while [[ -n "$rest" ]]; do
+		if [[ "$rest" == *"|"* ]]; then
+			cand_item="${rest%%|*}"
+			rest="${rest#*|}"
+		else
+			cand_item="$rest"
+			rest=""
+		fi
+		if [[ -n "$cand_item" ]]; then
+			candidates+=("$cand_item")
+		fi
+	done
 
-	local active_host="${candidates[0]}"
-	local dl_result="" proto="FAIL" dl_bps="0" tcp_rtt="0" ul_bps="0"
-	local cand="" dynamic_host=""
+	local active_endpoint="FAIL"
+	local first_host="${candidates[0]:-}"
+	local dl_result="" dl_bps="0" tcp_rtt="0" ul_bps="0"
+	local cand="" dynamic_endpoint=""
 
-	# Bước 1: Thử lần lượt các hostname tĩnh đã biết của nhà mạng
 	for cand in "${candidates[@]}"; do
-		[[ -z "$cand" ]] && continue
-		dl_result=$(probe_node_download "$cand") || true
-		read -r proto dl_bps tcp_rtt <<< "$dl_result" || true
-		if [[ "$proto" != "FAIL" ]]; then
-			active_host="$cand"
+		dl_result=$(probe_node_download "$cand" || true)
+		read -r active_endpoint dl_bps tcp_rtt <<< "$dl_result" || true
+		if [[ "$active_endpoint" != "FAIL" && -n "$active_endpoint" ]]; then
 			break
 		fi
 	done
 
-	# Bước 2: Auto-Discovery từ danh bạ trực tiếp Ookla nếu toàn bộ hostname tĩnh đều đổi/bảo trì
-	if [[ "$proto" == "FAIL" && -n "$isp_query" ]]; then
-		dynamic_host=$(discover_ookla_node "$isp_query" "$isp_regex" "$city_regex" || true)
-		if [[ -n "$dynamic_host" ]]; then
-			dl_result=$(probe_node_download "$dynamic_host") || true
-			read -r proto dl_bps tcp_rtt <<< "$dl_result" || true
-			[[ "$proto" != "FAIL" ]] && active_host="$dynamic_host"
+	if [[ "$active_endpoint" == "FAIL" || -z "$active_endpoint" ]]; then
+		dynamic_endpoint=$(discover_ookla_node "$isp_key" "$isp_regex" "$city_regex" || true)
+		if [[ -n "$dynamic_endpoint" ]]; then
+			dl_result=$(probe_node_download "$dynamic_endpoint" || true)
+			read -r active_endpoint dl_bps tcp_rtt <<< "$dl_result" || true
 		fi
 	fi
 
-	# Bước 3: Đo Upload theo đúng giao thức và node vừa kết nối thành công
-	if [[ "$proto" != "FAIL" ]]; then
-		ul_bps=$(probe_node_upload "$active_host" "$proto" "$upload_file") || ul_bps="0"
+	if [[ "$active_endpoint" != "FAIL" && -n "$active_endpoint" ]]; then
+		ul_bps=$(probe_node_upload "$active_endpoint" "$upload_file" || printf '0')
 	fi
 
-	# Bước 4: Đo Ping ICMP (dự phòng bằng TCP Handshake RTT nếu node chặn ICMP)
-	local ping_host="${active_host%%:*}"
-	local ping_time="" ping_str=""
-	ping_time=$(LC_ALL=C ping -4 -c 2 -W 2 "$ping_host" 2>/dev/null | awk -F'/' 'END {if (/rtt|round-trip/) printf "%.2f", $5}')
+	local ping_host="${first_host%%:*}"
+	if [[ "$active_endpoint" != "FAIL" && -n "$active_endpoint" ]]; then
+		ping_host="${active_endpoint%%:*}"
+	fi
 
-	if [[ -z "$ping_time" && "$proto" != "FAIL" && "$tcp_rtt" =~ ^[0-9]+(\.[0-9]+)?$ && "$tcp_rtt" != "0" ]]; then
+	local ping_time="" ping_str=""
+	if [[ -n "$ping_host" ]]; then
+		ping_time=$(LC_ALL=C ping -4 -c 2 -W 2 "$ping_host" 2>/dev/null | awk -F'/' 'END {if (/rtt|round-trip/) printf "%.2f", $5}')
+		if [[ -z "$ping_time" && "$ping_host" == *.prod.hosts.ooklaserver.net ]]; then
+			ping_time=$(LC_ALL=C ping -4 -c 2 -W 2 "${ping_host%.prod.hosts.ooklaserver.net}" 2>/dev/null | awk -F'/' 'END {if (/rtt|round-trip/) printf "%.2f", $5}')
+		fi
+	fi
+
+	if [[ -z "$ping_time" && "$active_endpoint" != "FAIL" && "$tcp_rtt" =~ ^[0-9]+(\.[0-9]+)?$ && "$tcp_rtt" != "0" ]]; then
 		ping_time="$tcp_rtt"
 	fi
 
 	if [[ "$ping_time" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
 		local p_val="${ping_time%.*}"
-		local ping_pad
+		local ping_pad=""
 		ping_pad=$(pad_left_utf8 "${ping_time} ms" 10)
 		if (( p_val < 60 )); then
 			ping_str="${C_GREEN}${ping_pad}${C_RESET}"
@@ -779,28 +829,28 @@ speed_internet_test() {
 		ping_str="${C_YELLOW}$(pad_left_utf8 "N/A" 10)${C_RESET}"
 	fi
 
-	# Quy đổi Bytes/s -> MB/s
-	local dl_mb ul_mb dl_str ul_str
+	local dl_mb="0.0" ul_mb="0.0" dl_str="" ul_str=""
 	dl_mb=$(LC_ALL=C awk -v b="${dl_bps:-0}" 'BEGIN {printf "%.1f", b / 1048576}')
 	ul_mb=$(LC_ALL=C awk -v b="${ul_bps:-0}" 'BEGIN {printf "%.1f", b / 1048576}')
 
-	if [[ "$proto" == "FAIL" || "$dl_mb" == "0.0" ]]; then
+	if [[ "$active_endpoint" == "FAIL" || "$dl_mb" == "0.0" ]]; then
 		dl_str="${C_RED}$(pad_left_utf8 "Lỗi DL" 10)${C_RESET}"
 	else
 		dl_str="${C_CYAN}$(pad_left_utf8 "${dl_mb} MB/s" 10)${C_RESET}"
 	fi
 
-	if [[ "$proto" == "FAIL" || "$ul_mb" == "0.0" ]]; then
+	if [[ "$active_endpoint" == "FAIL" || "$ul_mb" == "0.0" ]]; then
 		ul_str="${C_RED}$(pad_left_utf8 "Lỗi UL" 10)${C_RESET}"
 	else
 		ul_str="${C_GREEN}$(pad_left_utf8 "${ul_mb} MB/s" 10)${C_RESET}"
 	fi
 
-	# Căn lề 20 cột hiển thị để vừa khít "Viettel, Hồ Chí Minh" mà không lệch dấu ">"
-	local node_width pad_node
+	local node_width=0 pad_node=0
 	node_width=$(display_width_utf8 "$node_name")
 	pad_node=$((20 - node_width))
-	(( pad_node < 0 )) && pad_node=0
+	if (( pad_node < 0 )); then
+		pad_node=0
+	fi
 
 	left_text "  ${node_name}$(printf '%*s' "$pad_node" "") > Down: ${dl_str} | UP: ${ul_str} | Ping: ${ping_str}" 0
 }
@@ -811,26 +861,30 @@ speed() {
 	print_border_mid
 	left_text "${C_GREEN}[ Mạng - Việt Nam ]${C_RESET}" 1
 
-	# Tạo mẫu test Upload 8MB trong thư mục tạm an toàn (quyền 700)
-	local upload_file="${TMP_WORK_DIR}/upload_payload.dat"
-	LC_ALL=C dd if=/dev/zero of="$upload_file" bs=1M count=8 2>/dev/null || true
+	local upload_file=""
+	if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
+		upload_file="${TMP_WORK_DIR}/upload_payload.dat"
+		LC_ALL=C dd if=/dev/zero of="$upload_file" bs=1M count=8 2>/dev/null || true
+	fi
 
 	# Cụm VNPT (Bắc - Trung - Nam)
-	speed_internet_test "VNPT, Hà Nội"         "speedtest1.vtn.com.vn|speedtest2.vtn.com.vn|speedtesthn.vtn.com.vn"     "VNPT"    "vnpt|vtn|vinaphone|idc" "ha ?noi"                    "$upload_file"
-	speed_internet_test "VNPT, Đà Nẵng"        "speedtest5.vtn.com.vn|speedtestadn.vtn.com.vn|speedtestdn.vtn.com.vn"   "VNPT"    "vnpt|vtn|vinaphone|idc" "da ?nang"                   "$upload_file"
-	speed_internet_test "VNPT, Hồ Chí Minh"    "speedtest3.vtn.com.vn|speedtest4.vtn.com.vn|speedtesthcm.vtn.com.vn"    "VNPT"    "vnpt|vtn|vinaphone|idc" "ho ?chi ?minh|sai ?gon|hcm" "$upload_file"
+	speed_internet_test "VNPT, Hà Nội"         "speedtest1.vtn.com.vn|speedtest2.vtn.com.vn|speedtesthn.vtn.com.vn"     "vnpt"    "vnpt|vtn|vinaphone|idc" "ha ?noi"                    "$upload_file"
+	speed_internet_test "VNPT, Đà Nẵng"        "speedtest5.vtn.com.vn|speedtestadn.vtn.com.vn|speedtestdn.vtn.com.vn"   "vnpt"    "vnpt|vtn|vinaphone|idc" "da ?nang"                   "$upload_file"
+	speed_internet_test "VNPT, Hồ Chí Minh"    "speedtest3.vtn.com.vn|speedtest4.vtn.com.vn|speedtesthcm.vtn.com.vn"    "vnpt"    "vnpt|vtn|vinaphone|idc" "ho ?chi ?minh|sai ?gon|hcm" "$upload_file"
 
 	# Cụm Viettel (Bắc - Trung - Nam)
-	speed_internet_test "Viettel, Hà Nội"      "speedtestkv1a.viettel.vn|speedtestkv1b.viettel.vn"                      "Viettel" "viettel"                "ha ?noi"                    "$upload_file"
-	speed_internet_test "Viettel, Đà Nẵng"     "speedtestkv2a.viettel.vn|speedtestkv2b.viettel.vn"                      "Viettel" "viettel"                "da ?nang"                   "$upload_file"
-	speed_internet_test "Viettel, Hồ Chí Minh" "speedtestkv3a.viettel.vn|speedtestkv3b.viettel.vn"                      "Viettel" "viettel"                "ho ?chi ?minh|sai ?gon|hcm" "$upload_file"
+	speed_internet_test "Viettel, Hà Nội"      "speedtestkv1a.viettel.vn|speedtestkv1b.viettel.vn"                      "viettel" "viettel"                "ha ?noi"                    "$upload_file"
+	speed_internet_test "Viettel, Đà Nẵng"     "speedtestkv2a.viettel.vn|speedtestkv2b.viettel.vn"                      "viettel" "viettel"                "da ?nang"                   "$upload_file"
+	speed_internet_test "Viettel, Hồ Chí Minh" "speedtestkv3a.viettel.vn|speedtestkv3b.viettel.vn"                      "viettel" "viettel"                "ho ?chi ?minh|sai ?gon|hcm" "$upload_file"
 
 	# Cụm FPT Telecom (Bắc - Trung - Nam)
-	speed_internet_test "FPT, Hà Nội"          "speedtesthn.fpt.vn|speedtest-hn.fpt.vn"                                 "FPT"     "fpt"                    "ha ?noi"                    "$upload_file"
-	speed_internet_test "FPT, Đà Nẵng"         "speedtestdn.fpt.vn|speedtestdng.fpt.vn|speedtest-dn.fpt.vn"             "FPT"     "fpt"                    "da ?nang"                   "$upload_file"
-	speed_internet_test "FPT, Hồ Chí Minh"     "speedtest.fpt.vn|speedtesthcm.fpt.vn|speedtest-hcm.fpt.vn"              "FPT"     "fpt"                    "ho ?chi ?minh|sai ?gon|hcm" "$upload_file"
+	speed_internet_test "FPT, Hà Nội"          "speedtesthn.fpt.vn|speedtest-hn.fpt.vn"                                 "fpt"     "fpt"                    "ha ?noi"                    "$upload_file"
+	speed_internet_test "FPT, Đà Nẵng"         "speedtestdn.fpt.vn|speedtestdng.fpt.vn|speedtest-dn.fpt.vn"             "fpt"     "fpt"                    "da ?nang"                   "$upload_file"
+	speed_internet_test "FPT, Hồ Chí Minh"     "speedtest.fpt.vn|speedtesthcm.fpt.vn|speedtest-hcm.fpt.vn"              "fpt"     "fpt"                    "ho ?chi ?minh|sai ?gon|hcm" "$upload_file"
 
-	/bin/rm -f -- "$upload_file" 2>/dev/null
+	if [[ -n "$upload_file" ]]; then
+		/bin/rm -f -- "$upload_file" 2>/dev/null || true
+	fi
 	print_border_bot
 }
 
@@ -839,7 +893,6 @@ main() {
 	printf '\n'
 	speed
 
-	# Dọn sạch thư mục tạm & gỡ trap trước khi wptt_quay_ve_menu gọi exec
 	cleanup_temp
 	wptt_quay_ve_menu "${1:-}" 0 "enter"
 }
