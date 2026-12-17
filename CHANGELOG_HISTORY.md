@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.5.0.5
+
+## WPTangToc OLS 8.5.0.5
+
+### 🚀 Tính năng mới
+- **Bổ sung cấu hình Worker Vault cho OpenLiteSpeed**: Tích hợp sẵn thiết lập `workerVault` nhằm tăng cường khả năng cô lập tiến trình ở tầng worker của máy chủ web, giúp nâng cao mức độ bảo mật và an toàn vận hành ngay sau khi cài đặt.
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến bộ cài đặt trên Ubuntu**: Tinh chỉnh và nâng cấp quy trình thiết lập dành riêng cho hệ điều hành Ubuntu, giúp việc triển khai máy chủ mới diễn ra ổn định, mượt mà và hạn chế lỗi phát sinh.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.0.4
 
 ## WPTangToc OLS 8.5.0.4
