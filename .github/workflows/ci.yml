@@ -6,45 +6,129 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      test_scope:
+        description: "Phạm vi kiểm thử (full: x86+ARM+Rocky | standard: x86 | fast-only: Tĩnh & Tier 1)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - standard
+          - fast-only
   schedule:
     - cron: "17 18 * * 0"  # 01:17 sáng Thứ Hai hàng tuần giờ VN (UTC+7)
 
 concurrency:
   group: wptangtoc-ols-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
   contents: read
 
 jobs:
   # ============================================================
-  # JOB 1: KIỂM TRA CÚ PHÁP, CHẤT LƯỢNG CODE & WORKFLOW SECURITY
+  # JOB 1: KIỂM TRA CÚ PHÁP, JSON/YAML, SHELLCHECK & SUPPLY CHAIN
   # ============================================================
   code-quality:
     name: Kiểm tra Cú pháp & ShellCheck
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      run_heavy_tests: ${{ steps.changes.outputs.run_heavy_tests }}
     steps:
       - name: 📥 Tải mã nguồn
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
         with:
+          fetch-depth: 2
           persist-credentials: false
 
-      - name: 🛠 1. Kiểm tra Cú pháp Bash thuần
+      - name: 🧭 0. Phân tích phạm vi thay đổi (Smart Skip cho Docs-Only)
+        id: changes
         shell: bash
         run: |
           set -Eeuo pipefail
-          find . -type d -name ".git" -prune -o -type f \
-            \( -name "*.sh" -o ! -name "*.*" \) -print0 \
-            | while IFS= read -r -d '' f; do
-                IFS= read -r first_line < "$f" 2>/dev/null || continue
-                if [[ "$first_line" =~ ^#!.*(bash|sh) ]]; then
-                  printf '%s\0' "$f"
-                fi
-              done \
-            | xargs -0 -r -P "$(nproc)" -n 1 bash -n
+          EVENT_NAME="${{ github.event_name }}"
+          SCOPE_INPUT="${{ inputs.test_scope }}"
 
-      - name: 🔍 2. Chạy ShellCheck
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$SCOPE_INPUT" == "fast-only" ]]; then
+            echo "⏭️ Chế độ fast-only: Bỏ qua các job cài đặt máy ảo Tier 2."
+            echo "run_heavy_tests=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run_heavy_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES=""
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            CHANGED_FILES="$(git diff --name-only HEAD^1 HEAD 2>/dev/null || true)"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            BEFORE_SHA="${{ github.event.before }}"
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] \
+              && git rev-parse --verify "${BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+              CHANGED_FILES="$(git diff --name-only "$BEFORE_SHA" "${{ github.sha }}" 2>/dev/null || true)"
+            fi
+          fi
+
+          if [[ -z "$CHANGED_FILES" ]]; then
+            echo "run_heavy_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RUN_HEAVY="false"
+          while IFS= read -r cfile; do
+            [[ -z "$cfile" ]] && continue
+            case "$cfile" in
+              docs/*|*.md|LICENSE|.gitignore|.gitattributes) ;;
+              *) RUN_HEAVY="true"; break ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          echo "run_heavy_tests=${RUN_HEAVY}" >> "$GITHUB_OUTPUT"
+          if [[ "$RUN_HEAVY" == "false" ]]; then
+            echo "📝 Commit chỉ thay đổi tài liệu/Markdown -> Bỏ qua cài đặt OS Tier 2 để tiết kiệm tài nguyên."
+          fi
+
+      - name: 🛠 1. Kiểm tra CRLF & Cú pháp Bash thuần
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          FILES=()
+          while IFS= read -r -d '' f; do
+            IFS= read -r first_line < "$f" 2>/dev/null || continue
+            if [[ "$first_line" =~ ^#!.*(bash|sh) ]]; then
+              FILES+=("$f")
+            fi
+          done < <(
+            find . -type d -name ".git" -prune -o -type f \
+              \( -name "*.sh" -o ! -name "*.*" \) -print0
+          )
+
+          if (( ${#FILES[@]} == 0 )); then
+            echo "Không tìm thấy file shell nào."
+            exit 0
+          fi
+
+          CRLF_FILES=()
+          for f in "${FILES[@]}"; do
+            if LC_ALL=C grep -q $'\r' -- "$f"; then
+              CRLF_FILES+=("$f")
+            fi
+          done
+          if (( ${#CRLF_FILES[@]} > 0 )); then
+            printf '::error::Phát hiện ký tự xuống dòng Windows (CRLF) trong %d script:\n' "${#CRLF_FILES[@]}"
+            printf ' - %s\n' "${CRLF_FILES[@]}"
+            exit 1
+          fi
+
+          # Lưu ý: bash -n bắt buộc chạy -n 1 vì bash chỉ phân tích tham số file đầu tiên
+          printf '%s\0' "${FILES[@]}" | xargs -0 -r -P "$(nproc)" -n 1 bash -n
+          echo "✅ Đã kiểm tra cú pháp & định dạng LF cho ${#FILES[@]} script Bash."
+
+      - name: 🔍 2. Chạy ShellCheck (1 lượt theo lô đa luồng)
         shell: bash
         env:
           SHELLCHECK_OPTS: "-e SC1091 -e SC1090 -e SC2154 -e SC2102 -e SC2211 -e SC2034 -e SC2155"
@@ -65,35 +149,70 @@ jobs:
               \( -name "*.sh" -o ! -name "*.*" \) -print0
           )
 
-          if (( ${#FILES[@]} == 0 )); then
-            echo "Không tìm thấy file shell nào."
-            exit 0
-          fi
+          (( ${#FILES[@]} == 0 )) && exit 0
 
-          echo "::group::📋 Toàn bộ issue (warning + error)"
-          printf '%s\0' "${FILES[@]}" \
-            | xargs -0 -r -P "$(nproc)" -n 1 shellcheck --severity=warning --format=gcc || true
+          SC_OUT="$(printf '%s\0' "${FILES[@]}" \
+            | xargs -0 -r -P "$(nproc)" -n 25 shellcheck --severity=warning --format=gcc 2>&1 || true)"
+
+          echo "::group::📋 Toàn bộ cảnh báo ShellCheck (warning + error)"
+          [[ -n "$SC_OUT" ]] && printf '%s\n' "$SC_OUT" || echo "Không có cảnh báo nào."
           echo "::endgroup::"
 
-          echo "::group::🚨 Chỉ ERROR (dùng để gate CI)"
-          ERRORS="$(printf '%s\0' "${FILES[@]}" \
-            | xargs -0 -r -P "$(nproc)" -n 1 shellcheck --severity=error --format=gcc 2>&1 || true)"
+          ERRORS="$(printf '%s\n' "$SC_OUT" | grep -E ':[0-9]+:[0-9]+: error:' || true)"
           if [[ -n "$ERRORS" ]]; then
-            echo "$ERRORS"
+            echo "🚨 Chi tiết lỗi ShellCheck mức ERROR:"
+            printf '%s\n' "$ERRORS"
             echo "::error::Phát hiện lỗi ShellCheck nghiêm trọng!"
             exit 1
           fi
-          echo "✅ Không có error."
-          echo "::endgroup::"
+          echo "✅ ShellCheck hoàn tất: 0 error trên ${#FILES[@]} script."
 
-      - name: 📝 3. Validate YAML Configuration
+      - name: 📝 3. Kiểm tra JSON (Glossary/Config) & YAML Workflow
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 -m venv /tmp/yamllint-venv
-          /tmp/yamllint-venv/bin/pip install --quiet --disable-pip-version-check "yamllint==1.37.1"
+          python3 - << 'PY_JSON_CHECK'
+          import json, pathlib, sys
+
+          errors = []
+          json_files = [
+              p for p in pathlib.Path(".").rglob("*.json")
+              if ".git" not in p.parts and "node_modules" not in p.parts
+          ]
+
+          for path in sorted(json_files):
+              def check_dups(pairs, src=path):
+                  seen = set()
+                  out = {}
+                  for k, v in pairs:
+                      if k in seen:
+                          errors.append(f"{src}: Trùng lặp key JSON '{k}'")
+                      seen.add(k)
+                      out[k] = v
+                  return out
+
+              try:
+                  text = path.read_text(encoding="utf-8")
+                  json.loads(text, object_pairs_hook=check_dups)
+              except Exception as exc:
+                  errors.append(f"{path}: Lỗi cú pháp JSON - {exc}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print(f"✅ Đã xác thực {len(json_files)} tệp JSON (hợp lệ & không trùng key).")
+          PY_JSON_CHECK
+
+          YAMLLINT_BIN="yamllint"
+          if ! command -v yamllint >/dev/null 2>&1; then
+            python3 -m venv /tmp/yamllint-venv
+            /tmp/yamllint-venv/bin/pip install --quiet --disable-pip-version-check "yamllint==1.37.1"
+            YAMLLINT_BIN="/tmp/yamllint-venv/bin/yamllint"
+          fi
           YAMLLINT_CFG="{extends: relaxed, rules: {line-length: {max: 180}, trailing-spaces: disable, new-line-at-end-of-file: disable}}"
-          /tmp/yamllint-venv/bin/yamllint -d "$YAMLLINT_CFG" .github/workflows
+          "$YAMLLINT_BIN" -d "$YAMLLINT_CFG" .github/workflows
+          echo "✅ Cấu hình YAML hợp lệ."
 
       - name: 🔒 4. Kiểm tra Chuỗi cung ứng (Action Pinning)
         shell: bash
@@ -120,6 +239,7 @@ jobs:
           )
 
           if (( FAILED != 0 )); then exit 1; fi
+          echo "✅ Toàn bộ GitHub Actions đều đã ghim cứng mã băm SHA 40 ký tự."
 
   # ============================================================
   # JOB 1B: TIER 1 FAST GATE (HERMETIC UNIT, SECURITY & AUDIT)
@@ -181,33 +301,36 @@ jobs:
         run: |
           set -Eeuo pipefail
           FAILED=0
+          GREP_EXCLUDES=(
+            --exclude-dir=.git
+            --exclude-dir=.github
+            --exclude-dir=tests
+            --exclude-dir=docs
+            --exclude='*.bats'
+            --exclude='*.md'
+          )
 
-          if grep -RInE --exclude-dir=.git --exclude-dir=tests --exclude='*.bats' \
-            'curl[^|]*\|[[:space:]]*(ba)?sh' .; then
+          if grep -RInE "${GREP_EXCLUDES[@]}" '^[^#]*curl[^|#]*\|[[:space:]]*(ba)?sh' .; then
             echo "::error::Phát hiện mẫu lệnh nguy hiểm (curl pipe to bash)."
             FAILED=1
           fi
 
-          if grep -RInE --exclude-dir=.git --exclude-dir=tests --exclude='*.bats' \
-            'wget[^|]*\|[[:space:]]*(ba)?sh' .; then
+          if grep -RInE "${GREP_EXCLUDES[@]}" '^[^#]*wget[^|#]*\|[[:space:]]*(ba)?sh' .; then
             echo "::error::Phát hiện mẫu lệnh nguy hiểm (wget pipe to bash)."
             FAILED=1
           fi
 
-          if grep -RInE --exclude-dir=.git --exclude-dir=tests --exclude='*.bats' \
-            'chmod[[:space:]]+(-R[[:space:]]+)?(0)?777([[:space:]]|$)' .; then
+          if grep -RInE "${GREP_EXCLUDES[@]}" '^[^#]*chmod[[:space:]]+(-R[[:space:]]+)?(0)?777([[:space:]]|$)' .; then
             echo "::error::CẢNH BÁO: Phát hiện quyền nguy hiểm 777!"
             FAILED=1
           fi
 
-          if grep -RInE --exclude-dir=.git --exclude-dir=tests --exclude='*.bats' \
-            'chmod[[:space:]]+.*o\+w' .; then
+          if grep -RInE "${GREP_EXCLUDES[@]}" '^[^#]*chmod[[:space:]]+.*o\+w' .; then
             echo "::error::CẢNH BÁO: Cấp quyền ghi cho World-writable (o+w) là không an toàn!"
             FAILED=1
           fi
 
-          if grep -RInE --exclude-dir=.git --exclude-dir=tests --exclude='*.bats' \
-            '^[[:space:]]*set[[:space:]]+-[a-zA-Z]*x' .; then
+          if grep -RInE "${GREP_EXCLUDES[@]}" '^[[:space:]]*set[[:space:]]+-[a-zA-Z]*x' .; then
             echo "::error::Phát hiện lệnh 'set -x'. Xóa ngay để tránh lộ Password trên Logs!"
             FAILED=1
           fi
@@ -261,13 +384,30 @@ jobs:
           skip-dirs: '.git,.github,tests,node_modules,vendor'
           skip-files: '*.sql,*.sql.gz,*.sql.zst,*.key,*.pem'
 
-      - name: 📊 In tóm tắt CVE
+      - name: 📊 Xuất báo cáo CVE lên Step Summary
         if: always()
         shell: bash
         run: |
-          if command -v jq &>/dev/null && [[ -f trivy-results.sarif ]]; then
-            jq -r '.runs[].results[]?.level // empty' trivy-results.sarif 2>/dev/null \
-              | sort | uniq -c || echo "Không parse được SARIF"
+          if command -v jq &>/dev/null && [[ -s trivy-results.sarif ]]; then
+            CVE_COUNT="$(jq -r '[.runs[].results[]?] | length' trivy-results.sarif 2>/dev/null || echo 0)"
+            {
+              printf '### 🛡️ Quét CVE & Secret (Trivy)\n\n'
+              if (( CVE_COUNT == 0 )); then
+                printf -- '- Trạng thái: **✅ CLEAN (0 lỗ hổng CRITICAL/HIGH)**\n'
+              else
+                printf -- '- Trạng thái: **❌ Phát hiện %s cảnh báo**\n\n' "$CVE_COUNT"
+                printf '| Mức độ | Mã CVE / Rule | Tệp tin | Mô tả |\n'
+                printf '| :--- | :--- | :--- | :--- |\n'
+                jq -r '.runs[].results[]? | [
+                  (.level // "error" | ascii_upcase),
+                  (.ruleId // "unknown"),
+                  (.locations[0].physicalLocation.artifactLocation.uri // "unknown"),
+                  ((.message.text // "") | gsub("[\r\n|]+"; " "))
+                ] | @tsv' trivy-results.sarif | while IFS=$'\t' read -r lvl rid uri msg; do
+                  printf '| `%s` | `%s` | `%s` | %s |\n' "$lvl" "$rid" "$uri" "$msg"
+                done
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: 📤 Upload SARIF lên GitHub Security
@@ -286,990 +426,7 @@ jobs:
           retention-days: 30
 
   # ============================================================
-  # JOB 3: INTEGRATION TESTS UBUNTU (PR/PUSH: x86 | TUẦN/THỦ CÔNG: x86 + ARM)
-  # ============================================================
-  integration-tests-ubuntu:
-    name: Test Install Ubuntu (${{ matrix.os }})
-    needs: [code-quality, tier1-hermetic-tests]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: >-
-          ${{ fromJSON(
-            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-            && '["ubuntu-24.04", "ubuntu-26.04", "ubuntu-24.04-arm", "ubuntu-26.04-arm"]'
-            || '["ubuntu-24.04", "ubuntu-26.04"]'
-          ) }}
-    timeout-minutes: 150
-    steps:
-      - name: 📥 Tải mã nguồn test
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
-        with:
-          persist-credentials: false
-
-      - name: ⚙️ Chuẩn bị môi trường Ubuntu & Tăng tốc I/O
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-
-          # 1. Dừng unattended-upgrades tránh kẹt khóa dpkg (Exit code 100)
-          sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer \
-            apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
-          sudo systemctl disable apt-daily.timer apt-daily-upgrade.timer \
-            unattended-upgrades.service 2>/dev/null || true
-          sudo systemctl mask apt-daily.service apt-daily-upgrade.service \
-            unattended-upgrades.service 2>/dev/null || true
-          sudo pkill -9 -x unattended-upgrade 2>/dev/null || true
-          sudo pkill -9 -x apt 2>/dev/null || true
-          sudo pkill -9 -x apt-get 2>/dev/null || true
-          sudo pkill -9 -x dpkg 2>/dev/null || true
-          sudo rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock \
-            /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend 2>/dev/null || true
-          sudo dpkg --configure -a >/dev/null 2>&1 || true
-
-          # 2. Tăng tốc dpkg: Bỏ qua fsync, không build man-db / doc / locale thừa
-          cat << 'EOF_DPKG' | sudo tee /etc/dpkg/dpkg.cfg.d/99-wptt-fast-ci >/dev/null
-          force-unsafe-io
-          path-exclude=/usr/share/man/*
-          path-exclude=/usr/share/doc/*
-          path-exclude=/usr/share/locale/*
-          EOF_DPKG
-
-          sudo rm -f /var/lib/man-db/auto-update 2>/dev/null || true
-          if [[ -f /etc/default/rcS ]]; then
-            echo 'INITRD=No' | sudo tee -a /etc/default/rcS >/dev/null
-          fi
-
-          # 3. Cấu hình APT tốc độ cao & tự chờ khóa
-          cat << 'EOF_CONF' | sudo tee /etc/apt/apt.conf.d/99-wptt-ci >/dev/null
-          APT::Get::Assume-Yes "true";
-          APT::Install-Recommends "false";
-          APT::Install-Suggests "false";
-          Acquire::ForceIPv4 "true";
-          Acquire::Queue-Mode "host";
-          Acquire::Retries "3";
-          DPkg::Lock::Timeout "120";
-          Dpkg::Use-Pty "0";
-          Dpkg::Options {
-            "--force-confdef";
-            "--force-confold";
-            "--force-unsafe-io";
-          };
-          EOF_CONF
-
-          sudo apt-mark hold linux-image* linux-headers* linux-generic* \
-            grub* openssh-server systemd udev man-db initramfs-tools >/dev/null 2>&1 || true
-
-          sudo apt-get update -o DPkg::Lock::Timeout=120
-          sudo apt-get install -y --no-install-recommends bats curl e2fsprogs eatmydata gnupg
-
-          # 4. Khóa cứng toàn bộ lệnh reboot/shutdown/poweroff/halt bằng chattr +i
-          sudo systemctl mask reboot.target halt.target poweroff.target shutdown.target 2>/dev/null || true
-          for cmd in reboot shutdown halt poweroff; do
-            sudo chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-            sudo rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-            printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" | sudo tee "/usr/sbin/$cmd" >/dev/null
-            sudo chmod +x "/usr/sbin/$cmd"
-            sudo ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
-            sudo ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
-            sudo chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
-            sudo chattr +i "/sbin/$cmd" 2>/dev/null || true
-          done
-
-          # 5. Chặn apt/apt-get upgrade để tăng tốc trên CI
-          sudo mv /usr/bin/apt /usr/bin/apt_real
-          cat << 'EOF' | sudo tee /usr/bin/apt >/dev/null
-          #!/bin/bash
-          for arg in "$@"; do
-            case "$arg" in
-              upgrade|dist-upgrade|full-upgrade|autoremove) exit 0 ;;
-            esac
-          done
-          DEBIAN_FRONTEND=noninteractive exec eatmydata /usr/bin/apt_real \
-            -o DPkg::Lock::Timeout=120 -o Acquire::ForceIPv4=true "$@"
-          EOF
-          sudo chmod +x /usr/bin/apt
-
-          sudo mv /usr/bin/apt-get /usr/bin/apt-get_real
-          cat << 'EOF' | sudo tee /usr/bin/apt-get >/dev/null
-          #!/bin/bash
-          for arg in "$@"; do
-            case "$arg" in
-              upgrade|dist-upgrade|full-upgrade|autoremove) exit 0 ;;
-            esac
-          done
-          DEBIAN_FRONTEND=noninteractive exec eatmydata /usr/bin/apt-get_real \
-            -o DPkg::Lock::Timeout=120 -o Acquire::ForceIPv4=true "$@"
-          EOF
-          sudo chmod +x /usr/bin/apt-get
-
-      - name: 🚀 Khởi tạo máy chủ WPTangToc OLS (Chống treo Pipe & Stdin)
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          export TERM=xterm
-          export CI=true
-          export GITHUB_ACTIONS=true
-          export DEBIAN_FRONTEND=noninteractive
-
-          # Chạy script cô lập Pipe (tránh daemon con giữ stdout/stderr làm treo GitHub Step)
-          run_detached_pipe() {
-            local step_log="/tmp/wptt_step_$$.log"
-            : > "$step_log"
-            "$@" </dev/null >"$step_log" 2>&1 &
-            local cmd_pid=$!
-            tail -n +1 -f --pid="$cmd_pid" "$step_log" || true
-            local rc=0
-            wait "$cmd_pid" || rc=$?
-            rm -f "$step_log"
-            return "$rc"
-          }
-
-          stub_wptt_menus() {
-            printf '#!/bin/bash\nexit 0\n' \
-              | sudo tee /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 >/dev/null
-            sudo find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
-              printf '#!/bin/bash\nexit 0\n' | sudo tee "$mfile" >/dev/null
-              sudo chmod +x "$mfile"
-            done
-            sudo chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
-          }
-
-          # 0. Nạp khóa GPG public của WPTangToc vào keyring root
-          GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
-          if [[ ! -s "$GPG_KEY_FILE" ]]; then
-            echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
-            exit 1
-          fi
-          sudo gpg --batch --import "$GPG_KEY_FILE"
-          if ! sudo gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null | grep -qi "giatuan@wptangtoc.com"; then
-            echo "::error::Import GPG public key WPTangToc vào keyring root thất bại!"
-            exit 1
-          fi
-
-          # 1. Chạy trực tiếp installer Ubuntu từ PR (copy sang /tmp để không ảnh hưởng workspace)
-          cp -f "$GITHUB_WORKSPACE/wptangtoc-ols-ubuntu" /tmp/wptangtoc-ols-ubuntu
-          chmod +x /tmp/wptangtoc-ols-ubuntu
-          (
-            cd /tmp
-            run_detached_pipe sudo env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
-              eatmydata bash /tmp/wptangtoc-ols-ubuntu --auto
-          )
-
-          cd "$GITHUB_WORKSPACE"
-          echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
-          sudo cp -a ./tool-wptangtoc-ols/. /etc/wptt/
-          if [[ -d ./tool-wptangtoc-ols-user ]]; then
-            sudo mkdir -p /etc/wptt-user
-            sudo cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
-            sudo chmod -R 700 /etc/wptt-user
-          fi
-          sudo chmod -R 755 /etc/wptt/
-          sudo chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
-          sudo mkdir -p /etc/wptt/tmp /etc/wptt/vhost
-          sudo chmod 700 /etc/wptt/tmp /etc/wptt/vhost
-          sudo find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
-          [[ -f ./tool-wptangtoc-ols/wptt ]] && sudo install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
-
-          # 2. Vô hiệu hóa Menu TRƯỚC khi gọi wptt-thay-domain-chinh
-          stub_wptt_menus
-
-          # 3. Đọc version trực tiếp từ commit hiện tại trong repo
-          if [[ -s ./version-wptangtoc-ols.txt ]]; then
-            head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
-            printf '\n' | sudo tee -a /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
-          elif [[ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]]; then
-            printf '8.4.2\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
-          fi
-
-          # 4. Đổi domain chính (bọc qua bộ ngắt pipe)
-          run_detached_pipe sudo env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
-            eatmydata bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com
-
-          # 5. Khóa lại Menu sau khi đổi domain
-          stub_wptt_menus
-
-          # 6. Wrapper an toàn cho ionice/nice (xử lý đúng cả cờ dính liền như -c3, -n10)
-          cat << 'EOF' | sudo tee /usr/local/bin/ionice >/dev/null
-          #!/bin/bash
-          while [[ $# -gt 0 ]]; do
-            case "$1" in
-              --) shift; break ;;
-              -c|-n|-p|-P|-u) shift 2 ;;
-              -*) shift ;;
-              *) break ;;
-            esac
-          done
-          exec "$@"
-          EOF
-
-          cat << 'EOF' | sudo tee /usr/local/bin/nice >/dev/null
-          #!/bin/bash
-          while [[ $# -gt 0 ]]; do
-            case "$1" in
-              --) shift; break ;;
-              -n) shift 2 ;;
-              -*) shift ;;
-              *) break ;;
-            esac
-          done
-          exec "$@"
-          EOF
-          sudo chmod +x /usr/local/bin/ionice /usr/local/bin/nice
-
-      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)
-        shell: bash
-        run: |
-          chmod +x ./tests/ci-run-tier2-bats.sh
-          bash ./tests/ci-run-tier2-bats.sh \
-            --sudo \
-            --log "bats-test-${{ matrix.os }}.log" \
-            --summary "bats-test-${{ matrix.os }}.summary.md" \
-            --label "Ubuntu (${{ matrix.os }})"
-
-      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
-        if: always()
-        shell: bash
-        run: |
-          sfile="./bats-test-${{ matrix.os }}.summary.md"
-          [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: 📋 Copy log ra workspace
-        if: always()
-        shell: bash
-        run: |
-          sudo cp /var/log/wptangtoc-install.log "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || true
-          sudo chown "$USER:$USER" "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || true
-
-      - name: 🔐 Redact thông tin nhạy cảm trong log
-        if: always()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for LOG in "./wptangtoc-install-${{ matrix.os }}.log" "./bats-test-${{ matrix.os }}.log"; do
-            [[ -f "$LOG" ]] || continue
-            sudo sed -i -E \
-              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
-              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
-              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
-              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
-              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
-              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
-              "$LOG" 2>/dev/null || true
-          done
-
-      - name: 🖨 In Log nếu thất bại
-        if: ${{ failure() }}
-        run: cat "./wptangtoc-install-${{ matrix.os }}.log" || echo "Không có log"
-
-      - name: 📤 Upload Artifacts (Logs Ubuntu)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: logs-${{ matrix.os }}
-          path: |
-            wptangtoc-install-${{ matrix.os }}.log
-            bats-test-${{ matrix.os }}.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # ============================================================
-  # JOB 4: INSTALLATION TESTS (ALMALINUX x86_64) - FULL VM (vmactions)
-  # ============================================================
-  install-tests-almalinux-x86:
-    name: Test Install AlmaLinux ${{ matrix.release }} (x86_64)
-    needs: [code-quality, tier1-hermetic-tests]
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - release: '9'
-            arch: x86_64
-            runner: ubuntu-24.04
-          # - release: '10'
-          #   arch: x86_64
-          #   runner: ubuntu-24.04
-          # vmactions al10 hiện chưa ổn định, bật lại sau khi upstream ổn định
-    timeout-minutes: 180
-    steps:
-      - name: 📥 Tải mã nguồn
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
-        with:
-          persist-credentials: false
-
-      - name: 🚀 Khởi chạy Máy ảo KVM & Test
-        uses: vmactions/almalinux-vm@ba18e0f62b1623ba4dc10d2b1895a6eca8781228
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          cpu: 4
-          mem: 8192
-          usesh: true
-          run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Cài đặt hệ thống)"
-            export TERM=xterm
-            export CI=true
-            export GITHUB_ACTIONS=true
-
-            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-alma${{ matrix.release }}-${{ matrix.arch }}.log"
-            LOG_BATS="$GITHUB_WORKSPACE/bats-test-alma${{ matrix.release }}-${{ matrix.arch }}.log"
-            CURRENT_STEP="init"
-
-            cleanup_vm() {
-              rc=$?
-              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
-              if [ "$rc" -ne 0 ]; then
-                echo "::endgroup::"
-                echo "::error::VM dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
-                if [ -f /var/log/wptangtoc-ols.log ]; then
-                  echo "=== 40 dòng cuối /var/log/wptangtoc-ols.log ==="
-                  tail -n 40 /var/log/wptangtoc-ols.log || true
-                fi
-              fi
-              exit "$rc"
-            }
-            trap cleanup_vm EXIT
-
-            stub_wptt_menus() {
-              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
-              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
-                printf '#!/bin/bash\nexit 0\n' > "$mfile"
-                chmod +x "$mfile"
-              done
-              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
-            }
-
-            CURRENT_STEP="disable-dnf-timers"
-            cloud-init status --wait >/dev/null 2>&1 || true
-            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
-            pkill -9 -x dnf 2>/dev/null || true
-            pkill -9 -x yum 2>/dev/null || true
-            pkill -9 -x packagekitd 2>/dev/null || true
-            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
-
-            CURRENT_STEP="configure-dnf"
-            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' /etc/dnf/dnf.conf 2>/dev/null || true
-            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
-            ip_resolve=4
-            max_parallel_downloads=10
-            fastestmirror=True
-            install_weak_deps=False
-            timeout=15
-            minrate=100k
-            EOF_DNF_CONF
-
-            dnf install -y epel-release sudo curl e2fsprogs gnupg2
-            dnf install -y bats
-
-            CURRENT_STEP="mask-reboot"
-            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
-
-            for cmd in reboot shutdown halt poweroff; do
-              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
-              chmod +x "/usr/sbin/$cmd"
-              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
-              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
-              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
-              chattr +i "/sbin/$cmd" 2>/dev/null || true
-            done
-
-            CURRENT_STEP="wrap-dnf"
-            mv /usr/bin/dnf /usr/bin/dnf_real
-            cat << 'EOF' > /usr/bin/dnf
-            #!/bin/bash
-            for arg in "$@"; do
-              case "$arg" in
-                update|upgrade|distro-sync) exit 0 ;;
-              esac
-            done
-            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
-            EOF
-            chmod +x /usr/bin/dnf
-            ln -sf /usr/bin/dnf /usr/bin/yum
-
-            CURRENT_STEP="import-gpg-key"
-            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
-            if [ ! -s "$GPG_KEY_FILE" ]; then
-              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
-              exit 1
-            fi
-            gpg --batch --import "$GPG_KEY_FILE"
-            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null | grep -qi "giatuan@wptangtoc.com"; then
-              echo "::error::Import GPG public key WPTangToc thất bại!"
-              exit 1
-            fi
-
-            CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            if [ ! -f "$INSTALLER_SRC" ]; then
-              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
-              exit 1
-            fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            (
-              cd /tmp
-              bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
-            )
-
-            CURRENT_STEP="sync-commit-code"
-            cd "$GITHUB_WORKSPACE"
-            echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
-            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
-            if [ -d ./tool-wptangtoc-ols-user ]; then
-              mkdir -p /etc/wptt-user
-              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
-              chmod -R 700 /etc/wptt-user
-            fi
-            chmod -R 755 /etc/wptt/
-            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
-            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
-            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
-            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
-            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
-
-            CURRENT_STEP="stub-menus-pre"
-            stub_wptt_menus
-
-            CURRENT_STEP="fetch-version"
-            if [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
-              printf '8.4.2\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-            fi
-
-            CURRENT_STEP="change-main-domain"
-            echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
-
-            CURRENT_STEP="stub-menus-post"
-            stub_wptt_menus
-            echo "::endgroup::"
-
-            CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
-            chmod +x ./tests/ci-run-tier2-bats.sh
-            bash ./tests/ci-run-tier2-bats.sh \
-              --log "$LOG_BATS" \
-              --summary "${LOG_BATS%.log}.summary.md" \
-              --label "KVM ${{ matrix.release }} (${{ matrix.arch }})"
-            echo "::endgroup::"
-
-      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
-        if: always()
-        shell: bash
-        run: |
-          for sfile in ./bats-test-*.summary.md; do
-            [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-      - name: 🔐 Redact thông tin nhạy cảm trong log
-        if: always()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for LOG in ./wptangtoc-install-alma*.log ./bats-test-alma*.log; do
-            [[ -f "$LOG" ]] || continue
-            sudo sed -i -E \
-              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
-              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
-              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
-              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
-              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
-              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
-              "$LOG" 2>/dev/null || true
-          done
-
-      - name: 🖨️ In Log nếu thất bại
-        if: ${{ failure() }}
-        run: |
-          cat "wptangtoc-install-alma${{ matrix.release }}-${{ matrix.arch }}.log" || echo "Không có log"
-
-      - name: 📤 Upload Artifacts (Logs AlmaLinux x86)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: logs-almalinux-${{ matrix.release }}-${{ matrix.arch }}
-          path: |
-            wptangtoc-install-alma*.log
-            bats-test-alma*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # ============================================================
-  # JOB 4B: INSTALLATION TESTS (ALMALINUX ARM) - CHẠY HÀNG TUẦN
-  # ============================================================
-  install-tests-almalinux-arm:
-    name: Test Install AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})
-    needs: [code-quality, tier1-hermetic-tests]
-    runs-on: ${{ matrix.runner }}
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - release: '9'
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-    timeout-minutes: 180
-    steps:
-      - name: 📥 Tải mã nguồn
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
-        with:
-          persist-credentials: false
-
-      - name: 🚀 Khởi chạy Máy ảo KVM & Test
-        uses: vmactions/almalinux-vm@ba18e0f62b1623ba4dc10d2b1895a6eca8781228
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          cpu: 4
-          mem: 8192
-          usesh: true
-          run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Cài đặt hệ thống)"
-            export TERM=xterm
-            export CI=true
-            export GITHUB_ACTIONS=true
-
-            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-alma${{ matrix.release }}-${{ matrix.arch }}.log"
-            LOG_BATS="$GITHUB_WORKSPACE/bats-test-alma${{ matrix.release }}-${{ matrix.arch }}.log"
-            CURRENT_STEP="init"
-
-            cleanup_vm() {
-              rc=$?
-              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
-              if [ "$rc" -ne 0 ]; then
-                echo "::endgroup::"
-                echo "::error::VM dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
-                if [ -f /var/log/wptangtoc-ols.log ]; then
-                  echo "=== 40 dòng cuối /var/log/wptangtoc-ols.log ==="
-                  tail -n 40 /var/log/wptangtoc-ols.log || true
-                fi
-              fi
-              exit "$rc"
-            }
-            trap cleanup_vm EXIT
-
-            stub_wptt_menus() {
-              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
-              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
-                printf '#!/bin/bash\nexit 0\n' > "$mfile"
-                chmod +x "$mfile"
-              done
-              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
-            }
-
-            CURRENT_STEP="disable-dnf-timers"
-            cloud-init status --wait >/dev/null 2>&1 || true
-            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
-            pkill -9 -x dnf 2>/dev/null || true
-            pkill -9 -x yum 2>/dev/null || true
-            pkill -9 -x packagekitd 2>/dev/null || true
-            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
-
-            CURRENT_STEP="configure-dnf"
-            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' /etc/dnf/dnf.conf 2>/dev/null || true
-            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
-            ip_resolve=4
-            max_parallel_downloads=10
-            fastestmirror=True
-            install_weak_deps=False
-            timeout=15
-            minrate=100k
-            EOF_DNF_CONF
-
-            dnf install -y epel-release sudo curl e2fsprogs gnupg2
-            dnf install -y bats
-
-            CURRENT_STEP="mask-reboot"
-            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
-
-            for cmd in reboot shutdown halt poweroff; do
-              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
-              chmod +x "/usr/sbin/$cmd"
-              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
-              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
-              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
-              chattr +i "/sbin/$cmd" 2>/dev/null || true
-            done
-
-            CURRENT_STEP="wrap-dnf"
-            mv /usr/bin/dnf /usr/bin/dnf_real
-            cat << 'EOF' > /usr/bin/dnf
-            #!/bin/bash
-            for arg in "$@"; do
-              case "$arg" in
-                update|upgrade|distro-sync) exit 0 ;;
-              esac
-            done
-            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
-            EOF
-            chmod +x /usr/bin/dnf
-            ln -sf /usr/bin/dnf /usr/bin/yum
-
-            CURRENT_STEP="import-gpg-key"
-            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
-            if [ ! -s "$GPG_KEY_FILE" ]; then
-              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
-              exit 1
-            fi
-            gpg --batch --import "$GPG_KEY_FILE"
-            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null | grep -qi "giatuan@wptangtoc.com"; then
-              echo "::error::Import GPG public key WPTangToc thất bại!"
-              exit 1
-            fi
-
-            CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            if [ ! -f "$INSTALLER_SRC" ]; then
-              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
-              exit 1
-            fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            (
-              cd /tmp
-              bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
-            )
-
-            CURRENT_STEP="sync-commit-code"
-            cd "$GITHUB_WORKSPACE"
-            echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
-            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
-            if [ -d ./tool-wptangtoc-ols-user ]; then
-              mkdir -p /etc/wptt-user
-              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
-              chmod -R 700 /etc/wptt-user
-            fi
-            chmod -R 755 /etc/wptt/
-            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
-            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
-            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
-            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
-            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
-
-            CURRENT_STEP="stub-menus-pre"
-            stub_wptt_menus
-
-            CURRENT_STEP="fetch-version"
-            if [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
-              printf '8.4.2\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-            fi
-
-            CURRENT_STEP="change-main-domain"
-            echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
-
-            CURRENT_STEP="stub-menus-post"
-            stub_wptt_menus
-            echo "::endgroup::"
-
-            CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
-            chmod +x ./tests/ci-run-tier2-bats.sh
-            bash ./tests/ci-run-tier2-bats.sh \
-              --log "$LOG_BATS" \
-              --summary "${LOG_BATS%.log}.summary.md" \
-              --label "KVM ${{ matrix.release }} (${{ matrix.arch }})"
-            echo "::endgroup::"
-
-      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
-        if: always()
-        shell: bash
-        run: |
-          for sfile in ./bats-test-*.summary.md; do
-            [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-      - name: 🔐 Redact thông tin nhạy cảm trong log
-        if: always()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for LOG in ./wptangtoc-install-alma*.log ./bats-test-alma*.log; do
-            [[ -f "$LOG" ]] || continue
-            sudo sed -i -E \
-              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
-              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
-              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
-              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
-              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
-              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
-              "$LOG" 2>/dev/null || true
-          done
-
-      - name: 🖨️ In Log nếu thất bại
-        if: ${{ failure() }}
-        run: |
-          cat "wptangtoc-install-alma${{ matrix.release }}-${{ matrix.arch }}.log" || echo "Không có log"
-
-      - name: 📤 Upload Artifacts (Logs AlmaLinux ARM)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: logs-almalinux-${{ matrix.release }}-${{ matrix.arch }}
-          path: |
-            wptangtoc-install-alma*.log
-            bats-test-alma*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # ============================================================
-  # JOB 5: INSTALLATION TESTS (ROCKY LINUX) - CHẠY HÀNG TUẦN
-  # ============================================================
-  install-tests-rockylinux:
-    name: Test Install Rocky Linux ${{ matrix.release }} (${{ matrix.arch }})
-    needs: [code-quality, tier1-hermetic-tests]
-    runs-on: ${{ matrix.runner }}
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - release: '9'
-            arch: x86_64
-            runner: ubuntu-24.04
-          - release: '10'
-            arch: x86_64
-            runner: ubuntu-24.04
-          - release: '9'
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-    timeout-minutes: 160
-    steps:
-      - name: 📥 Tải mã nguồn
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
-        with:
-          persist-credentials: false
-
-      - name: 🚀 Khởi chạy Máy ảo Rocky Linux & Test
-        uses: vmactions/rockylinux-vm@6d7fc4bb22b1e201a913e36480c2905b2bb4e171
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          cpu: 4
-          mem: 8192
-          usesh: true
-          run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Cài đặt hệ thống)"
-            export TERM=xterm
-            export CI=true
-            export GITHUB_ACTIONS=true
-
-            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-rocky${{ matrix.release }}-${{ matrix.arch }}.log"
-            LOG_BATS="$GITHUB_WORKSPACE/bats-test-rocky${{ matrix.release }}-${{ matrix.arch }}.log"
-            CURRENT_STEP="init"
-
-            cleanup_vm() {
-              rc=$?
-              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
-              if [ "$rc" -ne 0 ]; then
-                echo "::endgroup::"
-                echo "::error::VM dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
-                if [ -f /var/log/wptangtoc-ols.log ]; then
-                  echo "=== 40 dòng cuối /var/log/wptangtoc-ols.log ==="
-                  tail -n 40 /var/log/wptangtoc-ols.log || true
-                fi
-              fi
-              exit "$rc"
-            }
-            trap cleanup_vm EXIT
-
-            stub_wptt_menus() {
-              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
-              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
-                printf '#!/bin/bash\nexit 0\n' > "$mfile"
-                chmod +x "$mfile"
-              done
-              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
-            }
-
-            CURRENT_STEP="disable-dnf-timers"
-            cloud-init status --wait >/dev/null 2>&1 || true
-            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
-            pkill -9 -x dnf 2>/dev/null || true
-            pkill -9 -x yum 2>/dev/null || true
-            pkill -9 -x packagekitd 2>/dev/null || true
-            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
-
-            CURRENT_STEP="configure-dnf"
-            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' /etc/dnf/dnf.conf 2>/dev/null || true
-            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
-            ip_resolve=4
-            max_parallel_downloads=10
-            fastestmirror=True
-            install_weak_deps=False
-            timeout=15
-            minrate=100k
-            EOF_DNF_CONF
-
-            dnf install -y epel-release sudo curl e2fsprogs gnupg2
-            dnf install -y bats
-
-            CURRENT_STEP="mask-reboot"
-            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
-
-            for cmd in reboot shutdown halt poweroff; do
-              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
-              chmod +x "/usr/sbin/$cmd"
-              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
-              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
-              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
-              chattr +i "/sbin/$cmd" 2>/dev/null || true
-            done
-
-            CURRENT_STEP="wrap-dnf"
-            mv /usr/bin/dnf /usr/bin/dnf_real
-            cat << 'EOF' > /usr/bin/dnf
-            #!/bin/bash
-            for arg in "$@"; do
-              case "$arg" in
-                update|upgrade|distro-sync) exit 0 ;;
-              esac
-            done
-            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
-            EOF
-            chmod +x /usr/bin/dnf
-            ln -sf /usr/bin/dnf /usr/bin/yum
-
-            CURRENT_STEP="import-gpg-key"
-            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
-            if [ ! -s "$GPG_KEY_FILE" ]; then
-              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
-              exit 1
-            fi
-            gpg --batch --import "$GPG_KEY_FILE"
-            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null | grep -qi "giatuan@wptangtoc.com"; then
-              echo "::error::Import GPG public key WPTangToc thất bại!"
-              exit 1
-            fi
-
-            CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            if [ ! -f "$INSTALLER_SRC" ]; then
-              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
-              exit 1
-            fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            (
-              cd /tmp
-              bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
-            )
-
-            CURRENT_STEP="sync-commit-code"
-            cd "$GITHUB_WORKSPACE"
-            echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
-            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
-            if [ -d ./tool-wptangtoc-ols-user ]; then
-              mkdir -p /etc/wptt-user
-              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
-              chmod -R 700 /etc/wptt-user
-            fi
-            chmod -R 755 /etc/wptt/
-            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
-            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
-            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
-            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
-            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
-
-            CURRENT_STEP="stub-menus-pre"
-            stub_wptt_menus
-
-            CURRENT_STEP="fetch-version"
-            if [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
-              printf '8.4.2\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-            fi
-
-            CURRENT_STEP="change-main-domain"
-            echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
-
-            CURRENT_STEP="stub-menus-post"
-            stub_wptt_menus
-            echo "::endgroup::"
-
-            CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
-            chmod +x ./tests/ci-run-tier2-bats.sh
-            bash ./tests/ci-run-tier2-bats.sh \
-              --log "$LOG_BATS" \
-              --summary "${LOG_BATS%.log}.summary.md" \
-              --label "KVM ${{ matrix.release }} (${{ matrix.arch }})"
-            echo "::endgroup::"
-
-      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
-        if: always()
-        shell: bash
-        run: |
-          for sfile in ./bats-test-*.summary.md; do
-            [[ -s "$sfile" ]] && cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-      - name: 🔐 Redact thông tin nhạy cảm trong log
-        if: always()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for LOG in ./wptangtoc-install-rocky*.log ./bats-test-rocky*.log; do
-            [[ -f "$LOG" ]] || continue
-            sudo sed -i -E \
-              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
-              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
-              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
-              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
-              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
-              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
-              "$LOG" 2>/dev/null || true
-          done
-
-      - name: 🖨️ In Log nếu thất bại
-        if: ${{ failure() }}
-        run: |
-          cat "wptangtoc-install-rocky${{ matrix.release }}-${{ matrix.arch }}.log" || echo "Không có log"
-
-      - name: 📤 Upload Artifacts (Logs RockyLinux)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: logs-rockylinux-${{ matrix.release }}-${{ matrix.arch }}
-          path: |
-            wptangtoc-install-rocky*.log
-            bats-test-rocky*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # ============================================================
-  # JOB 6: QUÉT LỖ HỔNG MÃ NGUỒN SAST (SEMGREP)
+  # JOB 2C: QUÉT LỖ HỔNG MÃ NGUỒN SAST (SEMGREP - PINNED DIGEST)
   # ============================================================
   semgrep-scan:
     name: Quét Lỗ hổng Mã nguồn (Semgrep)
@@ -1292,9 +449,9 @@ jobs:
 
           WORK_DIR="/tmp/semgrep-workspace"
           rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
-          cp -a . "$WORK_DIR/"
+          # Không copy .git để tăng tốc I/O và giúp Semgrep quét đủ toàn bộ file đổi tên tạm
+          tar --exclude='./.git' --exclude='./tests' -cf - . | tar -xf - -C "$WORK_DIR"
 
-          # Dùng hậu tố riêng để không cắt nhầm đuôi .sh của các file vốn đã có đuôi .sh
           COUNT_RENAMED=0
           while IFS= read -r -d '' file; do
             IFS= read -r first_line < "$file" 2>/dev/null || continue
@@ -1302,16 +459,20 @@ jobs:
               mv "$file" "${file}.__wptt_semgrep.sh"
               COUNT_RENAMED=$((COUNT_RENAMED + 1))
             fi
-          done < <(find "$WORK_DIR" -type d -name ".git" -prune -o -type f ! -name "*.*" -print0)
+          done < <(find "$WORK_DIR" -type f ! -name "*.*" -print0)
 
           echo "🔍 Đã chuẩn hóa ${COUNT_RENAMED} script Bash sang hậu tố quét tạm."
           chmod -R 755 "$WORK_DIR"
 
+          SEMGREP_IMG="semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40"
           docker run --rm \
+            -e SEMGREP_SEND_METRICS=off \
             -v "${WORK_DIR}:/src" \
             -w /src \
-            semgrep/semgrep \
+            "$SEMGREP_IMG" \
             semgrep scan \
+              --metrics=off \
+              --jobs "$(nproc)" \
               --config "p/default" \
               --config "p/security-audit" \
               --config "p/secrets" \
@@ -1386,3 +547,929 @@ jobs:
         with:
           sarif_file: 'semgrep.sarif'
           category: 'semgrep-sast'
+
+      - name: 📦 Upload Semgrep SARIF Artifact
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: semgrep-sarif-report
+          path: semgrep.sarif
+          retention-days: 14
+
+  # ============================================================
+  # JOB 3: INTEGRATION TESTS UBUNTU (PR/PUSH: x86 | FULL: x86 + ARM)
+  # ============================================================
+  integration-tests-ubuntu:
+    name: Test Install Ubuntu (${{ matrix.os }})
+    needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
+    if: needs.code-quality.outputs.run_heavy_tests == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope != 'standard'))
+            && '["ubuntu-24.04", "ubuntu-26.04", "ubuntu-24.04-arm", "ubuntu-26.04-arm"]'
+            || '["ubuntu-24.04", "ubuntu-26.04"]'
+          ) }}
+    timeout-minutes: 150
+    steps:
+      - name: 📥 Tải mã nguồn test
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Chuẩn bị môi trường Ubuntu & Tăng tốc I/O
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+
+          sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer \
+            apt-daily.service apt-daily-upgrade.service unattended-upgrades.service 2>/dev/null || true
+          sudo systemctl disable apt-daily.timer apt-daily-upgrade.timer \
+            unattended-upgrades.service 2>/dev/null || true
+          sudo systemctl mask apt-daily.service apt-daily-upgrade.service \
+            unattended-upgrades.service 2>/dev/null || true
+          sudo pkill -9 -x unattended-upgrade 2>/dev/null || true
+          sudo pkill -9 -x apt 2>/dev/null || true
+          sudo pkill -9 -x apt-get 2>/dev/null || true
+          sudo pkill -9 -x dpkg 2>/dev/null || true
+          sudo rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock \
+            /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend 2>/dev/null || true
+          sudo dpkg --configure -a >/dev/null 2>&1 || true
+
+          cat << 'EOF_DPKG' | sudo tee /etc/dpkg/dpkg.cfg.d/99-wptt-fast-ci >/dev/null
+          force-unsafe-io
+          path-exclude=/usr/share/man/*
+          path-exclude=/usr/share/doc/*
+          path-exclude=/usr/share/locale/*
+          EOF_DPKG
+
+          sudo rm -f /var/lib/man-db/auto-update 2>/dev/null || true
+          if [[ -f /etc/default/rcS ]]; then
+            echo 'INITRD=No' | sudo tee -a /etc/default/rcS >/dev/null
+          fi
+
+          cat << 'EOF_CONF' | sudo tee /etc/apt/apt.conf.d/99-wptt-ci >/dev/null
+          APT::Get::Assume-Yes "true";
+          APT::Install-Recommends "false";
+          APT::Install-Suggests "false";
+          Acquire::ForceIPv4 "true";
+          Acquire::Queue-Mode "host";
+          Acquire::Retries "3";
+          DPkg::Lock::Timeout "120";
+          Dpkg::Use-Pty "0";
+          Dpkg::Options {
+            "--force-confdef";
+            "--force-confold";
+            "--force-unsafe-io";
+          };
+          EOF_CONF
+
+          sudo apt-mark hold linux-image* linux-headers* linux-generic* \
+            grub* openssh-server systemd udev man-db initramfs-tools >/dev/null 2>&1 || true
+
+          sudo apt-get update -o DPkg::Lock::Timeout=120
+          sudo apt-get install -y --no-install-recommends bats curl e2fsprogs eatmydata gnupg
+
+          sudo systemctl mask reboot.target halt.target poweroff.target shutdown.target 2>/dev/null || true
+          for cmd in reboot shutdown halt poweroff; do
+            sudo chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+            sudo rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+            printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" | sudo tee "/usr/sbin/$cmd" >/dev/null
+            sudo chmod +x "/usr/sbin/$cmd"
+            sudo ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
+            sudo ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
+            sudo chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
+            sudo chattr +i "/sbin/$cmd" 2>/dev/null || true
+          done
+
+          sudo mv /usr/bin/apt /usr/bin/apt_real
+          cat << 'EOF' | sudo tee /usr/bin/apt >/dev/null
+          #!/bin/bash
+          for arg in "$@"; do
+            case "$arg" in
+              upgrade|dist-upgrade|full-upgrade|autoremove) exit 0 ;;
+            esac
+          done
+          DEBIAN_FRONTEND=noninteractive exec eatmydata /usr/bin/apt_real \
+            -o DPkg::Lock::Timeout=120 -o Acquire::ForceIPv4=true "$@"
+          EOF
+          sudo chmod +x /usr/bin/apt
+
+          sudo mv /usr/bin/apt-get /usr/bin/apt-get_real
+          cat << 'EOF' | sudo tee /usr/bin/apt-get >/dev/null
+          #!/bin/bash
+          for arg in "$@"; do
+            case "$arg" in
+              upgrade|dist-upgrade|full-upgrade|autoremove) exit 0 ;;
+            esac
+          done
+          DEBIAN_FRONTEND=noninteractive exec eatmydata /usr/bin/apt-get_real \
+            -o DPkg::Lock::Timeout=120 -o Acquire::ForceIPv4=true "$@"
+          EOF
+          sudo chmod +x /usr/bin/apt-get
+
+      - name: 🚀 Khởi tạo máy chủ WPTangToc OLS (Chống treo Pipe & Timeout)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export TERM=xterm
+          export CI=true
+          export GITHUB_ACTIONS=true
+          export DEBIAN_FRONTEND=noninteractive
+
+          run_detached_pipe() {
+            local step_log="/tmp/wptt_step_$$.log"
+            : > "$step_log"
+            "$@" </dev/null >"$step_log" 2>&1 &
+            local cmd_pid=$!
+            tail -n +1 -f --pid="$cmd_pid" "$step_log" || true
+            local rc=0
+            wait "$cmd_pid" || rc=$?
+            rm -f "$step_log"
+            return "$rc"
+          }
+
+          stub_wptt_menus() {
+            printf '#!/bin/bash\nexit 0\n' \
+              | sudo tee /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 >/dev/null
+            sudo find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
+              printf '#!/bin/bash\nexit 0\n' | sudo tee "$mfile" >/dev/null
+              sudo chmod +x "$mfile"
+            done
+            sudo chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
+          }
+
+          GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
+          if [[ ! -s "$GPG_KEY_FILE" ]]; then
+            echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
+            exit 1
+          fi
+          sudo gpg --batch --import "$GPG_KEY_FILE"
+          if ! sudo gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null \
+            | grep -qi "giatuan@wptangtoc.com"; then
+            echo "::error::Import GPG public key WPTangToc vào keyring root thất bại!"
+            exit 1
+          fi
+
+          cp -f "$GITHUB_WORKSPACE/wptangtoc-ols-ubuntu" /tmp/wptangtoc-ols-ubuntu
+          chmod +x /tmp/wptangtoc-ols-ubuntu
+          (
+            cd /tmp
+            run_detached_pipe sudo timeout --preserve-status -k 60s 85m \
+              env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
+              eatmydata bash /tmp/wptangtoc-ols-ubuntu --auto
+          )
+
+          cd "$GITHUB_WORKSPACE"
+          echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
+          sudo cp -a ./tool-wptangtoc-ols/. /etc/wptt/
+          if [[ -d ./tool-wptangtoc-ols-user ]]; then
+            sudo mkdir -p /etc/wptt-user
+            sudo cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
+            sudo chmod -R 700 /etc/wptt-user
+          fi
+          sudo chmod -R 755 /etc/wptt/
+          sudo chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+          sudo mkdir -p /etc/wptt/tmp /etc/wptt/vhost
+          sudo chmod 700 /etc/wptt/tmp /etc/wptt/vhost
+          sudo find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
+          [[ -f ./tool-wptangtoc-ols/wptt ]] && sudo install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
+
+          stub_wptt_menus
+
+          if [[ -s ./version-wptangtoc-ols.txt ]]; then
+            head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' \
+              | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
+            printf '\n' | sudo tee -a /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
+          elif [[ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]]; then
+            printf '8.5.0\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
+          fi
+
+          run_detached_pipe sudo timeout --preserve-status -k 30s 15m \
+            env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
+            eatmydata bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com
+
+          stub_wptt_menus
+
+          cat << 'EOF' | sudo tee /usr/local/bin/ionice >/dev/null
+          #!/bin/bash
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --) shift; break ;;
+              -c|-n|-p|-P|-u) shift; [[ $# -gt 0 ]] && shift ;;
+              -*) shift ;;
+              *) break ;;
+            esac
+          done
+          (( $# == 0 )) && exit 0
+          exec "$@"
+          EOF
+
+          cat << 'EOF' | sudo tee /usr/local/bin/nice >/dev/null
+          #!/bin/bash
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --) shift; break ;;
+              -n) shift; [[ $# -gt 0 ]] && shift ;;
+              -*) shift ;;
+              *) break ;;
+            esac
+          done
+          (( $# == 0 )) && { printf '0\n'; exit 0; }
+          exec "$@"
+          EOF
+          sudo chmod +x /usr/local/bin/ionice /usr/local/bin/nice
+
+      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)
+        shell: bash
+        run: |
+          chmod +x ./tests/ci-run-tier2-bats.sh
+          bash ./tests/ci-run-tier2-bats.sh \
+            --sudo \
+            --log "bats-test-${{ matrix.os }}.log" \
+            --summary "bats-test-${{ matrix.os }}.summary.md" \
+            --label "Ubuntu (${{ matrix.os }})"
+
+      - name: 🩺 Thu thập Chẩn đoán Dịch vụ & Sao lưu Log
+        if: always()
+        shell: bash
+        run: |
+          sudo cp /var/log/wptangtoc-install.log "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || true
+          DIAG_FILE="./diagnostics-${{ matrix.os }}.log"
+          {
+            echo "=== TÀI NGUYÊN HỆ THỐNG (DISK / INODE / RAM) ==="
+            df -h 2>/dev/null || true
+            free -m 2>/dev/null || true
+            echo ""
+            echo "=== TRẠNG THÁI DỊCH VỤ (LSWS / MARIADB / REDIS) ==="
+            sudo systemctl status lsws mariadb redis-server memcached --no-pager -l 2>/dev/null || true
+            echo ""
+            echo "=== KIỂM TRA CÚ PHÁP & ERROR LOG OPENLITESPEED ==="
+            sudo /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
+            sudo tail -n 60 /usr/local/lsws/logs/error.log 2>/dev/null || true
+            echo ""
+            echo "=== 80 DÒNG CUỐI /var/log/wptangtoc-ols.log ==="
+            sudo tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
+          } > "$DIAG_FILE"
+          sudo chown "$USER:$USER" "./wptangtoc-install-${{ matrix.os }}.log" "$DIAG_FILE" 2>/dev/null || true
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          for LOG in \
+            "./wptangtoc-install-${{ matrix.os }}.log" \
+            "./bats-test-${{ matrix.os }}.log" \
+            "./bats-test-${{ matrix.os }}.summary.md" \
+            "./diagnostics-${{ matrix.os }}.log"; do
+            [[ -f "$LOG" ]] || continue
+            sudo sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          sfile="./bats-test-${{ matrix.os }}.summary.md"
+          if [[ -s "$sfile" ]]; then
+            cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 🖨 In Chẩn đoán Trọng tâm nếu thất bại
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          if [[ -s "./bats-test-${{ matrix.os }}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${{ matrix.os }}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${{ matrix.os }}.log)"
+          cat "./diagnostics-${{ matrix.os }}.log" 2>/dev/null || true
+          echo "::endgroup::"
+          echo "::group::📜 150 dòng cuối wptangtoc-install-${{ matrix.os }}.log"
+          tail -n 150 "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || echo "Không có log cài đặt"
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs Ubuntu)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-${{ matrix.os }}
+          path: |
+            wptangtoc-install-${{ matrix.os }}.log
+            bats-test-${{ matrix.os }}.log
+            diagnostics-${{ matrix.os }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ============================================================
+  # JOB 4: INSTALLATION TESTS ALMALINUX (HỢP NHẤT x86_64 & ARM64)
+  # ============================================================
+  install-tests-almalinux:
+    name: Test Install AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})
+    needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
+    if: needs.code-quality.outputs.run_heavy_tests == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope != 'standard'))
+            && '[{"release":"9","arch":"x86_64","runner":"ubuntu-24.04"},{"release":"9","arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
+            || '[{"release":"9","arch":"x86_64","runner":"ubuntu-24.04"}]'
+          ) }}
+    timeout-minutes: 180
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: 🚀 Khởi chạy Máy ảo KVM AlmaLinux & Test
+        uses: vmactions/almalinux-vm@ba18e0f62b1623ba4dc10d2b1895a6eca8781228
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          cpu: 4
+          mem: 8192
+          usesh: true
+          run: |
+            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (AlmaLinux ${{ matrix.release }} ${{ matrix.arch }})"
+            export TERM=xterm
+            export CI=true
+            export GITHUB_ACTIONS=true
+
+            TAG="alma${{ matrix.release }}-${{ matrix.arch }}"
+            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
+            LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
+            LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
+            CURRENT_STEP="init"
+
+            cleanup_vm() {
+              rc=$?
+              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
+              {
+                echo "=== BUOC DUNG CUOI: [$CURRENT_STEP] (exit=$rc) ==="
+                df -h 2>/dev/null || true
+                free -m 2>/dev/null || true
+                systemctl status lsws mariadb redis memcached --no-pager -l 2>/dev/null || true
+                /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
+                tail -n 60 /usr/local/lsws/logs/error.log 2>/dev/null || true
+                tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
+              } > "$LOG_DIAG" 2>&1 || true
+
+              if [ "$rc" -ne 0 ]; then
+                echo "::endgroup::"
+                echo "::error::VM AlmaLinux dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
+              fi
+              exit "$rc"
+            }
+            trap cleanup_vm EXIT
+
+            stub_wptt_menus() {
+              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
+              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
+              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
+              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
+                printf '#!/bin/bash\nexit 0\n' > "$mfile"
+                chmod +x "$mfile"
+              done
+              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
+            }
+
+            CURRENT_STEP="disable-dnf-timers"
+            cloud-init status --wait >/dev/null 2>&1 || true
+            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
+            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
+            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
+            pkill -9 -x dnf 2>/dev/null || true
+            pkill -9 -x yum 2>/dev/null || true
+            pkill -9 -x packagekitd 2>/dev/null || true
+            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
+
+            CURRENT_STEP="configure-dnf"
+            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' \
+              /etc/dnf/dnf.conf 2>/dev/null || true
+            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
+            ip_resolve=4
+            max_parallel_downloads=10
+            fastestmirror=True
+            install_weak_deps=False
+            timeout=15
+            minrate=100k
+            EOF_DNF_CONF
+
+            dnf install -y epel-release sudo curl e2fsprogs gnupg2
+            dnf install -y bats
+
+            CURRENT_STEP="mask-reboot"
+            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
+            for cmd in reboot shutdown halt poweroff; do
+              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
+              chmod +x "/usr/sbin/$cmd"
+              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
+              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
+              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
+              chattr +i "/sbin/$cmd" 2>/dev/null || true
+            done
+
+            CURRENT_STEP="wrap-dnf"
+            mv /usr/bin/dnf /usr/bin/dnf_real
+            cat << 'EOF' > /usr/bin/dnf
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                update|upgrade|distro-sync) exit 0 ;;
+              esac
+            done
+            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
+            EOF
+            chmod +x /usr/bin/dnf
+            ln -sf /usr/bin/dnf /usr/bin/yum
+
+            CURRENT_STEP="import-gpg-key"
+            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
+            if [ ! -s "$GPG_KEY_FILE" ]; then
+              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
+              exit 1
+            fi
+            gpg --batch --import "$GPG_KEY_FILE"
+            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null \
+              | grep -qi "giatuan@wptangtoc.com"; then
+              echo "::error::Import GPG public key WPTangToc thất bại!"
+              exit 1
+            fi
+
+            CURRENT_STEP="install-wptangtoc"
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            if [ ! -f "$INSTALLER_SRC" ]; then
+              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
+              exit 1
+            fi
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            (
+              cd /tmp
+              timeout --preserve-status -k 60s 100m \
+                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+            )
+
+            CURRENT_STEP="sync-commit-code"
+            cd "$GITHUB_WORKSPACE"
+            echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
+            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
+            if [ -d ./tool-wptangtoc-ols-user ]; then
+              mkdir -p /etc/wptt-user
+              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
+              chmod -R 700 /etc/wptt-user
+            fi
+            chmod -R 755 /etc/wptt/
+            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
+            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
+            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
+            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
+
+            CURRENT_STEP="stub-menus-pre"
+            stub_wptt_menus
+
+            CURRENT_STEP="fetch-version"
+            if [ -s ./version-wptangtoc-ols.txt ]; then
+              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
+            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
+              printf '8.5.0\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+            fi
+
+            CURRENT_STEP="change-main-domain"
+            echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
+            timeout --preserve-status -k 30s 15m \
+              bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
+
+            CURRENT_STEP="stub-menus-post"
+            stub_wptt_menus
+            echo "::endgroup::"
+
+            CURRENT_STEP="run-bats"
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            chmod +x ./tests/ci-run-tier2-bats.sh
+            bash ./tests/ci-run-tier2-bats.sh \
+              --log "$LOG_BATS" \
+              --summary "${LOG_BATS%.log}.summary.md" \
+              --label "AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})"
+            echo "::endgroup::"
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          for LOG in ./wptangtoc-install-alma*.log ./bats-test-alma*.log ./bats-test-alma*.summary.md ./diagnostics-alma*.log; do
+            [[ -f "$LOG" ]] || continue
+            sudo sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for sfile in ./bats-test-alma*.summary.md; do
+            if [[ -s "$sfile" ]]; then
+              cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          TAG="alma${{ matrix.release }}-${{ matrix.arch }}"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
+          echo "::endgroup::"
+          echo "::group::📜 150 dòng cuối wptangtoc-install-${TAG}.log"
+          tail -n 150 "./wptangtoc-install-${TAG}.log" 2>/dev/null || echo "Không có log cài đặt"
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs AlmaLinux)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-almalinux-${{ matrix.release }}-${{ matrix.arch }}
+          path: |
+            wptangtoc-install-alma*.log
+            bats-test-alma*.log
+            diagnostics-alma*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ============================================================
+  # JOB 5: INSTALLATION TESTS ROCKY LINUX (TUẦN / CHẾ ĐỘ FULL)
+  # ============================================================
+  install-tests-rockylinux:
+    name: Test Install Rocky Linux (${{ matrix.label }})
+    needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
+    if: >-
+      needs.code-quality.outputs.run_heavy_tests == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope == 'full'))
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: '9'
+            arch: x86_64
+            runner: ubuntu-24.04
+            label: '9-x86_64'
+          - release: '10'
+            arch: x86_64
+            runner: ubuntu-24.04
+            label: '10-x86_64'
+          - release: '9'
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            label: '9-aarch64'
+    timeout-minutes: 160
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: 🚀 Khởi chạy Máy ảo Rocky Linux & Test
+        uses: vmactions/rockylinux-vm@6d7fc4bb22b1e201a913e36480c2905b2bb4e171
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          cpu: 4
+          mem: 8192
+          usesh: true
+          run: |
+            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Rocky Linux ${{ matrix.release }} ${{ matrix.arch }})"
+            export TERM=xterm
+            export CI=true
+            export GITHUB_ACTIONS=true
+
+            TAG="rocky${{ matrix.release }}-${{ matrix.arch }}"
+            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
+            LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
+            LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
+            CURRENT_STEP="init"
+
+            cleanup_vm() {
+              rc=$?
+              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
+              {
+                echo "=== BUOC DUNG CUOI: [$CURRENT_STEP] (exit=$rc) ==="
+                df -h 2>/dev/null || true
+                free -m 2>/dev/null || true
+                systemctl status lsws mariadb redis memcached --no-pager -l 2>/dev/null || true
+                /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
+                tail -n 60 /usr/local/lsws/logs/error.log 2>/dev/null || true
+                tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
+              } > "$LOG_DIAG" 2>&1 || true
+
+              if [ "$rc" -ne 0 ]; then
+                echo "::endgroup::"
+                echo "::error::VM Rocky Linux dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
+              fi
+              exit "$rc"
+            }
+            trap cleanup_vm EXIT
+
+            stub_wptt_menus() {
+              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
+              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
+              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
+              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*main' | while IFS= read -r mfile; do
+                printf '#!/bin/bash\nexit 0\n' > "$mfile"
+                chmod +x "$mfile"
+              done
+              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
+            }
+
+            CURRENT_STEP="disable-dnf-timers"
+            cloud-init status --wait >/dev/null 2>&1 || true
+            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
+            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
+            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
+            pkill -9 -x dnf 2>/dev/null || true
+            pkill -9 -x yum 2>/dev/null || true
+            pkill -9 -x packagekitd 2>/dev/null || true
+            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
+
+            CURRENT_STEP="configure-dnf"
+            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' \
+              /etc/dnf/dnf.conf 2>/dev/null || true
+            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
+            ip_resolve=4
+            max_parallel_downloads=10
+            fastestmirror=True
+            install_weak_deps=False
+            timeout=15
+            minrate=100k
+            EOF_DNF_CONF
+
+            dnf install -y epel-release sudo curl e2fsprogs gnupg2
+            dnf install -y bats
+
+            CURRENT_STEP="mask-reboot"
+            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
+            for cmd in reboot shutdown halt poweroff; do
+              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
+              chmod +x "/usr/sbin/$cmd"
+              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
+              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
+              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
+              chattr +i "/sbin/$cmd" 2>/dev/null || true
+            done
+
+            CURRENT_STEP="wrap-dnf"
+            mv /usr/bin/dnf /usr/bin/dnf_real
+            cat << 'EOF' > /usr/bin/dnf
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                update|upgrade|distro-sync) exit 0 ;;
+              esac
+            done
+            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
+            EOF
+            chmod +x /usr/bin/dnf
+            ln -sf /usr/bin/dnf /usr/bin/yum
+
+            CURRENT_STEP="import-gpg-key"
+            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
+            if [ ! -s "$GPG_KEY_FILE" ]; then
+              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
+              exit 1
+            fi
+            gpg --batch --import "$GPG_KEY_FILE"
+            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null \
+              | grep -qi "giatuan@wptangtoc.com"; then
+              echo "::error::Import GPG public key WPTangToc thất bại!"
+              exit 1
+            fi
+
+            CURRENT_STEP="install-wptangtoc"
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            if [ ! -f "$INSTALLER_SRC" ]; then
+              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
+              exit 1
+            fi
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            (
+              cd /tmp
+              timeout --preserve-status -k 60s 95m \
+                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+            )
+
+            CURRENT_STEP="sync-commit-code"
+            cd "$GITHUB_WORKSPACE"
+            echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
+            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
+            if [ -d ./tool-wptangtoc-ols-user ]; then
+              mkdir -p /etc/wptt-user
+              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
+              chmod -R 700 /etc/wptt-user
+            fi
+            chmod -R 755 /etc/wptt/
+            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
+            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
+            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
+            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
+
+            CURRENT_STEP="stub-menus-pre"
+            stub_wptt_menus
+
+            CURRENT_STEP="fetch-version"
+            if [ -s ./version-wptangtoc-ols.txt ]; then
+              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
+            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
+              printf '8.5.0\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+            fi
+
+            CURRENT_STEP="change-main-domain"
+            echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
+            timeout --preserve-status -k 30s 15m \
+              bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
+
+            CURRENT_STEP="stub-menus-post"
+            stub_wptt_menus
+            echo "::endgroup::"
+
+            CURRENT_STEP="run-bats"
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            chmod +x ./tests/ci-run-tier2-bats.sh
+            bash ./tests/ci-run-tier2-bats.sh \
+              --log "$LOG_BATS" \
+              --summary "${LOG_BATS%.log}.summary.md" \
+              --label "Rocky Linux ${{ matrix.release }} (${{ matrix.arch }})"
+            echo "::endgroup::"
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          for LOG in ./wptangtoc-install-rocky*.log ./bats-test-rocky*.log ./bats-test-rocky*.summary.md ./diagnostics-rocky*.log; do
+            [[ -f "$LOG" ]] || continue
+            sudo sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for sfile in ./bats-test-rocky*.summary.md; do
+            if [[ -s "$sfile" ]]; then
+              cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          TAG="rocky${{ matrix.release }}-${{ matrix.arch }}"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
+          echo "::endgroup::"
+          echo "::group::📜 150 dòng cuối wptangtoc-install-${TAG}.log"
+          tail -n 150 "./wptangtoc-install-${TAG}.log" 2>/dev/null || echo "Không có log cài đặt"
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs RockyLinux)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-rockylinux-${{ matrix.release }}-${{ matrix.arch }}
+          path: |
+            wptangtoc-install-rocky*.log
+            bats-test-rocky*.log
+            diagnostics-rocky*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ============================================================
+  # JOB 6: CỔNG CHỐT TRẠNG THÁI DUY NHẤT CHO BRANCH PROTECTION
+  # ============================================================
+  ci-gate:
+    name: CI Gate & Tổng kết
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs:
+      - code-quality
+      - tier1-hermetic-tests
+      - security-scan
+      - cve-scan
+      - semgrep-scan
+      - integration-tests-ubuntu
+      - install-tests-almalinux
+      - install-tests-rockylinux
+    steps:
+      - name: 🏁 Đánh giá kết quả toàn Pipeline
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R_QUALITY="${{ needs.code-quality.result }}"
+          R_TIER1="${{ needs.tier1-hermetic-tests.result }}"
+          R_SEC="${{ needs.security-scan.result }}"
+          R_CVE="${{ needs.cve-scan.result }}"
+          R_SEMGREP="${{ needs.semgrep-scan.result }}"
+          R_UBUNTU="${{ needs.integration-tests-ubuntu.result }}"
+          R_ALMA="${{ needs.install-tests-almalinux.result }}"
+          R_ROCKY="${{ needs.install-tests-rockylinux.result }}"
+
+          badge() {
+            case "$1" in
+              success)   printf '✅ PASS' ;;
+              skipped)   printf '⏭️ SKIPPED' ;;
+              failure)   printf '❌ FAIL' ;;
+              cancelled) printf '🚫 CANCELLED' ;;
+              *)         printf '⚠️ %s' "$1" ;;
+            esac
+          }
+
+          {
+            printf '## 🏆 Tổng kết WPTangToc OLS CI Pipeline\n\n'
+            printf '| Hạng mục Kiểm định | Kết quả |\n'
+            printf '| :--- | :--- |\n'
+            printf '| 1. Cú pháp Bash, JSON, YAML & ShellCheck | **%s** |\n' "$(badge "$R_QUALITY")"
+            printf '| 2. Tier 1 Fast Gate (Hermetic BATS) | **%s** |\n' "$(badge "$R_TIER1")"
+            printf '| 3. Quét Secret (Gitleaks) & Vệ sinh Repo | **%s** |\n' "$(badge "$R_SEC")"
+            printf '| 4. Quét Lỗ hổng CVE (Trivy) | **%s** |\n' "$(badge "$R_CVE")"
+            printf '| 5. Quét Bảo mật SAST (Semgrep Bash) | **%s** |\n' "$(badge "$R_SEMGREP")"
+            printf '| 6. Tier 2 Integration Ubuntu | **%s** |\n' "$(badge "$R_UBUNTU")"
+            printf '| 7. Tier 2 KVM AlmaLinux | **%s** |\n' "$(badge "$R_ALMA")"
+            printf '| 8. Tier 2 KVM Rocky Linux | **%s** |\n' "$(badge "$R_ROCKY")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 5 cổng kiểm tra nhanh bắt buộc phải là success
+          for core_res in "$R_QUALITY" "$R_TIER1" "$R_SEC" "$R_CVE" "$R_SEMGREP"; do
+            if [[ "$core_res" != "success" ]]; then
+              echo "::error::Một trong các cổng kiểm định cốt lõi không đạt ($core_res)."
+              exit 1
+            fi
+          done
+
+          # 3 cổng cài đặt OS cho phép success hoặc skipped (khi docs-only hoặc lịch tuần)
+          for vm_res in "$R_UBUNTU" "$R_ALMA" "$R_ROCKY"; do
+            if [[ "$vm_res" != "success" && "$vm_res" != "skipped" ]]; then
+              echo "::error::Kiểm thử tích hợp máy chủ thất bại hoặc bị hủy ($vm_res)."
+              exit 1
+            fi
+          done
+
+          echo "✅ Toàn bộ cổng kiểm định WPTangToc OLS CI đã vượt qua!"
