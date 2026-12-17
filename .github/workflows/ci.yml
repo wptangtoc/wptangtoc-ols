@@ -1322,6 +1322,8 @@ jobs:
               --output /src/semgrep.sarif \
               .
 
+          sudo chown -R "$(id -u):$(id -g)" "$WORK_DIR" 2>/dev/null || true
+
           if [[ -f "${WORK_DIR}/semgrep.sarif" ]]; then
             mv "${WORK_DIR}/semgrep.sarif" ./semgrep.sarif
             sed -i -E 's/("uri":[[:space:]]*"[^"]+)\.__wptt_semgrep\.sh"/\1"/g' semgrep.sarif
@@ -1335,26 +1337,47 @@ jobs:
                 semgrep.sarif 2>/dev/null || echo "0"
             )"
 
-            echo "::group::📋 Chi tiết các cảnh báo Semgrep trên Bash (Tổng số: $TOTAL_FINDINGS)"
+            SEP="--------------------------------------------------------------------------------"
             if (( TOTAL_FINDINGS > 0 )); then
-              printf '\n--------------------------------------------------------------------------------\n'
-              printf "%-10s | %-45s | %s\n" "MỨC ĐỘ" "VỊ TRÍ (FILE:DÒNG)" "MÔ TẢ LỖ HỔNG"
-              printf '--------------------------------------------------------------------------------\n'
+              echo "❌ Chi tiết các cảnh báo Semgrep trên Bash (Tổng số: $TOTAL_FINDINGS)"
+              printf -- '\n%s\n' "$SEP"
+              printf -- '%-10s | %-45s | %s\n' "MỨC ĐỘ" "VỊ TRÍ (FILE:DÒNG)" "RULE & MÔ TẢ LỖ HỔNG"
+              printf -- '%s\n' "$SEP"
 
-              jq -r '.runs[].results[]? |
-                select(.suppressions == null or (.suppressions | length == 0)) |
-                [
-                  (.level // "warning" | ascii_upcase),
-                  "\(.locations[0].physicalLocation.artifactLocation.uri // "unknown"):\(.locations[0].physicalLocation.region.startLine // 0)",
-                  (.message.text // "No description" | gsub("\n"; " "))
-                ] | @tsv' semgrep.sarif | while IFS=$'\t' read -r level location msg; do
-                  printf "%-10s | %-45s | %s\n" "[$level]" "$location" "$msg"
-                done
-              printf '--------------------------------------------------------------------------------\n\n'
+              {
+                printf '### 🛡️ Báo cáo Semgrep SAST (%s cảnh báo)\n\n' "$TOTAL_FINDINGS"
+                printf '| Mức độ | Vị trí | Rule ID | Mô tả |\n'
+                printf '| :--- | :--- | :--- | :--- |\n'
+              } >> "$GITHUB_STEP_SUMMARY"
+
+              while IFS=$'\x1f' read -r level file_uri start_line rule_id msg; do
+                location="${file_uri}:${start_line}"
+                printf -- '%-10s | %-45s | [%s] %s\n' "[$level]" "$location" "$rule_id" "$msg"
+                echo "::error file=${file_uri},line=${start_line}::[${rule_id}] ${msg}"
+                safe_msg="${msg//|/\\|}"
+                printf '| `%s` | `%s` | `%s` | %s |\n' \
+                  "$level" "$location" "$rule_id" "$safe_msg" >> "$GITHUB_STEP_SUMMARY"
+              done < <(
+                jq -r '.runs[].results[]? |
+                  select(.suppressions == null or (.suppressions | length == 0)) |
+                  [
+                    (.level // "warning" | ascii_upcase),
+                    (.locations[0].physicalLocation.artifactLocation.uri // "unknown"),
+                    ((.locations[0].physicalLocation.region.startLine // 1) | tostring),
+                    (.ruleId // "unknown"),
+                    ((.message.text // "No description") | gsub("[\r\n\t]+"; " "))
+                  ] | join("\u001f")' semgrep.sarif
+              )
+
+              printf -- '%s\n\n' "$SEP"
+              exit 1
             else
               echo "✅ Toàn bộ Bash Script sạch sẽ, không có cảnh báo nào!"
+              {
+                printf '### 🛡️ Semgrep SAST (Bash)\n\n'
+                printf -- '- Trạng thái: **✅ CLEAN (0 cảnh báo)**\n'
+              } >> "$GITHUB_STEP_SUMMARY"
             fi
-            echo "::endgroup::"
           fi
 
       - name: 📤 Upload kết quả lên GitHub Security
