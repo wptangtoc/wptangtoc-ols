@@ -1,5 +1,4 @@
 #!/bin/bash
-set -Eeuo pipefail
 # Ghi chú cơ bản:
 # - Ảo hóa 1 phần (LXC, LXD, OpenVZ, Docker) dùng chung kernel với host và thường bị chặn
 #   quyền mount trong Linux Namespace (CAP_SYS_ADMIN / AppArmor).
@@ -40,6 +39,18 @@ wptt_is_partial_virt() {
   return 1
 }
 
+wptt_has_lswrkr_support() {
+  id -u lswrkr >/dev/null 2>&1 || return 1
+
+  local ols_bin="/usr/local/lsws/bin/openlitespeed"
+  [[ -f "$ols_bin" ]] || ols_bin="/usr/local/lsws/bin/lshttpd"
+  if [[ -f "$ols_bin" ]]; then
+    LC_ALL=C grep -a -qi 'workeruser' -- "$ols_bin" 2>/dev/null || return 1
+  fi
+
+  return 0
+}
+
 wptt_restore_file_attrs() {
   local ref_file="$1"
   local target_file="$2"
@@ -55,51 +66,50 @@ wptt_restore_file_attrs() {
 
 wptt_disable_ols_container_isolation() {
   local conf_file="/usr/local/lsws/conf/httpd_config.conf"
-  local vault_policy="/usr/local/lsws/conf/worker_vault.conf"
 
   if (( EUID != 0 )); then
     printf '[ERROR] Cần quyền root để cập nhật %s\n' "$conf_file" >&2
     return 1
   fi
 
-  # Bỏ qua nếu chưa cài OpenLiteSpeed; chặn nếu file rỗng hoặc là symlink
   [[ -e "$conf_file" ]] || return 0
   if [[ ! -f "$conf_file" || -L "$conf_file" || ! -s "$conf_file" ]]; then
     printf '[ERROR] Tệp cấu hình không hợp lệ: %s\n' "$conf_file" >&2
     return 1
   fi
 
-  wptt_is_partial_virt || return 0
+  local strip_worker=0
+  local fix_ns=0
+  local fix_vault=0
 
-  local need_fix_ns=0
-  local need_fix_vault=0
-  local has_vault=0
-
-  if grep -qE '^[[:space:]]*namespace[[:space:]]+[2-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
-    need_fix_ns=1
-  fi
-
-  if grep -qE '^[[:space:]]*workerVault([[:space:]]|$)' -- "$conf_file"; then
-    has_vault=1
-    if grep -E '^[[:space:]]*workerVault([[:space:]]|$)' -- "$conf_file" | grep -qvE '^[[:space:]]*workerVault[[:space:]]+0[[:space:]]*$'; then
-      need_fix_vault=1
+  if wptt_has_lswrkr_support; then
+    # Có lswrkr: giữ nguyên trên KVM/Dedicated, chỉ hạ workerVault -> 0 & namespace -> 1 trên Container/CI
+    if wptt_is_partial_virt; then
+      if grep -qE '^[[:space:]]*namespace[[:space:]]+[2-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
+        fix_ns=1
+      fi
+      if grep -qiE '^[[:space:]]*workerVault[[:space:]]+[1-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
+        fix_vault=1
+      elif [[ -f /usr/local/lsws/conf/worker_vault.conf ]] && ! grep -qiE '^[[:space:]]*workerVault[[:space:]]+0([[:space:]]|$)' -- "$conf_file"; then
+        fix_vault=1
+      fi
     fi
-  elif [[ -f "$vault_policy" ]]; then
-    need_fix_vault=1
+  else
+    # Không có lswrkr: xóa sạch 2 dòng workerUser và workerVault
+    if grep -qiE '^[[:space:]]*(workerUser|workerVault)([[:space:]]|$)' -- "$conf_file"; then
+      strip_worker=1
+    fi
+    if wptt_is_partial_virt && grep -qE '^[[:space:]]*namespace[[:space:]]+[2-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
+      fix_ns=1
+    fi
   fi
 
   # Đã đúng cấu hình -> thoát ngay (idempotent)
-  if (( need_fix_ns == 0 && need_fix_vault == 0 )); then
+  if (( strip_worker == 0 && fix_ns == 0 && fix_vault == 0 )); then
     return 0
   fi
 
   /bin/mkdir -p -m 700 -- /etc/wptt/tmp || return 1
-
-  # Ghi nhận cú pháp trước khi sửa để tránh rollback nhầm lúc mới cài (chưa tạo SSL/listener)
-  local pre_valid=0
-  if [[ -x /usr/local/lsws/bin/openlitespeed ]] && /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
-    pre_valid=1
-  fi
 
   local ts=""
   printf -v ts '%(%Y%m%d_%H%M%S)T' -1
@@ -109,19 +119,27 @@ wptt_disable_ols_container_isolation() {
   (umask 077 && /bin/cp -a -- "$conf_file" "$backup_file") || return 1
   tmp_conf="$(umask 077 && mktemp -p /usr/local/lsws/conf .httpd_config.conf.XXXXXX)" || return 1
 
-  if ! LC_ALL=C awk -v fix_ns="$need_fix_ns" -v fix_vault="$need_fix_vault" -v has_vault="$has_vault" '
+  if ! LC_ALL=C awk \
+    -v strip_worker="$strip_worker" \
+    -v fix_ns="$fix_ns" \
+    -v fix_vault="$fix_vault" '
     {
       if ($0 ~ /^[ \t]*#/) { print; next }
 
       match($0, /^[ \t]*/)
       indent = substr($0, RSTART, RLENGTH)
+      low = tolower($0)
+
+      if (strip_worker == 1 && low ~ /^[ \t]*(workeruser|workervault)([ \t]+|$)/) {
+        next
+      }
 
       if (fix_ns == 1 && $0 ~ /^[ \t]*namespace[ \t]+[2-9][0-9]*([ \t]+|$)/) {
         print indent "namespace               1"
         next
       }
 
-      if (fix_vault == 1 && $0 ~ /^[ \t]*workerVault([ \t]+|$)/) {
+      if (fix_vault == 1 && low ~ /^[ \t]*workervault([ \t]+|$)/) {
         if (!vault_done) {
           print indent "workerVault             0"
           vault_done = 1
@@ -131,7 +149,7 @@ wptt_disable_ols_container_isolation() {
 
       print
 
-      if (fix_vault == 1 && has_vault == 0 && !vault_done && $0 ~ /^[ \t]*workerUser([ \t]+|$)/) {
+      if (fix_vault == 1 && !vault_done && low ~ /^[ \t]*workeruser([ \t]+|$)/) {
         print indent "workerVault             0"
         vault_done = 1
       }
@@ -156,22 +174,9 @@ wptt_disable_ols_container_isolation() {
     return 1
   fi
 
-  if (( pre_valid == 1 )) && ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
-    local rb_tmp=""
-    rb_tmp="$(umask 077 && mktemp -p /usr/local/lsws/conf .httpd_config.rollback.XXXXXX)" || return 1
-    if /bin/cp -a -- "$backup_file" "$rb_tmp" && wptt_restore_file_attrs "$backup_file" "$rb_tmp"; then
-      /bin/mv -T -- "$rb_tmp" "$conf_file" || /bin/rm -f -- "$rb_tmp"
-    else
-      /bin/rm -f -- "$rb_tmp"
-    fi
-    return 1
-  fi
-
-  if declare -F wptt_logs >/dev/null 2>&1; then
-    wptt_logs "INFO" "Đã tắt namespace/workerVault của OpenLiteSpeed cho ảo hóa 1 phần" 2>/dev/null || true
-  fi
-
   return 0
 }
 
-wptt_disable_ols_container_isolation
+if [[ "${WPTT_LIB_ONLY:-0}" != "1" ]]; then
+  wptt_disable_ols_container_isolation
+fi
