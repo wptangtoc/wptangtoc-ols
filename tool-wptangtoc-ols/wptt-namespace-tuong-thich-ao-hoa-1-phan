@@ -1,7 +1,5 @@
 #!/bin/bash
 set -Eeuo pipefail
-
-
 # Ghi chú cơ bản:
 # - Ảo hóa 1 phần (LXC, LXD, OpenVZ, Docker) dùng chung kernel với host và thường bị chặn
 #   quyền mount trong Linux Namespace (CAP_SYS_ADMIN / AppArmor).
@@ -9,44 +7,49 @@ set -Eeuo pipefail
 #     1) namespace   (tầng PHP/CGI): 0 = Not Set (tắt), 1 = Off (tắt), 2 = On (bật) -> bật trên LXC dễ gây lỗi 503.
 #     2) workerVault (tầng Worker, từ OLS 1.9.6): 0 = tắt, 1 = bật -> bật trên LXC dễ làm worker lỗi khởi động.
 # - Riêng workerUser lswrkr dùng setuid/setgid chuẩn Linux nên vẫn giữ nguyên trên mọi loại ảo hóa.
+# Tắt namespace và workerVault của OpenLiteSpeed trên ảo hóa 1 phần (LXC, LXD, Incus, OpenVZ, Docker).
+# Không dùng trap và không bật set -e toàn cục để an toàn cả khi source lẫn khi chạy trực tiếp.
 
-_wptt_tmp_conf=""
-
-_wptt_cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM HUP
-  if [[ -n "${_wptt_tmp_conf:-}" && -f "$_wptt_tmp_conf" ]]; then
-    /bin/rm -f -- "$_wptt_tmp_conf"
-  fi
-  exit "$rc"
-}
-
-trap _wptt_cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  set -uo pipefail
+fi
 
 wptt_is_partial_virt() {
   local virt_type="unknown"
+
   if command -v systemd-detect-virt >/dev/null 2>&1; then
-    systemd-detect-virt --container --quiet && return 0
+    systemd-detect-virt --container --quiet 2>/dev/null && return 0
     virt_type="$(systemd-detect-virt 2>/dev/null || printf 'unknown')"
+    case "$virt_type" in
+      lxc|lxc-libvirt|lxd|incus|openvz|docker|podman|systemd-nspawn|wsl) return 0 ;;
+    esac
   fi
 
-  case "$virt_type" in
-    lxc|lxc-libvirt|lxd|openvz|docker|podman) return 0 ;;
-  esac
+  if [[ -f /proc/user_beancounters || -f /.dockerenv || -f /run/.containerenv || -e /dev/lxd/sock || -e /dev/incus/sock ]]; then
+    return 0
+  fi
 
-  [[ -f /proc/user_beancounters || -f /.dockerenv || -e /dev/lxd/sock || "${GITHUB_ACTIONS:-}" == "true" || "${CI:-}" == "true" ]]
+  if [[ -d /proc/vz && ! -d /proc/bc ]] || [[ "${GITHUB_ACTIONS:-}" == "true" || "${CI:-}" == "true" ]]; then
+    return 0
+  fi
+
+  if [[ -r /proc/1/cgroup ]] && grep -qE '(:/lxc/|:/lxc\.payload\.|:/lxd/|:/incus/|:/docker/|:/kubepods|:/containerd/)' -- /proc/1/cgroup 2>/dev/null; then
+    return 0
+  fi
+
+  return 1
 }
 
 wptt_restore_file_attrs() {
   local ref_file="$1"
   local target_file="$2"
 
-  chown --reference="$ref_file" -- "$target_file" || return 1
-  chmod --reference="$ref_file" -- "$target_file" || return 1
+  /bin/chown --reference="$ref_file" -- "$target_file" || return 1
+  /bin/chmod --reference="$ref_file" -- "$target_file" || return 1
   if command -v chcon >/dev/null 2>&1; then
     chcon --reference="$ref_file" -- "$target_file" 2>/dev/null || true
+  elif command -v restorecon >/dev/null 2>&1; then
+    restorecon -F -- "$target_file" 2>/dev/null || true
   fi
 }
 
@@ -54,87 +57,120 @@ wptt_disable_ols_container_isolation() {
   local conf_file="/usr/local/lsws/conf/httpd_config.conf"
   local vault_policy="/usr/local/lsws/conf/worker_vault.conf"
 
-  (( EUID == 0 )) || {
+  if (( EUID != 0 )); then
     printf '[ERROR] Cần quyền root để cập nhật %s\n' "$conf_file" >&2
     return 1
-  }
+  fi
 
-  # Bỏ qua nếu chưa cài đặt xong OpenLiteSpeed
-  [[ -f "$conf_file" ]] || return 0
+  # Bỏ qua nếu chưa cài OpenLiteSpeed; chặn nếu file rỗng hoặc là symlink
+  [[ -e "$conf_file" ]] || return 0
+  if [[ ! -f "$conf_file" || -L "$conf_file" || ! -s "$conf_file" ]]; then
+    printf '[ERROR] Tệp cấu hình không hợp lệ: %s\n' "$conf_file" >&2
+    return 1
+  fi
 
-  # Chỉ can thiệp trên môi trường ảo hóa 1 phần / CI
   wptt_is_partial_virt || return 0
 
   local need_fix_ns=0
   local need_fix_vault=0
+  local has_vault=0
 
-  # 1) namespace: chỉ cần sửa khi đang bật (giá trị 2). Giá trị 0 hoặc 1 đều là tắt.
-  if grep -qE '^[[:space:]]*namespace[[:space:]]+2([[:space:]]|$)' -- "$conf_file"; then
+  if grep -qE '^[[:space:]]*namespace[[:space:]]+[2-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
     need_fix_ns=1
   fi
 
-  # 2) workerVault:
-  # - Đang bật (khác 0) -> buộc chuyển về 0
-  # - Chưa khai báo nhưng máy là OLS >= 1.9.6 (có worker_vault.conf) -> ghi tường minh 0
-  if grep -qE '^[[:space:]]*workerVault[[:space:]]+[1-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
-    need_fix_vault=1
-  elif [[ -f "$vault_policy" ]] && ! grep -qE '^[[:space:]]*workerVault[[:space:]]+0([[:space:]]|$)' -- "$conf_file"; then
+  if grep -qE '^[[:space:]]*workerVault([[:space:]]|$)' -- "$conf_file"; then
+    has_vault=1
+    if grep -E '^[[:space:]]*workerVault([[:space:]]|$)' -- "$conf_file" | grep -qvE '^[[:space:]]*workerVault[[:space:]]+0[[:space:]]*$'; then
+      need_fix_vault=1
+    fi
+  elif [[ -f "$vault_policy" ]]; then
     need_fix_vault=1
   fi
 
-  # Đã đạt trạng thái chuẩn -> thoát ngay (idempotent)
+  # Đã đúng cấu hình -> thoát ngay (idempotent)
   if (( need_fix_ns == 0 && need_fix_vault == 0 )); then
     return 0
   fi
 
-  /bin/mkdir -p -m 700 /etc/wptt/tmp || return 1
+  /bin/mkdir -p -m 700 -- /etc/wptt/tmp || return 1
+
+  # Ghi nhận cú pháp trước khi sửa để tránh rollback nhầm lúc mới cài (chưa tạo SSL/listener)
+  local pre_valid=0
+  if [[ -x /usr/local/lsws/bin/openlitespeed ]] && /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+    pre_valid=1
+  fi
 
   local ts=""
   printf -v ts '%(%Y%m%d_%H%M%S)T' -1
   local backup_file="/etc/wptt/tmp/httpd_config.conf.bak.${ts}"
+  local tmp_conf=""
 
-  # Tạo file tạm cùng filesystem với đích để mv -T luôn nguyên tử
-  _wptt_tmp_conf="$(mktemp -p /usr/local/lsws/conf .httpd_config.conf.XXXXXX)" || return 1
+  (umask 077 && /bin/cp -a -- "$conf_file" "$backup_file") || return 1
+  tmp_conf="$(umask 077 && mktemp -p /usr/local/lsws/conf .httpd_config.conf.XXXXXX)" || return 1
 
-  /bin/cp -a -- "$conf_file" "$backup_file" || return 1
-  /bin/cp -a -- "$conf_file" "$_wptt_tmp_conf" || return 1
+  if ! LC_ALL=C awk -v fix_ns="$need_fix_ns" -v fix_vault="$need_fix_vault" -v has_vault="$has_vault" '
+    {
+      if ($0 ~ /^[ \t]*#/) { print; next }
 
-  # Xử lý namespace: 2 -> 1 (Off)
-  if (( need_fix_ns == 1 )); then
-    sed -i -E 's/^[[:space:]]*namespace[[:space:]]+2([[:space:]]|$)/namespace               1\1/' -- "$_wptt_tmp_conf" || return 1
+      match($0, /^[ \t]*/)
+      indent = substr($0, RSTART, RLENGTH)
+
+      if (fix_ns == 1 && $0 ~ /^[ \t]*namespace[ \t]+[2-9][0-9]*([ \t]+|$)/) {
+        print indent "namespace               1"
+        next
+      }
+
+      if (fix_vault == 1 && $0 ~ /^[ \t]*workerVault([ \t]+|$)/) {
+        if (!vault_done) {
+          print indent "workerVault             0"
+          vault_done = 1
+        }
+        next
+      }
+
+      print
+
+      if (fix_vault == 1 && has_vault == 0 && !vault_done && $0 ~ /^[ \t]*workerUser([ \t]+|$)/) {
+        print indent "workerVault             0"
+        vault_done = 1
+      }
+    }
+    END {
+      if (fix_vault == 1 && !vault_done) {
+        print "workerVault             0"
+      }
+    }
+  ' "$conf_file" > "$tmp_conf"; then
+    /bin/rm -f -- "$tmp_conf"
+    return 1
   fi
 
-  # Xử lý workerVault -> 0
-  if (( need_fix_vault == 1 )); then
-    if grep -qE '^[[:space:]]*workerVault[[:space:]]+[0-9]+([[:space:]]|$)' -- "$_wptt_tmp_conf"; then
-      sed -i -E 's/^[[:space:]]*workerVault[[:space:]]+[0-9]+([[:space:]]|$)/workerVault             0\1/' -- "$_wptt_tmp_conf" || return 1
-    elif grep -qE '^[[:space:]]*workerUser([[:space:]]|$)' -- "$_wptt_tmp_conf"; then
-      sed -i -E '/^[[:space:]]*workerUser([[:space:]]|$)/a workerVault             0' -- "$_wptt_tmp_conf" || return 1
+  if [[ ! -s "$tmp_conf" ]] || ! wptt_restore_file_attrs "$conf_file" "$tmp_conf"; then
+    /bin/rm -f -- "$tmp_conf"
+    return 1
+  fi
+
+  if ! /bin/mv -T -- "$tmp_conf" "$conf_file"; then
+    /bin/rm -f -- "$tmp_conf"
+    return 1
+  fi
+
+  if (( pre_valid == 1 )) && ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+    local rb_tmp=""
+    rb_tmp="$(umask 077 && mktemp -p /usr/local/lsws/conf .httpd_config.rollback.XXXXXX)" || return 1
+    if /bin/cp -a -- "$backup_file" "$rb_tmp" && wptt_restore_file_attrs "$backup_file" "$rb_tmp"; then
+      /bin/mv -T -- "$rb_tmp" "$conf_file" || /bin/rm -f -- "$rb_tmp"
     else
-      printf '\nworkerVault             0\n' >> "$_wptt_tmp_conf" || return 1
+      /bin/rm -f -- "$rb_tmp"
     fi
+    return 1
   fi
 
-  # Đảm bảo file tạm không rỗng và khôi phục đúng owner/mode/SELinux sau khi sed -i
-  [[ -s "$_wptt_tmp_conf" ]] || return 1
-  wptt_restore_file_attrs "$conf_file" "$_wptt_tmp_conf" || return 1
-
-  # Thay thế nguyên tử
-  /bin/mv -T -- "$_wptt_tmp_conf" "$conf_file" || return 1
-  _wptt_tmp_conf=""
-
-  # Validate cú pháp OLS; nếu lỗi thì rollback nguyên tử từ bản backup
-  if [[ -x /usr/local/lsws/bin/openlitespeed ]]; then
-    if ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
-      _wptt_tmp_conf="$(mktemp -p /usr/local/lsws/conf .httpd_config.rollback.XXXXXX)" || return 1
-      /bin/cp -a -- "$backup_file" "$_wptt_tmp_conf" && /bin/mv -T -- "$_wptt_tmp_conf" "$conf_file" || true
-      _wptt_tmp_conf=""
-      return 1
-    fi
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "INFO" "Đã tắt namespace/workerVault của OpenLiteSpeed cho ảo hóa 1 phần" 2>/dev/null || true
   fi
 
-  # Lưu ý: Nếu bật tự động khởi động lại sau khi đổi workerVault, cần full stop/start
-  # thay vì lswsctrl restart (vốn chỉ gửi SIGUSR1).
   return 0
 }
 
