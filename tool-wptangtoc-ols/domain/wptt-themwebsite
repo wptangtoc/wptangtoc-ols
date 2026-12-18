@@ -138,22 +138,20 @@ echo ""
 _runing "thêm domain vào hệ thống" "$NAME"
 
 wptt_load_main_conf
-work_cpucore='1024'
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-max_client=$((work_cpucore * cpucore * 2))
-max_client_max=$((work_cpucore * cpucore * 3))
-max_client_php=$((work_cpucore * cpucore / 8))
-tong_ram_byte=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
-rong_ram_mb=$(echo "scale=0;${tong_ram_byte}/1024" | bc)
-gioi_han_tien_trinh_bao_loi_503=$((max_client / 8))
-core_tien_lsphp_child=$((cpucore * 2))
-if declare -F wptt_calc_lsapi_max_conns >/dev/null 2>&1; then
-  lsphp_max_conns="$(wptt_calc_lsapi_max_conns "$core_tien_lsphp_child")"
+if declare -F wptt_calc_ols_tuning >/dev/null 2>&1; then
+  wptt_calc_ols_tuning
 else
-  lsphp_max_conns=$((core_tien_lsphp_child / cpucore))
-  ((lsphp_max_conns < 1)) && lsphp_max_conns=1
+  WPTT_KA_REQS="5000"
+  WPTT_LSPHP_MAX_CONNS="4"
+  WPTT_LSPHP_CHILDREN="8"
+  WPTT_LSPHP_MAX_REQS="8000"
+  WPTT_LSAPI_AVOID_FORK="0"
+  WPTT_EXT_MAX_IDLE="45"
+  WPTT_PGRP_MAX_IDLE="60"
+  WPTT_LSPHP_BACKLOG="128"
+  WPTT_LSPHP_MEM_LIMIT="2048M"
 fi
-[[ -z "$rong_ram_mb" ]] && rong_ram_mb="2048"
+KA_REQS="$WPTT_KA_REQS"
 
 wptt_heal_user_locks() {
   local lock_files=(
@@ -260,9 +258,7 @@ fi
 # Khóa password để vô hiệu hóa login trực tiếp qua SSH
 usermod -L "$USER" >/dev/null 2>&1
 
-# Tối ưu KeepAlive dựa trên RAM
-TOTAL_RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
-if [ "$TOTAL_RAM_MB" -le 1200 ]; then KA_REQS="1000"; elif [ "$TOTAL_RAM_MB" -le 4500 ]; then KA_REQS="5000"; else KA_REQS="10000"; fi
+# KeepAlive đã được chuẩn hóa từ wptt_calc_ols_tuning ($KA_REQS)
 
 # ==============================================================================
 # KHỞI TẠO VHOST & SSL TỰ KÝ
@@ -323,6 +319,11 @@ if [[ -z "$ext_addr" || "$ext_addr" != uds://* ]]; then
   exit 1
 fi
 
+pgrp_idle_line=""
+if [[ -n "${WPTT_PGRP_MAX_IDLE:-}" ]]; then
+  pgrp_idle_line=$'\n'"  env                     LSAPI_PGRP_MAX_IDLE=${WPTT_PGRP_MAX_IDLE}"
+fi
+
 echo "docRoot                   /usr/local/lsws/$NAME/html
 vhDomain                  $NAME
 enableGzip                1
@@ -344,29 +345,30 @@ type                    0
 }
 namespace               ${lsapi_namespace:-2}
 extprocessor $NAMEPHP {
-type                    lsapi
-address                 $ext_addr
-maxConns                $lsphp_max_conns
-env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
-env                     LSAPI_ACCEPT_NOTIFY=1
-env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-env                     LSAPI_AVOID_FORK=1
-initTimeout             60
-retryTimeout            0
-pcKeepAliveTimeout      5
-respBuffer              0
-autoStart               1
-path                    /usr/local/lsws/lsphp83/bin/lsphp
-backlog                 100
-instances               1
-extUser                 $USER
-extGroup                $USER
-runOnStartUp            2
-priority                0
-memSoftLimit            ${rong_ram_mb}M
-memHardLimit            ${rong_ram_mb}M
-procSoftLimit           $gioi_han_tien_trinh_bao_loi_503
-procHardLimit           $gioi_han_tien_trinh_bao_loi_503
+  type                    lsapi
+  address                 $ext_addr
+  maxConns                $WPTT_LSPHP_MAX_CONNS
+  env                     PHP_LSAPI_CHILDREN=$WPTT_LSPHP_CHILDREN
+  env                     PHP_LSAPI_MAX_REQUESTS=$WPTT_LSPHP_MAX_REQS
+  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
+  env                     LSAPI_AVOID_FORK=$WPTT_LSAPI_AVOID_FORK${pgrp_idle_line}
+  initTimeout             60
+  retryTimeout            0
+  pcKeepAliveTimeout      5
+  respBuffer              0
+  autoStart               1
+  path                    /usr/local/lsws/lsphp83/bin/lsphp
+  backlog                 $WPTT_LSPHP_BACKLOG
+  instances               1
+  extUser                 $USER
+  extGroup                $USER
+  runOnStartUp            2
+  extMaxIdleTime          $WPTT_EXT_MAX_IDLE
+  priority                0
+  memSoftLimit            $WPTT_LSPHP_MEM_LIMIT
+  memHardLimit            $WPTT_LSPHP_MEM_LIMIT
+  procSoftLimit           300
+  procHardLimit           400
 }
 context / {
   location                /usr/local/lsws/$NAME/html
@@ -800,72 +802,10 @@ fi
 #cách mới này thì nó an toàn hơn tránh bị search and replace nguời dùng chơi domain lsphp123.. com chả hạn không bị lỗi
 sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
 
-#begin thuật toán tối ưu phân bổ tài nguyên OLS theo số luợng website
-# 1. Tính toán tài nguyên hiện tại
-tong_ram_mb=$(echo "scale=0; ${tong_ram_byte}/1024" | bc)
-so_luong_web=$(find /etc/wptt/vhost/ -maxdepth 1 -name ".*.conf" ! -name "..conf" 2>/dev/null | wc -l)
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-core_tien_lsphp_child=$((cpucore * 2))
-
-# ==============================================================================
-# HÀM KIỂM TRA TRẠNG THÁI
-# ==============================================================================
-check_need_idle() {
-  local webs=$1
-  local ram=$2
-  if ((webs > 400 && ram < 32024)) ||
-    ((webs > 200 && ram < 16024)) ||
-    ((webs > 100 && ram < 8024)) ||
-    ((webs > 50 && ram < 4024)) ||
-    ((webs > 10 && ram < 2024)) ||
-    ((ram < 1024)); then
-    echo 1 # CẦN NGỦ ĐÔNG
-  else
-    echo 0 # CHƯA CẦN
-  fi
-}
-
-old_status=$(check_need_idle $((so_luong_web - 1)) "$tong_ram_mb")
-new_status=$(check_need_idle "$so_luong_web" "$tong_ram_mb")
-
-# ==============================================================================
-# 2. PHÂN LUỒNG XỬ LÝ (THUẬT TOÁN O(1) - KHÔNG QUÉT LẠI WEB CŨ)
-# ==============================================================================
-if ((new_status == 1)); then
-  # --- LUỒNG A: VPS YẾU, CẦN NGỦ ĐÔNG ---
-  if ((old_status == 0)); then
-    # Giọt nước tràn ly (Vừa vượt ngưỡng) -> Bật ngủ đông HÀNG LOẠT cho toàn bộ web
-    /etc/wptt/cau-hinh/wptt-ngu-dong-litespeed on all >/dev/null 2>&1
-  else
-    # Đã vượt ngưỡng từ trước -> Web cũ đã ngủ đông, CHỈ BẬT cho đúng WEB MỚI
-    /etc/wptt/cau-hinh/wptt-ngu-dong-litespeed on "$NAME" >/dev/null 2>&1
-  fi
-else
-  # --- LUỒNG B: VPS MẠNH, CHẠY CHẾ ĐỘ OPTIMIZE NHIỀU WEB ---
-  if ((so_luong_web == 11)); then
-    # Vừa chạm mốc 11 -> Tối ưu HÀNG LOẠT cho 10 web cũ + web mới
-    (/bin/bash /etc/wptt/cau-hinh/wptt-litespeed-config-cau-hinh-optimize-nhieu-web --no-reload >/dev/null 2>&1)
-
-  elif ((so_luong_web > 11)); then
-    # Các web cũ đã tối ưu rồi -> CHỈ BƠM cấu hình Optimize vào file của WEB MỚI
-    vhost_file="/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-
-    # Dùng sức mạnh của Sed (Lấy từ file optimize-nhieu-web) bơm thẳng vào đúng 1 file
-    sed -i '/extprocessor/,/}/ { /env[[:space:]]/d }' "$vhost_file"
-    sed -i '/extprocessor/,/}/ {
-            /priority[[:space:]]/a \
-  env                     PHP_LSAPI_CHILDREN='"$core_tien_lsphp_child"'\
-  env                     LSAPI_AVOID_FORK=0\
-  env                     LSAPI_MAX_IDLE=30\
-  env                     LSAPI_MAX_IDLE_CHILDREN=1\
-  env                     LSAPI_MAX_PROCESS_TIME=120\
-  env                     LSAPI_PGRP_MAX_IDLE=30\
-  env                     LSAPI_ACCEPT_NOTIFY=1\
-  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-        }' "$vhost_file"
-  fi
+# Đồng bộ lại tài nguyên OLS & VHosts theo tổng số website mới (Warm <-> Elastic Idle)
+if [[ -f /etc/wptt/cau-hinh/wptt-auto-tune ]]; then
+  /bin/bash /etc/wptt/cau-hinh/wptt-auto-tune --ols-only --no-reload >/dev/null 2>&1 || true
 fi
-#end thuật toán tối ưu phân bổ tài nguyên OLS theo số luợng website
 
 # _runing "Đang nạp lại hệ thống OpenLiteSpeed..."
 

@@ -53,26 +53,15 @@ if [[ $1 = '98' ]]; then #xác nhận thông qua menu phải yêu cầu hỏi ng
 fi
 
 # ==============================================================================
-# BƯỚC 1: TÍNH TOÁN TÀI NGUYÊN
+# BƯỚC 1: TÍNH TOÁN TÀI NGUYÊN & SAO LƯU CẤU HÌNH HIỆN TẠI (ATOMIC ROLLBACK)
 # ==============================================================================
-echo -e "${C_YELLOW}➤ [1/5] Đang phân tích và đo lường tài nguyên phần cứng...${C_RESET}"
+echo -e "${C_YELLOW}➤ [1/5] Đang phân tích tài nguyên phần cứng và sao lưu cấu hình hiện tại...${C_RESET}"
 
-work_cpucore='1024'
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-max_client=$((work_cpucore * cpucore * 2))
-max_client_max=$((work_cpucore * cpucore * 3))
-max_client_php=$((work_cpucore * cpucore / 8))
-
-tong_ram_byte=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
-[[ -z "$tong_ram_byte" || ! "$tong_ram_byte" =~ ^[0-9]+$ ]] && tong_ram_byte=2097152
-rong_ram_mb=$((tong_ram_byte / 1024))
-[[ -z "$rong_ram_mb" || "$rong_ram_mb" -le 0 ]] && rong_ram_mb=2048
-tong_ram_mb_db=$((rong_ram_mb / 4))
-
-gioi_han_tien_trinh_bao_loi_503=$((max_client / 8))
-core_tien_lsphp_child=$((cpucore * 2))
-lsphp_max_conns=$((core_tien_lsphp_child / cpucore))
-((lsphp_max_conns < 1)) && lsphp_max_conns=1
+if ! declare -F wptt_calc_ols_tuning >/dev/null 2>&1; then
+  _runloi "Thiếu hàm wptt_calc_ols_tuning trong /etc/wptt/core-functions. Vui lòng cập nhật WPTangToc OLS."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+wptt_calc_ols_tuning
 
 if [[ -n "${Website_chinh:-}" ]]; then
   NAME="$Website_chinh"
@@ -89,31 +78,102 @@ USER="wptangtocusernamedemo"
 NAMEPHP=${NAME//[-._]/}
 USERCLEAN="$USER"
 
-if grep -q -i "ubuntu" /etc/os-release 2>/dev/null; then
+if grep -q -iE "ubuntu|debian" /etc/os-release 2>/dev/null; then
   tuong_thich_nhom_litespeed="nogroup"
 else
   tuong_thich_nhom_litespeed="nobody"
 fi
 
-TOTAL_RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
-if [ "$TOTAL_RAM_MB" -le 1200 ]; then
-  KA_TIMEOUT="15"
-  KA_REQS="1000"
-elif [ "$TOTAL_RAM_MB" -le 4500 ]; then
-  KA_TIMEOUT="45"
-  KA_REQS="5000"
-else
-  KA_TIMEOUT="60"
-  KA_REQS="10000"
+/bin/mkdir -p /etc/wptt/tmp
+chmod 700 /etc/wptt/tmp
+lsws_conf_bak="$(mktemp -d /etc/wptt/tmp/lsws_conf_bak.XXXXXX)" || {
+  _runloi "Không thể tạo thư mục sao lưu tạm cho /usr/local/lsws/conf"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+}
+if [[ -d /usr/local/lsws/conf ]]; then
+  if ! /bin/cp -a /usr/local/lsws/conf/. "${lsws_conf_bak}/" 2>/dev/null; then
+    /bin/rm -rf -- "${lsws_conf_bak:?}" 2>/dev/null || true
+    _runloi "Không thể sao lưu /usr/local/lsws/conf trước khi Factory Reset"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
+fi
+
+tmp_httpd_conf=""
+tmp_sshd_conf=""
+_wptt_reset_cleanup() {
+  /bin/rm -f -- "${tmp_httpd_conf:-}" "${tmp_sshd_conf:-}" 2>/dev/null || true
+  if [[ -n "${lsws_conf_bak:-}" && -d "$lsws_conf_bak" ]]; then
+    /bin/rm -rf -- "${lsws_conf_bak:?}" 2>/dev/null || true
+  fi
+}
+trap _wptt_reset_cleanup EXIT INT TERM
+
+# ==============================================================================
+# BƯỚC 2: KHỞI TẠO CHỨNG CHỈ SSL TỰ KÝ TRƯỚC KHI GHI CẤU HÌNH OLS
+# ==============================================================================
+echo -e "${C_YELLOW}➤ [2/5] Đang khởi tạo chứng chỉ SSL tự ký ECDSA cho các Virtual Hosts...${C_RESET}"
+
+ssl_base_dir="/etc/wptt-ssl-tu-ky"
+if [[ -d "$ssl_base_dir" ]]; then
+  /bin/rm -rf -- "${ssl_base_dir:?}"
+fi
+/bin/mkdir -p -- "$ssl_base_dir"
+
+shopt -s nullglob
+vhost_files=(/etc/wptt/vhost/.*.conf)
+shopt -u nullglob
+
+if ((${#vhost_files[@]} > 0)); then
+  for filepath in "${vhost_files[@]}"; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" || "$filepath" == *"/.conf" ]] && continue
+    domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+
+    if [[ "$domain" != ?*.?* || ! "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+      continue
+    fi
+
+    if [[ -d "/usr/local/lsws/$domain" ]]; then
+      domain_ssl_dir="$ssl_base_dir/$domain"
+      key_file="$domain_ssl_dir/$domain.key"
+      crt_file="$domain_ssl_dir/cert.crt"
+      /bin/mkdir -p -- "$domain_ssl_dir" || continue
+
+      if /usr/bin/openssl req -x509 -nodes -days 3650 \
+        -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+        -keyout "$key_file" \
+        -out "$crt_file" \
+        -addext "subjectAltName=DNS:$domain,DNS:*.$domain" \
+        -subj "/C=VN/ST=Hanoi/L=Hanoi/O=wptangtoc ols/OU=IT Department/CN=$domain/emailAddress=admin@example.com" \
+        >/dev/null 2>&1; then
+        /bin/chmod 600 -- "$key_file"
+        /bin/chmod 644 -- "$crt_file"
+      fi
+    fi
+  done
+fi
+
+# Luôn đảm bảo có chứng chỉ tự ký fallback cho $NAME (Website_chinh) dù đã chuyển sang vhost_bk
+if [[ -n "$NAME" && "$NAME" =~ ^[a-zA-Z0-9.-]+$ && ( ! -s "$ssl_base_dir/$NAME/$NAME.key" || ! -s "$ssl_base_dir/$NAME/cert.crt" ) ]]; then
+  /bin/mkdir -p -- "$ssl_base_dir/$NAME"
+  if /usr/bin/openssl req -x509 -nodes -days 3650 \
+    -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+    -keyout "$ssl_base_dir/$NAME/$NAME.key" \
+    -out "$ssl_base_dir/$NAME/cert.crt" \
+    -addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
+    -subj "/C=VN/ST=Hanoi/L=Hanoi/O=wptangtoc ols/OU=IT Department/CN=$NAME/emailAddress=admin@example.com" \
+    >/dev/null 2>&1; then
+    /bin/chmod 600 -- "$ssl_base_dir/$NAME/$NAME.key"
+    /bin/chmod 644 -- "$ssl_base_dir/$NAME/cert.crt"
+  fi
 fi
 
 # ==============================================================================
-# BƯỚC 2: TÁI TẠO CẤU HÌNH LÕI HTTPD
+# BƯỚC 3: TÁI TẠO CẤU HÌNH LÕI HTTPD & VIRTUAL HOSTS
 # ==============================================================================
-echo -e "${C_YELLOW}➤ [2/5] Đang khôi phục cấu hình lõi (httpd_config.conf)...${C_RESET}"
+echo -e "${C_YELLOW}➤ [3/5] Đang khôi phục cấu hình lõi (httpd_config.conf) và Virtual Hosts...${C_RESET}"
 
-mkdir -p /etc/wptt/tmp
-chmod 700 /etc/wptt/tmp
 if ! declare -F wptt_get_ols_extapp_uds_addr >/dev/null 2>&1; then
   printf '%b❌ Thiếu hàm wptt_get_ols_extapp_uds_addr trong /etc/wptt/core-functions. Chạy lại cập nhật WPTangToc OLS rồi thử lại.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
   declare -F wptt_quay_ve_menu >/dev/null 2>&1 && wptt_quay_ve_menu "${1:-}" 1 "enter"
@@ -137,21 +197,20 @@ if declare -F wptt_ols_is_at_least >/dev/null 2>&1 && wptt_ols_is_at_least "1.9.
 fi
 
 tmp_httpd_conf=$(mktemp -p /etc/wptt/tmp httpd_config.XXXXXX)
-trap 'rm -f "${tmp_httpd_conf:-}" "${tmp_sshd_conf:-}" 2>/dev/null || true' EXIT INT TERM
 
 echo "#
 # PLAIN TEXT CONFIGURATION FILE
 #
 serverName                
-httpdWorkers              $cpucore
+httpdWorkers              $WPTT_HTTPD_WORKERS
 user                      nobody
 group                     $tuong_thich_nhom_litespeed
 workerUser                lswrkr
 workerVault               1
 priority                  0
-cpuAffinity               $cpucore
+cpuAffinity               0
 enableLVE                 0
-inMemBufSize              60M
+inMemBufSize              $WPTT_IN_MEM_BUF
 swappingDir               /tmp/lshttpd/swap
 autoFix503                1
 gracefulRestartTimeout    300
@@ -183,11 +242,11 @@ expires  {
 autoLoadHtaccess          1
 
 tuning  {
-  maxConnections          $max_client_max
-  maxSSLConnections       $max_client_max
+  maxConnections          $WPTT_MAX_CONN
+  maxSSLConnections       $WPTT_MAX_SSL_CONN
   connTimeout             300
-  maxKeepAliveReq         $KA_REQS
-  keepAliveTimeout        $KA_TIMEOUT
+  maxKeepAliveReq         $WPTT_KA_REQS
+  keepAliveTimeout        $WPTT_KA_TIMEOUT
   sndBufSize              0
   rcvBufSize              0
   maxReqURLLen            32768
@@ -195,10 +254,10 @@ tuning  {
   maxReqBodySize          2047M
   maxDynRespHeaderSize    32768
   maxDynRespSize          2047M
-  maxCachedFileSize       4096
-  totalInMemCacheSize     20M
-  maxMMapFileSize         256K
-  totalMMapCacheSize      40M
+  maxCachedFileSize       $WPTT_MAX_CACHED_FILE
+  totalInMemCacheSize     $WPTT_TOTAL_IN_MEM
+  maxMMapFileSize         $WPTT_MAX_MMAP_FILE
+  totalMMapCacheSize      $WPTT_TOTAL_MMAP
   useSendfile             1
   fileETag                28
   enableGzipCompress      1
@@ -257,21 +316,21 @@ accessControl  {
 extprocessor lsphp {
   type                    lsapi
   address                 $lsphp_ext_addr
-  maxConns                $lsphp_max_conns
-  env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
-  env                     LSAPI_ACCEPT_NOTIFY=1
+  maxConns                $WPTT_SRV_LSPHP_MAX_CONNS
+  env                     PHP_LSAPI_CHILDREN=$WPTT_SRV_LSPHP_CHILDREN
+  env                     PHP_LSAPI_MAX_REQUESTS=$WPTT_LSPHP_MAX_REQS
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-  env                     LSAPI_AVOID_FORK=1
+  env                     LSAPI_AVOID_FORK=$WPTT_LSAPI_AVOID_FORK
   initTimeout             60
   retryTimeout            0
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
   path                    /usr/local/lsws/lsphp83/bin/lsphp
-  backlog                 100
+  backlog                 $WPTT_LSPHP_BACKLOG
   instances               1
-  memSoftLimit            2048M
-  memHardLimit            2048M
+  memSoftLimit            $WPTT_LSPHP_MEM_LIMIT
+  memHardLimit            $WPTT_LSPHP_MEM_LIMIT
   procSoftLimit           300
   procHardLimit           400
 }
@@ -482,6 +541,11 @@ wptt_render_vhost_conf() {
     return 1
   fi
 
+  local pgrp_idle_line=""
+  if [[ -n "${WPTT_PGRP_MAX_IDLE:-}" ]]; then
+    pgrp_idle_line=$'\n'"  env                     LSAPI_PGRP_MAX_IDLE=${WPTT_PGRP_MAX_IDLE}"
+  fi
+
   mkdir -p "$v_conf_dir"
   cat >"$v_conf_file" <<EOF
 docRoot                   /usr/local/lsws/$v_domain/html
@@ -512,25 +576,26 @@ namespace                 ${lsapi_namespace:-2}
 extprocessor $v_namephp {
   type                    lsapi
   address                 $v_ext_addr
-  maxConns                $lsphp_max_conns
-  env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
-  env                     LSAPI_ACCEPT_NOTIFY=1
+  maxConns                $WPTT_LSPHP_MAX_CONNS
+  env                     PHP_LSAPI_CHILDREN=$WPTT_LSPHP_CHILDREN
+  env                     PHP_LSAPI_MAX_REQUESTS=$WPTT_LSPHP_MAX_REQS
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-  env                     LSAPI_AVOID_FORK=1
+  env                     LSAPI_AVOID_FORK=$WPTT_LSAPI_AVOID_FORK${pgrp_idle_line}
   initTimeout             60
   retryTimeout            0
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
   path                    /usr/local/lsws/${v_php_run}/bin/lsphp
-  backlog                 100
+  backlog                 $WPTT_LSPHP_BACKLOG
   instances               1
   extUser                 $v_user
   extGroup                $v_user
   runOnStartUp            2
+  extMaxIdleTime          $WPTT_EXT_MAX_IDLE
   priority                0
-  memSoftLimit            2048M
-  memHardLimit            2048M
+  memSoftLimit            $WPTT_LSPHP_MEM_LIMIT
+  memHardLimit            $WPTT_LSPHP_MEM_LIMIT
   procSoftLimit           300
   procHardLimit           400
 }
@@ -641,7 +706,7 @@ virtualhost $domain {
   allowSymbolLink         1
   enableScript            1
   restrained              1
-  maxKeepAliveReq         $KA_REQS
+  maxKeepAliveReq         $WPTT_KA_REQS
   setUIDMode              2
   user                    $User_name_vhost
   group                   $User_name_vhost
@@ -657,82 +722,9 @@ mv -f "$tmp_httpd_conf" /usr/local/lsws/conf/httpd_config.conf
 tmp_httpd_conf=""
 
 # ==============================================================================
-# BƯỚC 4: THIẾT LẬP CHỨNG CHỈ BẢO MẬT (SSL)
+# BƯỚC 4: ÁNH XẠ CHỨNG CHỈ SSL TRẢ PHÍ & LET'S ENCRYPT (NẾU CÒN HẠN)
 # ==============================================================================
-echo -e "${C_YELLOW}➤ [4/5] Đang tái cấu hình và khôi phục Chứng chỉ SSL...${C_RESET}"
-
-ssl_base_dir="/etc/wptt-ssl-tu-ky"
-
-# 1. Phòng vệ chủ động: Dọn dẹp thư mục cũ an toàn (Tránh xóa mù)
-if [[ -d "$ssl_base_dir" ]]; then
-  /bin/rm -rf -- "${ssl_base_dir:?}"
-fi
-/bin/mkdir -p -- "$ssl_base_dir"
-
-# 2. Quét danh sách vhost bằng Glob thuần túy (0ms overhead, không dùng ls | awk | sed | grep)
-shopt -s nullglob
-vhost_files=(/etc/wptt/vhost/.*.conf)
-shopt -u nullglob
-
-if ((${#vhost_files[@]} > 0)); then
-  for filepath in "${vhost_files[@]}"; do
-    # Bỏ qua nếu không phải file hoặc là file rác hệ thống (..conf)
-    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
-
-    # Tách chuỗi bằng Bash Parameter Expansion (Không gọi tiến trình ngoài)
-    domain="${filepath##*/}" # .wptangtoc.com.conf -> .wptangtoc.com.conf
-    domain="${domain%.conf}" # .wptangtoc.com.conf -> .wptangtoc.com
-    domain="${domain#.}"     # .wptangtoc.com      -> wptangtoc.com
-
-    # Validate chặt chẽ: Bắt buộc có dấu chấm và nằm trong whitelist ký tự an toàn
-    if [[ "$domain" != ?*.?* || ! "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]; then
-      continue
-    fi
-
-    path="/usr/local/lsws/$domain"
-
-    # Chỉ tạo SSL nếu thư mục Virtual Host thực sự tồn tại
-    if [[ -d "$path" ]]; then
-      domain_ssl_dir="$ssl_base_dir/$domain"
-      key_file="$domain_ssl_dir/$domain.key"
-      crt_file="$domain_ssl_dir/cert.crt"
-
-      /bin/mkdir -p -- "$domain_ssl_dir" || continue
-
-      # 3. Tạo thẳng ECDSA Key và Certificate (cert.crt) trong 1 bước duy nhất
-      # - Không tạo file CSR rác
-      # - Không dùng 'cd' gây sai lệch thư mục làm việc của tiến trình cha
-      # - Tốc độ thực thi: ~5ms/domain
-      if /usr/bin/openssl req -x509 -nodes -days 3650 \
-        -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
-        -keyout "$key_file" \
-        -out "$crt_file" \
-        -addext "subjectAltName=DNS:$domain,DNS:*.$domain" \
-        -subj "/C=VN/ST=Hanoi/L=Hanoi/O=wptangtoc ols/OU=IT Department/CN=$domain/emailAddress=admin@example.com" \
-        >/dev/null 2>&1; then
-
-        # 4. Phân quyền tối thiểu (Least Privilege)
-        /bin/chmod 600 -- "$key_file"
-        /bin/chmod 644 -- "$crt_file"
-      fi
-    fi
-  done
-fi
-
-# Luôn đảm bảo có chứng chỉ tự ký fallback cho $NAME (Website_chinh) dù đã chuyển sang vhost_bk
-if [[ -n "$NAME" && "$NAME" =~ ^[a-zA-Z0-9.-]+$ && ( ! -s "$ssl_base_dir/$NAME/$NAME.key" || ! -s "$ssl_base_dir/$NAME/cert.crt" ) ]]; then
-  /bin/mkdir -p -- "$ssl_base_dir/$NAME"
-  if /usr/bin/openssl req -x509 -nodes -days 3650 \
-    -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
-    -keyout "$ssl_base_dir/$NAME/$NAME.key" \
-    -out "$ssl_base_dir/$NAME/cert.crt" \
-    -addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
-    -subj "/C=VN/ST=Hanoi/L=Hanoi/O=wptangtoc ols/OU=IT Department/CN=$NAME/emailAddress=admin@example.com" \
-    >/dev/null 2>&1; then
-    /bin/chmod 600 -- "$ssl_base_dir/$NAME/$NAME.key"
-    /bin/chmod 644 -- "$ssl_base_dir/$NAME/cert.crt"
-  fi
-fi
+echo -e "${C_YELLOW}➤ [4/5] Đang khôi phục ánh xạ Chứng chỉ SSL trả phí và Let's Encrypt...${C_RESET}"
 
 declare -A paid_ssl_domains=()
 if [ "$(ls -A /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/null | awk '!/:$/ && !/^\.\.?$/' | sed '/^$/d' | grep -vE '^\.\.?conf$' | sort -uV)" ]; then
@@ -898,53 +890,44 @@ fi
 
 if [[ ! -d /usr/local/lsws/logs ]]; then
   mkdir -p /usr/local/lsws/logs
-  chown root:$tuong_thich_nhom_litespeed /usr/local/lsws/logs
-fi
-
-if (($(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' ! -name '.conf' 2>/dev/null | wc -l) > 10)); then
-  (/bin/bash /etc/wptt/cau-hinh/wptt-litespeed-config-cau-hinh-optimize-nhieu-web --no-reload >/dev/null 2>&1)
+  chown root:"$tuong_thich_nhom_litespeed" /usr/local/lsws/logs
 fi
 
 wptt_load_main_conf 2>/dev/null
 
-#begin thuật toán tối ưu phân bổ tài nguyên OLS theo số luợng website
-# 1. Tính toán tài nguyên hiện tại
-tong_ram_mb=$((tong_ram_byte / 1024))
-so_luong_web=$(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' ! -name '.conf' 2>/dev/null | wc -l)
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-core_tien_lsphp_child=$((cpucore * 2))
+# Đồng bộ PCRE2 JIT an toàn trên mọi phiên bản LSPHP
+declare -F wptt_tune_php_pcre_jit >/dev/null 2>&1 && wptt_tune_php_pcre_jit >/dev/null 2>&1 || true
 
-#begin tối ưu hoá chế độ ngủ đông OLS để tiết kiệm tài nguyên
-check_need_idle() {
-  local webs=$1
-  local ram=$2
-  if ((webs > 400 && ram < 32024)) ||
-    ((webs > 200 && ram < 16024)) ||
-    ((webs > 100 && ram < 8024)) ||
-    ((webs > 50 && ram < 4024)) ||
-    ((webs > 10 && ram < 2024)) ||
-    ((ram < 1024)); then
-    echo 1 # CẦN NGỦ ĐÔNG
-  else
-    echo 0 # CHƯA CẦN
-  fi
-}
-
-new_status=$(check_need_idle "$so_luong_web" "$tong_ram_mb")
-if ((new_status == 1)); then #đáp ứng đủ điều kiện
-/bin/bash /etc/wptt/cau-hinh/wptt-ngu-dong-litespeed on all >/dev/null 2>&1
-fi
-#end tối ưu hoá chế độ ngủ đông OLS để tiết kiệm tài nguyên
-
-echo '100' >/etc/wptt/.ram_hien_tai
-/bin/bash /etc/wptt/cau-hinh/wptt-auto-tune >/dev/null 2>&1
+# Đồng bộ bộ nhớ RAM chuẩn vào .ram_hien_tai (không gọi wptt-auto-tune đè lại công thức cũ)
+printf '%s\n' "${WPTT_RAM_MB:-2048}" >/etc/wptt/.ram_hien_tai 2>/dev/null || true
 
 if [[ -n "${ip_block_rules:-}" ]]; then
   rm -f "/etc/wptt/vhost/.${ip:?}.conf"
 fi
 
 bash /etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan >/dev/null 2>&1 || true
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+
+# ==============================================================================
+# KIỂM ĐỊNH CÚ PHÁP OPENLITESPEED & ATOMIC ROLLBACK NẾU LỖI
+# ==============================================================================
+if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+  pkill -TERM lsphp 2>/dev/null || true
+  /bin/rm -rf -- "${lsws_conf_bak:?}" 2>/dev/null || true
+  lsws_conf_bak=""
+  wptt_logs "INFO" "Factory Reset OLS thành công (RAM=${WPTT_RAM_MB}MB, CPU=${WPTT_CPU_THREADS}, Webs=${WPTT_ACTIVE_WEBS}, workers=${WPTT_HTTPD_WORKERS}, maxConns=${WPTT_LSPHP_MAX_CONNS}, children=${WPTT_LSPHP_CHILDREN}, avoidFork=${WPTT_LSAPI_AVOID_FORK})"
+else
+  echo -e "${C_RED}❌ LỖI CÚ PHÁP OPENLITESPEED SAU KHI TÁI TẠO! Đang tự động khôi phục cấu hình cũ...${C_RESET}" >&2
+  if [[ -n "${lsws_conf_bak:-}" && -d "$lsws_conf_bak" ]]; then
+    /bin/cp -af --remove-destination "${lsws_conf_bak}/." /usr/local/lsws/conf/ 2>/dev/null || true
+    chown -hR "lsadm:${tuong_thich_nhom_litespeed}" /usr/local/lsws/conf 2>/dev/null || true
+    chmod -R 750 /usr/local/lsws/conf 2>/dev/null || true
+    /bin/rm -rf -- "${lsws_conf_bak:?}" 2>/dev/null || true
+    lsws_conf_bak=""
+  fi
+  wptt_logs "ERROR" "Factory Reset OLS thất bại (openlitespeed -t lỗi), đã rollback toàn bộ /usr/local/lsws/conf!"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 
 # ==============================================================================
 # THÔNG BÁO HOÀN TẤT CHUYÊN NGHIỆP

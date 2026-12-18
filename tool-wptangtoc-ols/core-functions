@@ -1707,3 +1707,428 @@ wptt_calc_lsapi_max_conns() {
   ((max_conns < 1)) && max_conns=1
   printf '%s\n' "$max_conns"
 }
+
+# ==============================================================================
+# HÀM TÍNH TOÁN TÀI NGUYÊN OPENLITESPEED & LSPHP CHUẨN 4 CHIỀU (WPTANGTOC OLS)
+# Tham số tùy chọn:
+#   $1 = Số lượng website (bỏ trống sẽ tự đếm từ /etc/wptt/vhost)
+#   $2 = Tổng RAM MB (tùy chọn, dùng cho kiểm thử; bỏ trống đọc /proc/meminfo)
+#   $3 = Tổng luồng CPU (tùy chọn, dùng cho kiểm thử; bỏ trống đọc /proc/cpuinfo)
+# ==============================================================================
+wptt_calc_ols_tuning() {
+  local override_webs="${1:-}"
+  local override_ram="${2:-}"
+  local override_cpu="${3:-}"
+  local key val _unit mem_kb=0 ram_mb=2048 cpu_threads=1 line=""
+
+  # 1. Đọc tổng RAM (MB) trực tiếp từ /proc/meminfo (hoặc tham số override)
+  if [[ "$override_ram" =~ ^[0-9]+$ ]] && (( override_ram > 0 )); then
+    ram_mb="$override_ram"
+  else
+    if [[ -r /proc/meminfo ]]; then
+      while IFS=': ' read -r key val _unit; do
+        if [[ "$key" == "MemTotal" ]]; then
+          mem_kb="$val"
+          break
+        fi
+      done < /proc/meminfo
+    fi
+    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && (( mem_kb > 0 )); then
+      ram_mb=$(( mem_kb / 1024 ))
+    fi
+  fi
+  (( ram_mb < 256 )) && ram_mb=512
+
+  # 2. Đọc tổng số luồng CPU trực tiếp từ /proc/cpuinfo (hoặc tham số override)
+  if [[ "$override_cpu" =~ ^[0-9]+$ ]] && (( override_cpu > 0 )); then
+    cpu_threads="$override_cpu"
+  elif [[ -r /proc/cpuinfo ]]; then
+    local proc_count=0
+    while IFS= read -r line; do
+      [[ "$line" == processor* ]] && (( proc_count += 1 ))
+    done < /proc/cpuinfo
+    (( proc_count > 0 )) && cpu_threads="$proc_count"
+  fi
+
+  # 3. Đếm số lượng Virtual Host hợp lệ bằng Bash Glob
+  local active_webs=0
+  if [[ "$override_webs" =~ ^[0-9]+$ ]] && (( override_webs > 0 )); then
+    active_webs="$override_webs"
+  else
+    local nullglob_was_set=0
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    local vf vdomain
+    for vf in /etc/wptt/vhost/.*.conf; do
+      [[ -f "$vf" && "$vf" != *"/..conf" && "$vf" != *"/.conf" ]] || continue
+      vdomain="${vf##*/}"
+      vdomain="${vdomain%.conf}"
+      vdomain="${vdomain#.}"
+      [[ "$vdomain" == ?*.?* ]] && (( active_webs += 1 ))
+    done
+    (( nullglob_was_set == 0 )) && shopt -u nullglob
+  fi
+  (( active_webs < 1 )) && active_webs=1
+
+  # 4. Tính trần PHP theo RAM (45% RAM / 50MB mỗi worker) và mục tiêu theo CPU
+  local ram_php_cap
+  if (( ram_mb < 768 )); then
+    ram_php_cap=4
+  elif (( ram_mb < 1536 )); then
+    ram_php_cap=8
+  else
+    ram_php_cap=$(( (ram_mb * 45 / 100) / 50 ))
+    (( ram_php_cap < 8 )) && ram_php_cap=8
+    (( ram_php_cap > 160 )) && ram_php_cap=160
+  fi
+
+  local cpu_php_target
+  if (( cpu_threads == 1 )); then
+    cpu_php_target=8
+  elif (( cpu_threads == 2 )); then
+    cpu_php_target=12
+  elif (( cpu_threads <= 4 )); then
+    cpu_php_target=$(( cpu_threads * 5 ))
+  else
+    cpu_php_target=$(( cpu_threads * 3 ))
+  fi
+  (( cpu_php_target > 120 )) && cpu_php_target=120
+
+  local server_php_cap="$cpu_php_target"
+  (( server_php_cap > ram_php_cap )) && server_php_cap="$ram_php_cap"
+  (( server_php_cap < 4 )) && server_php_cap=4
+
+  # 5. Tính số tiến trình httpdWorkers phi tuyến
+  local workers
+  if (( ram_mb < 1536 || cpu_threads == 1 )); then
+    workers=1
+  elif (( cpu_threads <= 4 )); then
+    workers=2
+  elif (( cpu_threads <= 12 )); then
+    workers=4
+  elif (( cpu_threads <= 24 )); then
+    workers=6
+  else
+    workers=8
+  fi
+
+  # 6. Tính số PHP children trên mỗi VHost theo mật độ website
+  local raw_vhost_children
+  if (( active_webs == 1 )); then
+    raw_vhost_children="$server_php_cap"
+  else
+    local burst_pool=$(( ram_php_cap * 2 ))
+    local per_site=$(( burst_pool / active_webs ))
+    local single_site_cap=$(( (server_php_cap * 3 + 3) / 4 ))
+    (( single_site_cap < 4 )) && single_site_cap=4
+    raw_vhost_children="$per_site"
+    (( raw_vhost_children > single_site_cap )) && raw_vhost_children="$single_site_cap"
+
+    local min_floor=4
+    (( ram_mb >= 2048 && active_webs <= 10 )) && min_floor=6
+    (( ram_mb < 768 )) && min_floor=2
+    (( raw_vhost_children < min_floor )) && raw_vhost_children="$min_floor"
+  fi
+
+  # Tự hạ bậc workers nếu mật độ web cao làm maxConns mỗi web tụt dưới 2
+  while (( workers > 1 && raw_vhost_children >= 2 && (raw_vhost_children / workers) < 2 )); do
+    workers=$(( workers / 2 ))
+    (( workers < 1 )) && workers=1
+  done
+
+  # Khóa khít đẳng thức WaitQ: httpdWorkers * maxConns == PHP_LSAPI_CHILDREN
+  local max_conns=$(( raw_vhost_children / workers ))
+  (( max_conns < 1 )) && max_conns=1
+  local vhost_children=$(( max_conns * workers ))
+
+  # Đồng bộ pool lsphp cấp server (cho WebAdmin / công cụ hệ thống)
+  local srv_max_conns=$(( server_php_cap / workers ))
+  (( srv_max_conns < 1 )) && srv_max_conns=1
+  local srv_children=$(( srv_max_conns * workers ))
+
+  # 7. Chọn chế độ Giữ ấm (Warm) hay Co giãn/Ngủ đông (Elastic Idle)
+  local total_allocated=$(( active_webs * vhost_children ))
+  local avoid_fork="0"
+  local ext_max_idle="300"
+  local pgrp_max_idle=""
+  local need_idle_mode=0
+
+  if (( ram_mb < 1024 )); then
+    avoid_fork="0"
+    ext_max_idle="20"
+    pgrp_max_idle="20"
+    need_idle_mode=1
+  elif (( total_allocated <= ram_php_cap )); then
+    if (( ram_mb < 2048 )); then
+      avoid_fork="128M"
+    elif (( ram_mb < 4096 )); then
+      avoid_fork="256M"
+    elif (( ram_mb < 8192 )); then
+      avoid_fork="512M"
+    else
+      avoid_fork="1"
+    fi
+    ext_max_idle="300"
+    pgrp_max_idle=""
+  else
+    avoid_fork="0"
+    if (( total_allocated > ram_php_cap * 2 )); then
+      ext_max_idle="15"
+      pgrp_max_idle="20"
+      need_idle_mode=1
+    else
+      ext_max_idle="45"
+      pgrp_max_idle="60"
+    fi
+  fi
+
+  # 8. Bộ đệm tĩnh RAM, KeepAlive và Giới hạn kết nối theo bậc RAM
+  local lsphp_max_reqs ka_timeout ka_reqs max_conn max_ssl_conn lsphp_mem_limit
+  local in_mem_buf max_cached_file total_in_mem max_mmap_file total_mmap lsphp_backlog
+
+  if (( ram_mb < 1024 )); then
+    lsphp_max_reqs=2000;  ka_timeout=10; ka_reqs=1000
+    max_conn=2048;        max_ssl_conn=1024; lsphp_mem_limit="1024M"; lsphp_backlog=64
+    in_mem_buf="16M";     max_cached_file="16K";  total_in_mem="8M"
+    max_mmap_file="256K"; total_mmap="16M"
+  elif (( ram_mb < 3072 )); then
+    lsphp_max_reqs=8000;  ka_timeout=30; ka_reqs=5000
+    max_conn=$(( cpu_threads * 2048 )); (( max_conn < 4096 )) && max_conn=4096
+    max_ssl_conn="$max_conn"; lsphp_mem_limit="2048M"; lsphp_backlog=128
+    in_mem_buf="40M";     max_cached_file="64K";  total_in_mem="32M"
+    max_mmap_file="512K"; total_mmap="64M"
+  elif (( ram_mb < 8192 )); then
+    lsphp_max_reqs=15000; ka_timeout=45; ka_reqs=10000
+    max_conn=$(( cpu_threads * 3072 )); (( max_conn > 20000 )) && max_conn=20000
+    max_ssl_conn="$max_conn"; lsphp_mem_limit="4096M"; lsphp_backlog=256
+    in_mem_buf="64M";     max_cached_file="128K"; total_in_mem="64M"
+    max_mmap_file="1M";   total_mmap="128M"
+  else
+    lsphp_max_reqs=25000; ka_timeout=60; ka_reqs=15000
+    max_conn=$(( cpu_threads * 3072 )); (( max_conn > 40000 )) && max_conn=40000
+    max_ssl_conn="$max_conn"; lsphp_mem_limit="4096M"; lsphp_backlog=512
+    in_mem_buf="120M";    max_cached_file="256K"; total_in_mem="128M"
+    max_mmap_file="2M";   total_mmap="256M"
+  fi
+
+  # Xuất các biến toàn cục chuẩn hóa
+  WPTT_RAM_MB="$ram_mb"
+  WPTT_CPU_THREADS="$cpu_threads"
+  WPTT_ACTIVE_WEBS="$active_webs"
+  WPTT_HTTPD_WORKERS="$workers"
+  WPTT_LSPHP_MAX_CONNS="$max_conns"
+  WPTT_LSPHP_CHILDREN="$vhost_children"
+  WPTT_SRV_LSPHP_MAX_CONNS="$srv_max_conns"
+  WPTT_SRV_LSPHP_CHILDREN="$srv_children"
+  WPTT_LSAPI_AVOID_FORK="$avoid_fork"
+  WPTT_LSPHP_MAX_REQS="$lsphp_max_reqs"
+  WPTT_EXT_MAX_IDLE="$ext_max_idle"
+  WPTT_PGRP_MAX_IDLE="$pgrp_max_idle"
+  WPTT_NEED_IDLE_MODE="$need_idle_mode"
+  WPTT_KA_TIMEOUT="$ka_timeout"
+  WPTT_KA_REQS="$ka_reqs"
+  WPTT_MAX_CONN="$max_conn"
+  WPTT_MAX_SSL_CONN="$max_ssl_conn"
+  WPTT_LSPHP_MEM_LIMIT="$lsphp_mem_limit"
+  WPTT_LSPHP_BACKLOG="$lsphp_backlog"
+  WPTT_IN_MEM_BUF="$in_mem_buf"
+  WPTT_MAX_CACHED_FILE="$max_cached_file"
+  WPTT_TOTAL_IN_MEM="$total_in_mem"
+  WPTT_MAX_MMAP_FILE="$max_mmap_file"
+  WPTT_TOTAL_MMAP="$total_mmap"
+}
+
+# ==============================================================================
+# TỰ ĐỘNG KIỂM ĐỊNH & BẬT pcre.jit AN TOÀN TRÊN MỌI PHIÊN BẢN LSPHP (RHEL/UBUNTU)
+# ==============================================================================
+wptt_tune_php_pcre_jit() {
+  local nullglob_was_set=0
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+
+  # Nếu SELinux đang Enforcing, cho phép httpd_execmem để PCRE2 JIT hoạt động an toàn
+  if command -v getenforce >/dev/null 2>&1; then
+    local selinux_mode=""
+    selinux_mode="$(getenforce 2>/dev/null || true)"
+    if [[ "$selinux_mode" == "Enforcing" ]] && command -v setsebool >/dev/null 2>&1; then
+      setsebool -P httpd_execmem 1 >/dev/null 2>&1 || true
+    fi
+  fi
+
+  local php_bin php_root target_jit ini_file tmp_ini
+  local -a ini_candidates=()
+
+  for php_bin in /usr/local/lsws/lsphp*/bin/php; do
+    [[ -x "$php_bin" ]] || continue
+
+    target_jit="0"
+    if "$php_bin" -d pcre.jit=1 -r 'exit(@preg_match("/^[a-z0-9]+$/i", "wptt2026") === 1 ? 0 : 1);' >/dev/null 2>&1; then
+      target_jit="1"
+    fi
+
+    php_root="${php_bin%/bin/php}"
+    ini_candidates=()
+    [[ -f "${php_root}/etc/php.ini" ]] && ini_candidates+=("${php_root}/etc/php.ini")
+    local ub_ini
+    for ub_ini in "${php_root}/etc/php/"*/litespeed/php.ini; do
+      [[ -f "$ub_ini" ]] && ini_candidates+=("$ub_ini")
+    done
+
+    if (( ${#ini_candidates[@]} == 0 )); then
+      local loaded_ini="" ini_line=""
+      while IFS= read -r ini_line; do
+        if [[ "$ini_line" == Loaded\ Configuration\ File:* ]]; then
+          loaded_ini="${ini_line#Loaded Configuration File:}"
+          loaded_ini="${loaded_ini#"${loaded_ini%%[![:space:]]*}"}"
+          loaded_ini="${loaded_ini%"${loaded_ini##*[![:space:]]}"}"
+          break
+        fi
+      done < <("$php_bin" --ini 2>/dev/null || true)
+      [[ -n "$loaded_ini" && -f "$loaded_ini" ]] && ini_candidates+=("$loaded_ini")
+    fi
+
+    for ini_file in "${ini_candidates[@]}"; do
+      [[ -f "$ini_file" && ! -L "$ini_file" ]] || continue
+
+      # Lũy đẳng: bỏ qua nếu đã cấu hình đúng giá trị và không trùng lặp
+      local cur_lines=""
+      cur_lines="$(grep -E '^[[:space:]]*pcre\.jit[[:space:]]*=' "$ini_file" 2>/dev/null || true)"
+      if [[ "$cur_lines" == "pcre.jit = ${target_jit}" || "$cur_lines" == "pcre.jit=${target_jit}" ]]; then
+        continue
+      fi
+
+      tmp_ini=""
+      if declare -F wptt_atomic_begin >/dev/null 2>&1; then
+        tmp_ini="$(wptt_atomic_begin "$ini_file" 2>/dev/null || true)"
+      fi
+      if [[ -n "$tmp_ini" && -f "$tmp_ini" ]]; then
+        sed -i -E '/^[[:space:]]*pcre\.jit[[:space:]]*=/d' "$tmp_ini" 2>/dev/null || true
+        printf 'pcre.jit = %s\n' "$target_jit" >>"$tmp_ini"
+        wptt_atomic_commit "$tmp_ini" "$ini_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+      else
+        tmp_ini="$(mktemp "${ini_file}.wptt_tmp.XXXXXX" 2>/dev/null || true)"
+        if [[ -n "$tmp_ini" && -f "$tmp_ini" ]]; then
+          /bin/cp -fp -- "$ini_file" "$tmp_ini" 2>/dev/null || true
+          sed -i -E '/^[[:space:]]*pcre\.jit[[:space:]]*=/d' "$tmp_ini" 2>/dev/null || true
+          printf 'pcre.jit = %s\n' "$target_jit" >>"$tmp_ini"
+          /bin/mv -fT -- "$tmp_ini" "$ini_file" 2>/dev/null || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+        fi
+      fi
+    done
+  done
+
+  (( nullglob_was_set == 0 )) && shopt -u nullglob
+  return 0
+}
+
+# ==============================================================================
+# CẬP NHẬT NGUYÊN TỬ BLOCK EXTPROCESSOR CỦA 1 FILE VHOST THEO BIẾN WPTT_*
+# Tham số: $1 = file vhost.conf, $2 = mode ("normal" | "sqlite" | "idle")
+# ==============================================================================
+wptt_apply_vhost_lsapi_tuning() {
+  local vfile="${1:-}"
+  local mode="${2:-normal}"
+  [[ -f "$vfile" && ! -L "$vfile" ]] || return 1
+
+  local eff_max_conns="${WPTT_LSPHP_MAX_CONNS:-2}"
+  local eff_children="${WPTT_LSPHP_CHILDREN:-4}"
+  local eff_avoid_fork="${WPTT_LSAPI_AVOID_FORK:-0}"
+  local eff_max_reqs="${WPTT_LSPHP_MAX_REQS:-8000}"
+  local eff_ext_idle="${WPTT_EXT_MAX_IDLE:-300}"
+  local eff_pgrp_idle="${WPTT_PGRP_MAX_IDLE:-}"
+  local eff_run_startup="2"
+  local eff_backlog="${WPTT_LSPHP_BACKLOG:-128}"
+  local eff_mem_limit="${WPTT_LSPHP_MEM_LIMIT:-2048M}"
+  local eff_workers="${WPTT_HTTPD_WORKERS:-1}"
+
+  if [[ "$mode" == "sqlite" ]]; then
+    # SQLite đơn luồng ghi: giữ tổng worker gọn nhưng vẫn đảm bảo đẳng thức WaitQ
+    eff_max_conns=$(( 2 / eff_workers ))
+    (( eff_max_conns < 1 )) && eff_max_conns=1
+    eff_children=$(( eff_max_conns * eff_workers ))
+  elif [[ "$mode" == "idle" ]]; then
+    # Chế độ Ngủ Đông chủ động (Zero-RAM Idle): xả 100% RAM sau 60s rảnh
+    eff_run_startup="0"
+    eff_max_conns=$(( 2 / eff_workers ))
+    (( eff_max_conns < 1 )) && eff_max_conns=1
+    eff_children=$(( eff_max_conns * eff_workers ))
+    eff_avoid_fork="0"
+    eff_ext_idle="60"
+    eff_pgrp_idle="60"
+  fi
+
+  local tmp_v=""
+  if declare -F wptt_atomic_begin >/dev/null 2>&1; then
+    tmp_v="$(wptt_atomic_begin "$vfile" 2>/dev/null || true)"
+  fi
+  local use_atomic=1
+  if [[ -z "$tmp_v" || ! -f "$tmp_v" ]]; then
+    use_atomic=0
+    tmp_v="$(mktemp "${vfile}.wptt_tmp.XXXXXX" 2>/dev/null || true)"
+    [[ -n "$tmp_v" && -f "$tmp_v" ]] || return 1
+    /bin/cp -fp -- "$vfile" "$tmp_v" 2>/dev/null || { /bin/rm -f -- "$tmp_v" 2>/dev/null || true; return 1; }
+  fi
+
+  local tmp_out="${tmp_v}.out"
+  if awk \
+    -v max_conns="$eff_max_conns" \
+    -v children="$eff_children" \
+    -v max_reqs="$eff_max_reqs" \
+    -v avoid_fork="$eff_avoid_fork" \
+    -v ext_idle="$eff_ext_idle" \
+    -v pgrp_idle="$eff_pgrp_idle" \
+    -v run_startup="$eff_run_startup" \
+    -v backlog="$eff_backlog" \
+    -v mem_limit="$eff_mem_limit" \
+    -v mode="$mode" '
+    BEGIN { in_ext = 0 }
+    /^[ \t]*extprocessor[ \t]+[^ \t]+[ \t]*\{/ {
+      in_ext = 1
+      print $0
+      next
+    }
+    in_ext {
+      if ($0 ~ /^[ \t]*\}[ \t]*$/) {
+        printf "  maxConns                %s\n", max_conns
+        printf "  env                     PHP_LSAPI_CHILDREN=%s\n", children
+        printf "  env                     PHP_LSAPI_MAX_REQUESTS=%s\n", max_reqs
+        printf "  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200\n"
+        printf "  env                     LSAPI_AVOID_FORK=%s\n", avoid_fork
+        if (pgrp_idle != "") {
+          printf "  env                     LSAPI_PGRP_MAX_IDLE=%s\n", pgrp_idle
+        }
+        if (mode == "idle") {
+          printf "  env                     LSAPI_MAX_IDLE=60\n"
+          printf "  env                     LSAPI_MAX_IDLE_CHILDREN=0\n"
+          printf "  env                     LSAPI_MAX_PROCESS_TIME=120\n"
+        }
+        printf "  backlog                 %s\n", backlog
+        printf "  runOnStartUp            %s\n", run_startup
+        printf "  extMaxIdleTime          %s\n", ext_idle
+        printf "  priority                0\n"
+        printf "  memSoftLimit            %s\n", mem_limit
+        printf "  memHardLimit            %s\n", mem_limit
+        printf "  procSoftLimit           300\n"
+        printf "  procHardLimit           400\n"
+        print $0
+        in_ext = 0
+        next
+      }
+      if ($1 == "env" || $1 == "maxConns" || $1 == "runOnStartUp" || $1 == "extMaxIdleTime" || $1 == "maxIdleTime" || $1 == "priority" || $1 == "backlog" || $1 == "memSoftLimit" || $1 == "memHardLimit" || $1 == "procSoftLimit" || $1 == "procHardLimit") {
+        next
+      }
+    }
+    { print $0 }
+  ' "$tmp_v" >"$tmp_out" 2>/dev/null && [[ -s "$tmp_out" ]]; then
+    /bin/mv -fT -- "$tmp_out" "$tmp_v" 2>/dev/null || { /bin/rm -f -- "$tmp_out" "$tmp_v" 2>/dev/null || true; return 1; }
+    if (( use_atomic == 1 )); then
+      wptt_atomic_commit "$tmp_v" "$vfile" >/dev/null 2>&1 || { /bin/rm -f -- "$tmp_v" 2>/dev/null || true; return 1; }
+    else
+      /bin/mv -fT -- "$tmp_v" "$vfile" 2>/dev/null || { /bin/rm -f -- "$tmp_v" 2>/dev/null || true; return 1; }
+    fi
+    return 0
+  else
+    /bin/rm -f -- "$tmp_out" "$tmp_v" 2>/dev/null || true
+    return 1
+  fi
+}

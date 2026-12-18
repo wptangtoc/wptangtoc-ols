@@ -8,6 +8,21 @@
 
 export PATH='/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
+# Hỗ trợ cờ CLI:
+#   --ols-only  : Chỉ tính toán lại & đồng bộ OLS + VHosts theo số web hiện tại (bỏ qua ngưỡng DIFF RAM)
+#   --no-reload : Không tự reload/restart OLS (để script gọi tự reload)
+#   --force     : Ép chạy Auto-Tune toàn diện bất kể DIFF RAM
+WPTT_TUNE_OLS_ONLY=0
+WPTT_TUNE_NO_RELOAD=0
+WPTT_TUNE_FORCE=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --ols-only)  WPTT_TUNE_OLS_ONLY=1 ;;
+    --no-reload) WPTT_TUNE_NO_RELOAD=1 ;;
+    --force)     WPTT_TUNE_FORCE=1 ;;
+  esac
+done
+
 # 1. Đọc tổng RAM hiện tại của VPS (MB) bằng Pure Bash (0-Subshell)
 mem_total_kb=0
 if [[ -r /proc/meminfo ]]; then
@@ -26,9 +41,149 @@ else
 fi
 [[ -z "$TOTAL_RAM" || ! "$TOTAL_RAM" =~ ^[0-9]+$ ]] && TOTAL_RAM=2048
 
+# ==============================================================================
+# HÀM ĐỒNG BỘ OLS + VHOSTS DÙNG CHUNG (CHUẨN 4 CHIỀU wptt_calc_ols_tuning)
+# ==============================================================================
+_wptt_tune_ols_and_vhosts() {
+  local reload_mode="${1:-restart}"
+  if ! declare -F wptt_calc_ols_tuning >/dev/null 2>&1; then
+    return 1
+  fi
+
+  wptt_calc_ols_tuning
+
+  local ols_conf='/usr/local/lsws/conf/httpd_config.conf'
+  [[ -f "$ols_conf" ]] || return 0
+
+  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null
+  chmod 700 /etc/wptt/tmp 2>/dev/null
+  local ols_bak_dir
+  ols_bak_dir="$(mktemp -d /etc/wptt/tmp/ols_autotune_bak.XXXXXX 2>/dev/null || mktemp -d)"
+
+  /bin/cp -fp "$ols_conf" "$ols_bak_dir/" 2>/dev/null || true
+  [[ -d /usr/local/lsws/conf/vhosts ]] && /bin/cp -rf /usr/local/lsws/conf/vhosts "$ols_bak_dir/" 2>/dev/null || true
+
+  local tmp_httpd_ols
+  tmp_httpd_ols="$(wptt_atomic_begin "$ols_conf")" || {
+    /bin/rm -rf -- "${ols_bak_dir:?}" 2>/dev/null || true
+    return 1
+  }
+
+  sed -i -E "s/^[[:blank:]]*httpdWorkers[[:blank:]]+.*/httpdWorkers              $WPTT_HTTPD_WORKERS/" "$tmp_httpd_ols"
+  sed -i -E "s/^[[:blank:]]*cpuAffinity[[:blank:]]+.*/cpuAffinity               0/" "$tmp_httpd_ols"
+  sed -i -E "s/^[[:blank:]]*inMemBufSize[[:blank:]]+.*/inMemBufSize              $WPTT_IN_MEM_BUF/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)maxConnections[[:blank:]]+.*/\1maxConnections          $WPTT_MAX_CONN/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)maxSSLConnections[[:blank:]]+.*/\1maxSSLConnections       $WPTT_MAX_SSL_CONN/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)maxKeepAliveReq[[:blank:]]+.*/\1maxKeepAliveReq         $WPTT_KA_REQS/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)keepAliveTimeout[[:blank:]]+.*/\1keepAliveTimeout        $WPTT_KA_TIMEOUT/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)maxCachedFileSize[[:blank:]]+.*/\1maxCachedFileSize       $WPTT_MAX_CACHED_FILE/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)totalInMemCacheSize[[:blank:]]+.*/\1totalInMemCacheSize     $WPTT_TOTAL_IN_MEM/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)maxMMapFileSize[[:blank:]]+.*/\1maxMMapFileSize         $WPTT_MAX_MMAP_FILE/" "$tmp_httpd_ols"
+  sed -i -E "s/^([[:blank:]]*)totalMMapCacheSize[[:blank:]]+.*/\1totalMMapCacheSize      $WPTT_TOTAL_MMAP/" "$tmp_httpd_ols"
+
+  # Tái cấu trúc nguyên tử khối extprocessor lsphp cấp server (gỡ bỏ LSAPI_ACCEPT_NOTIFY=1)
+  local tmp_httpd_awk="${tmp_httpd_ols}.awk"
+  if awk \
+    -v max_conns="$WPTT_SRV_LSPHP_MAX_CONNS" \
+    -v children="$WPTT_SRV_LSPHP_CHILDREN" \
+    -v max_reqs="$WPTT_LSPHP_MAX_REQS" \
+    -v avoid_fork="$WPTT_LSAPI_AVOID_FORK" \
+    -v backlog="$WPTT_LSPHP_BACKLOG" \
+    -v mem_limit="$WPTT_LSPHP_MEM_LIMIT" '
+    BEGIN { in_ext = 0 }
+    /^[ \t]*extprocessor[ \t]+lsphp[ \t]*\{/ {
+      in_ext = 1
+      print $0
+      next
+    }
+    in_ext {
+      if ($0 ~ /^[ \t]*\}[ \t]*$/) {
+        printf "  maxConns                %s\n", max_conns
+        printf "  env                     PHP_LSAPI_CHILDREN=%s\n", children
+        printf "  env                     PHP_LSAPI_MAX_REQUESTS=%s\n", max_reqs
+        printf "  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200\n"
+        printf "  env                     LSAPI_AVOID_FORK=%s\n", avoid_fork
+        printf "  backlog                 %s\n", backlog
+        printf "  memSoftLimit            %s\n", mem_limit
+        printf "  memHardLimit            %s\n", mem_limit
+        printf "  procSoftLimit           300\n"
+        printf "  procHardLimit           400\n"
+        print $0
+        in_ext = 0
+        next
+      }
+      if ($1 == "env" || $1 == "maxConns" || $1 == "backlog" || $1 == "memSoftLimit" || $1 == "memHardLimit" || $1 == "procSoftLimit" || $1 == "procHardLimit") {
+        next
+      }
+    }
+    { print $0 }
+  ' "$tmp_httpd_ols" >"$tmp_httpd_awk" 2>/dev/null && [[ -s "$tmp_httpd_awk" ]]; then
+    /bin/mv -fT -- "$tmp_httpd_awk" "$tmp_httpd_ols"
+  else
+    /bin/rm -f -- "$tmp_httpd_awk" 2>/dev/null || true
+  fi
+  wptt_atomic_commit "$tmp_httpd_ols" "$ols_conf"
+
+  # Đồng bộ toàn bộ Virtual Hosts
+  local nullglob_was_set=0
+  shopt -q nullglob && nullglob_was_set=1
+  shopt -s nullglob
+  local filepath domain vhost_conf vmode
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" || "$filepath" == *"/.conf" ]] && continue
+    domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+    [[ "$domain" == ?*.?* ]] || continue
+    vhost_conf="/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
+    [[ -f "$vhost_conf" ]] || continue
+
+    vmode="normal"
+    if [[ -f "/usr/local/lsws/$domain/html/wp-content/db.php" ]] && grep -qi "sqlite" "/usr/local/lsws/$domain/html/wp-content/db.php" 2>/dev/null; then
+      vmode="sqlite"
+    fi
+    wptt_apply_vhost_lsapi_tuning "$vhost_conf" "$vmode" || true
+  done
+  (( nullglob_was_set == 0 )) && shopt -u nullglob
+
+  # Kiểm định cú pháp OLS trước khi nạp; lỗi -> Rollback nguyên tử
+  if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+    /bin/rm -rf -- "${ols_bak_dir:?}" 2>/dev/null || true
+    if (( WPTT_TUNE_NO_RELOAD == 0 )); then
+      if [[ "$reload_mode" == "reload" ]] && declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+        wptt_smart_reload_lsws >/dev/null 2>&1 || true
+      else
+        /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+      fi
+      pkill -TERM lsphp 2>/dev/null || true
+    fi
+    wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - OLS Auto-Tuning Thành công (RAM=${WPTT_RAM_MB}MB, CPU=${WPTT_CPU_THREADS}, Webs=${WPTT_ACTIVE_WEBS}, workers=${WPTT_HTTPD_WORKERS}, maxConns=${WPTT_LSPHP_MAX_CONNS}, children=${WPTT_LSPHP_CHILDREN}, avoidFork=${WPTT_LSAPI_AVOID_FORK})!"
+    return 0
+  else
+    /bin/cp -fp "$ols_bak_dir/httpd_config.conf" /usr/local/lsws/conf/ 2>/dev/null || true
+    [[ -d "$ols_bak_dir/vhosts" ]] && /bin/cp -rf "$ols_bak_dir/vhosts" /usr/local/lsws/conf/ 2>/dev/null || true
+
+    local ols_grp="nobody"
+    if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
+      ols_grp="nogroup"
+    fi
+    chown -hR "lsadm:${ols_grp}" /usr/local/lsws/conf 2>/dev/null || true
+    chmod -R 750 /usr/local/lsws/conf 2>/dev/null || true
+    /bin/rm -rf -- "${ols_bak_dir:?}" 2>/dev/null || true
+    wptt_logs "ERROR" "$(date '+%d-%m-%Y %H:%M') - Lỗi cú pháp OLS Auto-Tuning! Đã khôi phục an toàn."
+    return 1
+  fi
+}
+
+# Chế độ chỉ cân đối lại OLS & VHosts (gọi khi Thêm/Xóa Website)
+if (( WPTT_TUNE_OLS_ONLY == 1 )); then
+  _wptt_tune_ols_and_vhosts "reload"
+  exit $?
+fi
+
 FILE_CACHE="/etc/wptt/.ram_hien_tai"
 
-if [[ ! -f "$FILE_CACHE" ]]; then
+if [[ ! -f "$FILE_CACHE" ]] && (( WPTT_TUNE_FORCE == 0 )); then
   echo "$TOTAL_RAM" >"$FILE_CACHE"
   return 2>/dev/null || exit 0
 fi
@@ -40,28 +195,15 @@ OLD_RAM=$(awk 'NR==1{print $1}' "$FILE_CACHE" 2>/dev/null)
 DIFF=$((TOTAL_RAM - OLD_RAM))
 ((DIFF < 0)) && DIFF=$((-DIFF))
 
-# 3. NẾU ĐỔI PHẦN CỨNG TRÊN 350MB (Bao phủ cả nâng/hạ 512MB <-> 1GB) -> KÍCH HOẠT AUTO-TUNING
-if ((DIFF > 350)); then
+# 3. NẾU ĐỔI PHẦN CỨNG TRÊN 350MB (hoặc --force) -> KÍCH HOẠT AUTO-TUNING TOÀN DIỆN
+if ((DIFF > 350 || WPTT_TUNE_FORCE == 1)); then
   wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - Phát hiện đổi phần cứng: RAM từ ${OLD_RAM}MB sang ${TOTAL_RAM}MB. Đang Auto-Tune..."
 
   # ==========================================
   # A. TÍNH TOÁN THÔNG SỐ THEO PHẦN CỨNG
   # ==========================================
-  work_cpucore=1024
-  cpucore=$(nproc 2>/dev/null || echo 1)
-  ((cpucore <= 0)) && cpucore=1
-
-  max_client=$((work_cpucore * cpucore * 2))
-  max_client_max=$((work_cpucore * cpucore * 3))
-
   rong_ram_mb=$TOTAL_RAM
   ((rong_ram_mb <= 0)) && rong_ram_mb=2048
-
-  gioi_han_tien_trinh_bao_loi_503=$((max_client / 8))
-  core_tien_lsphp_child=$((cpucore * 2))
-  # Tính maxConns = PHP_LSAPI_CHILDREN / httpdWorkers để WaitQ kích hoạt chuẩn xác, ép độ trễ p99
-  lsphp_max_conns=$((core_tien_lsphp_child / cpucore))
-  ((lsphp_max_conns < 1)) && lsphp_max_conns=1
 
   tong_ram_gb=$((rong_ram_mb / 1024))
   ((tong_ram_gb == 0)) && tong_ram_gb=1
@@ -110,13 +252,11 @@ if ((DIFF > 350)); then
   mkdir -p /etc/wptt/tmp 2>/dev/null
   chmod 700 /etc/wptt/tmp 2>/dev/null
   TEMP_mariadb_config=$(mktemp -p "/etc/wptt/tmp" mariadb_db_config_cnf_XXXXXX.cnf 2>/dev/null || mktemp)
-  TEMP_OLS_config_DIR=$(mktemp -d /etc/wptt/tmp/XXXXXX 2>/dev/null || mktemp -d)
   TEMP_SYSCTL_config=""
 
   # Đảm bảo không bao giờ để sót file tạm trong /etc/wptt/tmp dù thoát giữa chừng
   _wptt_autotune_cleanup() {
     rm -f "${TEMP_mariadb_config:-}" "${TEMP_SYSCTL_config:-}" 2>/dev/null || true
-    rm -rf "${TEMP_OLS_config_DIR:-}" 2>/dev/null || true
   }
   trap _wptt_autotune_cleanup EXIT
 
@@ -179,99 +319,11 @@ EOF
     fi
   fi
 
-  # ---------------------------------------------------------
-  # BACKUP OLS CHỌN LỌC (CHỐNG LỖI MÙ QUÁNG COPY Wildcard)
-  # ---------------------------------------------------------
-  cp -fp /usr/local/lsws/conf/httpd_config.conf "$TEMP_OLS_config_DIR/" 2>/dev/null
-  cp -rf /usr/local/lsws/conf/vhosts "$TEMP_OLS_config_DIR/" 2>/dev/null
-
   # ==========================================
-  # C. CẤU HÌNH OPENLITESPEED (OLS)
+  # C & D. CẤU HÌNH OPENLITESPEED & VHOSTS (CHUẨN 4 CHIỀU) + PCRE2 JIT
   # ==========================================
-  OLS_CONF='/usr/local/lsws/conf/httpd_config.conf'
-
-  tmp_httpd_OLS=$(wptt_atomic_begin "$OLS_CONF") || {
-    _runloi "Không thể khởi tạo file nháp OpenLiteSpeed"
-    exit 1
-  }
-
-  if ((TOTAL_RAM <= 650)); then
-    BUFFER_SIZE="32M"
-    MMAP_CACHE_SIZE="16M"
-    KA_TIMEOUT="10"
-    KA_REQS="500"
-  elif ((TOTAL_RAM <= 1200)); then
-    BUFFER_SIZE="60M"
-    MMAP_CACHE_SIZE="20M"
-    KA_TIMEOUT="15"
-    KA_REQS="1000"
-  elif ((TOTAL_RAM <= 2500)); then
-    BUFFER_SIZE="120M"
-    MMAP_CACHE_SIZE="40M"
-    KA_TIMEOUT="30"
-    KA_REQS="3000"
-  elif ((TOTAL_RAM <= 4500)); then
-    BUFFER_SIZE="180M"
-    MMAP_CACHE_SIZE="80M"
-    KA_TIMEOUT="45"
-    KA_REQS="5000"
-  else
-    BUFFER_SIZE="256M"
-    MMAP_CACHE_SIZE="80M"
-    KA_TIMEOUT="60"
-    KA_REQS="10000"
-  fi
-
-  sed -i -E "s/^[[:blank:]]*keepAliveTimeout.*/keepAliveTimeout         $KA_TIMEOUT/g" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*maxKeepAliveReq.*/maxKeepAliveReq          $KA_REQS/g" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*inMemBufSize[[:blank:]]+.*/inMemBufSize             ${BUFFER_SIZE}/" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*totalInMemCacheSize[[:blank:]]+.*/totalInMemCacheSize      ${MMAP_CACHE_SIZE}/" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*httpdWorkers.*/httpdWorkers             $cpucore/g" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*cpuAffinity.*/cpuAffinity              $cpucore/g" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*maxConnections.*/maxConnections           $max_client_max/g" "$tmp_httpd_OLS"
-  sed -i -E "s/^[[:blank:]]*maxSSLConnections.*/maxSSLConnections        $max_client_max/g" "$tmp_httpd_OLS"
-
-  sed -i -E "/extprocessor.*lsphp/,/\}/ s/^([[:blank:]]*maxConns[[:blank:]]+).*/\1$lsphp_max_conns/g" "$tmp_httpd_OLS"
-  sed -i -E "/extprocessor.*lsphp/,/\}/ s/^([[:blank:]]*env[[:blank:]]+PHP_LSAPI_CHILDREN=).*/\1$core_tien_lsphp_child/g" "$tmp_httpd_OLS"
-  sed -i -E "/extprocessor.*lsphp/,/\}/ s/^([[:blank:]]*env[[:blank:]]+LSAPI_AVOID_FORK=)[0-9]+[KkMmGg][[:blank:]]*$/\11/g" "$tmp_httpd_OLS"
-  wptt_atomic_commit "$tmp_httpd_OLS" "$OLS_CONF"
-
-  # ==========================================
-  # D. CẤU HÌNH VHOSTS TỪNG TÊN MIỀN
-  # ==========================================
-  shopt -s nullglob
-  for filepath in /etc/wptt/vhost/.*.conf; do
-    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
-    domain="${filepath##*/}"
-    domain="${domain%.conf}"
-    domain="${domain#.}"
-    VHOST_CONF="/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
-
-    if [[ -n "$domain" && "$domain" != "conf" && -f "$VHOST_CONF" ]]; then
-      unset tmp_httpd_vhost_ols
-      tmp_httpd_vhost_ols=$(wptt_atomic_begin "$VHOST_CONF") || {
-        continue
-      }
-
-      if [[ -f "/usr/local/lsws/$domain/html/wp-content/db.php" ]] && grep -qi "sqlite" "/usr/local/lsws/$domain/html/wp-content/db.php"; then
-        ngu_dong_core_tien_lsphp_child="2"
-        vhost_max_conns=$((ngu_dong_core_tien_lsphp_child / cpucore))
-        ((vhost_max_conns < 1)) && vhost_max_conns=1
-        sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*maxConns[[:blank:]]+).*/\1$vhost_max_conns/" "$tmp_httpd_vhost_ols"
-        sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*env[[:blank:]]+PHP_LSAPI_CHILDREN=).*/\1$ngu_dong_core_tien_lsphp_child/" "$tmp_httpd_vhost_ols"
-      else
-        sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*maxConns[[:blank:]]+).*/\1$lsphp_max_conns/" "$tmp_httpd_vhost_ols"
-        sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*env[[:blank:]]+PHP_LSAPI_CHILDREN=).*/\1$core_tien_lsphp_child/" "$tmp_httpd_vhost_ols"
-      fi
-      sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*env[[:blank:]]+LSAPI_AVOID_FORK=)[0-9]+[KkMmGg][[:blank:]]*$/\11/" "$tmp_httpd_vhost_ols"
-      sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*memSoftLimit[[:blank:]]+).*/\1${rong_ram_mb}M/" "$tmp_httpd_vhost_ols"
-      sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*memHardLimit[[:blank:]]+).*/\1${rong_ram_mb}M/" "$tmp_httpd_vhost_ols"
-      sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*procSoftLimit[[:blank:]]+).*/\1$gioi_han_tien_trinh_bao_loi_503/" "$tmp_httpd_vhost_ols"
-      sed -i -E "/extprocessor/,/\}/ s/^([[:blank:]]*procHardLimit[[:blank:]]+).*/\1$gioi_han_tien_trinh_bao_loi_503/" "$tmp_httpd_vhost_ols"
-      wptt_atomic_commit "$tmp_httpd_vhost_ols" "$VHOST_CONF"
-    fi
-  done
-  shopt -u nullglob
+  _wptt_tune_ols_and_vhosts "restart" || true
+  declare -F wptt_tune_php_pcre_jit >/dev/null 2>&1 && wptt_tune_php_pcre_jit >/dev/null 2>&1 || true
 
   # ==========================================
   # E. CHẠY SCRIPT TỐI ƯU CACHE & FAIL2BAN
@@ -316,7 +368,7 @@ EOF
   fi
 
   # ==========================================
-  # F. LƯU TRẠNG THÁI VÀ KHỞI ĐỘNG LẠI
+  # F. LƯU TRẠNG THÁI VÀ KHỞI ĐỘNG LẠI MARIADB
   # ==========================================
   # Restart MariaDB & Kiểm tra cú pháp
   if [[ "$HAS_SQLITE" -eq 0 && -f "$duong_dan_cau_hinh_mariadb" ]]; then
@@ -340,28 +392,6 @@ EOF
       fi
       wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - MariaDB Auto-Tuning thất bại! Đã khôi phục an toàn."
     fi
-  fi
-
-  # Restart OLS
-  if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
-    /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
-    rm -rf "${TEMP_OLS_config_DIR:?}"
-    wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - OLS Auto-Tuning Thành công!"
-  else
-    # Restore OLS an toàn
-    cp -fp "$TEMP_OLS_config_DIR/httpd_config.conf" /usr/local/lsws/conf/ 2>/dev/null
-    cp -rf "$TEMP_OLS_config_DIR/vhosts" /usr/local/lsws/conf/ 2>/dev/null
-
-    if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
-      tuong_thich_nhom_litespeed="nogroup"
-    else
-      tuong_thich_nhom_litespeed="nobody"
-    fi
-
-    chown -hR lsadm:"$tuong_thich_nhom_litespeed" /usr/local/lsws/conf
-    chmod -R 750 /usr/local/lsws/conf
-    rm -rf "${TEMP_OLS_config_DIR:?}"
-    wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - Lỗi cú pháp OLS Auto-Tuning! Đã khôi phục an toàn."
   fi
 
 	# ==========================================
