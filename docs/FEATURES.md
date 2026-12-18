@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.1)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.1.0)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -6,10 +6,10 @@
 ## 🚀 Cài Đặt Nhanh WPTangToc OLS
 
 ```bash
-curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols
+curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.1**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.1.0**.
 
 ---
 
@@ -4134,20 +4134,20 @@ Hướng dẫn: Màn hình sẽ tự động làm mới sau mỗi 1 giây. Để
 - **Tệp nguồn:** `/etc/wptt/cache/wptt-redis-valkey-keydb`
 
 ```text
-🚀 TÍNH NĂNG: QUẢN LÝ OBJECT CACHE (VALKEY / KEYDB / REDIS)
+  🚀 TÍNH NĂNG: QUẢN LÝ OBJECT CACHE (VALKEY / KEYDB / REDIS)
 
-Object Cache là một công nghệ tối ưu hóa bộ nhớ tạm (In-Memory Database), giúp WordPress lưu trữ các câu lệnh truy vấn phức tạp thẳng vào bộ nhớ RAM thay vì phải bắt MariaDB/MySQL chạy lại từ đầu. Tính năng này được coi là "Trái tim" để tăng tốc các trang web động (Dynamic Sites) như WooCommerce, các diễn đàn hoặc các trang quản trị wp-admin.
+  Object Cache là một công nghệ tối ưu hóa bộ nhớ tạm (In-Memory Database), giúp WordPress lưu trữ các câu lệnh truy vấn phức tạp thẳng vào bộ nhớ RAM thay vì phải bắt MariaDB/MySQL chạy lại từ đầu. Tính năng này được coi là "Trái tim" để tăng tốc các trang web động (Dynamic Sites) như WooCommerce, các diễn đàn hoặc các trang quản trị wp-admin.
 
 1. TÍNH NĂNG CÀI ĐẶT (INSTALL OBJECT CACHE):
-➜ Tăng tốc đột phá: Tự động tải, biên dịch và cấu hình một trong 3 Engine hàng đầu (Valkey, KeyDB hoặc Redis).
-➜ Unix Socket & ACL: Bỏ qua kết nối mạng TCP chậm chạp, hệ thống tự động cấu hình giao tiếp qua Unix Socket để tối đa hóa băng thông nội bộ. Đồng thời, kích hoạt tính năng ACL (Phân quyền bảo mật) để cấp cho mỗi website một User/Pass và Database ID độc lập, ngăn chặn hoàn toàn việc nhìn trộm dữ liệu chéo giữa các web.
-➜ Tương thích PHP: Tự động nhúng Extension `redis.so` và `igbinary.so` vào toàn bộ các phiên bản PHP đang chạy trên OpenLiteSpeed.
+  ➜ Tăng tốc đột phá: Tự động tải, biên dịch và cấu hình một trong 3 Engine hàng đầu (Valkey, KeyDB hoặc Redis).
+  ➜ Unix Socket & ACL: Bỏ qua kết nối mạng TCP chậm chạp, hệ thống tự động cấu hình giao tiếp qua Unix Socket để tối đa hóa băng thông nội bộ. Đồng thời, kích hoạt tính năng ACL (Phân quyền bảo mật) để cấp cho mỗi website một User/Pass và Database ID độc lập, ngăn chặn hoàn toàn việc nhìn trộm dữ liệu chéo giữa các web.
+  ➜ Tương thích PHP: Tự động nhúng Extension `redis.so` và `igbinary.so` vào toàn bộ các phiên bản PHP đang chạy trên OpenLiteSpeed.
 
 2. TÍNH NĂNG HỦY CÀI ĐẶT (UNINSTALL OBJECT CACHE):
-➜ Dọn dẹp sạch sẽ: Tự động dừng dịch vụ (Stop Service), gỡ bỏ gói cài đặt, xóa thư mục dữ liệu, và dọn dẹp các tài khoản ACL đã được mã hóa trong hệ thống để trả lại dung lượng RAM cho máy chủ.
-➜ An toàn: Hệ thống sẽ tự động tắt Extension PHP liên quan, do đó bạn không cần lo lắng về lỗi 500 khi gỡ bỏ.
+  ➜ Dọn dẹp sạch sẽ: Tự động dừng dịch vụ (Stop Service), gỡ bỏ gói cài đặt, xóa thư mục dữ liệu, và dọn dẹp các tài khoản ACL đã được mã hóa trong hệ thống để trả lại dung lượng RAM cho máy chủ.
+  ➜ An toàn: Hệ thống sẽ tự động tắt Extension PHP liên quan, do đó bạn không cần lo lắng về lỗi 500 khi gỡ bỏ.
 
-⚠️ CẢNH BÁO QUAN TRỌNG KHI SỬ DỤNG:
+  ⚠️ CẢNH BÁO QUAN TRỌNG KHI SỬ DỤNG:
 - "Đại gia sát RAM": Object Cache ngốn rất nhiều RAM. Tuyệt đối KHÔNG nên cài đặt tính năng này nếu VPS của bạn chỉ có 1GB RAM, vì nó sẽ dễ dàng đẩy máy chủ vào trạng thái tràn bộ nhớ (OOM) làm sập luôn cả MariaDB.
 - Bảo mật Mật khẩu: Master Password (Mật khẩu gốc) chỉ dành cho hệ thống quản trị nội bộ. Tuyệt đối KHÔNG sử dụng Master Password để điền vào cấu hình các Plugin trên WordPress. Hãy sử dụng Mật khẩu ACL riêng biệt được hệ thống cấp phát cho từng trang web.
 ```
@@ -4162,24 +4162,24 @@ Object Cache là một công nghệ tối ưu hóa bộ nhớ tạm (In-Memory D
 
 ```text
 1. Tính Năng Cài Đặt Memcached [Install Memcached]
-Cài đặt Memcached là quá trình thiết lập và chạy phần mềm máy chủ Memcached trên một hệ thống [thường là máy chủ Linux] để các ứng dụng có thể kết nối và sử dụng nó làm một hệ thống lưu trữ đối tượng trong bộ nhớ [in-memory object caching system] hiệu suất cao. 🚀
+  Cài đặt Memcached là quá trình thiết lập và chạy phần mềm máy chủ Memcached trên một hệ thống [thường là máy chủ Linux] để các ứng dụng có thể kết nối và sử dụng nó làm một hệ thống lưu trữ đối tượng trong bộ nhớ [in-memory object caching system] hiệu suất cao. 🚀
 
-Memcached là một công cụ mã nguồn mở, được thiết kế để tăng tốc các ứng dụng web động bằng cách giảm tải cho cơ sở dữ liệu. Nó lưu trữ các cặp key-value [khóa-giá trị] trong RAM, giúp truy xuất dữ liệu cực kỳ nhanh.
+  Memcached là một công cụ mã nguồn mở, được thiết kế để tăng tốc các ứng dụng web động bằng cách giảm tải cho cơ sở dữ liệu. Nó lưu trữ các cặp key-value [khóa-giá trị] trong RAM, giúp truy xuất dữ liệu cực kỳ nhanh.
 
-Mục đích chính:
-* Caching dữ liệu: Lưu kết quả của các truy vấn database tốn kém, các lệnh gọi API, hoặc các đoạn HTML đã được render để tăng tốc độ phản hồi của website.
-* Giảm tải cho database: Giảm số lượng truy vấn đọc trực tiếp đến database.
-* Cải thiện hiệu suất ứng dụng: Giúp website/ứng dụng tải nhanh hơn và đáp ứng tốt hơn.
-Kết quả: Sau khi cài đặt, bạn sẽ có một máy chủ Memcached đang chạy, lắng nghe trên cổng unix stocket path: /var/run/memcached/memcached.sock, sẵn sàng để các ứng dụng kết nối và sử dụng cho việc caching.
+  Mục đích chính:
+- Caching dữ liệu: Lưu kết quả của các truy vấn database tốn kém, các lệnh gọi API, hoặc các đoạn HTML đã được render để tăng tốc độ phản hồi của website.
+- Giảm tải cho database: Giảm số lượng truy vấn đọc trực tiếp đến database.
+- Cải thiện hiệu suất ứng dụng: Giúp website/ứng dụng tải nhanh hơn và đáp ứng tốt hơn.
+  Kết quả: Sau khi cài đặt, bạn sẽ có một máy chủ Memcached đang chạy, lắng nghe trên cổng Unix Socket: /var/run/memcached/memcached.sock, sẵn sàng để các ứng dụng kết nối và sử dụng cho việc caching.
 
 2. Tính Năng Hủy Cài Đặt Memcached [Uninstall Memcached]
-Hủy cài đặt Memcached là quá trình gỡ bỏ phần mềm máy chủ Memcached và có thể cả các tệp cấu hình của nó khỏi một hệ thống. 🗑️
+  Hủy cài đặt Memcached là quá trình gỡ bỏ phần mềm máy chủ Memcached và các tệp cấu hình của nó khỏi hệ thống. 🗑️
 
-Mục đích chính:
-* Không còn nhu cầu sử dụng: Khi không còn ứng dụng nào cần đến Memcached hoặc chuyển sang giải pháp caching khác.
-* Giải phóng tài nguyên: Thu hồi bộ nhớ RAM [vì Memcached chủ yếu dùng RAM] và một ít không gian đĩa.
-* Cấu hình lại hoặc dọn dẹp hệ thống: Khi ngừng hoạt động máy chủ hoặc thực hiện thay đổi lớn.
-Kết quả: Phần mềm Memcached sẽ được gỡ bỏ khỏi hệ thống, dịch vụ của nó sẽ không còn chạy và các ứng dụng sẽ không thể sử dụng nó để caching nữa.
+  Mục đích chính:
+- Không còn nhu cầu sử dụng: Khi không còn ứng dụng nào cần đến Memcached hoặc chuyển sang giải pháp caching khác.
+- Giải phóng tài nguyên: Thu hồi bộ nhớ RAM [vì Memcached chủ yếu dùng RAM] và một ít không gian đĩa.
+- Cấu hình lại hoặc dọn dẹp hệ thống: Khi ngừng hoạt động máy chủ hoặc thực hiện thay đổi lớn.
+  Kết quả: Phần mềm Memcached sẽ được gỡ bỏ khỏi hệ thống, dịch vụ của nó sẽ không còn chạy và các ứng dụng sẽ không thể sử dụng nó để caching nữa.
 ```
 
 ---
@@ -6298,12 +6298,17 @@ Proxy ngược có thể nén các phản hồi [như sử dụng Gzip hoặc Br
 - **Tệp nguồn:** `/etc/wptt/ip-scan-block`
 
 ```text
-Tính năng Chặn truy cập trực tiếp qua IP ngăn người dùng và bot mở website bằng địa chỉ http://IP hoặc https://IP của máy chủ thay vì truy cập qua tên miền hợp lệ.
+  Tính năng Chặn truy cập trực tiếp qua IP ngăn người dùng và bot mở website bằng địa chỉ http://IP hoặc https://IP của máy chủ thay vì truy cập qua tên miền hợp lệ.
 
-Mục đích chính và lợi ích bảo mật:
-* Chống bot dò quét tự động: Hàng loạt bot độc hại liên tục quét các dải IP công cộng để tìm lỗ hổng trên máy chủ web. Khi chặn truy cập trực tiếp qua IP, máy chủ sẽ từ chối phản hồi nội dung website, giúp ẩn mình tốt hơn và giảm đáng kể tải CPU/băng thông rác.
-* Ngăn chặn tấn công Host Header Injection: Vô hiệu hóa các yêu cầu gửi trực tiếp vào IP kèm tiêu đề tên miền [Host header] giả mạo nhờ quy tắc mặc định từ chối mọi tên miền không hợp lệ.
-* Bảo vệ các website đang phát triển và tránh trùng lặp nội dung SEO: Ngăn người lạ truy cập nhầm vào website chưa trỏ tên miền và tránh việc công cụ tìm kiếm lập chỉ mục địa chỉ IP thay vì tên miền chính thức.
+  Mục đích chính và lợi ích bảo mật:
+- Chống bot dò quét tự động: Hàng loạt bot độc hại liên tục quét các dải IP công cộng để tìm lỗ hổng trên máy chủ web. Khi chặn truy cập trực tiếp qua IP, máy chủ sẽ từ chối phản hồi nội dung website, giúp ẩn mình tốt hơn và giảm đáng kể tải CPU/băng thông rác.
+- Ngăn chặn tấn công Host Header Injection: Vô hiệu hóa các yêu cầu gửi trực tiếp vào IP kèm tiêu đề tên miền [Host header] giả mạo nhờ quy tắc mặc định từ chối mọi tên miền không hợp lệ.
+- Bảo vệ các website đang phát triển và tránh trùng lặp nội dung SEO: Ngăn người lạ truy cập nhầm vào website chưa trỏ tên miền và tránh việc công cụ tìm kiếm lập chỉ mục địa chỉ IP thay vì tên miền chính thức.
+
+  Tham số CLI hỗ trợ:
+- on | off    : Bật hoặc tắt nhanh không cần hỏi xác nhận.
+- --status    : Kiểm tra trạng thái rào chắn IP hiện tại.
+- --dry-run   : Mô phỏng các thay đổi sẽ thực hiện mà không ghi xuống đĩa.
 ```
 
 ---

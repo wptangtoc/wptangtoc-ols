@@ -1,3 +1,22 @@
+## 🚀 Phiên bản 8.5.1.0
+
+## WPTangToc OLS 8.5.1.0
+
+### 🛠️ Tối ưu hệ thống
+- **Tăng cường độ ổn định cho Object Cache**: Cải thiện khả năng duy trì và phục hồi hoạt động của Object Cache ngay cả khi máy chủ gặp sự cố sập nguồn, tắt đột ngột hoặc khởi động lại liên tục, giúp hạn chế tối đa tình trạng gián đoạn dịch vụ.
+- **Nâng cao bảo mật khi nhập cấu hình LiteSpeed Cache**: Siết chặt cơ chế kiểm soát an toàn trong quá trình import thiết lập LSCache, giúp bảo vệ website và máy chủ trước các rủi ro từ tệp cấu hình không an toàn.
+- **Cải tiến tính năng quét và chặn IP (IP Scan Block)**: Tối ưu hiệu quả nhận diện và tự động ngăn chặn các địa chỉ IP có hành vi dò quét bất thường, tăng cường khả năng phòng vệ chủ động và giảm tải tài nguyên cho máy chủ.
+
+### 🐛 Sửa lỗi
+- **Khắc phục các lỗi nhỏ trong vận hành**: Xử lý nhiều lỗi vặt phát sinh trên hệ thống, giúp quá trình quản trị và vận hành máy chủ diễn ra mượt mà, tin cậy hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1
 
 ## WPTangToc OLS 8.5.1
