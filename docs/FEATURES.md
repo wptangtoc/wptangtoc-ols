@@ -6,7 +6,7 @@
 ## 🚀 Cài Đặt Nhanh WPTangToc OLS
 
 ```bash
-curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
+curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols
 ```
 
 > Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.1**.

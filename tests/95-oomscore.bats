@@ -10,7 +10,7 @@ setup_file() {
 
   # Tự động tìm script thiết lập OOM trong hệ thống
   for cand in \
-    "/etc/wptt/oom-score" \
+    "/etc/wptt/oomscore" \
     "./oomscore.sh" ; do
     if [[ -f "$cand" ]]; then
       export OOM_SCRIPT="$cand"

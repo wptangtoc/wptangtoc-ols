@@ -18,58 +18,120 @@ function huong_dan() {
 EOF
 }
 
+#!/bin/bash
+set -o pipefail
+umask 022
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
 
+RUNUSER_BIN="$(command -v runuser || printf '/sbin/runuser')"
+readonly RUNUSER_BIN
+
+tmp_import_file=""
+tmp_import_owner=""
+
+cleanup_temp_import() {
+  if [[ -n "${tmp_import_file:-}" ]]; then
+    if [[ -n "${tmp_import_owner:-}" ]]; then
+      "$RUNUSER_BIN" -u "$tmp_import_owner" -- rm -f -- "$tmp_import_file" 2>/dev/null || rm -f -- "$tmp_import_file" 2>/dev/null || true
+    else
+      rm -f -- "$tmp_import_file" 2>/dev/null || true
+    fi
+    tmp_import_file=""
+    tmp_import_owner=""
+  fi
+}
+
+on_signal_cleanup() {
+  local sig_rc="$1"
+  trap - EXIT INT TERM HUP
+  cleanup_temp_import
+  exit "$sig_rc"
+}
+
+trap cleanup_temp_import EXIT
+trap 'on_signal_cleanup 130' INT
+trap 'on_signal_cleanup 143' TERM HUP
+
+# Dọn sạch file tạm và gỡ trap trước khi gọi wptt_quay_ve_menu (vì bên trong có thể dùng exec)
+safe_quay_ve_menu() {
+  local menu_id="${1:-}"
+  local exit_code="${2:-0}"
+  local wait_enter="${3:-}"
+  cleanup_temp_import
+  trap - EXIT INT TERM HUP
+  if [[ -n "$wait_enter" ]]; then
+    wptt_quay_ve_menu "$menu_id" "$exit_code" "$wait_enter"
+  else
+    wptt_quay_ve_menu "$menu_id" "$exit_code"
+  fi
+}
+
+lay_server_ipv4() {
+  if [[ -n "${WPTT_CACHED_SERVER_IP:-}" ]]; then
+    printf '%s' "$WPTT_CACHED_SERVER_IP"
+    return 0
+  fi
+
+  local ipv4_regex='(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)'
+  local detected_ip=""
+  detected_ip="$(curl -sf --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com 2>/dev/null | grep -Eo "$ipv4_regex" | head -n1 || true)"
+  if [[ -z "$detected_ip" ]]; then
+    detected_ip="$(curl -sf --connect-timeout 5 --max-time 10 https://checkip.amazonaws.com 2>/dev/null | grep -Eo "$ipv4_regex" | head -n1 || true)"
+  fi
+  printf '%s' "$detected_ip"
+}
+
 wptt_load_main_conf
-if [[ -z "$ngon_ngu" ]]; then
+if [[ -z "${ngon_ngu:-}" ]]; then
   ngon_ngu='vi'
 fi
 
-NAME=$1
-#chạy từ menu quản lý WordPress
-if [[ $NAME = "98" ]]; then
-  NAME=""
-fi
+menu_arg="${1:-}"
+NAME="${1:-}"
 
-#chạy từ menu quản lý cache
-if [[ $NAME = "99" ]]; then
+# Chạy từ menu quản lý WordPress (98) hoặc quản lý Cache (99)
+if [[ "$NAME" == "98" || "$NAME" == "99" ]]; then
   NAME=""
 fi
 
 tinh_nang_ten="auto import tối ưu plugin LiteSpeed Cache"
 
-check_menu_wptangtoc_active=$1
-if [[ $check_menu_wptangtoc_active = "98" ]]; then
+if [[ "$menu_arg" == "98" ]]; then
   echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   center_text "${C_BOLD_WHITE}Quản lý WordPress ➜ $tinh_nang_ten${C_RESET}"
   echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
-fi
-
-if [[ $check_menu_wptangtoc_active = "99" ]]; then
+elif [[ "$menu_arg" == "99" ]]; then
   echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   center_text "${C_BOLD_WHITE}Quản lý Cache ➜ $tinh_nang_ten${C_RESET}"
   echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 fi
 
-wptt_check_mariadb "${1:-}"
+wptt_check_mariadb "$menu_arg"
 
 if [[ -z "$NAME" ]]; then
+  # shellcheck source=/dev/null
   . /etc/wptt/tenmien --wp-all
   lua_chon_NAME "$tinh_nang_ten"
 fi
 
-if [[ $NAME = 'Tất cả website' ]]; then
-  tien_do='1'
-  #tong_so_web biến trong đó đuợc nạp từ thư viện tenmien
+if [[ "$NAME" == 'Tất cả website' ]]; then
+  wp_domains=()
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+    domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+    if [[ "$domain" == ?*.?* && -f "/usr/local/lsws/$domain/html/wp-load.php" ]]; then
+      wp_domains+=("$domain")
+    fi
+  done
 
-  if [[ -z "$tong_so_web" ]]; then
-    tong_so_web=0
-    for filepath in /etc/wptt/vhost/.*.conf; do
-      # Chỉ đếm nếu là file thực sự và không phải là file rác ..conf
-      [[ -f "$filepath" && "$filepath" != *"/..conf" ]] && ((tong_so_web++))
-    done
-  fi
+  tong_so_web="${#wp_domains[@]}"
 
   print_border_top
   center_text "${C_YELLOW}DASHBOARD THAO TÁC HÀNG LOẠT${C_RESET}"
@@ -78,64 +140,90 @@ if [[ $NAME = 'Tất cả website' ]]; then
   left_text "▪ Nhiệm vụ  : ${C_GREEN}${tinh_nang_ten}${C_RESET}" 2
   print_border_bot
 
-  for filepath in /etc/wptt/vhost/.*.conf; do
-    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+  if (( tong_so_web > 0 )); then
+    WPTT_CACHED_SERVER_IP="$(lay_server_ipv4)"
+    export WPTT_CACHED_SERVER_IP
+    export WPTT_BATCH_MODE="1"
 
-    domain="${filepath##*/}"
-    domain="${domain%.conf}"
-    domain="${domain#.}"
+    tien_do=1
+    for domain in "${wp_domains[@]}"; do
+      batch_msg="[ $tien_do / $tong_so_web ] cấu hình LSCache WP cho: $domain"
+      _runing "$batch_msg"
+      wptt_logs "START" "Thao tác hàng loạt: LSCACHE WP cho $domain"
 
-    if [[ "$domain" == ?*.?* ]]; then
-      path="/usr/local/lsws/$domain/html/wp-config.php"
-      if [[ -f "$path" ]]; then
-
-        _runing "[ $tien_do / $tong_so_web ] cấu hình LSCache WP cho: $domain"
-        wptt_logs "START" "Thao tác hàng loạt: LSCACHE WP cho $domain"
-        (/etc/wptt/wordpress/nhap-du-lieu-litespeed-wptangtoc "$domain" >/dev/null 2>&1)
+      if /etc/wptt/wordpress/nhap-du-lieu-litespeed-wptangtoc "$domain" >/dev/null 2>&1; then
+        _rundone "$batch_msg"
+        wptt_logs "INFO" "Thao tác hàng loạt: Đã LSCACHE WP thành công cho $domain"
+      else
         exit_status=$?
-        if [ "$exit_status" -eq 0 ]; then
-          _rundone "[ $tien_do / $tong_so_web ] cấu hình LSCache WP cho: $domain"
-          wptt_logs "INFO" "Thao tác hàng loạt: Đã LSCACHE WP thành công cho $domain"
-        else
-          _runloi "[ $tien_do / $tong_so_web ] cấu hình LSCache WP cho: $domain"
-          wptt_logs "ERROR" "Thao tác hàng loạt: Lỗi khi LSCACHE WP cho $domain (Mã lỗi: $exit_status)"
-        fi
-        ((tien_do++))
+        _runloi "$batch_msg"
+        wptt_logs "ERROR" "Thao tác hàng loạt: Lỗi khi LSCACHE WP cho $domain (Mã lỗi: $exit_status)"
       fi
-    fi
-  done
+      ((tien_do++))
+    done
 
-  wptt_quay_ve_menu "${1:-}" 0
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
+  fi
+
+  safe_quay_ve_menu "$menu_arg" 0
 fi
 
-if [[ "$NAME" = "0" || -z "$NAME" ]]; then
-  wptt_quay_ve_menu "${1:-}" 1
+if [[ "$NAME" == "0" || -z "$NAME" ]]; then
+  safe_quay_ve_menu "$menu_arg" 1
+fi
+
+# Validate chống Path Traversal trước khi ghép đường dẫn
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ || "$NAME" == *".."* ]]; then
+  echoDo "Tên miền không hợp lệ"
+  safe_quay_ve_menu "$menu_arg" 1
 fi
 
 pathcheck="/etc/wptt/vhost/.$NAME.conf"
 if [[ ! -f "$pathcheck" ]]; then
   echoDo "Tên miền không tồn tại trên hệ thống này"
-  wptt_quay_ve_menu "${1:-}" 1
+  safe_quay_ve_menu "$menu_arg" 1
 fi
 
-pathcheckwp="/usr/local/lsws/$NAME/html/wp-load.php"
+path="/usr/local/lsws/$NAME/html"
+pathcheckwp="$path/wp-load.php"
 if [[ ! -f "$pathcheckwp" ]]; then
   echoDo "Hệ thống xác nhận bạn không sử dụng WordPress"
   echoDo "Tính năng này chỉ có thể hoạt động trên WordPress"
-  wptt_quay_ve_menu "${1:-}" 1
+  safe_quay_ve_menu "$menu_arg" 1
 fi
 
 wptt_logs "INFO" "Import Litespeed By WPTANGTOC file cho website $NAME"
 
-if systemctl is-active --quiet valkey-server 2>/dev/null || systemctl is-active --quiet valkey 2>/dev/null || \
-   systemctl is-active --quiet keydb-server 2>/dev/null || systemctl is-active --quiet keydb 2>/dev/null || \
-   systemctl is-active --quiet redis-server 2>/dev/null || systemctl is-active --quiet redis 2>/dev/null; then
-  data_wptangtoc="wptangtoc-rs.data"
-else
-  data_wptangtoc="wptangtoc.data"
+# Nhận diện Object Cache daemon đang chạy
+ACTIVE_CACHE=""
+CLI_TOOL=""
+SOCKET_CANDIDATES=()
+
+if systemctl is-active --quiet valkey-server 2>/dev/null || systemctl is-active --quiet valkey 2>/dev/null; then
+  ACTIVE_CACHE="Valkey"
+  CLI_TOOL="valkey-cli"
+  SOCKET_CANDIDATES=("/run/valkey/valkey.sock" "/var/run/valkey/valkey.sock")
+elif systemctl is-active --quiet keydb-server 2>/dev/null || systemctl is-active --quiet keydb 2>/dev/null; then
+  ACTIVE_CACHE="KeyDB"
+  CLI_TOOL="keydb-cli"
+  SOCKET_CANDIDATES=("/run/keydb/keydb.sock" "/var/run/keydb/keydb.sock")
+elif systemctl is-active --quiet redis-server 2>/dev/null || systemctl is-active --quiet redis 2>/dev/null; then
+  ACTIVE_CACHE="Redis"
+  CLI_TOOL="redis-cli"
+  SOCKET_CANDIDATES=("/run/redis/redis.sock" "/var/run/redis/redis.sock" "/run/redis/redis-server.sock")
 fi
 
-path="/usr/local/lsws/$NAME/html"
+if [[ -n "$ACTIVE_CACHE" ]]; then
+  data_wptangtoc="/etc/wptt/wordpress/lscache-template/wptangtoc-rs.data"
+else
+  data_wptangtoc="/etc/wptt/wordpress/lscache-template/wptangtoc.data"
+fi
+
+if [[ ! -r "$data_wptangtoc" || ! -s "$data_wptangtoc" ]]; then
+  wptt_logs "ERROR" "Không tìm thấy hoặc file mẫu LSCache bị rỗng: $data_wptangtoc"
+  echoDo "Không tìm thấy file cấu hình mẫu: $data_wptangtoc"
+  safe_quay_ve_menu "$menu_arg" 1
+fi
 
 pluginsspeed=(
   wp-rocket
@@ -163,230 +251,275 @@ pluginsspeed=(
 )
 
 for plugintt in "${pluginsspeed[@]}"; do
-  pathcheckplugin3="/usr/local/lsws/$NAME/html/wp-content/plugins/$plugintt"
-  if [[ -d "$pathcheckplugin3" ]]; then
+  if [[ -d "$path/wp-content/plugins/$plugintt" ]]; then
     echo "Bạn đã sử dụng plugin $plugintt WordPress thì không nên kích hoạt LScache để tránh bị xung đột"
     echo "Nếu bạn muốn sử dụng Lscache WP thì hãy vui lòng xoá plugin $plugintt đi"
-    wptt_quay_ve_menu "${1:-}" 1 "enter"
+    safe_quay_ve_menu "$menu_arg" 1 "enter"
   fi
 done
 
 wptt_load_vhost_conf "$NAME"
 
-#Bắt buộc file thư viện phải chạy thành công (trả về exit code 0)
+if [[ -z "${User_name_vhost:-}" ]]; then
+  wptt_logs "ERROR" "Không xác định được User_name_vhost cho domain $NAME"
+  _runloi "Xác định tài khoản hệ thống của website $NAME"
+  safe_quay_ve_menu "$menu_arg" 1
+fi
+
+# shellcheck source=/dev/null
 if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
   wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
   _runloi "Không xác định được phiên bản PHP"
-  wptt_quay_ve_menu "${1:-}" 1
+  safe_quay_ve_menu "$menu_arg" 1
 fi
 
-#DOUBLE CHECK SAU KHI NẠP THƯ VIỆN
 if [[ -z "${phien_ban_php_domain_thuc_thi:-}" ]]; then
   wptt_logs "ERROR" "Biến phien_ban_php_domain_thuc_thi trả về rỗng sau khi nạp thư viện."
-  wptt_quay_ve_menu "${1:-}" 1
+  safe_quay_ve_menu "$menu_arg" 1
 fi
 
-pathcheckplugin="/usr/local/lsws/$NAME/html/wp-content/plugins/litespeed-cache"
-# Đóng gói lệnh WP-CLI thành một biến để tái sử dụng nhiều lần cho code sạch sẽ
-wp_cli=(/sbin/runuser -u $User_name_vhost -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp --path=$path)
+php_bin="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php"
+wp_cli=("$RUNUSER_BIN" -u "$User_name_vhost" -- "$php_bin" /usr/local/bin/wp "--path=$path")
+pathcheckplugin="$path/wp-content/plugins/litespeed-cache"
 
 # ====================================================================
 # TRƯỜNG HỢP 1: CHƯA CÓ PLUGIN TRÊN Ổ CỨNG (Cần Tải + Kích hoạt)
 # ====================================================================
 if [[ ! -d "$pathcheckplugin" ]]; then
-  _runing "Cài đặt & kích hoạt LiteSpeed Cache cho website $NAME"
+  install_task="Cài đặt & kích hoạt LiteSpeed Cache cho website $NAME"
+  _runing "$install_task"
 
-  # Thêm cờ --activate để tải xong là bật luôn
-  if "${wp_cli[@]}" plugin install litespeed-cache --activate >/dev/null 2>&1; then
-
-    if [[ -d "$pathcheckplugin" ]]; then
-      _rundone "Cài đặt & kích hoạt LiteSpeed Cache cho website $NAME"
-    else
-      _runloi "Cài đặt & kích hoạt LiteSpeed Cache cho website $NAME"
-      wptt_logs "ERROR" "Lỗi ảo: WP-CLI báo thành công nhưng không có thư mục tại $NAME"
-    fi
-
+  if "${wp_cli[@]}" plugin install litespeed-cache --activate >/dev/null 2>&1 && [[ -d "$pathcheckplugin" ]]; then
+    _rundone "$install_task"
   else
-    _runloi "Cài đặt & kích hoạt LiteSpeed Cache cho website $NAME"
-    wptt_logs "ERROR" "Lệnh tải LiteSpeed Cache thất bại cho website $NAME"
-    [[ -d "$pathcheckplugin" ]] && rm -rf "$pathcheckplugin" # Dọn rác nếu có
+    _runloi "$install_task"
+    wptt_logs "ERROR" "Lệnh tải/kích hoạt LiteSpeed Cache thất bại cho website $NAME"
+    [[ -d "$pathcheckplugin" ]] && "$RUNUSER_BIN" -u "$User_name_vhost" -- rm -rf -- "$pathcheckplugin" 2>/dev/null || true
+    safe_quay_ve_menu "$menu_arg" 1
   fi
 
 # ====================================================================
-# TRƯỜNG HỢP 2: PLUGIN ĐÃ NẰM TRÊN Ổ CỨNG (Cần kiểm tra trạng thái Bật/Tắt)
+# TRƯỜNG HỢP 2: PLUGIN ĐÃ NẰM TRÊN Ổ CỨNG (Kiểm tra trạng thái Bật/Tắt)
 # ====================================================================
 else
-  # Lệnh wp plugin is-active trả về 0 nếu đang bật, trả về 1 nếu đang tắt
   if ! "${wp_cli[@]}" plugin is-active litespeed-cache >/dev/null 2>&1; then
-    _runing "Bật lại plugin LiteSpeed Cache (đang bị tắt) cho website $NAME"
+    activate_task="Bật lại plugin LiteSpeed Cache (đang bị tắt) cho website $NAME"
+    _runing "$activate_task"
 
-    # Ép kích hoạt lại plugin
     if "${wp_cli[@]}" plugin activate litespeed-cache >/dev/null 2>&1; then
-      _rundone "Bật lại plugin LiteSpeed Cache (đang bị tắt) cho website $NAME"
+      _rundone "$activate_task"
       wptt_logs "INFO" "Đã kích hoạt thành công LiteSpeed Cache cho $NAME (trước đó bị tắt)"
     else
-      _runloi "Bật lại plugin LiteSpeed Cache (đang bị tắt) cho website $NAME"
+      _runloi "$activate_task"
       wptt_logs "ERROR" "Không thể kích hoạt LiteSpeed Cache cho $NAME. Mã nguồn plugin có thể bị hỏng!"
+      safe_quay_ve_menu "$menu_arg" 1
     fi
-
   else
-    # Mọi thứ hoàn hảo: Đã có thư mục + Đang Active
     wptt_logs "INFO" "Plugin LiteSpeed Cache đã cài và ĐANG BẬT trên $NAME. Bỏ qua."
   fi
 fi
 
-_runing "Cấu hình tối ưu theo cách khuyến nghị của Gia Tuấn cho website $NAME"
+opt_task="Cấu hình tối ưu theo cách khuyến nghị của Gia Tuấn cho website $NAME"
+_runing "$opt_task"
 
-if [[ -d "$pathcheckplugin" ]]; then
-  ip=$(curl -skf --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)' || curl -skf --connect-timeout 5 --max-time 10 https://checkip.amazonaws.com | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)')
+ip="$(lay_server_ipv4)"
 
-  if [[ ! -L /usr/local/lsws/"${NAME:?}"/html/wp-config.php ]]; then #tránh thực thi nếu wp config.php là symlink
-    [[ -f /usr/local/lsws/"${NAME:?}"/html/wp-config.php ]] && "${wp_cli[@]}" config delete WP_CACHE --path="/usr/local/lsws/${NAME:?}/html" --quiet
+# Kiểm tra site có đang dùng plugin Redis bên thứ ba hay không để tránh xóa nhầm drop-in object-cache.php
+has_external_redis_plugin=0
+if [[ -d "$path/wp-content/plugins/redis-cache" || -d "$path/wp-content/plugins/wp-redis" ]]; then
+  has_external_redis_plugin=1
+fi
+
+# Dọn cache cũ bằng chính user của vhost để chặn Symlink Attack
+"$RUNUSER_BIN" -u "$User_name_vhost" -- rm -rf -- "$path/wp-content/cache" 2>/dev/null || true
+if (( has_external_redis_plugin == 0 )); then
+  "$RUNUSER_BIN" -u "$User_name_vhost" -- rm -f -- "$path/wp-content/object-cache.php" 2>/dev/null || true
+fi
+
+# ====================================================================
+# TẠO FILE TẠM TRONG KHÔNG GIAN VHOST TỪ STDIN CỦA ROOT & IMPORT
+# (Giữ nguyên /etc/wptt ở quyền 700, tương thích open_basedir & SELinux)
+# ====================================================================
+tmp_import_owner="$User_name_vhost"
+if ! tmp_import_file="$(
+  "$RUNUSER_BIN" -u "$User_name_vhost" -- /bin/sh -c '
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    umask 077
+    tmp_f="$(mktemp "$1/.wptt-lscache-XXXXXX.data")" || exit 1
+    if ! cat > "$tmp_f"; then
+      rm -f -- "$tmp_f"
+      exit 1
+    fi
+    printf "%s" "$tmp_f"
+  ' _ "$path/wp-content" < "$data_wptangtoc"
+)"; then
+  _runloi "$opt_task"
+  wptt_logs "ERROR" "Không thể khởi tạo file tạm import LSCache trong $path/wp-content cho $NAME"
+  safe_quay_ve_menu "$menu_arg" 1
+fi
+
+if ! "${wp_cli[@]}" litespeed-option import "$tmp_import_file" >/dev/null 2>&1; then
+  _runloi "$opt_task"
+  wptt_logs "ERROR" "Lệnh wp litespeed-option import thất bại cho website $NAME (file mẫu: $data_wptangtoc)"
+  safe_quay_ve_menu "$menu_arg" 1
+fi
+
+# Xóa ngay file tạm sau khi import xong
+cleanup_temp_import
+
+# Đảm bảo hằng số WP_CACHE luôn được bật trong wp-config.php
+if [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]]; then
+  "${wp_cli[@]}" config set WP_CACHE true --raw --type=constant --quiet >/dev/null 2>&1 || true
+fi
+
+# ==============================================================================
+# NHẬN DIỆN ENGINE OBJECT CACHE & PING KIỂM TRA KẾT NỐI THỰC TẾ
+# ==============================================================================
+raw_master_pass=""
+if [[ -n "${REDIS_MASTER_PASS:-}" ]]; then
+  raw_master_pass="$(wptt_giai_ma "$REDIS_MASTER_PASS")"
+fi
+
+SOCKET_PATH=""
+for sock_item in ${SOCKET_CANDIDATES[@]+"${SOCKET_CANDIDATES[@]}"}; do
+  if [[ -S "$sock_item" ]]; then
+    SOCKET_PATH="$sock_item"
+    break
   fi
+done
 
-  rm -rf /usr/local/lsws/"${NAME:?}"/html/wp-content/cache
-  [[ -f /usr/local/lsws/"${NAME:?}"/html/wp-content/object-cache.php ]] && rm -f /usr/local/lsws/"${NAME:?}"/html/wp-content/object-cache.php
+PING_CMD=()
+OBJ_HOST=""
+OBJ_PORT="0"
 
-  cd "$path" && wget -q --timeout=15 --tries=3 https://wptangtoc.com/share/$data_wptangtoc
-
-  if [[ ! -f $path/$data_wptangtoc ]]; then
-    URL_GITHUB_DATA_Litespeed_cache_plugin="https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/main/$data_wptangtoc"
-    cd "$path" && wget -q --timeout=15 --tries=3 "$URL_GITHUB_DATA_Litespeed_cache_plugin"
-  fi
-
-  /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp plugin activate litespeed-cache --path="$path" >/dev/null 2>&1
-  /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option import $data_wptangtoc --path="$path" >/dev/null 2>&1
-  /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp option patch update litespeed.conf.server_ip "$ip" --path="$path" >/dev/null 2>&1
-
-  if grep -q "Ubuntu" /etc/*release 2>/dev/null; then
-    duong_dan_config_redis="/etc/redis/redis.conf"
-    duong_path_memcached_config="/etc/memcached.conf"
-  else
-    duong_dan_config_redis="/etc/redis.conf"
-    duong_path_memcached_config="/etc/sysconfig/memcached"
-  fi
-
-  # ==============================================================================
-  # NHẬN DIỆN ENGINE & CHUẨN BỊ LỆNH PING CÓ ACL
-  # ==============================================================================
-  # Giải mã Master Pass để dùng cho lệnh PING vượt ải bảo mật
-  raw_master_pass=""
-  [[ -n "$REDIS_MASTER_PASS" ]] && raw_master_pass=$(wptt_giai_ma "$REDIS_MASTER_PASS")
-
-  # Tối ưu: Bổ sung check cả hậu tố -server cho chính xác tuyệt đối
-  if systemctl is-active --quiet valkey-server 2>/dev/null || systemctl is-active --quiet valkey 2>/dev/null; then
-    ACTIVE_CACHE="Valkey"
-    CLI_TOOL="valkey-cli"
-    SOCKET_PATH="/var/run/valkey/valkey.sock"
-  elif systemctl is-active --quiet keydb-server 2>/dev/null || systemctl is-active --quiet keydb 2>/dev/null; then
-    ACTIVE_CACHE="KeyDB"
-    CLI_TOOL="keydb-cli"
-    SOCKET_PATH="/var/run/keydb/keydb.sock"
-  elif systemctl is-active --quiet redis-server 2>/dev/null || systemctl is-active --quiet redis 2>/dev/null; then
-    ACTIVE_CACHE="Redis"
-    CLI_TOOL="redis-cli"
-    SOCKET_PATH="/var/run/redis/redis.sock"
-  fi
-
-  # SỬ DỤNG MẢNG (ARRAY) & REDISCLI_AUTH CHO LỆNH PING: Tránh lộ mật khẩu qua ps
-  PING_CMD=()
-  if [[ -n "${CLI_TOOL:-}" ]]; then
-    if [[ -S "${SOCKET_PATH:-}" ]]; then
-      if [[ -n "$raw_master_pass" ]]; then
-        PING_CMD=(env "REDISCLI_AUTH=${raw_master_pass}" "$CLI_TOOL" "-s" "$SOCKET_PATH" "--no-auth-warning" "ping")
-      else
-        PING_CMD=("$CLI_TOOL" "-s" "$SOCKET_PATH" "ping")
-      fi
+if [[ -n "$CLI_TOOL" ]] && command -v "$CLI_TOOL" >/dev/null 2>&1; then
+  if [[ -n "$SOCKET_PATH" ]]; then
+    OBJ_HOST="$SOCKET_PATH"
+    OBJ_PORT="0"
+    if [[ -n "$raw_master_pass" ]]; then
+      PING_CMD=(env "REDISCLI_AUTH=${raw_master_pass}" "$CLI_TOOL" "-s" "$SOCKET_PATH" "--no-auth-warning" "ping")
     else
-      # Fallback nếu ai đó lỡ cấu hình TCP thủ công
-      if [[ -n "$raw_master_pass" ]]; then
-        PING_CMD=(env "REDISCLI_AUTH=${raw_master_pass}" "$CLI_TOOL" "--no-auth-warning" "ping")
-      else
-        PING_CMD=("$CLI_TOOL" "ping")
-      fi
+      PING_CMD=("$CLI_TOOL" "-s" "$SOCKET_PATH" "ping")
+    fi
+  else
+    # Fallback nếu cấu hình chạy qua TCP 127.0.0.1:6379
+    OBJ_HOST="127.0.0.1"
+    OBJ_PORT="6379"
+    if [[ -n "$raw_master_pass" ]]; then
+      PING_CMD=(env "REDISCLI_AUTH=${raw_master_pass}" "$CLI_TOOL" "-h" "127.0.0.1" "-p" "6379" "--no-auth-warning" "ping")
+    else
+      PING_CMD=("$CLI_TOOL" "-h" "127.0.0.1" "-p" "6379" "ping")
     fi
   fi
+fi
 
-  cache_ping_ok=0
-  if (( ${#PING_CMD[@]} > 0 )) && [[ "$("${PING_CMD[@]}" 2>/dev/null | tr -d '\r')" == "PONG" ]]; then
+cache_ping_ok=0
+if (( ${#PING_CMD[@]} > 0 )); then
+  ping_reply="$("${PING_CMD[@]}" 2>/dev/null | tr -d '\r' || true)"
+  if [[ "$ping_reply" == "PONG" ]]; then
     cache_ping_ok=1
   fi
-
-  # KÍCH HOẠT VÀ NẠP CẤU HÌNH LSCache
-  if (( cache_ping_ok == 1 )); then
-    if [[ -f "$path"/wp-content/.litespeed_conf.dat ]]; then
-      rm -f "$path"/wp-content/.litespeed_conf.dat #phải xóa cái này nếu có để tạo lại object cache, file cũ có thể userr nó khg chuẩn phải clear tái tạo chuẩn xác
-    fi
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-port 0 --path="$path" >/dev/null 2>&1
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object true --path="$path" >/dev/null 2>&1
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-kind 1 --path="$path" >/dev/null 2>&1
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-host "$SOCKET_PATH" --path="$path" >/dev/null 2>&1
-
-    if [[ -n "$REDIS_MASTER_PASS" ]]; then # Xác định có sử dụng ACL
-      pass_show=$(wptt_giai_ma "$redis_acl_pass")
-      if [[ -n "$redis_acl_user" && -n "$pass_show" ]]; then
-        /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-user "$redis_acl_user" --path="$path" >/dev/null 2>&1
-        /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-pswd "$pass_show" --path="$path" >/dev/null 2>&1
-        /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-db_id "$redis_db_id" --path="$path" >/dev/null 2>&1
-      fi
-    fi
-
-  else
-    if [[ -f $duong_path_memcached_config ]]; then #nếu như memcached đã được cài, mà redis/valkey/keydb không support thì sẽ triển khai memcached
-      /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-port 0 --path="$path" >/dev/null 2>&1
-      /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object true --path="$path" >/dev/null 2>&1
-      /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-host /var/run/memcached/memcached.sock --path="$path" >/dev/null 2>&1
-      /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-kind '' --path="$path" >/dev/null 2>&1
-    fi
-  fi
-
-  if (( cache_ping_ok == 1 )) || [[ -f $duong_path_memcached_config ]]; then #kiểm tra xem thực redis/valkey/keydb có hoạt động cái nào không
-    if [[ -f /usr/local/lsws/$NAME/html/wp-config.php && ! -L /usr/local/lsws/$NAME/html/wp-config.php ]]; then
-      if ! grep -q "WP_CACHE_KEY_SALT" /usr/local/lsws/"$NAME"/html/wp-config.php; then
-        sed -i "/define( 'WP_CACHE_KEY_SALT'/d" /usr/local/lsws/"$NAME"/html/wp-config.php && sed -i "/^define( 'NONCE_SALT'/a define( 'WP_CACHE_KEY_SALT', '$NAME' );" /usr/local/lsws/"$NAME"/html/wp-config.php
-        chown "${User_name_vhost}:${User_name_vhost}" "/usr/local/lsws/$NAME/html/wp-config.php" 2>/dev/null || true
-        /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp config shuffle-salts WP_CACHE_KEY_SALT --force --path=/usr/local/lsws/"$NAME"/html >/dev/null 2>&1
-      fi
-    fi
-  fi
-
-  if (( cache_ping_ok == 0 )) && [[ ! -f $duong_path_memcached_config ]]; then
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object false --path="$path" >/dev/null 2>&1
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object-host '' --path="$path" >/dev/null 2>&1
-  fi
-
-  if [[ -d /usr/local/lsws/$NAME/html/wp-content/plugins/redis-cache || -d /usr/local/lsws/$NAME/html/wp-content/plugins/wp-redis ]]; then
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp litespeed-option set object false --path="$path" >/dev/null 2>&1
-  fi
-
-  if [[ -d /usr/local/lsws/$NAME/html/wp-content/plugins/wptangtoc && ! -L /usr/local/lsws/"$NAME"/html/wp-config.php ]]; then
-    sed -i "/LITESPEED_NO_PAGEOPTM/d" /usr/local/lsws/"$NAME"/html/wp-config.php
-    sed -i "/<?php/a define('LITESPEED_NO_PAGEOPTM', true);" /usr/local/lsws/"$NAME"/html/wp-config.php
-    sed -i "/LITESPEED_NO_LAZY/d" /usr/local/lsws/"$NAME"/html/wp-config.php
-    sed -i "/<?php/a define('LITESPEED_NO_LAZY', true);" /usr/local/lsws/"$NAME"/html/wp-config.php
-    sed -i "/LITESPEED_NO_OPTM/d" /usr/local/lsws/"$NAME"/html/wp-config.php
-    sed -i "/<?php/a define('LITESPEED_NO_OPTM', true);" /usr/local/lsws/"$NAME"/html/wp-config.php
-    chown "${User_name_vhost}:${User_name_vhost}" "/usr/local/lsws/$NAME/html/wp-config.php" 2>/dev/null || true
-    /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp option patch update litespeed.conf.media-iframe_lazy '' --path=/usr/local/lsws/"$NAME"/html 2>/dev/null
-  fi
-
-  rm -f ${data_wptangtoc:?}
-  /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp rewrite flush --path="$path" >/dev/null 2>&1
-
-  #xoá opcache
-
-  if ! declare -F wptt_xoa_opcache >/dev/null 2>&1; then
-    . /etc/wptt/cache/lib-opcache-clear
-  fi
-
-  wptt_xoa_opcache "$NAME" || true
-
-  wptt_smart_reload_lsws >/dev/null 2>&1
-  _rundone "Cấu hình tối ưu theo cách khuyến nghị của Gia Tuấn cho website $NAME"
 fi
+
+memcached_sock=""
+if systemctl is-active --quiet memcached 2>/dev/null; then
+  for mc_sock in "/run/memcached/memcached.sock" "/var/run/memcached/memcached.sock"; do
+    if [[ -S "$mc_sock" ]]; then
+      memcached_sock="$mc_sock"
+      break
+    fi
+  done
+fi
+
+# Gom tất cả tùy chọn LSCache để nạp trong 1 tiến trình PHP duy nhất (không lộ password trên ps)
+lscache_opts=()
+if [[ -n "$ip" ]]; then
+  lscache_opts+=("server_ip" "$ip")
+fi
+
+if (( has_external_redis_plugin == 1 )); then
+  lscache_opts+=("object" "false")
+elif (( cache_ping_ok == 1 )); then
+  "$RUNUSER_BIN" -u "$User_name_vhost" -- rm -f -- "$path/wp-content/.litespeed_conf.dat" 2>/dev/null || true
+  lscache_opts+=(
+    "object" "true"
+    "object-kind" "1"
+    "object-host" "$OBJ_HOST"
+    "object-port" "$OBJ_PORT"
+  )
+
+  if [[ -n "${REDIS_MASTER_PASS:-}" && -n "${redis_acl_pass:-}" ]]; then
+    pass_show="$(wptt_giai_ma "$redis_acl_pass")"
+    if [[ -n "${redis_acl_user:-}" && -n "$pass_show" ]]; then
+      lscache_opts+=(
+        "object-user" "$redis_acl_user"
+        "object-pswd" "$pass_show"
+        "object-db_id" "${redis_db_id:-0}"
+      )
+    fi
+  fi
+elif [[ -n "$memcached_sock" ]]; then
+  "$RUNUSER_BIN" -u "$User_name_vhost" -- rm -f -- "$path/wp-content/.litespeed_conf.dat" 2>/dev/null || true
+  lscache_opts+=(
+    "object" "true"
+    "object-kind" "0"
+    "object-host" "$memcached_sock"
+    "object-port" "0"
+  )
+else
+  lscache_opts+=(
+    "object" "false"
+    "object-host" ""
+  )
+fi
+
+if [[ -d "$path/wp-content/plugins/wptangtoc" && -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]]; then
+  "${wp_cli[@]}" config set LITESPEED_NO_PAGEOPTM true --raw --type=constant --quiet >/dev/null 2>&1 || true
+  "${wp_cli[@]}" config set LITESPEED_NO_LAZY true --raw --type=constant --quiet >/dev/null 2>&1 || true
+  "${wp_cli[@]}" config set LITESPEED_NO_OPTM true --raw --type=constant --quiet >/dev/null 2>&1 || true
+  lscache_opts+=("media-iframe_lazy" "false")
+fi
+
+if (( ${#lscache_opts[@]} > 0 )); then
+  printf '%s\0' "${lscache_opts[@]}" | "${wp_cli[@]}" eval '
+    $raw = stream_get_contents(STDIN);
+    $parts = explode("\0", $raw);
+    array_pop($parts);
+    for ($i = 0, $n = count($parts); $i + 1 < $n; $i += 2) {
+        WP_CLI::run_command(array("litespeed-option", "set", $parts[$i], $parts[$i + 1]));
+    }
+  ' >/dev/null 2>&1 || wptt_logs "WARN" "Một số tùy chọn phụ LSCache không thể cập nhật trên $NAME"
+fi
+unset pass_show raw_master_pass lscache_opts
+
+# Sinh WP_CACHE_KEY_SALT độc nhất chống đụng độ Object Cache giữa các site
+if (( cache_ping_ok == 1 )) || [[ -n "$memcached_sock" ]] || (( has_external_redis_plugin == 1 )); then
+  if [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]]; then
+    if ! "${wp_cli[@]}" config has WP_CACHE_KEY_SALT --type=constant >/dev/null 2>&1; then
+      "${wp_cli[@]}" config set WP_CACHE_KEY_SALT "$NAME" --type=constant --quiet >/dev/null 2>&1 || true
+      "${wp_cli[@]}" config shuffle-salts WP_CACHE_KEY_SALT --force --quiet >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+"${wp_cli[@]}" rewrite flush >/dev/null 2>&1 || true
+
+# Xoá OPcache
+if ! declare -F wptt_xoa_opcache >/dev/null 2>&1; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/cache/lib-opcache-clear
+fi
+wptt_xoa_opcache "$NAME" || true
+
+# Nếu đang chạy trong vòng lặp hàng loạt thì để tiến trình cha reload OLS 1 lần ở cuối
+if [[ "${WPTT_BATCH_MODE:-0}" != "1" ]]; then
+  wptt_smart_reload_lsws >/dev/null 2>&1 || true
+fi
+
+_rundone "$opt_task"
 
 print_border_top
 center_text "Phần mềm phát triển bởi: Gia Tuấn"
 print_border_bot
 
-wptt_quay_ve_menu "${1:-}" 0
+safe_quay_ve_menu "$menu_arg" 0

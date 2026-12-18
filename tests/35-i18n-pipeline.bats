@@ -393,3 +393,74 @@ PY
   wptt_assert_status 0
   wptt_assert_output_contains "EDGE_OK=6"
 }
+
+@test "i18n 8. [vi_ascii Offline Pack] Chuyển đổi vi <-> vi_ascii <-> en 100% offline, bảo toàn norm_vn/strip_vn và hoàn tác từng byte" {
+  local fake_wptt="$TEST_TMP/etc-wptt"
+  local fake_user="$TEST_TMP/etc-wptt-user"
+  local fake_bin="$TEST_TMP/usr-bin"
+  mkdir -p "$fake_wptt/tmp" "$fake_wptt/lang" "$fake_user" "$fake_bin"
+
+  [[ -f "$REPO_ROOT/tool-wptangtoc-ols/lang/vi_ascii.pack.gz" ]]
+
+  # Đảm bảo không còn lệnh sed -i khử dấu phá hủy mã nguồn trong lang/ và các trình cập nhật
+  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-set-lang-vi-khong-dau"
+  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update"
+  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
+  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update-wptangtoc-ols"
+  grep -q 'wptt-switch-lang "vi_ascii"' "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-set-lang-vi-khong-dau"
+
+  sed -e "s|/etc/wptt/tmp|$fake_wptt/tmp|g" \
+      -e "s|/var/log/wptangtoc-ols.log|$fake_wptt/test.log|g" \
+      "$REPO_ROOT/tool-wptangtoc-ols/core-functions" >"$fake_wptt/core-functions"
+  sed "s|/etc/wptt|$fake_wptt|g" "$REPO_ROOT/tool-wptangtoc-ols/echo-color" >"$fake_wptt/echo-color"
+  cp "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-switch-lang" "$fake_wptt/lang/wptt-switch-lang"
+  cp "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-apply-lang" "$fake_wptt/lang/wptt-apply-lang"
+  cp "$REPO_ROOT/tool-wptangtoc-ols/lang/vi_ascii.pack.gz" "$fake_wptt/lang/vi_ascii.pack.gz"
+  cp "$REPO_ROOT/tool-wptangtoc-ols/search-wptangtoc" "$fake_wptt/search-wptangtoc"
+  cp "$REPO_ROOT/tool-wptangtoc-ols/wptangtoc" "$fake_bin/wptangtoc"
+  chmod +x "$fake_wptt/lang/wptt-switch-lang" "$fake_wptt/lang/wptt-apply-lang" "$fake_wptt/search-wptangtoc" "$fake_bin/wptangtoc"
+
+  cp "$fake_wptt/search-wptangtoc" "$TEST_TMP/search-wptangtoc.orig"
+  cp "$fake_bin/wptangtoc" "$TEST_TMP/wptangtoc.orig"
+
+  cat >"$fake_wptt/.wptt.conf" <<'CONF'
+version_wptangtoc_ols=8.5.1
+ngon_ngu=vi
+CONF
+
+  # 1. Chuyển sang vi_ascii offline
+  run env WPTT_BASE_DIR="$fake_wptt" WPTT_USER_DIR="$fake_user" WPTT_BIN_DIR="$fake_bin" \
+    WPTT_CONF_FILE="$fake_wptt/.wptt.conf" WPTT_SECURE_TMP="$fake_wptt/tmp" WPTT_LOG_FILE="$fake_wptt/test.log" \
+    bash "$fake_wptt/lang/wptt-switch-lang" "vi_ascii"
+  wptt_assert_status 0
+
+  grep -qxE "ngon_ngu=('vi_ascii'|vi_ascii)" "$fake_wptt/.wptt.conf"
+  ! grep -q '^khong_dau_vi_ngon_ngu=' "$fake_wptt/.wptt.conf"
+  [[ "$(cat "$fake_wptt/lang/.applied_lang")" == "vi_ascii" ]]
+
+  # UI trong search-wptangtoc và /usr/bin/wptangtoc đã bỏ dấu
+  grep -qF 'Vui long cai fzf thi moi su dung duoc tinh nang nay' "$fake_wptt/search-wptangtoc"
+  grep -qF '"Quan ly WordPress"' "$fake_bin/wptangtoc"
+  # Logic regex bảng dấu tiếng Việt trong search-wptangtoc PHẢI còn nguyên vẹn
+  grep -qF 'gsub(/à|á|ả|ã|ạ|ă|ằ|ắ|ẳ|ẵ|ặ|â|ầ|ấ|ẩ|ẫ|ậ|À|Á|Ả|Ã|Ạ|Ă|Ằ|Ắ|Ẳ|Ẵ|Ặ|Â|Ầ|Ấ|Ẩ|Ẫ|Ậ/, "a", s)' "$fake_wptt/search-wptangtoc"
+  grep -qF 'gsub(/đ|Đ/, "d", s)' "$fake_wptt/search-wptangtoc"
+
+  # 2. Chuyển tiếp từ vi_ascii sang en offline (phải hoàn tác vi_ascii rồi áp en thành công)
+  cp "$REPO_ROOT/tool-wptangtoc-ols/lang/en.pack.gz" "$fake_wptt/lang/en.pack.gz"
+  run env WPTT_BASE_DIR="$fake_wptt" WPTT_USER_DIR="$fake_user" WPTT_BIN_DIR="$fake_bin" \
+    WPTT_CONF_FILE="$fake_wptt/.wptt.conf" WPTT_SECURE_TMP="$fake_wptt/tmp" WPTT_LOG_FILE="$fake_wptt/test.log" \
+    bash "$fake_wptt/lang/wptt-switch-lang" "en"
+  wptt_assert_status 0
+  grep -qF 'Please install fzf to use this feature' "$fake_wptt/search-wptangtoc"
+  [[ "$(cat "$fake_wptt/lang/.applied_lang")" == "en" ]]
+
+  # 3. Chuyển ngược về vi 100% offline -> khôi phục nguyên bản từng byte (không cần mạng / wptt-update2)
+  run env WPTT_BASE_DIR="$fake_wptt" WPTT_USER_DIR="$fake_user" WPTT_BIN_DIR="$fake_bin" \
+    WPTT_CONF_FILE="$fake_wptt/.wptt.conf" WPTT_SECURE_TMP="$fake_wptt/tmp" WPTT_LOG_FILE="$fake_wptt/test.log" \
+    bash "$fake_wptt/lang/wptt-switch-lang" "vi"
+  wptt_assert_status 0
+
+  cmp -s "$TEST_TMP/search-wptangtoc.orig" "$fake_wptt/search-wptangtoc"
+  cmp -s "$TEST_TMP/wptangtoc.orig" "$fake_bin/wptangtoc"
+  [[ ! -e "$fake_wptt/lang/.applied_lang" ]]
+}

@@ -1,143 +1,1153 @@
 #!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @since: 2026
+# @description: Chặn truy cập trực tiếp qua IP (Anti IP-Scan) bằng Static Sinkhole VHost
 
 function huong_dan() {
   cat <<'EOF'
   Tính năng Chặn truy cập trực tiếp qua IP ngăn người dùng và bot mở website bằng địa chỉ http://IP hoặc https://IP của máy chủ thay vì truy cập qua tên miền hợp lệ.
 
   Mục đích chính và lợi ích bảo mật:
-  * Chống bot dò quét tự động: Hàng loạt bot độc hại liên tục quét các dải IP công cộng để tìm lỗ hổng trên máy chủ web. Khi chặn truy cập trực tiếp qua IP, máy chủ sẽ từ chối phản hồi nội dung website, giúp ẩn mình tốt hơn và giảm đáng kể tải CPU/băng thông rác.
-  * Ngăn chặn tấn công Host Header Injection: Vô hiệu hóa các yêu cầu gửi trực tiếp vào IP kèm tiêu đề tên miền [Host header] giả mạo nhờ quy tắc mặc định từ chối mọi tên miền không hợp lệ.
-  * Bảo vệ các website đang phát triển và tránh trùng lặp nội dung SEO: Ngăn người lạ truy cập nhầm vào website chưa trỏ tên miền và tránh việc công cụ tìm kiếm lập chỉ mục địa chỉ IP thay vì tên miền chính thức.
+- Chống bot dò quét tự động: Hàng loạt bot độc hại liên tục quét các dải IP công cộng để tìm lỗ hổng trên máy chủ web. Khi chặn truy cập trực tiếp qua IP, máy chủ sẽ từ chối phản hồi nội dung website, giúp ẩn mình tốt hơn và giảm đáng kể tải CPU/băng thông rác.
+- Ngăn chặn tấn công Host Header Injection: Vô hiệu hóa các yêu cầu gửi trực tiếp vào IP kèm tiêu đề tên miền [Host header] giả mạo nhờ quy tắc mặc định từ chối mọi tên miền không hợp lệ.
+- Bảo vệ các website đang phát triển và tránh trùng lặp nội dung SEO: Ngăn người lạ truy cập nhầm vào website chưa trỏ tên miền và tránh việc công cụ tìm kiếm lập chỉ mục địa chỉ IP thay vì tên miền chính thức.
+
+  Tham số CLI hỗ trợ:
+- on | off    : Bật hoặc tắt nhanh không cần hỏi xác nhận.
+- --status    : Kiểm tra trạng thái rào chắn IP hiện tại.
+- --dry-run   : Mô phỏng các thay đổi sẽ thực hiện mà không ghi xuống đĩa.
 EOF
 }
 
-. /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UX
-wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
+set -Eeuo pipefail
+export PATH="/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
 
-clear
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_YELLOW}ADD-ONS ➜ Ngăn chặn truy cập trực tiếp qua IP (Anti IP-Scan)${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-
-PATH='/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin'
-
-_runing "Định vị địa chỉ IP Public của máy chủ"
-ip=$(curl -sf --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)' || curl -sf --connect-timeout 5 --max-time 10 https://checkip.amazonaws.com | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)')
-
-if [[ -z "$ip" ]]; then
-  _runloi "Định vị địa chỉ IP Public của máy chủ"
-  echo -e "${C_RED}Lỗi: Vui lòng kiểm tra lại kết nối mạng của máy chủ.${C_RESET}\n"
-  wptt_quay_ve_menu "${1:-}" 1
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null || true
 fi
-_rundone "Định vị địa chỉ IP Public của máy chủ"
-echo -e "${C_GREEN:-}Nhận diện IP Máy chủ: $ip${C_RESET:-}"
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  set +u
+  wptt_load_main_conf 2>/dev/null || true
+  set -u
+fi
+: "${ngon_ngu:=vi}"
+: "${MARGIN:=}"
 
-# ==============================================================================
-# KIỂM TRA TRẠNG THÁI (ĐÃ CÀI ĐẶT HAY CHƯA)
-# ==============================================================================
-IS_INSTALLED=0
-if [[ -d "/usr/local/lsws/$ip/html" ]] || grep -q "$ip $ip" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
-  IS_INSTALLED=1
+if [[ -r /etc/wptt/echo-color ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/echo-color 2>/dev/null || true
 fi
 
-if [[ $IS_INSTALLED -eq 1 ]]; then
-  # ------------------------------------------------------------------------------
-  # KỊCH BẢN 1: ĐÃ CÀI ĐẶT -> CHỨC NĂNG GỠ BỎ (UNINSTALL)
-  # ------------------------------------------------------------------------------
-  echo -e "\n${C_YELLOW}THÔNG BÁO: Máy chủ đang được BẢO VỆ (Tính năng chặn IP đang Bật).${C_RESET}"
-  echo -en "${C_CYAN}➜ Bạn có muốn TẮT (Gỡ bỏ) lớp rào chắn này không? [y/N]: ${C_RESET}"
-  read -r confirm_uninstall
+: "${C_RED:=\033[1;31m}"
+: "${C_GREEN:=\033[1;32m}"
+: "${C_YELLOW:=\033[1;33m}"
+: "${C_CYAN:=\033[1;36m}"
+: "${C_BOLD_WHITE:=\033[1;37m}"
+: "${C_RESET:=\033[0m}"
 
-  if [[ "$confirm_uninstall" =~ ^[Yy]$ ]]; then
-    echo ""
-    _runing "Gỡ bỏ cấu hình rào chắn IP ($ip)"
+if ! declare -F _runing >/dev/null 2>&1; then
+  _runing() { printf '[...] %s\n' "$1"; }
+  _rundone() { printf '[OK]  %s\n' "$1"; }
+  _runloi() { printf '[ERR] %s\n' "$1" >&2; }
+fi
+if ! declare -F center_text >/dev/null 2>&1; then
+  center_text() { printf '%b\n' "$1"; }
+  left_text() { printf '  %b\n' "$1"; }
+fi
 
-    # Mở khóa file .htaccess để có thể xóa
-    chattr -i "/usr/local/lsws/$ip/html/.htaccess" >/dev/null 2>&1
+# ==============================================================================
+# HẰNG SỐ & QUẢN LÝ DỌN DẸP TÀI NGUYÊN (TRAP)
+# ==============================================================================
+readonly OLS_DIR="/usr/local/lsws"
+readonly OLS_BIN="${OLS_DIR}/bin/openlitespeed"
+readonly OLS_CTRL="${OLS_DIR}/bin/lswsctrl"
+readonly HTTPD_CONF="${OLS_DIR}/conf/httpd_config.conf"
+readonly VHOSTS_BASE="${OLS_DIR}/conf/vhosts"
+readonly SSL_SELF_BASE="/etc/wptt-ssl-tu-ky"
+readonly STATE_DIR="/etc/wptt/cau-hinh"
+readonly STATE_FILE="${STATE_DIR}/ip-scan-block.conf"
+readonly WPTT_TMP_BASE="/etc/wptt/tmp"
 
-    # Xóa toàn bộ thư mục và cấu hình Vhost của IP
+TMP_WORK_DIR=""
+CURRENT_TASK=""
+MENU_ROUTE=""
+CLI_ACTION=""
+DRY_RUN=0
+WPTT_OLS_TEST_ERR=""
 
-    if [[ -n "$ip" ]]; then
-      rm -rf "/usr/local/lsws/${ip:?}"
-      rm -rf "/usr/local/lsws/conf/vhosts/${ip:?}"
-      rm -rf /home/"${ip:?}"
-      rm -rf /wptangtoc-ols/"${ip:?}"
+_wptt_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "${CURRENT_TASK:-}" ]]; then
+    _runloi "$CURRENT_TASK" || true
+    CURRENT_TASK=""
+  fi
+  if [[ -n "${TMP_WORK_DIR:-}" && -d "$TMP_WORK_DIR" ]]; then
+    case "$TMP_WORK_DIR" in
+      /etc/wptt/tmp/ip_scan_block_*) /bin/rm -rf -- "${TMP_WORK_DIR:?}" ;;
+    esac
+    TMP_WORK_DIR=""
+  fi
+  exit "$rc"
+}
 
-      sed -i -e '/^virtualhost '"${ip:?}"'/,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
-      sed -i "/${ip:?} ${ip:?}/d" /usr/local/lsws/conf/httpd_config.conf
+_wptt_on_error() {
+  local rc="$1"
+  local line_no="$2"
+  if [[ -n "${CURRENT_TASK:-}" ]]; then
+    _runloi "$CURRENT_TASK" || true
+    CURRENT_TASK=""
+  fi
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "ERROR" "ip-scan-block lỗi tại dòng ${line_no} (mã ${rc})" 2>/dev/null || true
+  fi
+}
+
+trap _wptt_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+trap '_wptt_on_error $? $LINENO' ERR
+
+_wptt_exit_menu() {
+  local code="${1:-0}"
+  local wait_mode="${2:-}"
+
+  trap - EXIT INT TERM HUP ERR
+  CURRENT_TASK=""
+  if [[ -n "${TMP_WORK_DIR:-}" && -d "$TMP_WORK_DIR" ]]; then
+    case "$TMP_WORK_DIR" in
+      /etc/wptt/tmp/ip_scan_block_*) /bin/rm -rf -- "${TMP_WORK_DIR:?}" ;;
+    esac
+    TMP_WORK_DIR=""
+  fi
+
+  if [[ -z "$CLI_ACTION" && "$DRY_RUN" -eq 0 ]] && declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    set +e +u
+    if [[ -n "$wait_mode" && -t 0 ]]; then
+      wptt_quay_ve_menu "$MENU_ROUTE" "$code" "$wait_mode"
+    else
+      wptt_quay_ve_menu "$MENU_ROUTE" "$code"
+    fi
+  fi
+  exit "$code"
+}
+
+_wptt_log() {
+  local level="$1"
+  local msg="$2"
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "$level" "$msg" 2>/dev/null || true
+  fi
+}
+
+_wptt_confirm() {
+  local title="$1"
+  local info1="${2:-}"
+  local info2="${3:-}"
+  local yes_lbl="${4:-Đồng ý}"
+  local no_lbl="${5:-Hủy bỏ}"
+
+  if declare -F wptt_xac_nhan >/dev/null 2>&1; then
+    local rc=0
+    set +e +u
+    wptt_xac_nhan "$title" "$info1" "$info2" "$yes_lbl" "$no_lbl"
+    rc=$?
+    set -e -u
+    return "$rc"
+  fi
+
+  local ans=""
+  printf '%b➜ %s [y/N]: %b' "${C_CYAN}" "$title" "${C_RESET}"
+  if ! IFS= read -r ans; then
+    return 1
+  fi
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+# ==============================================================================
+# HÀM TIỆN ÍCH HỆ THỐNG, NHẬN DIỆN USER/GROUP OLS & KIỂM ĐỊNH CÚ PHÁP OLS
+# ==============================================================================
+# Lấy đúng cặp user:group thực tế của OpenLiteSpeed (UID >= 11 để không sinh [WARN] docRoot)
+_wptt_get_ols_ug() {
+  local u="" g=""
+  if [[ -r "$HTTPD_CONF" ]]; then
+    u="$(awk '/^[[:space:]]*user[[:space:]]+/ {print $2; exit}' "$HTTPD_CONF" 2>/dev/null || true)"
+    g="$(awk '/^[[:space:]]*group[[:space:]]+/ {print $2; exit}' "$HTTPD_CONF" 2>/dev/null || true)"
+  fi
+  if [[ -z "$u" ]] || ! id -u "$u" >/dev/null 2>&1; then
+    u="nobody"
+  fi
+  if [[ -z "$g" ]] || ! getent group "$g" >/dev/null 2>&1; then
+    g="$(id -gn "$u" 2>/dev/null || true)"
+  fi
+  if [[ -z "$g" ]]; then
+    if [[ -f /etc/debian_version ]] && getent group nogroup >/dev/null 2>&1; then
+      g="nogroup"
+    else
+      g="nobody"
+    fi
+  fi
+  printf '%s:%s' "$u" "$g"
+}
+
+# Chuẩn hóa dòng [ERROR]/[FATAL] của openlitespeed -t (cắt bỏ timestamp và PID thay đổi mỗi lần chạy)
+_wptt_normalize_ols_errors() {
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || return 0
+  awk '/\[(ERROR|FATAL)\]/ {
+    line = $0
+    sub(/^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9:.]+[[:space:]]+/, "", line)
+    sub(/^\[(ERROR|FATAL)\][[:space:]]+(\[[0-9]+\][[:space:]]*)?/, "[ERROR] ", line)
+    print line
+  }' <<<"$raw"
+}
+
+# Kiểm tra openlitespeed -t chuẩn xác:
+# OLS quy định exit 0 = sạch, exit 1 = có [WARN], exit 2 = có [ERROR]
+_wptt_validate_ols_config() {
+  local target_ip="${1:-}"
+  local baseline_err="${2:-}"
+  local baseline_rc="${3:-0}"
+  WPTT_OLS_TEST_ERR=""
+
+  [[ -x "$OLS_BIN" ]] || return 0
+
+  local out="" rc=0
+  set +e
+  out="$("$OLS_BIN" -t 2>&1)"
+  rc=$?
+  set -e
+
+  ((rc == 0)) && return 0
+
+  local cur_err=""
+  cur_err="$(_wptt_normalize_ols_errors "$out")"
+
+  # 1. Có dòng [ERROR]/[FATAL] liên quan trực tiếp tới VHost IP đang thao tác
+  if [[ -n "$target_ip" && -n "$cur_err" ]] && grep -qF -- "$target_ip" <<<"$cur_err"; then
+    WPTT_OLS_TEST_ERR="$(grep -F -- "$target_ip" <<<"$cur_err" | tail -n 5)"
+    return 1
+  fi
+
+  # 2. Phát sinh dòng [ERROR]/[FATAL] mới so với trạng thái trước khi chỉnh sửa
+  if [[ -n "$cur_err" && "$cur_err" != "$baseline_err" ]]; then
+    WPTT_OLS_TEST_ERR="$(tail -n 5 <<<"$cur_err")"
+    return 1
+  fi
+
+  # 3. Mã thoát nhảy lên >= 2 (mức ERROR của OLS) dù trước khi sửa < 2
+  if ((rc >= 2 && baseline_rc < 2)); then
+    WPTT_OLS_TEST_ERR="$(tail -n 5 <<<"$out")"
+    return 1
+  fi
+
+  # Mã thoát 1 chỉ do [WARN] từ cấu hình các VHost khác sẵn có -> Hợp lệ
+  return 0
+}
+
+_wptt_is_valid_ipv4() {
+  local cand="${1:-}"
+  [[ "$cand" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
+  ((10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255)) || return 1
+  ((10#$o1 != 0 && 10#$o1 != 127)) || return 1
+  [[ "$cand" != "255.255.255.255" ]] || return 1
+  return 0
+}
+
+_wptt_normalize_ipv4() {
+  local cand="$1"
+  [[ "$cand" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  printf '%d.%d.%d.%d' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))" "$((10#${BASH_REMATCH[4]}))"
+}
+
+_wptt_detect_public_ipv4() {
+  command -v curl >/dev/null 2>&1 || return 1
+  local url="" raw="" norm=""
+  for url in "https://ipv4.icanhazip.com" "https://checkip.amazonaws.com" "https://api.ipify.org"; do
+    raw="$(curl --fail --silent --location --connect-timeout 4 --max-time 7 "$url" 2>/dev/null || true)"
+    raw="${raw//[[:space:]]/}"
+    if _wptt_is_valid_ipv4 "$raw"; then
+      norm="$(_wptt_normalize_ipv4 "$raw")"
+      printf '%s' "$norm"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_wptt_detect_local_ipv4s() {
+  command -v ip >/dev/null 2>&1 || return 0
+  local line="" cidr="" addr="" norm=""
+  while IFS= read -r line; do
+    cidr="$(awk '{for (i=1;i<=NF;i++) if ($i=="inet") {print $(i+1); exit}}' <<<"$line")"
+    addr="${cidr%%/*}"
+    if _wptt_is_valid_ipv4 "$addr"; then
+      norm="$(_wptt_normalize_ipv4 "$addr")"
+      printf '%s\n' "$norm"
+    fi
+  done < <(ip -4 -o addr show scope global 2>/dev/null || true)
+}
+
+# Lấy IP của card mạng đi ra Internet mặc định (dùng cho VPS Cloud chạy NAT 1:1, tránh bắt nhầm docker0/lxdbr0)
+_wptt_detect_default_route_ipv4() {
+  command -v ip >/dev/null 2>&1 || return 1
+  local src_ip="" norm=""
+  src_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+  if _wptt_is_valid_ipv4 "$src_ip"; then
+    norm="$(_wptt_normalize_ipv4 "$src_ip")"
+    printf '%s' "$norm"
+    return 0
+  fi
+  return 1
+}
+
+_wptt_read_saved_ip() {
+  [[ -r "$STATE_FILE" && ! -L "$STATE_FILE" ]] || return 1
+  local val=""
+  val="$(awk -F= '/^BLOCKED_IPV4=/{gsub(/["'\''[:space:]]/, "", $2); print $2; exit}' "$STATE_FILE" 2>/dev/null || true)"
+  if _wptt_is_valid_ipv4 "$val"; then
+    printf '%s' "$val"
+    return 0
+  fi
+  return 1
+}
+
+_wptt_reload_ols() {
+  local rc=0
+  if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    set +e +u
+    wptt_smart_reload_lsws >/dev/null 2>&1
+    rc=$?
+    set -e -u
+    ((rc == 0)) && return 0
+  fi
+  if [[ -x "$OLS_CTRL" ]]; then
+    "$OLS_CTRL" reload >/dev/null 2>&1 || "$OLS_CTRL" restart >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
+_wptt_atomic_replace() {
+  local src_staged="$1"
+  local dst_file="$2"
+  local dst_dir="" swap_file=""
+
+  dst_dir="$(/usr/bin/dirname -- "$dst_file")"
+  swap_file="$(umask 077 && /bin/mktemp -p "$dst_dir" ".${dst_file##*/}.wptt.XXXXXX")" || return 1
+  /bin/cp -f -- "$src_staged" "$swap_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+
+  if [[ -f "$dst_file" && ! -L "$dst_file" ]]; then
+    /bin/chmod --reference="$dst_file" -- "$swap_file" 2>/dev/null || true
+    /bin/chown --reference="$dst_file" -- "$swap_file" 2>/dev/null || true
+    if command -v chcon >/dev/null 2>&1; then
+      chcon --reference="$dst_file" -- "$swap_file" 2>/dev/null || true
+    fi
+  fi
+
+  /bin/mv -fT -- "$swap_file" "$dst_file" || {
+    /bin/rm -f -- "${swap_file:?}"
+    return 1
+  }
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "$dst_file" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+_wptt_transform_httpd_conf() {
+  local in_file="$1"
+  local out_file="$2"
+  local mode="$3"          # install | remove
+  local target_ip="$4"
+  local map_targets="${5:-$4}"
+  local stale_ip="${6:-}"
+
+  awk -v mode="$mode" -v tip="$target_ip" -v mtargets="$map_targets" -v sip="$stale_ip" '
+    function strip_comment(s,    out) {
+      out = s
+      sub(/#.*/, "", out)
+      return out
+    }
+    BEGIN {
+      skip_vh = 0
+      vh_brace = 0
+      vh_opened = 0
+      wait_listener_brace = 0
+    }
+    {
+      raw = $0
+      trimmed = raw
+      sub(/^[[:space:]]+/, "", trimmed)
+
+      if (skip_vh) {
+        code = strip_comment(raw)
+        opens = gsub(/\{/, "{", code)
+        closes = gsub(/\}/, "}", code)
+        if (opens > 0) vh_opened = 1
+        vh_brace += opens - closes
+        if (vh_opened && vh_brace <= 0) {
+          skip_vh = 0
+          vh_brace = 0
+          vh_opened = 0
+        }
+        next
+      }
+
+      check_line = trimmed
+      sub(/^#bkwptt_[[:space:]]*/, "", check_line)
+      n = split(check_line, tok, /[[:space:]]+/)
+      kw = tolower(tok[1])
+      arg = (n >= 2) ? tok[2] : ""
+      sub(/\{.*/, "", arg)
+
+      if (kw == "virtualhost" && (arg == tip || (sip != "" && arg == sip))) {
+        code = strip_comment(raw)
+        opens = gsub(/\{/, "{", code)
+        closes = gsub(/\}/, "}", code)
+        if (opens > 0 && (opens - closes) <= 0) {
+          next
+        }
+        skip_vh = 1
+        vh_opened = (opens > 0) ? 1 : 0
+        vh_brace = opens - closes
+        next
+      }
+
+      if (kw == "map" && (arg == tip || (sip != "" && arg == sip))) {
+        next
+      }
+
+      if (mode == "install") {
+        if (wait_listener_brace) {
+          print raw
+          code = strip_comment(raw)
+          if (index(code, "{") > 0) {
+            printf "  map                     %s %s\n", tip, mtargets
+            wait_listener_brace = 0
+          }
+          next
+        }
+
+        if (tolower(tok[1]) == "listener" && n >= 2) {
+          lname = tolower(tok[2])
+          sub(/\{.*/, "", lname)
+          if (lname == "http" || lname == "https" || lname == "default") {
+            print raw
+            code = strip_comment(raw)
+            if (index(code, "{") > 0) {
+              printf "  map                     %s %s\n", tip, mtargets
+            } else {
+              wait_listener_brace = 1
+            }
+            next
+          }
+        }
+      }
+
+      print raw
+    }
+    END {
+      if (mode == "install") {
+        printf "\nvirtualhost %s {\n", tip
+        printf "  vhRoot                  /usr/local/lsws/%s/\n", tip
+        printf "  configFile              /usr/local/lsws/conf/vhosts/%s/%s.conf\n", tip, tip
+        printf "  allowSymbolLink         0\n"
+        printf "  enableScript            0\n"
+        printf "  restrained              1\n"
+        printf "  maxKeepAliveReq         1\n"
+        printf "  setUIDMode              0\n"
+        printf "}\n"
+      }
+    }
+  ' "$in_file" >"$out_file"
+}
+
+# ==============================================================================
+# THU DỌN TÀN DƯ RÒ RỈ TỪ BẢN CŨ (NẾU TỪNG CHẠY QUA wptt-themwebsite "$ip")
+# ==============================================================================
+_wptt_is_ref_in_any_vhost_conf() {
+  local needle="$1"
+  [[ -n "$needle" ]] || return 0
+  if grep -rqF -- "$needle" /etc/wptt/vhost /etc/wptt/vhost_bk /etc/wptt/chuyen-huong 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+_wptt_cleanup_legacy_ip_leaks() {
+  local target_ip="$1"
+  _wptt_is_valid_ipv4 "$target_ip" || return 0
+
+  if [[ -f "/etc/wptt/vhost/.${target_ip}.conf" || -f "/etc/wptt/vhost_bk/.${target_ip}.conf" ]]; then
+    return 0
+  fi
+
+  local ip_home="${OLS_DIR}/${target_ip}"
+  local vh_conf="${VHOSTS_BASE}/${target_ip}/${target_ip}.conf"
+  local ip_digits="${target_ip//./}"
+  local had_legacy_trace=0
+  local legacy_user=""
+
+  if [[ -f "$vh_conf" ]]; then
+    legacy_user="$(awk '/^[[:space:]]*extUser[[:space:]]+/ {print $2; exit}' "$vh_conf" 2>/dev/null || true)"
+    [[ -n "$legacy_user" ]] && had_legacy_trace=1
+  fi
+
+  local pw_user=""
+  pw_user="$(awk -F: -v h="$ip_home" '$6 == h && $3 >= 500 {print $1; exit}' /etc/passwd 2>/dev/null || true)"
+  if [[ -n "$pw_user" ]]; then
+    legacy_user="$pw_user"
+    had_legacy_trace=1
+  fi
+  [[ -d "/usr/local/backup-website/${target_ip}" ]] && had_legacy_trace=1
+
+  ((had_legacy_trace == 1)) || return 0
+
+  case "$legacy_user" in
+    "" | root | nobody | nogroup | lsadm | mysql | mariadb | www-data | sshd | daemon | bin | sys | sync)
+      legacy_user=""
+      ;;
+  esac
+
+  if [[ -n "$legacy_user" ]] && ! _wptt_is_ref_in_any_vhost_conf "$legacy_user"; then
+    if id -u "$legacy_user" >/dev/null 2>&1; then
+      usermod -L -s /sbin/nologin "$legacy_user" >/dev/null 2>&1 || true
+      pkill -9 -u "$legacy_user" >/dev/null 2>&1 || true
+      crontab -r -u "$legacy_user" >/dev/null 2>&1 || true
+      find /tmp /dev/shm /var/tmp -user "$legacy_user" -delete >/dev/null 2>&1 || true
+      gpasswd -d "$legacy_user" wptangtoc-ols >/dev/null 2>&1 || true
+      userdel -f "$legacy_user" >/dev/null 2>&1 || true
     fi
 
-    _rundone "Gỡ bỏ cấu hình rào chắn IP ($ip)"
-
-    _runing "Khởi động lại OpenLiteSpeed để áp dụng"
-    wptt_smart_reload_lsws >/dev/null 2>&1
-    _rundone "Khởi động lại OpenLiteSpeed để áp dụng"
-
-    echo -e "${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-    center_text "${C_BOLD_WHITE}GỠ BỎ ANTI IP-SCAN THÀNH CÔNG${C_RESET}"
-    echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-    left_text "  Mục tiêu      : ${C_YELLOW}Địa chỉ IP $ip${C_RESET}" 2
-    left_text "  Trạng thái    : ${C_RED}Rào chắn đã được tháo dỡ.${C_RESET}" 2
-    left_text "  Hiệu quả      : ${C_CYAN}Có thể truy cập trực tiếp bằng IP vào máy chủ.${C_RESET}" 2
-    echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-  else
-    echo -e "${C_GREEN}➜ Đã hủy thao tác gỡ bỏ. Máy chủ vẫn đang được bảo vệ an toàn!${C_RESET}\n"
+    local sshd_conf="/etc/ssh/sshd_config"
+    if [[ -f "$sshd_conf" ]] && grep -qF "#begin-WPTT_JAIL_${legacy_user}" "$sshd_conf" 2>/dev/null; then
+      local tmp_sshd="${TMP_WORK_DIR}/sshd_config.clean"
+      local sshd_bin=""
+      sshd_bin="$(command -v sshd 2>/dev/null || printf '/usr/sbin/sshd')"
+      /bin/cp -fp -- "$sshd_conf" "$tmp_sshd"
+      sed -i -e "/^#begin-WPTT_JAIL_${legacy_user}\$/,/^#end-WPTT_JAIL_${legacy_user}\$/d" "$tmp_sshd"
+      /bin/mkdir -p -m 0755 /run/sshd 2>/dev/null || true
+      if [[ -x "$sshd_bin" ]] && "$sshd_bin" -t -f "$tmp_sshd" >/dev/null 2>&1; then
+        _wptt_atomic_replace "$tmp_sshd" "$sshd_conf" && {
+          systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+        }
+      fi
+      /bin/rm -f -- "$tmp_sshd" 2>/dev/null || true
+    fi
   fi
 
-else
-  # ------------------------------------------------------------------------------
-  # KỊCH BẢN 2: CHƯA CÀI ĐẶT -> CHỨC NĂNG BẬT BẢO VỆ (INSTALL)
-  # ------------------------------------------------------------------------------
-  echo -e "\n${C_CYAN}➜ Trạng thái: Chưa có rào chắn. Hệ thống sẽ tiến hành Cài Đặt...${C_RESET}"
-  echo ""
-  _runing "Khởi tạo Host ảo và rào chắn bảo vệ cho IP ($ip)"
-
-  # Khởi tạo Vhost cho IP bằng thư viện WPTangToc
-  (/bin/bash /etc/wptt/domain/wptt-themwebsite "${ip:?}" >/dev/null 2>&1)
-
-  echo '<IfModule mod_rewrite.c>
-RewriteRule .* - [E=blockbot:1,L]
-</IfModule>
-' >"/usr/local/lsws/${ip:?}/html/.htaccess"
-
-  # Cài thuộc tính Immutable (Không thể xóa/sửa .htaccess)
-  chattr +i "/usr/local/lsws/$ip/html/.htaccess"
-  _rundone "Khởi tạo Host ảo và rào chắn bảo vệ cho IP ($ip)"
-
-  _runing "Dọn dẹp Access Log và thắt chặt phân quyền (Root)"
-  if [[ -f /usr/local/lsws/logs/access.log ]]; then
-    truncate -s 0 /usr/local/lsws/logs/access.log >/dev/null 2>&1
-    rm -f /usr/local/lsws/logs/access.log.*
+  local db_bin=""
+  if command -v mariadb >/dev/null 2>&1; then
+    db_bin="mariadb"
+  elif command -v mysql >/dev/null 2>&1; then
+    db_bin="mysql"
   fi
 
-  if grep -qi "Ubuntu" /etc/*release 2>/dev/null; then
-    tuong_thich_nhom_litespeed="nogroup"
-  else
-    tuong_thich_nhom_litespeed="nobody"
+  if [[ -n "$db_bin" && "$ip_digits" =~ ^[0-9]{4,12}$ ]] &&
+    { systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null; }; then
+    local xtrace_was_on=0
+    [[ $- == *x* ]] && { xtrace_was_on=1; set +x; }
+
+    local db_admin_user="${database_admin_username:-wordpressadmin}"
+    local db_admin_pass=""
+    if [[ -n "${database_admin_password:-}" ]] && declare -F wptt_giai_ma >/dev/null 2>&1; then
+      db_admin_pass="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+    fi
+    [[ -z "$db_admin_pass" ]] && db_admin_pass="${database_admin_password:-}"
+
+    if [[ -n "$db_admin_pass" ]]; then
+      local tmp_cnf="" esc_u="" esc_p=""
+      tmp_cnf="$(umask 077 && /bin/mktemp -p "$TMP_WORK_DIR" db_clean_XXXXXX.cnf)"
+      esc_u="${db_admin_user//\\/\\\\}"; esc_u="${esc_u//\"/\\\"}"
+      esc_p="${db_admin_pass//\\/\\\\}"; esc_p="${esc_p//\"/\\\"}"
+      printf '[client]\nuser="%s"\npassword="%s"\nhost=localhost\n' "$esc_u" "$esc_p" >"$tmp_cnf"
+      unset db_admin_pass esc_p
+      ((xtrace_was_on == 1)) && set -x
+
+      local orphan_db=""
+      while IFS= read -r orphan_db; do
+        [[ "$orphan_db" =~ ^${ip_digits}_[a-zA-Z0-9]{18}_dbname$ ]] || continue
+        if ! _wptt_is_ref_in_any_vhost_conf "$orphan_db"; then
+          "$db_bin" --defaults-extra-file="$tmp_cnf" -e "DROP DATABASE IF EXISTS \`${orphan_db}\`;" >/dev/null 2>&1 || true
+          _wptt_log "INFO" "Đã thu hồi Database rò rỉ từ bản cũ: ${orphan_db}"
+        fi
+      done < <("$db_bin" --defaults-extra-file="$tmp_cnf" -N -B -e "SHOW DATABASES LIKE '${ip_digits}\\_%\\_dbname';" 2>/dev/null || true)
+
+      local orphan_db_user=""
+      while IFS= read -r orphan_db_user; do
+        [[ "$orphan_db_user" =~ ^${ip_digits}_[a-zA-Z0-9]{18}_username$ ]] || continue
+        if ! _wptt_is_ref_in_any_vhost_conf "$orphan_db_user"; then
+          "$db_bin" --defaults-extra-file="$tmp_cnf" -e "DROP USER IF EXISTS '${orphan_db_user}'@'localhost'; FLUSH PRIVILEGES;" >/dev/null 2>&1 || true
+          _wptt_log "INFO" "Đã thu hồi DB User rò rỉ từ bản cũ: ${orphan_db_user}"
+        fi
+      done < <("$db_bin" --defaults-extra-file="$tmp_cnf" -N -B -e "SELECT User FROM mysql.user WHERE Host='localhost' AND User LIKE '${ip_digits}\\_%\\_username';" 2>/dev/null || true)
+
+      /bin/rm -f -- "${tmp_cnf:?}"
+    else
+      ((xtrace_was_on == 1)) && set -x
+    fi
   fi
 
-  mkdir -p /usr/local/lsws/logs
-  chown root:$tuong_thich_nhom_litespeed /usr/local/lsws/logs
-  chown root:root /usr/local/lsws
-  rm -f "/etc/wptt/vhost/.${ip:?}.conf"
-  _rundone "Dọn dẹp Access Log và thắt chặt phân quyền (Root)"
+  local bk_dir="/usr/local/backup-website/${target_ip}"
+  if [[ -d "$bk_dir" && ! -L "$bk_dir" ]]; then
+    if [[ -z "$(find "$bk_dir" -maxdepth 1 -type f 2>/dev/null)" ]]; then
+      case "$bk_dir" in
+        /usr/local/backup-website/?*.?*) /bin/rm -rf -- "${bk_dir:?}" ;;
+      esac
+    fi
+  fi
 
-  _runing "Khởi động lại OpenLiteSpeed để nạp cấu hình"
-  wptt_smart_reload_lsws >/dev/null 2>&1
-  _rundone "Khởi động lại OpenLiteSpeed để nạp cấu hình"
+  if declare -F wptt_cleanup_ols_extapp_sock >/dev/null 2>&1; then
+    wptt_cleanup_ols_extapp_sock "$ip_digits" >/dev/null 2>&1 || true
+  elif [[ -n "$ip_digits" ]]; then
+    /bin/rm -f -- "/tmp/lshttpd/${ip_digits:?}.sock"* "/usr/local/lsws/extapp-sock/${ip_digits:?}.sock"* 2>/dev/null || true
+  fi
+}
 
-  echo -e "${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_BOLD_WHITE}HOÀN TẤT KÍCH HOẠT ANTI IP-SCAN${C_RESET}"
-  echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  left_text "  Mục tiêu bảo vệ : ${C_YELLOW}Địa chỉ IP $ip${C_RESET}" 2
-  left_text "  Trạng thái      : ${C_BOLD_WHITE}Đã chặn toàn bộ truy cập bằng IP trực tiếp.${C_RESET}" 2
-  left_text "  Hiệu quả        : ${C_GREEN}Tàng hình trước Bot dò quét, chống Host Header Injection.${C_RESET}" 2
-  echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-fi
+_wptt_remove_ip_vhost_files() {
+  local target_ip="$1"
+  _wptt_is_valid_ipv4 "$target_ip" || return 1
+  if [[ -f "/etc/wptt/vhost/.${target_ip}.conf" || -f "/etc/wptt/vhost_bk/.${target_ip}.conf" ]]; then
+    return 1
+  fi
+
+  local doc_root="${OLS_DIR}/${target_ip}/html"
+  local ht_file="${doc_root}/.htaccess"
+  [[ -d "$doc_root" ]] && /bin/chmod 0755 -- "$doc_root" 2>/dev/null || true
+  if [[ -f "$ht_file" ]] && command -v chattr >/dev/null 2>&1; then
+    chattr -i "$ht_file" >/dev/null 2>&1 || true
+  fi
+
+  local p=""
+  for p in \
+    "${OLS_DIR}/${target_ip}" \
+    "${VHOSTS_BASE}/${target_ip}" \
+    "${SSL_SELF_BASE}/${target_ip}" \
+    "/home/${target_ip}" \
+    "/wptangtoc-ols/${target_ip}"; do
+    case "$p" in
+      /usr/local/lsws/[0-9]*.[0-9]*.[0-9]*.[0-9]* | \
+      /usr/local/lsws/conf/vhosts/[0-9]*.[0-9]*.[0-9]*.[0-9]* | \
+      /etc/wptt-ssl-tu-ky/[0-9]*.[0-9]*.[0-9]*.[0-9]* | \
+      /home/[0-9]*.[0-9]*.[0-9]*.[0-9]* | \
+      /wptangtoc-ols/[0-9]*.[0-9]*.[0-9]*.[0-9]*)
+        [[ -e "$p" || -L "$p" ]] && /bin/rm -rf -- "${p:?}"
+        ;;
+    esac
+  done
+}
 
 # ==============================================================================
-# QUẢN LÝ THOÁT VÀ QUAY LẠI MENU
+# THÁO DỠ & CÀI ĐẶT RÀO CHẮN IP (ATOMIC + BASELINE VALIDATE + AUTO-ROLLBACK)
 # ==============================================================================
-wptt_quay_ve_menu "${1:-}" 0 "enter"
+_wptt_uninstall_ip_block() {
+  local target_ip="$1"
+  local stale_ip="${2:-}"
+
+  if ((DRY_RUN == 1)); then
+    printf '%b[DRY-RUN] Sẽ gỡ bỏ virtualhost & map của IP %s khỏi %s%b\n' "${C_CYAN}" "$target_ip" "$HTTPD_CONF" "${C_RESET}"
+    printf '%b[DRY-RUN] Sẽ xóa VHost tĩnh tại %s/%s và chứng chỉ tự ký %s/%s%b\n' \
+      "${C_CYAN}" "$OLS_DIR" "$target_ip" "$SSL_SELF_BASE" "$target_ip" "${C_RESET}"
+    return 0
+  fi
+
+  local task_uninst="Gỡ bỏ cấu hình rào chắn IP (${target_ip})"
+  CURRENT_TASK="$task_uninst"
+  _runing "$task_uninst"
+
+  local base_raw="" base_rc=0 base_err=""
+  if [[ -x "$OLS_BIN" ]]; then
+    set +e
+    base_raw="$("$OLS_BIN" -t 2>&1)"
+    base_rc=$?
+    set -e
+    base_err="$(_wptt_normalize_ols_errors "$base_raw")"
+  fi
+
+  local bak_httpd="${TMP_WORK_DIR}/httpd_config.conf.bak"
+  local cand_httpd="${TMP_WORK_DIR}/httpd_config.conf.cand"
+  /bin/cp -fp -- "$HTTPD_CONF" "$bak_httpd"
+
+  _wptt_transform_httpd_conf "$bak_httpd" "$cand_httpd" "remove" "$target_ip" "$target_ip" "$stale_ip"
+  _wptt_atomic_replace "$cand_httpd" "$HTTPD_CONF"
+
+  if ! _wptt_validate_ols_config "$target_ip" "$base_err" "$base_rc"; then
+    _wptt_atomic_replace "$bak_httpd" "$HTTPD_CONF" || true
+    _runloi "$task_uninst" || true
+    CURRENT_TASK=""
+    printf '%b❌ Lỗi cấu hình OpenLiteSpeed khi gỡ bỏ! Đã tự động Rollback an toàn.%b\n' "${C_RED}" "${C_RESET}"
+    [[ -n "$WPTT_OLS_TEST_ERR" ]] && printf '%bChi tiết: %s%b\n' "${C_YELLOW}" "$WPTT_OLS_TEST_ERR" "${C_RESET}"
+    return 1
+  fi
+
+  _wptt_cleanup_legacy_ip_leaks "$target_ip"
+  _wptt_remove_ip_vhost_files "$target_ip"
+
+  if [[ -n "$stale_ip" && "$stale_ip" != "$target_ip" ]] && _wptt_is_valid_ipv4 "$stale_ip"; then
+    _wptt_cleanup_legacy_ip_leaks "$stale_ip"
+    _wptt_remove_ip_vhost_files "$stale_ip" || true
+  fi
+
+  /bin/rm -f -- "$STATE_FILE"
+  _rundone "$task_uninst" || true
+  CURRENT_TASK=""
+
+  local task_reload="Nạp lại OpenLiteSpeed để áp dụng cấu hình"
+  CURRENT_TASK="$task_reload"
+  _runing "$task_reload"
+  if _wptt_reload_ols; then
+    _rundone "$task_reload" || true
+  else
+    _runloi "$task_reload" || true
+    CURRENT_TASK=""
+    return 1
+  fi
+  CURRENT_TASK=""
+
+  _wptt_log "INFO" "Đã tắt tính năng chặn truy cập trực tiếp qua IP (${target_ip})"
+  return 0
+}
+
+_wptt_install_ip_block() {
+  local target_ip="$1"
+  local aliases_csv="$2"
+  local stale_ip="${3:-}"
+
+  local ols_ug="" ols_user="" ols_group=""
+  ols_ug="$(_wptt_get_ols_ug)"
+  ols_user="${ols_ug%%:*}"
+  ols_group="${ols_ug##*:}"
+
+  local map_targets="$target_ip"
+  [[ -n "$aliases_csv" ]] && map_targets="${target_ip}, ${aliases_csv}"
+
+  if ((DRY_RUN == 1)); then
+    printf '%b[DRY-RUN] Sẽ tạo chứng chỉ tự ký ECDSA P-384 ẩn danh tại %s/%s/%b\n' "${C_CYAN}" "$SSL_SELF_BASE" "$target_ip" "${C_RESET}"
+    printf '%b[DRY-RUN] Sẽ tạo VHost tĩnh (docRoot owner %s:%s, 0555) tại %s/%s/%s.conf%b\n' \
+      "${C_CYAN}" "$ols_user" "$ols_group" "$VHOSTS_BASE" "$target_ip" "$target_ip" "${C_RESET}"
+    printf '%b[DRY-RUN] Sẽ ánh xạ map "%s -> %s" vào HTTP/HTTPS Listener trong %s%b\n' \
+      "${C_CYAN}" "$target_ip" "$map_targets" "$HTTPD_CONF" "${C_RESET}"
+    return 0
+  fi
+
+  local task_inst="Khởi tạo Host tĩnh và rào chắn bảo vệ cho IP (${target_ip})"
+  CURRENT_TASK="$task_inst"
+  _runing "$task_inst"
+
+  # Chụp baseline lỗi [ERROR] sẵn có (nếu có) trước khi chỉnh sửa cấu hình
+  local base_raw="" base_rc=0 base_err=""
+  if [[ -x "$OLS_BIN" ]]; then
+    set +e
+    base_raw="$("$OLS_BIN" -t 2>&1)"
+    base_rc=$?
+    set -e
+    base_err="$(_wptt_normalize_ols_errors "$base_raw")"
+  fi
+
+  _wptt_cleanup_legacy_ip_leaks "$target_ip"
+  if [[ -n "$stale_ip" && "$stale_ip" != "$target_ip" ]] && _wptt_is_valid_ipv4 "$stale_ip"; then
+    _wptt_cleanup_legacy_ip_leaks "$stale_ip"
+    _wptt_remove_ip_vhost_files "$stale_ip" || true
+  fi
+
+  # 1. Tạo chứng chỉ SSL tự ký ECDSA P-384 riêng cho IP (thư mục 0755, private key 0600)
+  local ssl_dir="${SSL_SELF_BASE}/${target_ip}"
+  local key_file="${ssl_dir}/${target_ip}.key"
+  local crt_file="${ssl_dir}/cert.crt"
+  /bin/mkdir -p -m 0755 -- "$ssl_dir"
+
+  local ssl_ok=0
+  if (
+    umask 077
+    openssl req -x509 -nodes -days 3650 \
+      -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+      -keyout "$key_file" \
+      -out "$crt_file" \
+      -subj "/C=VN/O=Blocked/CN=blocked.invalid" \
+      -addext "subjectAltName=IP:${target_ip}" >/dev/null 2>&1
+  ); then
+    ssl_ok=1
+  elif (
+    umask 077
+    openssl req -x509 -nodes -days 3650 \
+      -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+      -keyout "$key_file" \
+      -out "$crt_file" \
+      -subj "/C=VN/O=Blocked/CN=${target_ip}" >/dev/null 2>&1
+  ); then
+    ssl_ok=1
+  fi
+
+  if ((ssl_ok == 0)) || [[ ! -s "$key_file" || ! -s "$crt_file" ]]; then
+    _runloi "$task_inst" || true
+    CURRENT_TASK=""
+    printf '%b❌ Không thể khởi tạo chứng chỉ SSL tự ký cho IP %s.%b\n' "${C_RED}" "$target_ip" "${C_RESET}"
+    return 1
+  fi
+  /bin/chown root:root -- "$key_file" "$crt_file"
+  /bin/chmod 0600 -- "$key_file"
+  /bin/chmod 0644 -- "$crt_file"
+
+  # 2. Tạo docRoot với UID/GID của worker OLS (UID >= 11, chế độ 0555 không cho phép ghi) + .htaccess 403
+  local vh_root="${OLS_DIR}/${target_ip}"
+  local doc_root="${vh_root}/html"
+  local ht_file="${doc_root}/.htaccess"
+
+  /bin/mkdir -p -m 0755 -- "$doc_root"
+  /bin/chmod 0755 -- "$doc_root" 2>/dev/null || true
+  /bin/chown root:root -- "$OLS_DIR" "$vh_root"
+
+  if [[ -f "$ht_file" ]] && command -v chattr >/dev/null 2>&1; then
+    chattr -i "$ht_file" >/dev/null 2>&1 || true
+  fi
+
+  cat >"$ht_file" <<'EOF'
+RewriteEngine On
+RewriteRule ^ - [F,L]
+EOF
+  /bin/chown "root:${ols_group}" -- "$ht_file"
+  /bin/chmod 0644 -- "$ht_file"
+  if command -v chattr >/dev/null 2>&1; then
+    chattr +i "$ht_file" >/dev/null 2>&1 || true
+  fi
+
+  # Gán doc_root cho nobody (UID 65534 >= 11) và khóa quyền ghi 0555 để OLS không báo [WARN] Uid=0
+  /bin/chown "${ols_user}:${ols_group}" -- "$doc_root"
+  /bin/chmod 0555 -- "$doc_root"
+
+  # 3. Ghi cấu hình VHost tĩnh chuẩn schema OLS 1.7 -> 1.9+ (không chứa chỉ thị lỗi thời gây [WARN])
+  local vh_conf_dir="${VHOSTS_BASE}/${target_ip}"
+  local vh_conf_file="${vh_conf_dir}/${target_ip}.conf"
+  local tmp_vh="${TMP_WORK_DIR}/vhost_${target_ip}.conf"
+
+  /bin/mkdir -p -m 0750 -- "$vh_conf_dir"
+  {
+    printf 'docRoot                   %s\n' "$doc_root"
+    printf 'vhDomain                  %s\n' "$target_ip"
+    if [[ -n "$aliases_csv" ]]; then
+      printf 'vhAliases                 %s\n' "$aliases_csv"
+    fi
+    cat <<EOF
+enableGzip                0
+
+index  {
+  useServer               0
+  indexFiles              index.html
+  autoIndex               0
+}
+
+accessControl  {
+  allow                   *
+}
+
+context / {
+  location                ${doc_root}
+  allowBrowse             0
+  addDefaultCharset       off
+}
+
+rewrite  {
+  enable                  1
+  autoLoadHtaccess        1
+}
+
+vhssl  {
+  keyFile                 ${key_file}
+  certFile                ${crt_file}
+  certChain               0
+  sslProtocol             24
+  renegProtection         1
+  sslSessionCache         1
+  sslSessionTickets       1
+  enableQuic              0
+}
+EOF
+  } >"$tmp_vh"
+
+  /bin/cp -f -- "$tmp_vh" "$vh_conf_file"
+  /bin/chown -hR "lsadm:${ols_group}" -- "$vh_conf_dir" 2>/dev/null || /bin/chown -hR "root:${ols_group}" -- "$vh_conf_dir"
+  /bin/chmod 0750 -- "$vh_conf_dir"
+  /bin/chmod 0640 -- "$vh_conf_file"
+
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -FR "$vh_root" "$vh_conf_dir" "$ssl_dir" >/dev/null 2>&1 || true
+  fi
+
+  # 4. Cập nhật nguyên tử httpd_config.conf kèm thẩm định [ERROR] thực chất
+  local bak_httpd="${TMP_WORK_DIR}/httpd_config.conf.bak"
+  local cand_httpd="${TMP_WORK_DIR}/httpd_config.conf.cand"
+  /bin/cp -fp -- "$HTTPD_CONF" "$bak_httpd"
+
+  _wptt_transform_httpd_conf "$bak_httpd" "$cand_httpd" "install" "$target_ip" "$map_targets" "$stale_ip"
+  _wptt_atomic_replace "$cand_httpd" "$HTTPD_CONF"
+
+  if ! _wptt_validate_ols_config "$target_ip" "$base_err" "$base_rc"; then
+    _wptt_atomic_replace "$bak_httpd" "$HTTPD_CONF" || true
+    _wptt_remove_ip_vhost_files "$target_ip" || true
+    _runloi "$task_inst" || true
+    CURRENT_TASK=""
+    printf '%b❌ Cấu hình VHost phát sinh lỗi [ERROR] trong openlitespeed -t! Đã tự động Rollback nguyên vẹn.%b\n' "${C_RED}" "${C_RESET}"
+    [[ -n "$WPTT_OLS_TEST_ERR" ]] && printf '%bChi tiết lỗi từ OpenLiteSpeed:\n%s%b\n' "${C_YELLOW}" "$WPTT_OLS_TEST_ERR" "${C_RESET}"
+    return 1
+  fi
+
+  /bin/mkdir -p -m 0700 -- "$STATE_DIR"
+  printf 'BLOCKED_IPV4="%s"\nBLOCKED_ALIASES="%s"\n' "$target_ip" "$aliases_csv" >"$STATE_FILE"
+  /bin/chmod 0600 -- "$STATE_FILE"
+
+  _rundone "$task_inst" || true
+  CURRENT_TASK=""
+
+  # 5. Xả rỗng Server Access Log cũ
+  local task_log="Dọn dẹp Server Access Log cũ"
+  CURRENT_TASK="$task_log"
+  _runing "$task_log"
+  if [[ -f "${OLS_DIR}/logs/access.log" && ! -L "${OLS_DIR}/logs/access.log" ]]; then
+    truncate -s 0 "${OLS_DIR}/logs/access.log" >/dev/null 2>&1 || true
+  fi
+  shopt -s nullglob
+  local rotated_logs=("${OLS_DIR}"/logs/access.log.*)
+  shopt -u nullglob
+  if ((${#rotated_logs[@]} > 0)); then
+    /bin/rm -f -- "${rotated_logs[@]}" 2>/dev/null || true
+  fi
+  _rundone "$task_log" || true
+  CURRENT_TASK=""
+
+  # 6. Nạp lại cấu hình OpenLiteSpeed Zero-Downtime
+  local task_reload="Nạp lại OpenLiteSpeed để kích hoạt rào chắn"
+  CURRENT_TASK="$task_reload"
+  _runing "$task_reload"
+  if _wptt_reload_ols; then
+    _rundone "$task_reload" || true
+  else
+    _wptt_atomic_replace "$bak_httpd" "$HTTPD_CONF" || true
+    _wptt_remove_ip_vhost_files "$target_ip" || true
+    /bin/rm -f -- "$STATE_FILE"
+    _wptt_reload_ols || true
+    _runloi "$task_reload" || true
+    CURRENT_TASK=""
+    printf '%b❌ Không thể nạp lại OpenLiteSpeed! Đã tự động hoàn nguyên cấu hình cũ.%b\n' "${C_RED}" "${C_RESET}"
+    return 1
+  fi
+  CURRENT_TASK=""
+
+  _wptt_log "INFO" "Đã bật tính năng chặn truy cập trực tiếp qua IP (${map_targets})"
+  return 0
+}
+
+# ==============================================================================
+# ĐIỂM VÀO CHÍNH (MAIN)
+# ==============================================================================
+main() {
+  local arg=""
+  for arg in "$@"; do
+    case "$arg" in
+      --help | -h)
+        huong_dan
+        exit 0
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        ;;
+      on | enable | install)
+        CLI_ACTION="on"
+        ;;
+      off | disable | uninstall)
+        CLI_ACTION="off"
+        ;;
+      --status | status)
+        CLI_ACTION="status"
+        ;;
+      *)
+        [[ -z "$MENU_ROUTE" ]] && MENU_ROUTE="$arg"
+        ;;
+    esac
+  done
+
+  if [[ "$MENU_ROUTE" == "98" && ! -t 0 && -z "$CLI_ACTION" && -z "${BATS_TEST_FILENAME:-}" ]]; then
+    huong_dan
+    exit 0
+  fi
+
+  if [[ "${EUID:-$(/usr/bin/id -u)}" -ne 0 ]]; then
+    printf '%b❌ Lỗi: Tính năng này bắt buộc phải chạy dưới quyền root.%b\n' "${C_RED}" "${C_RESET}" >&2
+    exit 1
+  fi
+
+  if [[ ! -f "$HTTPD_CONF" || ! -d "$OLS_DIR" ]]; then
+    printf '%b❌ Lỗi: Không tìm thấy cấu hình OpenLiteSpeed tại %s.%b\n' "${C_RED}" "$HTTPD_CONF" "${C_RESET}" >&2
+    _wptt_exit_menu 1 "enter"
+  fi
+
+  /bin/mkdir -p -m 0700 -- "$WPTT_TMP_BASE"
+  TMP_WORK_DIR="$(umask 077 && /bin/mktemp -d -p "$WPTT_TMP_BASE" ip_scan_block_XXXXXX)"
+
+  if [[ -t 1 && -z "$CLI_ACTION" ]]; then
+    clear 2>/dev/null || true
+    printf '%b\n' "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+    center_text "${C_YELLOW}ADD-ONS ➜ Ngăn chặn truy cập trực tiếp qua IP (Anti IP-Scan)${C_RESET}"
+    printf '%b\n\n' "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+  fi
+
+  local task_ip="Định vị địa chỉ IP của máy chủ"
+  CURRENT_TASK="$task_ip"
+  _runing "$task_ip"
+
+  local pub_ip="" saved_ip="" primary_ip="" def_route_ip=""
+  pub_ip="$(_wptt_detect_public_ipv4 || true)"
+  saved_ip="$(_wptt_read_saved_ip || true)"
+  def_route_ip="$(_wptt_detect_default_route_ipv4 || true)"
+
+  local -a nic_ips=()
+  mapfile -t nic_ips < <(_wptt_detect_local_ipv4s)
+
+  if [[ -n "$pub_ip" ]]; then
+    primary_ip="$pub_ip"
+  elif [[ -n "$def_route_ip" ]]; then
+    primary_ip="$def_route_ip"
+  elif ((${#nic_ips[@]} > 0)); then
+    primary_ip="${nic_ips[0]}"
+  elif [[ -n "$saved_ip" ]]; then
+    primary_ip="$saved_ip"
+  fi
+
+  if [[ -z "$primary_ip" ]]; then
+    _runloi "$task_ip" || true
+    CURRENT_TASK=""
+    printf '%b❌ Lỗi: Không xác định được địa chỉ IPv4 của máy chủ. Vui lòng kiểm tra kết nối mạng!%b\n\n' "${C_RED}" "${C_RESET}"
+    _wptt_exit_menu 1 "enter"
+  fi
+
+  # Chỉ gộp thêm IP card mạng tuyến mặc định nếu VPS nằm sau NAT 1:1 (tránh bắt nhầm IP bridge docker0/lxdbr0)
+  local aliases_csv="" pub_on_nic=0 nic_addr=""
+  for nic_addr in "${nic_ips[@]+"${nic_ips[@]}"}"; do
+    if [[ "$nic_addr" == "$primary_ip" ]]; then
+      pub_on_nic=1
+      break
+    fi
+  done
+  if ((pub_on_nic == 0)) && [[ -n "$def_route_ip" && "$def_route_ip" != "$primary_ip" ]]; then
+    if [[ ! -f "/etc/wptt/vhost/.${def_route_ip}.conf" ]]; then
+      aliases_csv="$def_route_ip"
+    fi
+  fi
+
+  _rundone "$task_ip" || true
+  CURRENT_TASK=""
+  printf '%bNhận diện IP Máy chủ: %s%s%b\n' "${C_GREEN}" "$primary_ip" "${aliases_csv:+ (NAT NIC: $aliases_csv)}" "${C_RESET}"
+
+  if [[ -f "/etc/wptt/vhost/.${primary_ip}.conf" ]]; then
+    printf '\n%b❌ XUNG ĐỘT CẤU HÌNH:%b Địa chỉ IP %b%s%b hiện đang được khai báo làm một Website thật trong Quản lý Domain!\n' \
+      "${C_RED}" "${C_RESET}" "${C_YELLOW}" "$primary_ip" "${C_RESET}"
+    printf 'Vui lòng xóa website "%s" trong Menu Quản lý Domain trước khi bật Anti IP-Scan để bảo vệ dữ liệu.\n\n' "$primary_ip"
+    _wptt_exit_menu 1 "enter"
+  fi
+
+  local is_installed=0 active_blocked_ip="$primary_ip" stale_ip=""
+  if [[ -n "$saved_ip" ]] && { [[ -d "${OLS_DIR}/${saved_ip}/html" ]] || grep -qE "^[[:space:]]*virtualhost[[:space:]]+${saved_ip//./\\.}([[:space:]\{]|$)" "$HTTPD_CONF" 2>/dev/null; }; then
+    is_installed=1
+    active_blocked_ip="$saved_ip"
+    [[ "$saved_ip" != "$primary_ip" ]] && stale_ip="$saved_ip"
+  elif [[ -d "${OLS_DIR}/${primary_ip}/html" ]] || grep -qE "^[[:space:]]*virtualhost[[:space:]]+${primary_ip//./\\.}([[:space:]\{]|$)" "$HTTPD_CONF" 2>/dev/null; then
+    is_installed=1
+    active_blocked_ip="$primary_ip"
+  fi
+
+  if [[ "$CLI_ACTION" == "status" ]]; then
+    if ((is_installed == 1)); then
+      printf 'Trạng thái Anti IP-Scan: ĐANG BẬT (IP bảo vệ: %s)\n' "$active_blocked_ip"
+    else
+      printf 'Trạng thái Anti IP-Scan: ĐANG TẮT (IP hiện tại: %s)\n' "$primary_ip"
+    fi
+    _wptt_exit_menu 0
+  fi
+
+  if ((is_installed == 1)); then
+    if [[ "$CLI_ACTION" == "on" && -z "$stale_ip" ]]; then
+      printf '%b✔ Anti IP-Scan đã được bật sẵn cho IP %s.%b\n' "${C_GREEN}" "$primary_ip" "${C_RESET}"
+      _wptt_exit_menu 0
+    fi
+
+    if [[ "$CLI_ACTION" == "on" && -n "$stale_ip" ]]; then
+      _wptt_install_ip_block "$primary_ip" "$aliases_csv" "$stale_ip" || _wptt_exit_menu 1 "enter"
+      _wptt_exit_menu 0
+    fi
+
+    if [[ -z "$CLI_ACTION" ]]; then
+      printf '\n%bTHÔNG BÁO: Máy chủ đang được BẢO VỆ (Chặn truy cập trực tiếp vào IP %s).%b\n' \
+        "${C_YELLOW}" "$active_blocked_ip" "${C_RESET}"
+      if [[ -n "$stale_ip" ]]; then
+        printf '%bLưu ý: IP máy chủ hiện tại (%s) đã thay đổi so với IP cấu hình cũ (%s).%b\n' \
+          "${C_YELLOW}" "$primary_ip" "$stale_ip" "${C_RESET}"
+      fi
+
+      if ((DRY_RUN == 0)); then
+        if ! _wptt_confirm "Bạn có muốn TẮT (Gỡ bỏ) lớp rào chắn Anti IP-Scan này không?" \
+          "Mục tiêu đang bảo vệ: ${active_blocked_ip}" \
+          "" "Đồng ý TẮT" "Giữ nguyên bảo vệ"; then
+          printf '\n%b➜ Đã hủy thao tác gỡ bỏ. Máy chủ vẫn đang được bảo vệ an toàn!%b\n\n' "${C_GREEN}" "${C_RESET}"
+          _wptt_exit_menu 0 "enter"
+        fi
+      fi
+    fi
+
+    printf '\n'
+    if ! _wptt_uninstall_ip_block "$active_blocked_ip" "$primary_ip"; then
+      _wptt_exit_menu 1 "enter"
+    fi
+
+    if ((DRY_RUN == 0)); then
+      printf '\n%b\n' "${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+      center_text "${C_BOLD_WHITE}GỠ BỎ ANTI IP-SCAN THÀNH CÔNG${C_RESET}"
+      printf '%b\n' "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+      left_text "  Mục tiêu      : ${C_YELLOW}Địa chỉ IP ${active_blocked_ip}${C_RESET}" 2
+      left_text "  Trạng thái    : ${C_RED}Rào chắn đã được tháo dỡ hoàn toàn.${C_RESET}" 2
+      left_text "  Hiệu quả      : ${C_CYAN}Có thể truy cập trực tiếp bằng IP vào máy chủ.${C_RESET}" 2
+      printf '%b\n\n' "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+    fi
+  else
+    if [[ "$CLI_ACTION" == "off" ]]; then
+      printf '%b✔ Anti IP-Scan hiện đã tắt sẵn.%b\n' "${C_YELLOW}" "${C_RESET}"
+      _wptt_exit_menu 0
+    fi
+
+    if [[ -z "$CLI_ACTION" && "$DRY_RUN" -eq 0 ]]; then
+      printf '\n%b➜ Trạng thái hiện tại: CHƯA BẬT rào chắn cho IP %s.%b\n' "${C_CYAN}" "$primary_ip" "${C_RESET}"
+      if ! _wptt_confirm "Bạn có muốn KÍCH HOẠT rào chắn Anti IP-Scan cho máy chủ không?" \
+        "Chặn truy cập trực tiếp http://${primary_ip} & https://${primary_ip} (HTTP 403)" \
+        "Kiến trúc VHost tĩnh siêu nhẹ: Không tạo User, Database hay tiến trình PHP." \
+        "Đồng ý BẬT bảo vệ" "Hủy bỏ"; then
+        printf '\n%bĐã hủy thao tác cài đặt.%b\n\n' "${C_YELLOW}" "${C_RESET}"
+        _wptt_exit_menu 0 "enter"
+      fi
+    fi
+
+    printf '\n'
+    if ! _wptt_install_ip_block "$primary_ip" "$aliases_csv" "$stale_ip"; then
+      _wptt_exit_menu 1 "enter"
+    fi
+
+    if ((DRY_RUN == 0)); then
+      printf '\n%b\n' "${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+      center_text "${C_BOLD_WHITE}HOÀN TẤT KÍCH HOẠT ANTI IP-SCAN${C_RESET}"
+      printf '%b\n' "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+      left_text "  Mục tiêu bảo vệ : ${C_YELLOW}Địa chỉ IP ${primary_ip}${aliases_csv:+ ($aliases_csv)}${C_RESET}" 2
+      left_text "  Trạng thái      : ${C_BOLD_WHITE}Đã khóa 403 Forbidden mọi truy cập trực tiếp qua IP.${C_RESET}" 2
+      left_text "  Kiến trúc       : ${C_GREEN}Static VHost (0 User, 0 Database, 0 PHP Worker).${C_RESET}" 2
+      printf '%b\n\n' "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+    fi
+  fi
+
+  _wptt_exit_menu 0 "enter"
+}
+
+main "$@"
