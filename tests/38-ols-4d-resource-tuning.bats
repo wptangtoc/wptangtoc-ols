@@ -26,6 +26,11 @@ _assert_invariants() {
   if ((WPTT_LSPHP_CHILDREN >= 2)); then
     [ "$WPTT_LSPHP_MAX_CONNS" -ge 2 ]
   fi
+
+  # Bất biến 4: Giới hạn cứng OpenLiteSpeed (httpserver.cpp / localworkerconfig.cpp)
+  # maxCachedFileSize <= 16384 (16K), extprocessor backlog trong [1..100]
+  [ "$WPTT_MAX_CACHED_FILE" -ge 0 ] && [ "$WPTT_MAX_CACHED_FILE" -le 16384 ]
+  [ "$WPTT_LSPHP_BACKLOG" -ge 1 ] && [ "$WPTT_LSPHP_BACKLOG" -le 100 ]
 }
 
 @test "4D Tuning: (512MB, 1 vCPU, 1 Web) -> 1x4 Elastic Idle 20s" {
@@ -38,8 +43,9 @@ _assert_invariants() {
   [ "$WPTT_PGRP_MAX_IDLE" = "20" ]
   [ "$WPTT_NEED_IDLE_MODE" -eq 1 ]
   [ "$WPTT_IN_MEM_BUF" = "16M" ]
-  [ "$WPTT_MAX_CACHED_FILE" = "16K" ]
+  [ "$WPTT_MAX_CACHED_FILE" = "4096" ]
   [ "$WPTT_TOTAL_IN_MEM" = "8M" ]
+  [ "$WPTT_LSPHP_BACKLOG" -eq 64 ]
 }
 
 @test "4D Tuning: (1024MB, 1 vCPU, 1 Web) -> 1x8 Warm 128M" {
@@ -50,8 +56,9 @@ _assert_invariants() {
   [ "$WPTT_LSAPI_AVOID_FORK" = "128M" ]
   [ -z "$WPTT_PGRP_MAX_IDLE" ]
   [ "$WPTT_IN_MEM_BUF" = "40M" ]
-  [ "$WPTT_MAX_CACHED_FILE" = "64K" ]
+  [ "$WPTT_MAX_CACHED_FILE" = "8192" ]
   [ "$WPTT_TOTAL_IN_MEM" = "32M" ]
+  [ "$WPTT_LSPHP_BACKLOG" -eq 100 ]
 }
 
 @test "4D Tuning: (2048MB, 2 vCPU, 1 Web) -> 2x6 Warm 256M" {
@@ -72,8 +79,9 @@ _assert_invariants() {
   [ "$WPTT_EXT_MAX_IDLE" = "45" ]
   [ "$WPTT_PGRP_MAX_IDLE" = "60" ]
   [ "$WPTT_IN_MEM_BUF" = "64M" ]
-  [ "$WPTT_MAX_CACHED_FILE" = "128K" ]
+  [ "$WPTT_MAX_CACHED_FILE" = "16384" ]
   [ "$WPTT_TOTAL_IN_MEM" = "64M" ]
+  [ "$WPTT_LSPHP_BACKLOG" -eq 100 ]
 }
 
 @test "4D Tuning: (24576MB, 12T, 1 Web) -> 4x9 Warm 1" {
@@ -84,8 +92,9 @@ _assert_invariants() {
   [ "$WPTT_LSAPI_AVOID_FORK" = "1" ]
   [ -z "$WPTT_PGRP_MAX_IDLE" ]
   [ "$WPTT_IN_MEM_BUF" = "120M" ]
-  [ "$WPTT_MAX_CACHED_FILE" = "256K" ]
+  [ "$WPTT_MAX_CACHED_FILE" = "16384" ]
   [ "$WPTT_TOTAL_IN_MEM" = "128M" ]
+  [ "$WPTT_LSPHP_BACKLOG" -eq 100 ]
 }
 
 @test "4D Tuning: (24576MB, 12T, 25 Webs) -> WaitQ invariant & Elastic Idle" {
