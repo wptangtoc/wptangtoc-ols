@@ -7,7 +7,7 @@
 setup_file() {
   export TEST_DOMAIN="quic-test-protocol.com"
   export SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
-  export SCRIPT_XOA="/etc/wptt/domain/wptt-xoawebsite"
+  export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
 
   # 1. Tạo Website mồi
   bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 || true

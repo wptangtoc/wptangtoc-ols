@@ -49,7 +49,6 @@ _wptt_prepare_script_list() {
     \( -path "${WPTT_ENGINE_DIR}/.git" \
     -o -path "${WPTT_ENGINE_DIR}/tmp" \
     -o -path "${WPTT_ENGINE_DIR}/vhost" \
-    -o -path "${WPTT_ENGINE_DIR}/logs" \
     -o -path "${WPTT_ENGINE_DIR}/tests" \) -prune -o \
     -type f \
     ! -name '*.c' ! -name '*.go' ! -name '*.mod' ! -name '*.sum' ! -name '*.yar' \
