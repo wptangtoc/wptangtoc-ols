@@ -55,13 +55,33 @@ apply_lsapi_config() {
   sed -i '/env[[:space:]]*LSAPI_ACCEPT_NOTIFY/d' "$vfile"
   sed -i '/env[[:space:]]*LSAPI_MAX_CMD_SCRIPT_PATH_LEN/d' "$vfile"
 
+  local cpucore httpd_workers
+  cpucore=$(grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)
+  ((cpucore < 1)) && cpucore=1
+  if declare -F wptt_get_ols_httpd_workers >/dev/null 2>&1; then
+    httpd_workers="$(wptt_get_ols_httpd_workers /usr/local/lsws/conf/httpd_config.conf "$cpucore")"
+  else
+    httpd_workers="$cpucore"
+    if [[ -r /usr/local/lsws/conf/httpd_config.conf ]]; then
+      local _k _v
+      while IFS=$' \t\r' read -r _k _v _; do
+        if [[ "$_k" == "httpdWorkers" && "$_v" =~ ^[0-9]+$ ]] && ((_v >= 1)); then
+          httpd_workers="$_v"
+          break
+        fi
+      done </usr/local/lsws/conf/httpd_config.conf
+    fi
+  fi
+
   if [[ "$mode" == "on" ]]; then
     # BẬT NGỦ ĐÔNG
     # 1. Ép runOnStartUp về 0 (Chỉ chạy khi có người gọi)
     sed -i -E 's/runOnStartUp[[:space:]]+[0-9]+/runOnStartUp            0/g' "$vfile"
 
-    # 2. Bắt buộc Max Connections không được lớn hơn PHP_LSAPI_CHILDREN (Sửa lỗi Improper config)
-    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                2/g' "$vfile"
+    # 2. Tính maxConns = PHP_LSAPI_CHILDREN (2) / httpdWorkers (tối thiểu 1)
+    local idle_max_conns=$((2 / httpd_workers))
+    ((idle_max_conns < 1)) && idle_max_conns=1
+    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                '"$idle_max_conns"'/g' "$vfile"
 
     # 3. Bơm môi trường LSAPI siết RAM triệt để
     sed -i '/runOnStartUp[[:space:]]*0/a \
@@ -77,12 +97,13 @@ apply_lsapi_config() {
     # 1. Khôi phục runOnStartUp về 2 (Daemon mode)
     sed -i -E 's/runOnStartUp[[:space:]]+[0-9]+/runOnStartUp            2/g' "$vfile"
 
-    # Tính toán Worker theo cấu hình CPU máy chủ
-    local cpucore=$(grep -c ^processor /proc/cpuinfo)
+    # Tính toán Worker theo cấu hình CPU máy chủ và maxConns = PHP_LSAPI_CHILDREN / httpdWorkers
     local core_tien_lsphp_child=$((cpucore * 2))
+    local active_max_conns=$((core_tien_lsphp_child / httpd_workers))
+    ((active_max_conns < 1)) && active_max_conns=1
 
-    # 2. Khôi phục Max Connections đồng bộ với số Worker
-    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                '"$core_tien_lsphp_child"'/g' "$vfile"
+    # 2. Khôi phục Max Connections chuẩn WaitQ theo công thức PHP_LSAPI_CHILDREN / httpdWorkers
+    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                '"$active_max_conns"'/g' "$vfile"
 
     if [[ "$total_webs" -ge 5 ]]; then
       sed -i '/runOnStartUp[[:space:]]*2/a \
@@ -99,7 +120,7 @@ apply_lsapi_config() {
   env                     PHP_LSAPI_CHILDREN='"$core_tien_lsphp_child"'\
   env                     LSAPI_ACCEPT_NOTIFY=1\
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200\
-  env                     LSAPI_AVOID_FORK=300M' "$vfile"
+  env                     LSAPI_AVOID_FORK=1' "$vfile"
     fi
   fi
 }

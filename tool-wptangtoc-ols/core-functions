@@ -1655,3 +1655,55 @@ wptt_migrate_ols_extapp_sock_configs() {
   fi
   return 0
 }
+
+# Đọc số tiến trình httpdWorkers thực tế từ httpd_config.conf (Pure Bash, 0-subshell)
+# Tham số $1 (tùy chọn): đường dẫn httpd_config.conf; $2 (tùy chọn): giá trị dự phòng
+wptt_get_ols_httpd_workers() {
+  local conf_file="${1:-/usr/local/lsws/conf/httpd_config.conf}"
+  local fallback="${2:-}"
+  local workers="" key="" val=""
+
+  if [[ -r "$conf_file" ]]; then
+    while IFS=$' \t\r' read -r key val _; do
+      if [[ "$key" == "httpdWorkers" && "$val" =~ ^[0-9]+$ ]] && ((val >= 1)); then
+        workers="$val"
+        break
+      fi
+    done <"$conf_file"
+  fi
+
+  if [[ -z "$workers" ]]; then
+    if [[ "$fallback" =~ ^[0-9]+$ ]] && ((fallback >= 1)); then
+      workers="$fallback"
+    elif command -v nproc >/dev/null 2>&1; then
+      workers="$(nproc 2>/dev/null || printf '1')"
+    elif [[ -r /proc/cpuinfo ]]; then
+      workers="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || printf '1')"
+    fi
+  fi
+
+  if [[ ! "$workers" =~ ^[0-9]+$ ]] || ((workers < 1)); then
+    workers=1
+  fi
+  printf '%s\n' "$workers"
+}
+
+# Tính chuẩn maxConns = PHP_LSAPI_CHILDREN / httpdWorkers (tối thiểu 1)
+# Giúp OLS WaitQ kích hoạt chuẩn xác thay vì dồn backlog ở socket LSAPI, ép độ trễ p99
+wptt_calc_lsapi_max_conns() {
+  local children="${1:-1}"
+  local workers="${2:-}"
+  local max_conns=1
+
+  if [[ ! "$children" =~ ^[0-9]+$ ]] || ((children < 1)); then
+    children=1
+  fi
+
+  if [[ ! "$workers" =~ ^[0-9]+$ ]] || ((workers < 1)); then
+    workers="$(wptt_get_ols_httpd_workers)"
+  fi
+
+  max_conns=$((children / workers))
+  ((max_conns < 1)) && max_conns=1
+  printf '%s\n' "$max_conns"
+}
