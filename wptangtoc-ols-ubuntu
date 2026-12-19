@@ -792,147 +792,272 @@ tong_ram_gb=$((rong_ram_mb / 1024))
 [[ "$tong_ram_gb" -eq 0 ]] && tong_ram_gb=1
 db_table_size=$((tong_ram_gb * 64))
 buffer_db=$((rong_ram_mb / 6))
+# ==============================================================================
+# HÀM TÍNH TOÁN TÀI NGUYÊN OPENLITESPEED & LSPHP CHUẨN TOÀN DIỆN (WPTANGTOC OLS)
+# Tuyệt đối không dùng trap; 100% Pure Bash Built-ins (0-subshell)
+# Khai thác 100% luồng CPU cho LSCache/Static/Gzip (httpdWorkers 1:1 tới trần 16)
+# đồng thời khóa khít đẳng thức WaitQ (httpdWorkers * maxConns == CHILDREN)
+# ==============================================================================
 wptt_calc_ols_tuning() {
   local override_webs="${1:-1}"
-  local key val _unit mem_kb=0 ram_mb=2048 cpu_threads=1 line=""
+  local override_ram="${2:-}"
+  local override_cpu="${3:-}"
+  local key="" val="" _unit="" mem_kb=0 ram_mb=2048 cpu_threads=1 line=""
 
-  if [[ -r /proc/meminfo ]]; then
-    while IFS=': ' read -r key val _unit; do
-      if [[ "$key" == "MemTotal" ]]; then
-        mem_kb="$val"
-        break
+  # 1. Đọc tổng RAM (MB) từ /proc/meminfo và kẹp trần Cgroup v1/v2 (cho LXC/Docker)
+  if [[ "$override_ram" =~ ^[0-9]+$ ]] && (( override_ram > 0 )); then
+    ram_mb="$override_ram"
+  else
+    if [[ -r /proc/meminfo ]]; then
+      while IFS=$': \t\r' read -r key val _unit; do
+        if [[ "$key" == "MemTotal" ]]; then
+          mem_kb="$val"
+          break
+        fi
+      done < /proc/meminfo
+    fi
+    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && (( mem_kb > 0 )); then
+      ram_mb=$(( mem_kb / 1024 ))
+    fi
+
+    local cg_mem=""
+    if [[ -r /sys/fs/cgroup/memory.max ]]; then
+      IFS=$' \t\r\n' read -r cg_mem < /sys/fs/cgroup/memory.max || true
+    elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
+      IFS=$' \t\r\n' read -r cg_mem < /sys/fs/cgroup/memory/memory.limit_in_bytes || true
+    fi
+    if [[ "$cg_mem" =~ ^[0-9]+$ ]] && (( ${#cg_mem} <= 15 )); then
+      local cg_ram_mb=$(( cg_mem / 1048576 ))
+      if (( cg_ram_mb >= 128 && cg_ram_mb < ram_mb )); then
+        ram_mb="$cg_ram_mb"
       fi
-    done </proc/meminfo
+    fi
   fi
-  if [[ "$mem_kb" =~ ^[0-9]+$ ]] && ((mem_kb > 0)); then
-    ram_mb=$((mem_kb / 1024))
+  if (( ram_mb < 256 )); then
+    ram_mb=512
   fi
-  ((ram_mb < 256)) && ram_mb=512
 
-  if [[ -r /proc/cpuinfo ]]; then
-    local proc_count=0
-    while IFS= read -r line; do
-      [[ "$line" == processor* ]] && ((proc_count += 1))
-    done </proc/cpuinfo
-    ((proc_count > 0)) && cpu_threads="$proc_count"
+  # 2. Đọc tổng số luồng CPU từ /proc/cpuinfo và kẹp trần Cgroup CPU quota (nếu có)
+  if [[ "$override_cpu" =~ ^[0-9]+$ ]] && (( override_cpu > 0 )); then
+    cpu_threads="$override_cpu"
+  else
+    if [[ -r /proc/cpuinfo ]]; then
+      local proc_count=0
+      while IFS= read -r line; do
+        if [[ "$line" == processor* ]]; then
+          (( proc_count += 1 ))
+        fi
+      done < /proc/cpuinfo
+      if (( proc_count > 0 )); then
+        cpu_threads="$proc_count"
+      fi
+    fi
+
+    local cg_quota="" cg_period=""
+    if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+      IFS=$' \t\r\n' read -r cg_quota cg_period < /sys/fs/cgroup/cpu.max || true
+    elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
+      IFS=$' \t\r\n' read -r cg_quota < /sys/fs/cgroup/cpu/cpu.cfs_quota_us || true
+      IFS=$' \t\r\n' read -r cg_period < /sys/fs/cgroup/cpu/cpu.cfs_period_us || true
+    fi
+    if [[ "$cg_quota" =~ ^[0-9]+$ && "$cg_period" =~ ^[0-9]+$ ]] && (( cg_quota > 0 && cg_period > 0 )); then
+      local cg_cpus=$(( (cg_quota + cg_period - 1) / cg_period ))
+      if (( cg_cpus >= 1 && cg_cpus < cpu_threads )); then
+        cpu_threads="$cg_cpus"
+      fi
+    fi
   fi
 
   local active_webs="$override_webs"
-  [[ ! "$active_webs" =~ ^[0-9]+$ || "$active_webs" -lt 1 ]] && active_webs=1
+  if [[ ! "$active_webs" =~ ^[0-9]+$ ]] || (( active_webs < 1 )); then
+    active_webs=1
+  fi
 
+  # 4. Tính trần PHP theo RAM khả dụng thực tế của KVM VPS (đã trừ Kernel reserved)
   local ram_php_cap
-  if ((ram_mb < 768)); then
+  if (( ram_mb < 800 )); then
     ram_php_cap=4
-  elif ((ram_mb < 1536)); then
+  elif (( ram_mb < 1500 )); then
     ram_php_cap=8
   else
-    ram_php_cap=$(((ram_mb * 45 / 100) / 50))
-    ((ram_php_cap < 8)) && ram_php_cap=8
-    ((ram_php_cap > 160)) && ram_php_cap=160
+    ram_php_cap=$(( (ram_mb * 45 / 100) / 50 ))
+    if (( ram_php_cap < 8 )); then
+      ram_php_cap=8
+    elif (( ram_php_cap > 160 )); then
+      ram_php_cap=160
+    fi
   fi
 
+  # Mục tiêu PHP theo CPU: nhân 4 cho CPU > 4 luồng để giữ maxConns >= 4 khi workers = cpu_threads
   local cpu_php_target
-  if ((cpu_threads == 1)); then
+  if (( cpu_threads == 1 )); then
     cpu_php_target=8
-  elif ((cpu_threads == 2)); then
+  elif (( cpu_threads == 2 )); then
     cpu_php_target=12
-  elif ((cpu_threads <= 4)); then
-    cpu_php_target=$((cpu_threads * 5))
+  elif (( cpu_threads <= 4 )); then
+    cpu_php_target=$(( cpu_threads * 5 ))
   else
-    cpu_php_target=$((cpu_threads * 3))
+    cpu_php_target=$(( cpu_threads * 4 ))
   fi
-  ((cpu_php_target > 120)) && cpu_php_target=120
+  if (( cpu_php_target > 128 )); then
+    cpu_php_target=128
+  fi
 
   local server_php_cap="$cpu_php_target"
-  ((server_php_cap > ram_php_cap)) && server_php_cap="$ram_php_cap"
-  ((server_php_cap < 4)) && server_php_cap=4
-
-  local workers
-  if ((ram_mb < 1536 || cpu_threads == 1)); then
-    workers=1
-  elif ((cpu_threads <= 4)); then
-    workers=2
-  elif ((cpu_threads <= 12)); then
-    workers=4
-  elif ((cpu_threads <= 24)); then
-    workers=6
-  else
-    workers=8
+  if (( server_php_cap > ram_php_cap )); then
+    server_php_cap="$ram_php_cap"
+  fi
+  if (( server_php_cap < 4 )); then
+    server_php_cap=4
   fi
 
+  # 5. Định chuẩn httpdWorkers 1:1 theo luồng CPU (trần tối đa 16 theo kiến trúc LiteSpeed)
+  # Không hạ workers theo số lượng website để LSCache & Static Cache luôn đạt tốc độ cực đại
+  local workers
+  if (( ram_mb < 800 || cpu_threads == 1 )); then
+    workers=1
+  elif (( ram_mb < 1500 )); then
+    workers="$cpu_threads"
+    if (( workers > 2 )); then
+      workers=2
+    fi
+  elif (( cpu_threads <= 16 )); then
+    workers="$cpu_threads"
+  else
+    workers=16
+  fi
+
+  # Kẹp bảo vệ nếu máy cấp quá nhiều CPU nhưng quá ít RAM (đảm bảo 1 site luôn đạt maxConns >= 2)
+  if (( workers > 1 && server_php_cap >= 2 && (server_php_cap / workers) < 2 )); then
+    workers=$(( server_php_cap / 2 ))
+    if (( workers < 1 )); then
+      workers=1
+    fi
+  fi
+
+  # 6. Tính số PHP children trên mỗi VHost theo mật độ website
   local raw_vhost_children
-  if ((active_webs == 1)); then
+  if (( active_webs == 1 )); then
     raw_vhost_children="$server_php_cap"
   else
-    local burst_pool=$((ram_php_cap * 2))
-    local per_site=$((burst_pool / active_webs))
-    local single_site_cap=$(((server_php_cap * 3 + 3) / 4))
-    ((single_site_cap < 4)) && single_site_cap=4
+    local burst_pool=$(( ram_php_cap * 2 ))
+    local per_site=$(( burst_pool / active_webs ))
+    local single_site_cap=$(( (server_php_cap * 3 + 3) / 4 ))
+    if (( single_site_cap < 4 )); then
+      single_site_cap=4
+    fi
     raw_vhost_children="$per_site"
-    ((raw_vhost_children > single_site_cap)) && raw_vhost_children="$single_site_cap"
+    if (( raw_vhost_children > single_site_cap )); then
+      raw_vhost_children="$single_site_cap"
+    fi
+
     local min_floor=4
-    ((ram_mb >= 2048 && active_webs <= 10)) && min_floor=6
-    ((ram_mb < 768)) && min_floor=2
-    ((raw_vhost_children < min_floor)) && raw_vhost_children="$min_floor"
+    if (( ram_mb < 800 )); then
+      min_floor=2
+    elif (( ram_mb >= 1700 && active_webs <= 20 )); then
+      min_floor=$(( workers * 2 ))
+      if (( min_floor < 6 )); then
+        min_floor=6
+      fi
+      if (( min_floor > single_site_cap )); then
+        min_floor="$single_site_cap"
+      fi
+    else
+      min_floor="$workers"
+      if (( min_floor < 4 )); then
+        min_floor=4
+      fi
+      if (( min_floor > single_site_cap )); then
+        min_floor="$single_site_cap"
+      fi
+    fi
+    if (( raw_vhost_children < min_floor )); then
+      raw_vhost_children="$min_floor"
+    fi
   fi
 
-  while ((workers > 1 && raw_vhost_children >= 2 && (raw_vhost_children / workers) < 2)); do
-    workers=$((workers / 2))
-    ((workers < 1)) && workers=1
-  done
+  # Khóa khít đẳng thức WaitQ: httpdWorkers * maxConns == PHP_LSAPI_CHILDREN
+  local max_conns=$(( raw_vhost_children / workers ))
+  if (( max_conns < 1 )); then
+    max_conns=1
+  fi
+  local vhost_children=$(( max_conns * workers ))
 
-  local max_conns=$((raw_vhost_children / workers))
-  ((max_conns < 1)) && max_conns=1
-  local vhost_children=$((max_conns * workers))
+  # Đồng bộ pool lsphp cấp server (cho WebAdmin / công cụ hệ thống)
+  local srv_max_conns=$(( server_php_cap / workers ))
+  if (( srv_max_conns < 1 )); then
+    srv_max_conns=1
+  fi
+  local srv_children=$(( srv_max_conns * workers ))
 
-  local srv_max_conns=$((server_php_cap / workers))
-  ((srv_max_conns < 1)) && srv_max_conns=1
-  local srv_children=$((srv_max_conns * workers))
+  # 7. Chọn chế độ Giữ ấm (Warm), Co giãn (Elastic) hay Ngủ đông (Zero-RAM Idle)
+  local total_allocated=$(( active_webs * vhost_children ))
+  local avoid_fork="0"
+  local ext_max_idle="300"
+  local pgrp_max_idle=""
+  local need_idle_mode=0
 
-  local total_allocated=$((active_webs * vhost_children))
-  local avoid_fork="0" ext_max_idle="300" pgrp_max_idle="" need_idle_mode=0
-
-  if ((ram_mb < 1024)); then
-    avoid_fork="0"; ext_max_idle="20"; pgrp_max_idle="20"; need_idle_mode=1
-  elif ((total_allocated <= ram_php_cap)); then
-    if ((ram_mb < 2048)); then avoid_fork="128M"
-    elif ((ram_mb < 4096)); then avoid_fork="256M"
-    elif ((ram_mb < 8192)); then avoid_fork="512M"
-    else avoid_fork="1"
+  if (( ram_mb < 800 )); then
+    avoid_fork="0"
+    ext_max_idle="20"
+    pgrp_max_idle="20"
+    need_idle_mode=1
+  elif (( total_allocated <= ram_php_cap )); then
+    if (( ram_mb < 1700 )); then
+      avoid_fork="128M"
+    elif (( ram_mb < 3600 )); then
+      avoid_fork="256M"
+    elif (( ram_mb < 7400 )); then
+      avoid_fork="512M"
+    else
+      avoid_fork="1"
     fi
-    ext_max_idle="300"; pgrp_max_idle=""
+    ext_max_idle="300"
+    pgrp_max_idle=""
   else
     avoid_fork="0"
-    if ((total_allocated > ram_php_cap * 2)); then
-      ext_max_idle="15"; pgrp_max_idle="20"; need_idle_mode=1
+    if (( active_webs > ram_php_cap )); then
+      ext_max_idle="15"
+      pgrp_max_idle="20"
+      need_idle_mode=1
     else
-      ext_max_idle="45"; pgrp_max_idle="60"
+      ext_max_idle="45"
+      pgrp_max_idle="60"
     fi
   fi
 
+  # 8. Bộ đệm tĩnh RAM, KeepAlive và Giới hạn kết nối theo bậc RAM thực tế
+  # Lưu ý:
+  # - memSoftLimit/memHardLimit là RLIMIT_AS (VIRT), giữ tối thiểu 2048M để tránh lỗi mmap OPcache/JIT trên 64-bit
+  # - OpenLiteSpeed giới hạn cứng (httpserver.cpp / localworkerconfig.cpp):
+  #   * maxCachedFileSize: 0..16384 bytes (mặc định 4096)
+  #   * extprocessor backlog: 1..100 (mặc định 100)
   local lsphp_max_reqs ka_timeout ka_reqs max_conn max_ssl_conn lsphp_mem_limit
   local in_mem_buf max_cached_file total_in_mem max_mmap_file total_mmap lsphp_backlog
 
-  if ((ram_mb < 1024)); then
+  if (( ram_mb < 800 )); then
     lsphp_max_reqs=2000;  ka_timeout=10; ka_reqs=1000
-    max_conn=2048;        max_ssl_conn=1024; lsphp_mem_limit="1024M"; lsphp_backlog=64
+    max_conn=2048;        max_ssl_conn=1024; lsphp_mem_limit="2048M"; lsphp_backlog=64
     in_mem_buf="16M";     max_cached_file="4096";  total_in_mem="8M"
     max_mmap_file="256K"; total_mmap="16M"
-  elif ((ram_mb < 3072)); then
+  elif (( ram_mb < 2800 )); then
     lsphp_max_reqs=8000;  ka_timeout=30; ka_reqs=5000
-    max_conn=$((cpu_threads * 2048)); ((max_conn < 4096)) && max_conn=4096
+    max_conn=$(( cpu_threads * 2048 ))
+    if (( max_conn < 4096 )); then max_conn=4096; fi
     max_ssl_conn="$max_conn"; lsphp_mem_limit="2048M"; lsphp_backlog=100
     in_mem_buf="40M";     max_cached_file="8192";  total_in_mem="32M"
     max_mmap_file="512K"; total_mmap="64M"
-  elif ((ram_mb < 8192)); then
+  elif (( ram_mb < 7400 )); then
     lsphp_max_reqs=15000; ka_timeout=45; ka_reqs=10000
-    max_conn=$((cpu_threads * 3072)); ((max_conn > 20000)) && max_conn=20000
+    max_conn=$(( cpu_threads * 3072 ))
+    if (( max_conn > 20000 )); then max_conn=20000; fi
     max_ssl_conn="$max_conn"; lsphp_mem_limit="4096M"; lsphp_backlog=100
     in_mem_buf="64M";     max_cached_file="16384"; total_in_mem="64M"
     max_mmap_file="1M";   total_mmap="128M"
   else
     lsphp_max_reqs=25000; ka_timeout=60; ka_reqs=15000
-    max_conn=$((cpu_threads * 3072)); ((max_conn > 40000)) && max_conn=40000
+    max_conn=$(( cpu_threads * 3072 ))
+    if (( max_conn > 40000 )); then max_conn=40000; fi
     max_ssl_conn="$max_conn"; lsphp_mem_limit="4096M"; lsphp_backlog=100
     in_mem_buf="120M";    max_cached_file="16384"; total_in_mem="128M"
     max_mmap_file="2M";   total_mmap="256M"
@@ -962,6 +1087,7 @@ wptt_calc_ols_tuning() {
   WPTT_TOTAL_IN_MEM="$total_in_mem"
   WPTT_MAX_MMAP_FILE="$max_mmap_file"
   WPTT_TOTAL_MMAP="$total_mmap"
+  return 0
 }
 wptt_calc_ols_tuning 1
 KA_REQS="$WPTT_KA_REQS"

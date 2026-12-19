@@ -1719,8 +1719,10 @@ wptt_calc_lsapi_max_conns() {
 }
 
 # ==============================================================================
-# HÀM TÍNH TOÁN TÀI NGUYÊN OPENLITESPEED & LSPHP CHUẨN 4 CHIỀU (WPTANGTOC OLS)
-# 100% Pure Bash Built-ins (0-subshell)
+# HÀM TÍNH TOÁN TÀI NGUYÊN OPENLITESPEED & LSPHP CHUẨN TOÀN DIỆN (WPTANGTOC OLS)
+# Tuyệt đối không dùng trap; 100% Pure Bash Built-ins (0-subshell)
+# Khai thác 100% luồng CPU cho LSCache/Static/Gzip (httpdWorkers 1:1 tới trần 16)
+# đồng thời khóa khít đẳng thức WaitQ (httpdWorkers * maxConns == CHILDREN)
 # Tham số tùy chọn:
 #   $1 = Số lượng website (bỏ trống sẽ tự đếm từ /etc/wptt/vhost)
 #   $2 = Tổng RAM MB (tùy chọn, dùng cho kiểm thử; bỏ trống đọc /proc + cgroup)
@@ -1827,7 +1829,6 @@ wptt_calc_ols_tuning() {
   fi
 
   # 4. Tính trần PHP theo RAM khả dụng thực tế của KVM VPS (đã trừ Kernel reserved)
-  # Ngưỡng thực tế: <800MB (gói 512MB), <1500MB (gói 1GB), <3600MB (gói 2-3GB), <7400MB (gói 4-6GB), >=7400MB (gói 8GB+)
   local ram_php_cap
   if (( ram_mb < 800 )); then
     ram_php_cap=4
@@ -1842,6 +1843,7 @@ wptt_calc_ols_tuning() {
     fi
   fi
 
+  # Mục tiêu PHP theo CPU: nhân 4 cho CPU > 4 luồng để giữ maxConns >= 4 khi workers = cpu_threads
   local cpu_php_target
   if (( cpu_threads == 1 )); then
     cpu_php_target=8
@@ -1850,10 +1852,10 @@ wptt_calc_ols_tuning() {
   elif (( cpu_threads <= 4 )); then
     cpu_php_target=$(( cpu_threads * 5 ))
   else
-    cpu_php_target=$(( cpu_threads * 3 ))
+    cpu_php_target=$(( cpu_threads * 4 ))
   fi
-  if (( cpu_php_target > 120 )); then
-    cpu_php_target=120
+  if (( cpu_php_target > 128 )); then
+    cpu_php_target=128
   fi
 
   local server_php_cap="$cpu_php_target"
@@ -1864,18 +1866,28 @@ wptt_calc_ols_tuning() {
     server_php_cap=4
   fi
 
-  # 5. Tính số tiến trình httpdWorkers phi tuyến
+  # 5. Định chuẩn httpdWorkers 1:1 theo luồng CPU (trần tối đa 16 theo kiến trúc LiteSpeed)
+  # Không hạ workers theo số lượng website để LSCache & Static Cache luôn đạt tốc độ cực đại
   local workers
-  if (( ram_mb < 1500 || cpu_threads == 1 )); then
+  if (( ram_mb < 800 || cpu_threads == 1 )); then
     workers=1
-  elif (( cpu_threads <= 4 )); then
-    workers=2
-  elif (( cpu_threads <= 12 )); then
-    workers=4
-  elif (( cpu_threads <= 24 )); then
-    workers=6
+  elif (( ram_mb < 1500 )); then
+    workers="$cpu_threads"
+    if (( workers > 2 )); then
+      workers=2
+    fi
+  elif (( cpu_threads <= 16 )); then
+    workers="$cpu_threads"
   else
-    workers=8
+    workers=16
+  fi
+
+  # Kẹp bảo vệ nếu máy cấp quá nhiều CPU nhưng quá ít RAM (đảm bảo 1 site luôn đạt maxConns >= 2)
+  if (( workers > 1 && server_php_cap >= 2 && (server_php_cap / workers) < 2 )); then
+    workers=$(( server_php_cap / 2 ))
+    if (( workers < 1 )); then
+      workers=1
+    fi
   fi
 
   # 6. Tính số PHP children trên mỗi VHost theo mật độ website
@@ -1895,28 +1907,29 @@ wptt_calc_ols_tuning() {
     fi
 
     local min_floor=4
-    if (( ram_mb >= 1700 && active_webs <= 10 )); then
-      min_floor=6
-    elif (( ram_mb < 800 )); then
+    if (( ram_mb < 800 )); then
       min_floor=2
+    elif (( ram_mb >= 1700 && active_webs <= 20 )); then
+      min_floor=$(( workers * 2 ))
+      if (( min_floor < 6 )); then
+        min_floor=6
+      fi
+      if (( min_floor > single_site_cap )); then
+        min_floor="$single_site_cap"
+      fi
+    else
+      min_floor="$workers"
+      if (( min_floor < 4 )); then
+        min_floor=4
+      fi
+      if (( min_floor > single_site_cap )); then
+        min_floor="$single_site_cap"
+      fi
     fi
     if (( raw_vhost_children < min_floor )); then
       raw_vhost_children="$min_floor"
     fi
   fi
-
-  # Hạ bậc workers tuần tự (8 -> 6 -> 4 -> 2 -> 1) nếu mật độ web cao làm maxConns < 2
-  while (( workers > 1 && raw_vhost_children >= 2 && (raw_vhost_children / workers) < 2 )); do
-    if (( workers > 6 )); then
-      workers=6
-    elif (( workers > 4 )); then
-      workers=4
-    elif (( workers > 2 )); then
-      workers=2
-    else
-      workers=1
-    fi
-  done
 
   # Khóa khít đẳng thức WaitQ: httpdWorkers * maxConns == PHP_LSAPI_CHILDREN
   local max_conns=$(( raw_vhost_children / workers ))
@@ -1932,7 +1945,7 @@ wptt_calc_ols_tuning() {
   fi
   local srv_children=$(( srv_max_conns * workers ))
 
-  # 7. Chọn chế độ Giữ ấm (Warm) hay Co giãn/Ngủ đông (Elastic Idle)
+  # 7. Chọn chế độ Giữ ấm (Warm), Co giãn (Elastic) hay Ngủ đông (Zero-RAM Idle)
   local total_allocated=$(( active_webs * vhost_children ))
   local avoid_fork="0"
   local ext_max_idle="300"
@@ -1958,7 +1971,7 @@ wptt_calc_ols_tuning() {
     pgrp_max_idle=""
   else
     avoid_fork="0"
-    if (( total_allocated > ram_php_cap * 2 )); then
+    if (( active_webs > ram_php_cap )); then
       ext_max_idle="15"
       pgrp_max_idle="20"
       need_idle_mode=1
