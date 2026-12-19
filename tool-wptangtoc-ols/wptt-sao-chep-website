@@ -379,30 +379,20 @@ fi
 # shellcheck source=/dev/null
 if [[ -f /etc/wptt/.wptt.conf ]]; then wptt_load_main_conf 2>/dev/null; fi
 
-cpucore=1
-if [[ -r /proc/cpuinfo ]]; then
-  cpucore="$(grep -c ^processor /proc/cpuinfo 2>/dev/null)"
-  ((cpucore < 1)) && cpucore=1
-fi
-core_tien_lsphp_child=$((cpucore * 2))
-if declare -F wptt_calc_lsapi_max_conns >/dev/null 2>&1; then
-  lsphp_max_conns="$(wptt_calc_lsapi_max_conns "$core_tien_lsphp_child")"
+if declare -F wptt_calc_ols_tuning >/dev/null 2>&1; then
+  wptt_calc_ols_tuning
 else
-  lsphp_max_conns=$((core_tien_lsphp_child / cpucore))
-  ((lsphp_max_conns < 1)) && lsphp_max_conns=1
+  WPTT_KA_REQS="5000"
+  WPTT_LSPHP_MAX_CONNS="4"
+  WPTT_LSPHP_CHILDREN="8"
+  WPTT_LSPHP_MAX_REQS="8000"
+  WPTT_LSAPI_AVOID_FORK="0"
+  WPTT_EXT_MAX_IDLE="45"
+  WPTT_PGRP_MAX_IDLE="60"
+  WPTT_LSPHP_BACKLOG="100"
+  WPTT_LSPHP_MEM_LIMIT="2048M"
 fi
-
-tong_ram_kb=1048576
-if [[ -r /proc/meminfo ]]; then
-  tong_ram_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)"
-fi
-TOTAL_RAM_MB=$((tong_ram_kb / 1024))
-
-if ((TOTAL_RAM_MB <= 1200)); then
-  KA_REQS="1000"
-elif ((TOTAL_RAM_MB <= 4500)); then
-  KA_REQS="5000"
-else KA_REQS="10000"; fi
+KA_REQS="$WPTT_KA_REQS"
 
 echo ""
 task_init="Khởi tạo hệ thống và Virtual Host cho $NAME2"
@@ -547,6 +537,10 @@ if [[ -z "$ext_addr" || "$ext_addr" != uds://* ]]; then
   declare -F wptt_quay_ve_menu >/dev/null 2>&1 && wptt_quay_ve_menu "${1:-}" 1 "enter"
   exit 1
 fi
+pgrp_idle_line=""
+if [[ -n "${WPTT_PGRP_MAX_IDLE:-}" ]]; then
+  pgrp_idle_line=$'\n'"  env                     LSAPI_PGRP_MAX_IDLE=${WPTT_PGRP_MAX_IDLE}"
+fi
 cat >"/usr/local/lsws/conf/vhosts/$NAME2/$NAME2.conf" <<EOF
 docRoot                   /usr/local/lsws/$NAME2/html
 vhDomain                  $NAME2
@@ -577,25 +571,26 @@ namespace                 ${lsapi_namespace:-2}
 extprocessor $NAMEPHP {
   type                    lsapi
   address                 $ext_addr
-  maxConns                $lsphp_max_conns
-  env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
-  env                     LSAPI_ACCEPT_NOTIFY=1
+  maxConns                $WPTT_LSPHP_MAX_CONNS
+  env                     PHP_LSAPI_CHILDREN=$WPTT_LSPHP_CHILDREN
+  env                     PHP_LSAPI_MAX_REQUESTS=$WPTT_LSPHP_MAX_REQS
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-  env                     LSAPI_AVOID_FORK=1
+  env                     LSAPI_AVOID_FORK=$WPTT_LSAPI_AVOID_FORK${pgrp_idle_line}
   initTimeout             60
   retryTimeout            0
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
   path                    /usr/local/lsws/lsphp83/bin/lsphp
-  backlog                 100
+  backlog                 $WPTT_LSPHP_BACKLOG
   instances               1
   extUser                 $USER
   extGroup                $USER
   runOnStartUp            2
+  extMaxIdleTime          $WPTT_EXT_MAX_IDLE
   priority                0
-  memSoftLimit            2048M
-  memHardLimit            2048M
+  memSoftLimit            $WPTT_LSPHP_MEM_LIMIT
+  memHardLimit            $WPTT_LSPHP_MEM_LIMIT
   procSoftLimit           300
   procHardLimit           400
 }
@@ -1194,6 +1189,10 @@ vhssl  {
   enableQuic              1
 }
 EOF
+fi
+
+if [[ -f /etc/wptt/cau-hinh/wptt-auto-tune ]]; then
+  /bin/bash /etc/wptt/cau-hinh/wptt-auto-tune --ols-only --no-reload >/dev/null 2>&1 || true
 fi
 
 if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then

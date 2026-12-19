@@ -800,9 +800,179 @@ tong_ram_gb=$((rong_ram_mb / 1024))
 db_table_size=$((tong_ram_gb * 64))
 buffer_db=$((rong_ram_mb / 6))
 gioi_han_tien_trinh_bao_loi_503=$((max_client / 8))
-core_tien_lsphp_child=$((cpucore * 2))
-lsphp_max_conns=$((core_tien_lsphp_child / cpucore))
-((lsphp_max_conns < 1)) && lsphp_max_conns=1
+wptt_calc_ols_tuning() {
+  local override_webs="${1:-1}"
+  local key val _unit mem_kb=0 ram_mb=2048 cpu_threads=1 line=""
+
+  if [[ -r /proc/meminfo ]]; then
+    while IFS=': ' read -r key val _unit; do
+      if [[ "$key" == "MemTotal" ]]; then
+        mem_kb="$val"
+        break
+      fi
+    done </proc/meminfo
+  fi
+  if [[ "$mem_kb" =~ ^[0-9]+$ ]] && ((mem_kb > 0)); then
+    ram_mb=$((mem_kb / 1024))
+  fi
+  ((ram_mb < 256)) && ram_mb=512
+
+  if [[ -r /proc/cpuinfo ]]; then
+    local proc_count=0
+    while IFS= read -r line; do
+      [[ "$line" == processor* ]] && ((proc_count += 1))
+    done </proc/cpuinfo
+    ((proc_count > 0)) && cpu_threads="$proc_count"
+  fi
+
+  local active_webs="$override_webs"
+  [[ ! "$active_webs" =~ ^[0-9]+$ || "$active_webs" -lt 1 ]] && active_webs=1
+
+  local ram_php_cap
+  if ((ram_mb < 768)); then
+    ram_php_cap=4
+  elif ((ram_mb < 1536)); then
+    ram_php_cap=8
+  else
+    ram_php_cap=$(((ram_mb * 45 / 100) / 50))
+    ((ram_php_cap < 8)) && ram_php_cap=8
+    ((ram_php_cap > 160)) && ram_php_cap=160
+  fi
+
+  local cpu_php_target
+  if ((cpu_threads == 1)); then
+    cpu_php_target=8
+  elif ((cpu_threads == 2)); then
+    cpu_php_target=12
+  elif ((cpu_threads <= 4)); then
+    cpu_php_target=$((cpu_threads * 5))
+  else
+    cpu_php_target=$((cpu_threads * 3))
+  fi
+  ((cpu_php_target > 120)) && cpu_php_target=120
+
+  local server_php_cap="$cpu_php_target"
+  ((server_php_cap > ram_php_cap)) && server_php_cap="$ram_php_cap"
+  ((server_php_cap < 4)) && server_php_cap=4
+
+  local workers
+  if ((ram_mb < 1536 || cpu_threads == 1)); then
+    workers=1
+  elif ((cpu_threads <= 4)); then
+    workers=2
+  elif ((cpu_threads <= 12)); then
+    workers=4
+  elif ((cpu_threads <= 24)); then
+    workers=6
+  else
+    workers=8
+  fi
+
+  local raw_vhost_children
+  if ((active_webs == 1)); then
+    raw_vhost_children="$server_php_cap"
+  else
+    local burst_pool=$((ram_php_cap * 2))
+    local per_site=$((burst_pool / active_webs))
+    local single_site_cap=$(((server_php_cap * 3 + 3) / 4))
+    ((single_site_cap < 4)) && single_site_cap=4
+    raw_vhost_children="$per_site"
+    ((raw_vhost_children > single_site_cap)) && raw_vhost_children="$single_site_cap"
+    local min_floor=4
+    ((ram_mb >= 2048 && active_webs <= 10)) && min_floor=6
+    ((ram_mb < 768)) && min_floor=2
+    ((raw_vhost_children < min_floor)) && raw_vhost_children="$min_floor"
+  fi
+
+  while ((workers > 1 && raw_vhost_children >= 2 && (raw_vhost_children / workers) < 2)); do
+    workers=$((workers / 2))
+    ((workers < 1)) && workers=1
+  done
+
+  local max_conns=$((raw_vhost_children / workers))
+  ((max_conns < 1)) && max_conns=1
+  local vhost_children=$((max_conns * workers))
+
+  local srv_max_conns=$((server_php_cap / workers))
+  ((srv_max_conns < 1)) && srv_max_conns=1
+  local srv_children=$((srv_max_conns * workers))
+
+  local total_allocated=$((active_webs * vhost_children))
+  local avoid_fork="0" ext_max_idle="300" pgrp_max_idle="" need_idle_mode=0
+
+  if ((ram_mb < 1024)); then
+    avoid_fork="0"; ext_max_idle="20"; pgrp_max_idle="20"; need_idle_mode=1
+  elif ((total_allocated <= ram_php_cap)); then
+    if ((ram_mb < 2048)); then avoid_fork="128M"
+    elif ((ram_mb < 4096)); then avoid_fork="256M"
+    elif ((ram_mb < 8192)); then avoid_fork="512M"
+    else avoid_fork="1"
+    fi
+    ext_max_idle="300"; pgrp_max_idle=""
+  else
+    avoid_fork="0"
+    if ((total_allocated > ram_php_cap * 2)); then
+      ext_max_idle="15"; pgrp_max_idle="20"; need_idle_mode=1
+    else
+      ext_max_idle="45"; pgrp_max_idle="60"
+    fi
+  fi
+
+  local lsphp_max_reqs ka_timeout ka_reqs max_conn max_ssl_conn lsphp_mem_limit
+  local in_mem_buf max_cached_file total_in_mem max_mmap_file total_mmap lsphp_backlog
+
+  if ((ram_mb < 1024)); then
+    lsphp_max_reqs=2000;  ka_timeout=10; ka_reqs=1000
+    max_conn=2048;        max_ssl_conn=1024; lsphp_mem_limit="1024M"; lsphp_backlog=64
+    in_mem_buf="16M";     max_cached_file="4096";  total_in_mem="8M"
+    max_mmap_file="256K"; total_mmap="16M"
+  elif ((ram_mb < 3072)); then
+    lsphp_max_reqs=8000;  ka_timeout=30; ka_reqs=5000
+    max_conn=$((cpu_threads * 2048)); ((max_conn < 4096)) && max_conn=4096
+    max_ssl_conn="$max_conn"; lsphp_mem_limit="2048M"; lsphp_backlog=100
+    in_mem_buf="40M";     max_cached_file="8192";  total_in_mem="32M"
+    max_mmap_file="512K"; total_mmap="64M"
+  elif ((ram_mb < 8192)); then
+    lsphp_max_reqs=15000; ka_timeout=45; ka_reqs=10000
+    max_conn=$((cpu_threads * 3072)); ((max_conn > 20000)) && max_conn=20000
+    max_ssl_conn="$max_conn"; lsphp_mem_limit="4096M"; lsphp_backlog=100
+    in_mem_buf="64M";     max_cached_file="16384"; total_in_mem="64M"
+    max_mmap_file="1M";   total_mmap="128M"
+  else
+    lsphp_max_reqs=25000; ka_timeout=60; ka_reqs=15000
+    max_conn=$((cpu_threads * 3072)); ((max_conn > 40000)) && max_conn=40000
+    max_ssl_conn="$max_conn"; lsphp_mem_limit="4096M"; lsphp_backlog=100
+    in_mem_buf="120M";    max_cached_file="16384"; total_in_mem="128M"
+    max_mmap_file="2M";   total_mmap="256M"
+  fi
+
+  WPTT_RAM_MB="$ram_mb"
+  WPTT_CPU_THREADS="$cpu_threads"
+  WPTT_ACTIVE_WEBS="$active_webs"
+  WPTT_HTTPD_WORKERS="$workers"
+  WPTT_LSPHP_MAX_CONNS="$max_conns"
+  WPTT_LSPHP_CHILDREN="$vhost_children"
+  WPTT_SRV_LSPHP_MAX_CONNS="$srv_max_conns"
+  WPTT_SRV_LSPHP_CHILDREN="$srv_children"
+  WPTT_LSAPI_AVOID_FORK="$avoid_fork"
+  WPTT_LSPHP_MAX_REQS="$lsphp_max_reqs"
+  WPTT_EXT_MAX_IDLE="$ext_max_idle"
+  WPTT_PGRP_MAX_IDLE="$pgrp_max_idle"
+  WPTT_NEED_IDLE_MODE="$need_idle_mode"
+  WPTT_KA_TIMEOUT="$ka_timeout"
+  WPTT_KA_REQS="$ka_reqs"
+  WPTT_MAX_CONN="$max_conn"
+  WPTT_MAX_SSL_CONN="$max_ssl_conn"
+  WPTT_LSPHP_MEM_LIMIT="$lsphp_mem_limit"
+  WPTT_LSPHP_BACKLOG="$lsphp_backlog"
+  WPTT_IN_MEM_BUF="$in_mem_buf"
+  WPTT_MAX_CACHED_FILE="$max_cached_file"
+  WPTT_TOTAL_IN_MEM="$total_in_mem"
+  WPTT_MAX_MMAP_FILE="$max_mmap_file"
+  WPTT_TOTAL_MMAP="$total_mmap"
+}
+wptt_calc_ols_tuning 1
+KA_REQS="$WPTT_KA_REQS"
 
 # ==============================================================================
 # 7. BẢO MẬT: WPTT AES KEY VAULT (FIX TOCTOU Umask)
@@ -1024,31 +1194,10 @@ _success "Tài khoản OLS WebGUI cấu hình thành công"
 # 10. TẠO CẤU HÌNH LITESPEED
 # ==============================================================================
 _step "Sinh cấu hình Litespeed HTTPD & VHOST Auto-tune"
-if [ "$rong_ram_mb" -le 1200 ]; then
-  BUFFER_SIZE="60M"
-  MMAP_CACHE_SIZE="20M"
-  KA_TIMEOUT="15"
-  KA_REQS="1000"
-elif [ "$rong_ram_mb" -le 2500 ]; then
-  BUFFER_SIZE="120M"
-  MMAP_CACHE_SIZE="40M"
-  KA_TIMEOUT="30"
-  KA_REQS="3000"
-elif [ "$rong_ram_mb" -le 4500 ]; then
-  BUFFER_SIZE="180M"
-  MMAP_CACHE_SIZE="80M"
-  KA_TIMEOUT="45"
-  KA_REQS="5000"
-else
-  BUFFER_SIZE="384M"
-  MMAP_CACHE_SIZE="80M"
-  KA_TIMEOUT="60"
-  KA_REQS="10000"
-fi
 
 cat >/usr/local/lsws/conf/httpd_config.conf <<EOF
 serverName                
-httpdWorkers              $cpucore
+httpdWorkers              $WPTT_HTTPD_WORKERS
 user                      nobody
 group                     nobody
 workerUser                lswrkr
@@ -1056,9 +1205,9 @@ workerVault               1
 priority                  0
 autoRestart               1
 chrootPath                /
-cpuAffinity               $cpucore
+cpuAffinity               0
 enableLVE                 0
-inMemBufSize              $BUFFER_SIZE
+inMemBufSize              $WPTT_IN_MEM_BUF
 swappingDir               /tmp/lshttpd/swap
 autoFix503                1
 gracefulRestartTimeout    300
@@ -1090,11 +1239,11 @@ expires  {
 autoLoadHtaccess          1
 
 tuning  {
-  maxConnections          $max_client_max
-  maxSSLConnections       $max_client_max
+  maxConnections          $WPTT_MAX_CONN
+  maxSSLConnections       $WPTT_MAX_SSL_CONN
   connTimeout             300
-  maxKeepAliveReq         $KA_REQS
-  keepAliveTimeout        $KA_TIMEOUT
+  maxKeepAliveReq         $WPTT_KA_REQS
+  keepAliveTimeout        $WPTT_KA_TIMEOUT
   sndBufSize              0
   rcvBufSize              0
   maxReqURLLen            32768
@@ -1102,10 +1251,10 @@ tuning  {
   maxReqBodySize          2047M
   maxDynRespHeaderSize    32768
   maxDynRespSize          2047M
-  maxCachedFileSize       4096
-  totalInMemCacheSize     $MMAP_CACHE_SIZE
-  maxMMapFileSize         256K
-  totalMMapCacheSize      40M
+  maxCachedFileSize       $WPTT_MAX_CACHED_FILE
+  totalInMemCacheSize     $WPTT_TOTAL_IN_MEM
+  maxMMapFileSize         $WPTT_MAX_MMAP_FILE
+  totalMMapCacheSize      $WPTT_TOTAL_MMAP
   useSendfile             1
   fileETag                28
   enableGzipCompress      1
@@ -1168,21 +1317,21 @@ accessControl  {
 extprocessor lsphp {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/lsphp.sock
-  maxConns                $lsphp_max_conns
-  env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
-  env                     LSAPI_ACCEPT_NOTIFY=1
+  maxConns                $WPTT_SRV_LSPHP_MAX_CONNS
+  env                     PHP_LSAPI_CHILDREN=$WPTT_SRV_LSPHP_CHILDREN
+  env                     PHP_LSAPI_MAX_REQUESTS=$WPTT_LSPHP_MAX_REQS
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-  env                     LSAPI_AVOID_FORK=1
+  env                     LSAPI_AVOID_FORK=$WPTT_LSAPI_AVOID_FORK
   initTimeout             60
   retryTimeout            0
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
   path                    /usr/local/lsws/lsphp83/bin/lsphp
-  backlog                 100
+  backlog                 $WPTT_LSPHP_BACKLOG
   instances               1
-  memSoftLimit            2048M
-  memHardLimit            2048M
+  memSoftLimit            $WPTT_LSPHP_MEM_LIMIT
+  memHardLimit            $WPTT_LSPHP_MEM_LIMIT
   procSoftLimit           300
   procHardLimit           400
 }
@@ -1363,25 +1512,26 @@ namespace                 ${lsapi_namespace:-2}
 extprocessor $NAMEPHP {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/$NAMEPHP.sock
-  maxConns                $lsphp_max_conns
-  env                     PHP_LSAPI_CHILDREN=$core_tien_lsphp_child
-  env                     LSAPI_ACCEPT_NOTIFY=1
+  maxConns                $WPTT_LSPHP_MAX_CONNS
+  env                     PHP_LSAPI_CHILDREN=$WPTT_LSPHP_CHILDREN
+  env                     PHP_LSAPI_MAX_REQUESTS=$WPTT_LSPHP_MAX_REQS
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200
-  env                     LSAPI_AVOID_FORK=1
+  env                     LSAPI_AVOID_FORK=$WPTT_LSAPI_AVOID_FORK$([[ -n "${WPTT_PGRP_MAX_IDLE:-}" ]] && printf '\n  env                     LSAPI_PGRP_MAX_IDLE=%s' "$WPTT_PGRP_MAX_IDLE")
   initTimeout             60
   retryTimeout            0
   pcKeepAliveTimeout      5
   respBuffer              0
   autoStart               1
   path                    /usr/local/lsws/lsphp83/bin/lsphp
-  backlog                 100
+  backlog                 $WPTT_LSPHP_BACKLOG
   instances               1
   extUser                 $USER
   extGroup                $USER
   runOnStartUp            2
+  extMaxIdleTime          $WPTT_EXT_MAX_IDLE
   priority                0
-  memSoftLimit            2048M
-  memHardLimit            2048M
+  memSoftLimit            $WPTT_LSPHP_MEM_LIMIT
+  memHardLimit            $WPTT_LSPHP_MEM_LIMIT
   procSoftLimit           300
   procHardLimit           400
 }
@@ -1546,16 +1696,21 @@ systemctl restart mariadb.service >>"$LOG_FILE" 2>&1
 
 sed -i -E '/^[[:space:]]*pcre\.jit[[:space:]]*=/d' /usr/local/lsws/lsphp"${php_ver_chon}"/etc/php.ini
 cat >>/usr/local/lsws/lsphp"${php_ver_chon}"/etc/php.ini <<EOF
-opcache.memory_consumption=128
-opcache.interned_strings_buffer=8
-opcache.max_accelerated_files=10000
-opcache.revalidate_freq=100
-opcache.fast_shutdown=1
-opcache.enable_cli=1
-opcache.jit_buffer_size=0
-realpath_cache_size = 2M
-realpath_cache_ttl = 7200
-pcre.jit=1
+opcache.enable = 1
+opcache.enable_cli = 0
+opcache.memory_consumption = 128
+opcache.interned_strings_buffer = 24
+opcache.max_accelerated_files = 16229
+opcache.validate_timestamps = 1
+opcache.revalidate_freq = 60
+opcache.save_comments = 1
+opcache.max_wasted_percentage = 10
+opcache.huge_code_pages = 0
+opcache.jit = off
+opcache.jit_buffer_size = 0
+realpath_cache_size = 2048K
+realpath_cache_ttl = 1200
+pcre.jit = 1
 EOF
 sed -i "s/expose_php = On/expose_php = off/g" /usr/local/lsws/lsphp"${php_ver_chon}"/etc/php.ini
 sed -i "s/upload_max_filesize = 2M/upload_max_filesize = 8M/g" /usr/local/lsws/lsphp"${php_ver_chon}"/etc/php.ini
@@ -1826,12 +1981,16 @@ cat <<EOF >/etc/logrotate.d/wptangtoc-ols
 EOF
 systemctl daemon-reload
 
-if ((rong_ram_mb < 1024)); then bash /etc/wptt/cau-hinh/wptt-litespeed-config-cau-hinh-optimize-nhieu-web --no-reload >/dev/null 2>&1 || true; fi
-
 if [[ $wordpress = '1' ]]; then
   echo 'wptangtoc_ols_giatuan=1' >>/etc/wptt/.wptt.conf
-  echo -e 'opcache.validate_timestamps=0\nopcache.file_update_protection=0' >>/usr/local/lsws/lsphp"${php_ver_chon}"/etc/php.ini
   wptt_run dnf install vim pigz -y
+fi
+
+# Auto-Tune php.ini, OPcache & PCRE2 JIT an toàn qua core-functions (hỗ trợ SELinux Enforcing trên RHEL/AlmaLinux)
+if [[ -f /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null || true
+  declare -F wptt_apply_php_ini_tuning >/dev/null 2>&1 && wptt_apply_php_ini_tuning >/dev/null 2>&1 || true
 fi
 
 mkdir -p /etc/wptt/tmp

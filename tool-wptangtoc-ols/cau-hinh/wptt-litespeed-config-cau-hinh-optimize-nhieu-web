@@ -43,35 +43,33 @@ if ! \cp -a "${conf_dir}/." "${TEMP_OLS_CONFIG_DIR}/" 2>/dev/null; then
 fi
 
 # ==============================================================================
-# 3. TÍNH TOÁN TÀI NGUYÊN THEO SỐ CORE CPU (0-SUBSHELL)
+# 3. TÍNH TOÁN TÀI NGUYÊN CHUẨN 4 CHIỀU (SINGLE SOURCE OF TRUTH: core-functions)
 # ==============================================================================
-cpucore=1
-if command -v nproc >/dev/null 2>&1; then
-  cpucore="$(nproc 2>/dev/null || printf '1')"
-elif [[ -r /proc/cpuinfo ]]; then
-  cpucore="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || printf '1')"
-fi
-[[ "$cpucore" =~ ^[0-9]+$ ]] && ((cpucore >= 1)) || cpucore=1
-
-core_tien_lsphp_child=$((cpucore * 2))
-((core_tien_lsphp_child < 2)) && core_tien_lsphp_child=2
-
-# Đọc httpdWorkers thực tế và tính maxConns = PHP_LSAPI_CHILDREN / httpdWorkers
-if declare -F wptt_get_ols_httpd_workers >/dev/null 2>&1; then
-  httpd_workers="$(wptt_get_ols_httpd_workers "${conf_dir}/httpd_config.conf" "$cpucore")"
+if declare -F wptt_calc_ols_tuning >/dev/null 2>&1; then
+  wptt_calc_ols_tuning
 else
-  httpd_workers="$cpucore"
-  if [[ -r "${conf_dir}/httpd_config.conf" ]]; then
-    while IFS=$' \t\r' read -r _k _v _; do
-      if [[ "$_k" == "httpdWorkers" && "$_v" =~ ^[0-9]+$ ]] && ((_v >= 1)); then
-        httpd_workers="$_v"
-        break
-      fi
-    done <"${conf_dir}/httpd_config.conf"
+  WPTT_HTTPD_WORKERS=2
+  WPTT_LSPHP_MAX_CONNS=2
+  WPTT_LSPHP_CHILDREN=4
+  WPTT_LSPHP_MAX_REQS=8000
+  WPTT_LSAPI_AVOID_FORK="0"
+  WPTT_EXT_MAX_IDLE="45"
+  WPTT_PGRP_MAX_IDLE="60"
+  WPTT_LSPHP_BACKLOG=100
+  WPTT_LSPHP_MEM_LIMIT="2048M"
+fi
+
+# Đồng bộ httpdWorkers & cpuAffinity=0 trên httpd_config.conf để bảo toàn đẳng thức WaitQ
+if [[ -f "${conf_dir}/httpd_config.conf" ]]; then
+  tmp_httpd="${conf_dir}/httpd_config.conf.wptt_tmp.$$"
+  if /bin/cp -fp -- "${conf_dir}/httpd_config.conf" "$tmp_httpd" 2>/dev/null; then
+    sed -i -E "s/^[[:blank:]]*httpdWorkers[[:blank:]]+.*/httpdWorkers              ${WPTT_HTTPD_WORKERS}/" "$tmp_httpd"
+    sed -i -E "s/^[[:blank:]]*cpuAffinity[[:blank:]]+.*/cpuAffinity               0/" "$tmp_httpd"
+    /bin/mv -fT -- "$tmp_httpd" "${conf_dir}/httpd_config.conf"
+  else
+    /bin/rm -f -- "$tmp_httpd" 2>/dev/null || true
   fi
 fi
-lsphp_max_conns=$((core_tien_lsphp_child / httpd_workers))
-((lsphp_max_conns < 1)) && lsphp_max_conns=1
 
 # ==============================================================================
 # 4. QUÉT VÀ CẬP NHẬT NGUYÊN TỬ TOÀN BỘ VHOST (AWK STATE MACHINE)
@@ -80,46 +78,60 @@ updated_count=0
 
 while IFS= read -r -d '' file; do
   [[ -f "$file" && ! -L "$file" ]] || continue
-  tmp_file="${file}.wptt_tmp.$$"
-
-  # Dùng AWK tái cấu trúc khối extprocessor an toàn tuyệt đối (không phụ thuộc thứ tự dòng)
-  if awk -v children="$core_tien_lsphp_child" -v max_conns="$lsphp_max_conns" '
-    BEGIN { in_ext = 0 }
-    /^[ \t]*extprocessor[ \t]+[^ \t]+[ \t]*\{/ {
-      in_ext = 1
-      print $0
-      next
-    }
-    in_ext {
-      # Khi gặp dấu đóng khối "}" của extprocessor -> Bơm chuẩn bộ tham số tối ưu nhiều web
-      if ($0 ~ /^[ \t]*\}[ \t]*$/) {
-        printf "  maxConns                %s\n", max_conns
-        printf "  runOnStartUp            2\n"
-        printf "  extMaxIdleTime          30\n"
-        printf "  priority                0\n"
-        printf "  env                     PHP_LSAPI_CHILDREN=%s\n", children
-        printf "  env                     LSAPI_AVOID_FORK=0\n"
-        printf "  env                     LSAPI_MAX_IDLE=30\n"
-        printf "  env                     LSAPI_MAX_IDLE_CHILDREN=1\n"
-        printf "  env                     LSAPI_MAX_PROCESS_TIME=120\n"
-        printf "  env                     LSAPI_PGRP_MAX_IDLE=30\n"
-        printf "  env                     LSAPI_ACCEPT_NOTIFY=1\n"
-        printf "  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200\n"
-        print $0
-        in_ext = 0
-        next
-      }
-      # Bỏ qua các dòng cũ bên trong extprocessor để tránh trùng lặp hoặc lệch thông số
-      if ($1 == "env" || $1 == "maxConns" || $1 == "runOnStartUp" || $1 == "extMaxIdleTime" || $1 == "maxIdleTime" || $1 == "priority") {
-        next
-      }
-    }
-    { print $0 }
-  ' "$file" >"$tmp_file" 2>/dev/null && [[ -s "$tmp_file" ]]; then
-    \mv -f -- "$tmp_file" "$file"
-    ((updated_count++))
+  if declare -F wptt_apply_vhost_lsapi_tuning >/dev/null 2>&1; then
+    if wptt_apply_vhost_lsapi_tuning "$file" "normal"; then
+      ((updated_count++))
+    fi
   else
-    rm -f -- "$tmp_file" 2>/dev/null || true
+    tmp_file="${file}.wptt_tmp.$$"
+    if awk \
+      -v children="$WPTT_LSPHP_CHILDREN" \
+      -v max_conns="$WPTT_LSPHP_MAX_CONNS" \
+      -v max_reqs="$WPTT_LSPHP_MAX_REQS" \
+      -v avoid_fork="$WPTT_LSAPI_AVOID_FORK" \
+      -v ext_idle="$WPTT_EXT_MAX_IDLE" \
+      -v pgrp_idle="$WPTT_PGRP_MAX_IDLE" \
+      -v backlog="$WPTT_LSPHP_BACKLOG" \
+      -v mem_limit="$WPTT_LSPHP_MEM_LIMIT" '
+      BEGIN { in_ext = 0 }
+      /^[ \t]*extprocessor[ \t]+[^ \t]+[ \t]*\{/ {
+        in_ext = 1
+        print $0
+        next
+      }
+      in_ext {
+        if ($0 ~ /^[ \t]*\}[ \t]*$/) {
+          printf "  maxConns                %s\n", max_conns
+          printf "  env                     PHP_LSAPI_CHILDREN=%s\n", children
+          printf "  env                     PHP_LSAPI_MAX_REQUESTS=%s\n", max_reqs
+          printf "  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200\n"
+          printf "  env                     LSAPI_AVOID_FORK=%s\n", avoid_fork
+          if (pgrp_idle != "") {
+            printf "  env                     LSAPI_PGRP_MAX_IDLE=%s\n", pgrp_idle
+          }
+          printf "  backlog                 %s\n", backlog
+          printf "  runOnStartUp            2\n"
+          printf "  extMaxIdleTime          %s\n", ext_idle
+          printf "  priority                0\n"
+          printf "  memSoftLimit            %s\n", mem_limit
+          printf "  memHardLimit            %s\n", mem_limit
+          printf "  procSoftLimit           300\n"
+          printf "  procHardLimit           400\n"
+          print $0
+          in_ext = 0
+          next
+        }
+        if ($1 == "env" || $1 == "maxConns" || $1 == "runOnStartUp" || $1 == "extMaxIdleTime" || $1 == "maxIdleTime" || $1 == "priority" || $1 == "backlog" || $1 == "memSoftLimit" || $1 == "memHardLimit" || $1 == "procSoftLimit" || $1 == "procHardLimit") {
+          next
+        }
+      }
+      { print $0 }
+    ' "$file" >"$tmp_file" 2>/dev/null && [[ -s "$tmp_file" ]]; then
+      \mv -f -- "$tmp_file" "$file"
+      ((updated_count++))
+    else
+      rm -f -- "$tmp_file" 2>/dev/null || true
+    fi
   fi
 done < <(find "$vhost_dir" -type f -name "*.conf" ! -name "..conf" ! -name "Example.conf" -print0 2>/dev/null)
 
@@ -139,15 +151,16 @@ if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
   _cleanup_temp
 
  # Kích hoạt nạp cấu hình mới Zero-Downtime
- if [[ "$1" != "--no-reload" ]]; then
+ if [[ "${1:-}" != "--no-reload" ]]; then
 	 if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
 		 wptt_smart_reload_lsws >/dev/null 2>&1 || true
 	 else
 		 /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
 	 fi
+	 pkill -TERM lsphp 2>/dev/null || true
  fi
   if declare -F wptt_logs >/dev/null 2>&1; then
-    wptt_logs "INFO" "${current_ts} - OLS Auto-Tuning nhiều website thành công (${updated_count} vhosts, children=${core_tien_lsphp_child}, httpdWorkers=${httpd_workers}, maxConns=${lsphp_max_conns})!"
+    wptt_logs "INFO" "${current_ts} - OLS Auto-Tuning nhiều website thành công (${updated_count} vhosts, children=${WPTT_LSPHP_CHILDREN}, httpdWorkers=${WPTT_HTTPD_WORKERS}, maxConns=${WPTT_LSPHP_MAX_CONNS}, avoidFork=${WPTT_LSAPI_AVOID_FORK})!"
   fi
 else
   printf '%b\n' "${C_RED:-\033[1;31m}Lỗi cú pháp OLS! Đang tự động khôi phục về cấu hình an toàn trước đó...${C_RESET:-\033[0m}" >&2

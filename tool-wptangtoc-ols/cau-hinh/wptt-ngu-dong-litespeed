@@ -37,16 +37,27 @@ print_full_row() {
 }
 
 # ==============================================================================
-# HÀM DỌN DẸP & BƠM CẤU HÌNH LSAPI ĐỘNG (ĐÃ FIX LỖI IMPROPER CONFIG)
+# HÀM DỌN DẸP & BƠM CẤU HÌNH LSAPI ĐỘNG (CHUẨN 4 CHIỀU wptt_calc_ols_tuning)
 # ==============================================================================
 apply_lsapi_config() {
   local vfile="$1"
   local mode="$2"
-  local total_webs="$3"
+  local total_webs="${3:-1}"
 
-  # Dọn dẹp sạch sẽ Environment variables rác
+  if declare -F wptt_calc_ols_tuning >/dev/null 2>&1 && declare -F wptt_apply_vhost_lsapi_tuning >/dev/null 2>&1; then
+    wptt_calc_ols_tuning "$total_webs"
+    if [[ "$mode" == "on" ]]; then
+      wptt_apply_vhost_lsapi_tuning "$vfile" "idle"
+    else
+      wptt_apply_vhost_lsapi_tuning "$vfile" "normal"
+    fi
+    return $?
+  fi
+
+  # Fallback nếu không nạp được core-functions
   sed -i '/maxIdleTime/d' "$vfile" 2>/dev/null
   sed -i '/env[[:space:]]*PHP_LSAPI_CHILDREN/d' "$vfile"
+  sed -i '/env[[:space:]]*PHP_LSAPI_MAX_REQUESTS/d' "$vfile"
   sed -i '/env[[:space:]]*LSAPI_AVOID_FORK/d' "$vfile"
   sed -i '/env[[:space:]]*LSAPI_MAX_IDLE/d' "$vfile"
   sed -i '/env[[:space:]]*LSAPI_PGRP_MAX_IDLE/d' "$vfile"
@@ -55,73 +66,23 @@ apply_lsapi_config() {
   sed -i '/env[[:space:]]*LSAPI_ACCEPT_NOTIFY/d' "$vfile"
   sed -i '/env[[:space:]]*LSAPI_MAX_CMD_SCRIPT_PATH_LEN/d' "$vfile"
 
-  local cpucore httpd_workers
-  cpucore=$(grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)
-  ((cpucore < 1)) && cpucore=1
-  if declare -F wptt_get_ols_httpd_workers >/dev/null 2>&1; then
-    httpd_workers="$(wptt_get_ols_httpd_workers /usr/local/lsws/conf/httpd_config.conf "$cpucore")"
-  else
-    httpd_workers="$cpucore"
-    if [[ -r /usr/local/lsws/conf/httpd_config.conf ]]; then
-      local _k _v
-      while IFS=$' \t\r' read -r _k _v _; do
-        if [[ "$_k" == "httpdWorkers" && "$_v" =~ ^[0-9]+$ ]] && ((_v >= 1)); then
-          httpd_workers="$_v"
-          break
-        fi
-      done </usr/local/lsws/conf/httpd_config.conf
-    fi
-  fi
-
   if [[ "$mode" == "on" ]]; then
-    # BẬT NGỦ ĐÔNG
-    # 1. Ép runOnStartUp về 0 (Chỉ chạy khi có người gọi)
     sed -i -E 's/runOnStartUp[[:space:]]+[0-9]+/runOnStartUp            0/g' "$vfile"
-
-    # 2. Tính maxConns = PHP_LSAPI_CHILDREN (2) / httpdWorkers (tối thiểu 1)
-    local idle_max_conns=$((2 / httpd_workers))
-    ((idle_max_conns < 1)) && idle_max_conns=1
-    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                '"$idle_max_conns"'/g' "$vfile"
-
-    # 3. Bơm môi trường LSAPI siết RAM triệt để
+    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                1/g' "$vfile"
     sed -i '/runOnStartUp[[:space:]]*0/a \
   env                     PHP_LSAPI_CHILDREN=2\
   env                     LSAPI_AVOID_FORK=0\
   env                     LSAPI_MAX_IDLE=60\
   env                     LSAPI_PGRP_MAX_IDLE=60\
   env                     LSAPI_MAX_IDLE_CHILDREN=0\
-  env                     LSAPI_MAX_PROCESS_TIME=120\
-  env                     LSAPI_ACCEPT_NOTIFY=1' "$vfile"
+  env                     LSAPI_MAX_PROCESS_TIME=120' "$vfile"
   else
-    # TẮT NGỦ ĐÔNG (Khôi phục trạng thái hiệu năng cao)
-    # 1. Khôi phục runOnStartUp về 2 (Daemon mode)
     sed -i -E 's/runOnStartUp[[:space:]]+[0-9]+/runOnStartUp            2/g' "$vfile"
-
-    # Tính toán Worker theo cấu hình CPU máy chủ và maxConns = PHP_LSAPI_CHILDREN / httpdWorkers
-    local core_tien_lsphp_child=$((cpucore * 2))
-    local active_max_conns=$((core_tien_lsphp_child / httpd_workers))
-    ((active_max_conns < 1)) && active_max_conns=1
-
-    # 2. Khôi phục Max Connections chuẩn WaitQ theo công thức PHP_LSAPI_CHILDREN / httpdWorkers
-    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                '"$active_max_conns"'/g' "$vfile"
-
-    if [[ "$total_webs" -ge 5 ]]; then
-      sed -i '/runOnStartUp[[:space:]]*2/a \
-  env                     PHP_LSAPI_CHILDREN='"$core_tien_lsphp_child"'\
-  env                     LSAPI_AVOID_FORK=0\
-  env                     LSAPI_MAX_IDLE=30\
-  env                     LSAPI_MAX_IDLE_CHILDREN=1\
-  env                     LSAPI_MAX_PROCESS_TIME=120\
-  env                     LSAPI_PGRP_MAX_IDLE=30\
-  env                     LSAPI_ACCEPT_NOTIFY=1\
-  env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200' "$vfile"
-    else
-      sed -i '/runOnStartUp[[:space:]]*2/a \
-  env                     PHP_LSAPI_CHILDREN='"$core_tien_lsphp_child"'\
-  env                     LSAPI_ACCEPT_NOTIFY=1\
+    sed -i -E 's/maxConns[[:space:]]+[0-9]+/maxConns                2/g' "$vfile"
+    sed -i '/runOnStartUp[[:space:]]*2/a \
+  env                     PHP_LSAPI_CHILDREN=4\
   env                     LSAPI_MAX_CMD_SCRIPT_PATH_LEN=200\
-  env                     LSAPI_AVOID_FORK=1' "$vfile"
-    fi
+  env                     LSAPI_AVOID_FORK=0' "$vfile"
   fi
 }
 
@@ -254,8 +215,10 @@ echo ""
 _runing "Xử lý cấu hình LiteSpeed LSAPI"
 
 SUCCESS_COUNT=0
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-core_tien_lsphp_child=$((cpucore * 2))
+if declare -F wptt_calc_ols_tuning >/dev/null 2>&1; then
+  wptt_calc_ols_tuning "$TOTAL_SITES"
+fi
+core_tien_lsphp_child="${WPTT_LSPHP_CHILDREN:-4}"
 
 for domain in "${TARGETS[@]}"; do
   vhost_file="/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
