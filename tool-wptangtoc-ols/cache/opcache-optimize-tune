@@ -1,168 +1,32 @@
 #!/bin/bash
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
-# @since: 2026 - Enterprise OPcache & JIT Auto-Tuner
+# @since: 2026 - Enterprise PHP.INI & OPcache Auto-Tuner (OpenLiteSpeed SuEXEC)
+# Tuyệt đối không dùng trap; ủy quyền toàn bộ tính toán & ghi nguyên tử cho core-functions
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
 
-# ==============================================================================
-# 1. ĐỌC THÔNG SỐ RAM HỆ THỐNG (ZERO-FORK TỪ /proc/meminfo)
-# ==============================================================================
-TOTAL_RAM_MB=0
-while read -r name value _; do
-  if [[ "$name" == "MemTotal:" ]]; then
-    TOTAL_RAM_MB=$((value / 1024))
-    break
+NO_RELOAD=0
+for _arg in "$@"; do
+  if [[ "$_arg" == "--no-reload" ]]; then
+    NO_RELOAD=1
   fi
-done </proc/meminfo
-
-# BẢNG PHÂN BỔ TÀI NGUYÊN THEO PHẦN CỨNG THỰC TẾ
-if ((TOTAL_RAM_MB <= 600)); then
-  # Dành riêng cho VPS 512MB: Bóp chặt tối đa
-  OPCACHE_MEM="32"
-  JIT_BUFFER="0M" # Tắt JIT hoàn toàn
-  REALPATH_SIZE="256K"
-  MAX_FILES="7963" # Giảm từ 16229 xuống
-elif ((TOTAL_RAM_MB <= 1200)); then
-  OPCACHE_MEM="64"
-  JIT_BUFFER="0M" # VPS <= 1GB: Ép tắt JIT để bảo vệ tài nguyên MariaDB
-  REALPATH_SIZE="512K"
-  MAX_FILES="16229"
-elif ((TOTAL_RAM_MB <= 2500)); then
-  OPCACHE_MEM="128"
-  JIT_BUFFER="64M" # VPS 2GB: Bật JIT 64MB
-  REALPATH_SIZE="1024K"
-  MAX_FILES="16229"
-elif ((TOTAL_RAM_MB <= 4500)); then
-  OPCACHE_MEM="256"
-  JIT_BUFFER="128M" # VPS 4GB: Bật JIT 128MB
-  REALPATH_SIZE="2048K"
-  MAX_FILES="32531" # Máy khỏe, nới rộng số lượng file
-else
-  OPCACHE_MEM="512"
-  JIT_BUFFER="256M" # VPS >= 8GB: Bật JIT 256MB tối đa
-  REALPATH_SIZE="4096K"
-  MAX_FILES="65407"
-fi
-
-# ==============================================================================
-# 2. XÁC ĐỊNH HỆ ĐIỀU HÀNH
-# ==============================================================================
-OS_UBUNTU=0
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  OS_UBUNTU=1
-fi
-
-# ==============================================================================
-# 3. QUÉT VÀ CẤU HÌNH TỪNG PHIÊN BẢN LSPHP (ATOMIC & ROLLBACK)
-# ==============================================================================
-shopt -s nullglob
-for dir in /usr/local/lsws/lsphp*/; do
-  [[ ! -d "$dir" ]] && continue
-
-  php_dir="${dir%/}"
-  php_dir="${php_dir##*/}"
-  version_num="${php_dir#lsphp}"
-
-  # Bỏ qua nếu thư mục không chứa số phiên bản hợp lệ
-  [[ ! "$version_num" =~ ^[0-9]+$ ]] && continue
-
-  ver_len=${#version_num}
-  phien_ban_php_co_cham="${version_num:0:$ver_len-1}.${version_num: -1}"
-
-  # Đường dẫn file php.ini theo chuẩn distro
-  if ((OS_UBUNTU == 1)); then
-    php_ini_path="/usr/local/lsws/${php_dir}/etc/php/${phien_ban_php_co_cham}/litespeed/php.ini"
-  else
-    php_ini_path="/usr/local/lsws/${php_dir}/etc/php.ini"
-  fi
-
-  # Định vị binary PHP CLI để kiểm định cú pháp
-  php_bin="${dir}bin/php"
-  [[ ! -x "$php_bin" ]] && php_bin="${dir}bin/lsphp"
-  [[ ! -x "$php_bin" || ! -f "$php_ini_path" ]] && continue
-
-  # --- A. Kiểm tra quyền phủ quyết của người dùng & ionCube ---
-  USER_DISABLED_JIT=0
-  if grep -qE '^[[:space:]]*opcache\.jit_buffer_size[[:space:]]*=[[:space:]]*0' "$php_ini_path" 2>/dev/null; then
-    USER_DISABLED_JIT=1
-  fi
-
-  HAS_IONCUBE=0
-  if "$php_bin" -v 2>/dev/null | grep -qi "ionCube"; then
-    HAS_IONCUBE=1
-  fi
-
-  # --- B. Xây dựng khối cấu hình tối ưu ---
-  CONFIG_BLOCK="opcache.memory_consumption=$OPCACHE_MEM
-opcache.interned_strings_buffer=16
-opcache.max_accelerated_files=$MAX_FILES
-realpath_cache_size=${REALPATH_SIZE}
-realpath_cache_ttl=7200
-pcre.jit=1"
-
-  # Xử lý JIT cho PHP 8.0+
-  if ((version_num >= 80)); then
-    if ((HAS_IONCUBE == 1)); then
-      CONFIG_BLOCK+=$'\n'"opcache.jit_buffer_size=0"
-      wptt_logs "INFO" "Tune OPcache=${OPCACHE_MEM}M (Tắt JIT vì xung đột ionCube) cho $php_dir" 2>/dev/null || true
-    elif ((USER_DISABLED_JIT == 1)); then
-      CONFIG_BLOCK+=$'\n'"opcache.jit_buffer_size=0"
-      wptt_logs "INFO" "Tune OPcache=${OPCACHE_MEM}M (Giữ tắt JIT theo User) cho $php_dir" 2>/dev/null || true
-    elif [[ "$JIT_BUFFER" != "0M" ]]; then
-      CONFIG_BLOCK+=$'\n'"opcache.jit=tracing"$'\n'"opcache.jit_buffer_size=$JIT_BUFFER"
-      wptt_logs "INFO" "Tune OPcache=${OPCACHE_MEM}M & JIT=${JIT_BUFFER} (Mặc định Bật) cho $php_dir" 2>/dev/null || true
-    else
-      CONFIG_BLOCK+=$'\n'"opcache.jit_buffer_size=0"
-      wptt_logs "INFO" "Tune OPcache=${OPCACHE_MEM}M (Tắt JIT vì RAM <= 1.2GB) cho $php_dir" 2>/dev/null || true
-    fi
-  else
-    wptt_logs "INFO" "Tune OPcache=${OPCACHE_MEM}M (PHP cũ không hỗ trợ JIT) cho $php_dir" 2>/dev/null || true
-  fi
-
-  # --- C. GIAO DỊCH NGUYÊN TỬ VÀ KIỂM ĐỊNH (PRE-VALIDATION) ---
-  # 1. Tạo bản sao lưu dự phòng phục vụ Rollback nếu có sự cố
-  backup_file="${php_ini_path}.wptt_bak"
-  /bin/cp -fp "$php_ini_path" "$backup_file" 2>/dev/null || true
-
-  # 2. Khởi tạo file nháp cô lập trong /etc/wptt/tmp/
-  tmp_ini=$(wptt_atomic_begin "$php_ini_path") || {
-    /bin/rm -f -- "$backup_file" 2>/dev/null || true
-    continue
-  }
-
-  # 3. Dọn dẹp cấu hình cũ và bơm cấu hình mới trên file nháp
-  sed -i -E '/^[[:space:]]*(opcache\.memory_consumption|opcache\.interned_strings_buffer|opcache\.max_accelerated_files|realpath_cache_size|realpath_cache_ttl|opcache\.jit|opcache\.jit_buffer_size|pcre\.jit)[[:space:]]*=/d' "$tmp_ini"
-  printf '\n%s\n' "$CONFIG_BLOCK" >>"$tmp_ini"
-
-  # 4. CHỐT CHẶN 1: Kiểm thử cú pháp PHP trên bản nháp TRƯỚC KHI COMMIT
-  kiem_tra_php=$("$php_bin" -c "$tmp_ini" -v 2>&1 | grep -iE "warning|error|exception|fatal" || true)
-
-  if [[ -n "$kiem_tra_php" ]]; then
-    # Phát hiện lỗi cú pháp hoặc xung đột module -> HỦY THAO TÁC NGAY
-    /bin/rm -f -- "$tmp_ini" "$backup_file" 2>/dev/null || true
-    wptt_logs "WARN" "Phát hiện cảnh báo/lỗi PHP tại $php_dir: $kiem_tra_php. Đã giữ nguyên cấu hình cũ!" 2>/dev/null || true
-    continue
-  fi
-
-  # --- D. COMMIT VÀ CHỐT CHẶN 2 (POST-COMMIT ROLLBACK) ---
-  # Hoán đổi Inode nguyên tử bằng mv -fT
-  if wptt_atomic_commit "$tmp_ini" "$php_ini_path"; then
-    # Thẩm định lại một lần nữa trên file sống sau khi commit
-    live_check=$("$php_bin" -c "$php_ini_path" -v 2>&1 | grep -iE "warning|error|exception|fatal" || true)
-
-    if [[ -n "$live_check" && -s "$backup_file" ]]; then
-      # CƠ CHẾ ROLLBACK TỰ ĐỘNG: Khôi phục ngay từ bản backup nếu phát sinh lỗi ngầm
-      /bin/cp -fp "$backup_file" "$php_ini_path" 2>/dev/null || true
-      wptt_logs "ERROR" "Lỗi phát sinh sau commit trên $php_dir. Đã rollback về bản gốc!" 2>/dev/null || true
-    fi
-  fi
-
-  # Dọn dẹp bản backup dự phòng sau khi phiên làm việc an toàn
-  /bin/rm -f -- "$backup_file" 2>/dev/null || true
-
 done
-shopt -u nullglob
 
-# Tải lại dịch vụ OpenLiteSpeed nhẹ nhàng (Zero-Downtime)
-wptt_smart_reload_lsws >/dev/null 2>&1
+if ! declare -F wptt_apply_php_ini_tuning >/dev/null 2>&1; then
+  exit 1
+fi
+
+wptt_apply_php_ini_tuning
+
+if declare -F wptt_logs >/dev/null 2>&1; then
+  wptt_logs "INFO" "Auto-Tune PHP.INI & OPcache hoàn tất (RAM=${WPTT_RAM_MB:-0}MB, Webs=${WPTT_ACTIVE_WEBS:-1}, mem_limit=${WPTT_PHP_MEM_LIMIT:-}, opcache=${WPTT_OPCACHE_MEM:-0}MB/${WPTT_OPCACHE_STRINGS:-0}MB, files=${WPTT_OPCACHE_FILES:-0}, reval=${WPTT_OPCACHE_REVAL:-0}s, realpath=${WPTT_REALPATH_SIZE:-}/${WPTT_REALPATH_TTL:-0}s)" 2>/dev/null || true
+fi
+
+if (( NO_RELOAD == 0 )); then
+  if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
+  fi
+  pkill -TERM lsphp 2>/dev/null || true
+fi

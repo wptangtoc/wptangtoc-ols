@@ -118,7 +118,7 @@ _wptt_tune_ols_and_vhosts() {
     }
     { print $0 }
   ' "$tmp_httpd_ols" >"$tmp_httpd_awk" 2>/dev/null && [[ -s "$tmp_httpd_awk" ]]; then
-    /bin/mv -fT -- "$tmp_httpd_awk" "$tmp_httpd_ols"
+    cat -- "$tmp_httpd_awk" >|"$tmp_httpd_ols" && /bin/rm -f -- "$tmp_httpd_awk" 2>/dev/null || true
   else
     /bin/rm -f -- "$tmp_httpd_awk" 2>/dev/null || true
   fi
@@ -146,6 +146,9 @@ _wptt_tune_ols_and_vhosts() {
   done
   (( nullglob_was_set == 0 )) && shopt -u nullglob
 
+  # Đồng bộ php.ini & OPcache theo RAM và mật độ VHost (chạy trước khi reload/restart lsphp)
+  declare -F wptt_apply_php_ini_tuning >/dev/null 2>&1 && wptt_apply_php_ini_tuning >/dev/null 2>&1 || true
+
   # Kiểm định cú pháp OLS trước khi nạp; lỗi -> Rollback nguyên tử
   if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
     /bin/rm -rf -- "${ols_bak_dir:?}" 2>/dev/null || true
@@ -157,7 +160,7 @@ _wptt_tune_ols_and_vhosts() {
       fi
       pkill -TERM lsphp 2>/dev/null || true
     fi
-    wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - OLS Auto-Tuning Thành công (RAM=${WPTT_RAM_MB}MB, CPU=${WPTT_CPU_THREADS}, Webs=${WPTT_ACTIVE_WEBS}, workers=${WPTT_HTTPD_WORKERS}, maxConns=${WPTT_LSPHP_MAX_CONNS}, children=${WPTT_LSPHP_CHILDREN}, avoidFork=${WPTT_LSAPI_AVOID_FORK})!"
+    wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - OLS & PHP Auto-Tuning Thành công (RAM=${WPTT_RAM_MB}MB, CPU=${WPTT_CPU_THREADS}, Webs=${WPTT_ACTIVE_WEBS}, workers=${WPTT_HTTPD_WORKERS}, maxConns=${WPTT_LSPHP_MAX_CONNS}, children=${WPTT_LSPHP_CHILDREN}, avoidFork=${WPTT_LSAPI_AVOID_FORK}, opcache=${WPTT_OPCACHE_MEM:-0}MB/${WPTT_OPCACHE_STRINGS:-0}MB, memLimit=${WPTT_PHP_MEM_LIMIT:-})!"
     return 0
   else
     /bin/cp -fp "$ols_bak_dir/httpd_config.conf" /usr/local/lsws/conf/ 2>/dev/null || true
@@ -254,11 +257,10 @@ if ((DIFF > 350 || WPTT_TUNE_FORCE == 1)); then
   TEMP_mariadb_config=$(mktemp -p "/etc/wptt/tmp" mariadb_db_config_cnf_XXXXXX.cnf 2>/dev/null || mktemp)
   TEMP_SYSCTL_config=""
 
-  # Đảm bảo không bao giờ để sót file tạm trong /etc/wptt/tmp dù thoát giữa chừng
+  # Dọn dẹp file tạm tường minh (không dùng trap để tránh xung đột với menu cha)
   _wptt_autotune_cleanup() {
-    rm -f "${TEMP_mariadb_config:-}" "${TEMP_SYSCTL_config:-}" 2>/dev/null || true
+    /bin/rm -f -- "${TEMP_mariadb_config:-}" "${TEMP_SYSCTL_config:-}" 2>/dev/null || true
   }
-  trap _wptt_autotune_cleanup EXIT
 
   # ==========================================
   # B. CẤU HÌNH MARIADB (CHUẨN ATOMIC)
@@ -320,15 +322,13 @@ EOF
   fi
 
   # ==========================================
-  # C & D. CẤU HÌNH OPENLITESPEED & VHOSTS (CHUẨN 4 CHIỀU) + PCRE2 JIT
+  # C & D. CẤU HÌNH OPENLITESPEED, VHOSTS & PHP.INI/OPCACHE (CHUẨN 4 CHIỀU)
   # ==========================================
   _wptt_tune_ols_and_vhosts "restart" || true
-  declare -F wptt_tune_php_pcre_jit >/dev/null 2>&1 && wptt_tune_php_pcre_jit >/dev/null 2>&1 || true
 
   # ==========================================
-  # E. CHẠY SCRIPT TỐI ƯU CACHE & FAIL2BAN
+  # E. CHẠY SCRIPT TỐI ƯU OBJECT CACHE & FAIL2BAN
   # ==========================================
-  [[ -x "/etc/wptt/cache/opcache-optimize-tune" ]] && /etc/wptt/cache/opcache-optimize-tune
   [[ -x "/etc/wptt/cache/object-cache-optimize-tune" ]] && /etc/wptt/cache/object-cache-optimize-tune
 
   # Auto-Tune Fail2Ban (Giảm 75% RAM Thread Stack & chống nghẽn Disk SQLite trên VPS nhỏ)
@@ -712,6 +712,7 @@ EOF
     fi
   fi
 
+  _wptt_autotune_cleanup
   echo "$TOTAL_RAM" >"$FILE_CACHE"
   wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - Auto-Tuning hoàn tất toàn diện!"
 fi

@@ -1,16 +1,13 @@
 #!/bin/bash
-# Cấu hình webserver dành cho Woocommerce
+# Cấu hình webserver dành cho Woocommerce (Đồng bộ Enterprise PHP.INI & OPcache Auto-Tune)
 
 # shellcheck source=/dev/null
 [[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null
-[[ -f /etc/wptt/.wptt.conf ]] && wptt_load_main_conf
+[[ -f /etc/wptt/.wptt.conf ]] && wptt_load_main_conf 2>/dev/null
 
 # shellcheck source=/dev/null
 [[ -f /etc/wptt/echo-color ]] && . /etc/wptt/echo-color
 
-
-# Khởi tạo các hàm fallback (dự phòng) trong trường hợp file core bị thiếu, 
-# tránh văng lỗi "command not found"
 declare -F _runing >/dev/null || _runing() { echo "RUNNING: $*"; }
 declare -F wptt_logs >/dev/null || wptt_logs() { echo "[$1] $2"; }
 declare -F _rundone >/dev/null || _rundone() { echo "DONE: $*"; }
@@ -21,70 +18,41 @@ TASK_WOO="Cấu hình webserver dành cho Woocommerce"
 _runing "$TASK_WOO"
 wptt_logs "INFO" "Thiết lập cấu hình Woocommerce webserver"
 
-# Kiểm tra PHP CLI có tồn tại không trước khi gọi
-if ! command -v php >/dev/null 2>&1; then
-    _runloi "$TASK_WOO"
-    wptt_logs "ERROR" "Lệnh 'php' không tồn tại. Vui lòng kiểm tra lại môi trường."
-    exit 1
-fi
-
-# Lấy đường dẫn php.ini hiện tại, lấy dòng đầu tiên match để tránh rác
-php_cli=$(php -i 2>/dev/null | grep -m 1 "Loaded Configuration File" | awk '{print $5}')
-
-if [[ -z "$php_cli" || ! -f "$php_cli" ]]; then
-    _runloi "$TASK_WOO"
-    wptt_logs "ERROR" "Không tìm thấy file php.ini hợp lệ từ cấu hình CLI."
-    exit 1
-fi
-
-# Dùng Bash Regex để tách lấy phiên bản (vd: lsphp81) thay vì dùng lệnh 'cut' cứng nhắc
-if [[ "$php_cli" =~ (lsphp[0-9]+) ]]; then
-    php_cli_version="${BASH_REMATCH[1]}"
-else
-    _runloi "$TASK_WOO"
-    wptt_logs "ERROR" "Không thể trích xuất chuỗi phiên bản 'lsphp' từ đường dẫn: $php_cli"
-    exit 1
-fi
-
 lsws_dir="/usr/local/lsws"
-
-# Kiểm tra xem thư mục có tồn tại không trước khi lặp
 if [[ -d "$lsws_dir" ]]; then
-    # Bật tính năng nullglob để nếu không có file nào khớp thì không ném ra lỗi string literal
-    shopt -s nullglob
-    
-    # Dùng File Globbing thay vì 'ls | grep' (Chuẩn SC2012, SC2207)
-    for dir_path in "$lsws_dir"/lsphp[0-9]*; do
-        php_all=$(basename "$dir_path")
-        
-        # Thay thế phiên bản trong chuỗi đường dẫn
-        php_config="${php_cli//$php_cli_version/$php_all}"
-
-        if [[ -f "$php_config" ]]; then
-            # Thay đổi các thông số cấu hình
-            sed -i '/memory_limit/d' "$php_config"
-            sed -i '/memory-limit/a memory_limit = 256M' "$php_config"
-
-            sed -i '/max_input_time/d' "$php_config"
-            sed -i '/max-input-time/a max_input_time = 120' "$php_config"
-
-            # Tối ưu: Gom chung các lệnh xóa vào một lần gọi sed (tiết kiệm I/O)
-            sed -i -e '/opcache.memory_consumption/d' \
-                   -e '/opcache.interned_strings_buffer/d' \
-                   -e '/opcache.max_accelerated_files/d' "$php_config"
-
-            # Tối ưu: Sử dụng Here-Doc thay cho lệnh echo qua nhiều dòng
-            cat >> "$php_config" <<EOF
-opcache.memory_consumption=256
-opcache.max_accelerated_files=20000
-opcache.interned_strings_buffer=16
-EOF
-        fi
+  shopt -s nullglob
+  for php_bin in "$lsws_dir"/lsphp*/bin/php; do
+    [[ -x "$php_bin" ]] || continue
+    php_root="${php_bin%/bin/php}"
+    ini_list=()
+    [[ -f "${php_root}/etc/php.ini" ]] && ini_list+=("${php_root}/etc/php.ini")
+    for ub_ini in "${php_root}/etc/php/"*/litespeed/php.ini; do
+      [[ -f "$ub_ini" ]] && ini_list+=("$ub_ini")
     done
-    
-    # Tắt nullglob trả về trạng thái mặc định cho bash
-    shopt -u nullglob
+
+    for php_config in ${ini_list[@]+"${ini_list[@]}"}; do
+      [[ -f "$php_config" && ! -L "$php_config" ]] || continue
+      if declare -F wptt_atomic_begin >/dev/null 2>&1; then
+        tmp_ini="$(wptt_atomic_begin "$php_config" 2>/dev/null || true)"
+        if [[ -n "$tmp_ini" && -f "$tmp_ini" ]]; then
+          if grep -qE '^[[:space:]]*max_input_time[[:space:]]*=' "$tmp_ini" 2>/dev/null; then
+            sed -i -E 's/^[[:space:]]*max_input_time[[:space:]]*=.*/max_input_time = 120/' "$tmp_ini"
+          else
+            printf '\nmax_input_time = 120\n' >>"$tmp_ini"
+          fi
+          wptt_atomic_commit "$tmp_ini" "$php_config" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+        fi
+      fi
+    done
+  done
+  shopt -u nullglob
 fi
 
-wptt_smart_reload_lsws >/dev/null 2>&1
+# Đồng bộ OPcache, Interned Strings, Realpath Cache, memory_limit, max_input_vars & PCRE2 JIT chuẩn SuEXEC
+if declare -F wptt_apply_php_ini_tuning >/dev/null 2>&1; then
+  wptt_apply_php_ini_tuning >/dev/null 2>&1 || true
+fi
+
+wptt_smart_reload_lsws >/dev/null 2>&1 || true
+pkill -TERM lsphp 2>/dev/null || true
 _rundone "$TASK_WOO"

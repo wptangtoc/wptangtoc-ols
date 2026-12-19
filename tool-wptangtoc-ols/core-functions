@@ -2034,11 +2034,146 @@ wptt_calc_ols_tuning() {
 }
 
 # ==============================================================================
-# TỰ ĐỘNG KIỂM ĐỊNH & BẬT pcre.jit AN TOÀN TRÊN MỌI PHIÊN BẢN LSPHP (RHEL/UBUNTU)
-# Tuyệt đối không dùng trap; bảo toàn inode/mode/SELinux context và scope [Pcre]
+# TÍNH TOÁN THÔNG SỐ PHP.INI & OPCACHE THEO RAM VÀ MẬT ĐỘ VHOST (PURE BASH)
+# Tự động kế thừa WPTT_RAM_MB & WPTT_ACTIVE_WEBS từ wptt_calc_ols_tuning
 # ==============================================================================
-wptt_tune_php_pcre_jit() {
-  # Nếu SELinux đang Enforcing, chỉ chạy setsebool -P khi httpd_execmem chưa bật (tránh trễ 3-8s)
+wptt_calc_php_ini_tuning() {
+  local override_webs="${1:-}"
+  local override_ram="${2:-}"
+
+  if [[ -n "$override_webs" || -n "$override_ram" ]]; then
+    wptt_calc_ols_tuning "$override_webs" "$override_ram"
+  elif [[ -z "${WPTT_RAM_MB:-}" || -z "${WPTT_ACTIVE_WEBS:-}" ]]; then
+    wptt_calc_ols_tuning
+  fi
+
+  local ram_mb="${WPTT_RAM_MB:-2048}"
+  local webs="${WPTT_ACTIVE_WEBS:-1}"
+  (( webs < 1 )) && webs=1
+
+  # 1. Ngân sách OPcache toàn máy (~12% tổng RAM chia cho tổng số VHost SuEXEC)
+  local total_op_budget=$(( ram_mb * 12 / 100 ))
+  local raw_op=$(( total_op_budget / webs ))
+  local op_min=64 op_max=128 op_mem=128
+
+  if (( ram_mb < 800 )); then
+    if (( webs == 1 )); then
+      op_min=48; op_max=48
+    else
+      op_min=32; op_max=32
+    fi
+  elif (( ram_mb < 1700 )); then
+    op_min=48; op_max=96
+  elif (( ram_mb < 3600 )); then
+    op_min=64; op_max=128
+  elif (( ram_mb < 7400 )); then
+    op_min=64; op_max=192
+  else
+    op_min=96; op_max=256
+  fi
+
+  if (( raw_op < op_min )); then
+    raw_op="$op_min"
+  elif (( raw_op > op_max )); then
+    raw_op="$op_max"
+  fi
+
+  # Lượng tử hóa về các bậc chuẩn của Zend Memory Manager
+  if (( raw_op <= 32 )); then
+    op_mem=32
+  elif (( raw_op <= 48 )); then
+    op_mem=48
+  elif (( raw_op <= 64 )); then
+    op_mem=64
+  elif (( raw_op <= 96 )); then
+    op_mem=96
+  elif (( raw_op <= 128 )); then
+    op_mem=128
+  elif (( raw_op <= 192 )); then
+    op_mem=192
+  else
+    op_mem=256
+  fi
+
+  # 2. Interned Strings Buffer (nằm trong op_mem, chiếm ~20-25%)
+  local op_str=16
+  if (( op_mem <= 48 )); then
+    op_str=8
+  elif (( op_mem <= 64 )); then
+    op_str=12
+  elif (( op_mem <= 96 )); then
+    op_str=16
+  elif (( op_mem <= 128 )); then
+    op_str=24
+  elif (( op_mem <= 192 )); then
+    op_str=32
+  else
+    op_str=64
+  fi
+
+  # 3. Số lượng file PHP tối đa theo đúng bảng số nguyên tố của Zend OPcache
+  local op_files=16229
+  if (( op_mem <= 48 )); then
+    op_files=7963
+  elif (( op_mem <= 128 )); then
+    op_files=16229
+  else
+    op_files=32531
+  fi
+
+  # 4. Chu kỳ Revalidate, Memory Limit & Realpath Cache theo bậc RAM
+  local op_reval=60 php_mem_limit="256M" rp_size="2048K" rp_ttl=1200
+  if (( ram_mb < 800 )); then
+    op_reval=30
+    php_mem_limit="128M"
+    rp_size="1024K"
+    rp_ttl=600
+  elif (( ram_mb < 1700 )); then
+    op_reval=30
+    php_mem_limit="256M"
+    rp_size="2048K"
+    rp_ttl=1200
+  elif (( ram_mb < 3600 )); then
+    op_reval=60
+    php_mem_limit="256M"
+    rp_size="2048K"
+    rp_ttl=1200
+  else
+    op_reval=60
+    if (( webs <= 20 )); then
+      php_mem_limit="512M"
+    else
+      php_mem_limit="256M"
+    fi
+    rp_size="4096K"
+    rp_ttl=1800
+  fi
+
+  WPTT_PHP_MEM_LIMIT="$php_mem_limit"
+  WPTT_PHP_MAX_INPUT_VARS="5000"
+  WPTT_OPCACHE_MEM="$op_mem"
+  WPTT_OPCACHE_STRINGS="$op_str"
+  WPTT_OPCACHE_FILES="$op_files"
+  WPTT_OPCACHE_REVAL="$op_reval"
+  WPTT_REALPATH_SIZE="$rp_size"
+  WPTT_REALPATH_TTL="$rp_ttl"
+  return 0
+}
+
+# ==============================================================================
+# ÁP DỤNG NGUYÊN TỬ CẤU HÌNH PHP.INI & OPCACHE TRÊN MỌI PHIÊN BẢN LSPHP*
+# Tuyệt đối không dùng trap; kiểm định cú pháp bằng chính binary lsphp trước khi lưu
+# ==============================================================================
+wptt_apply_php_ini_tuning() {
+  wptt_calc_php_ini_tuning "${1:-}" "${2:-}"
+
+  # Tôn trọng cờ tối ưu đặc thù wptangtoc_ols_giatuan=1 nếu có
+  local op_validate="1"
+  if [[ "${wptangtoc_ols_giatuan:-0}" == "1" ]] || { [[ -r /etc/wptt/.wptt.conf ]] && grep -qxF 'wptangtoc_ols_giatuan=1' /etc/wptt/.wptt.conf 2>/dev/null; }; then
+    op_validate="0"
+  fi
+
+  # 1. Mở SELinux httpd_execmem (chỉ gọi -P một lần duy nhất nếu chưa bật)
   if command -v getenforce >/dev/null 2>&1; then
     local selinux_mode=""
     selinux_mode="$(getenforce 2>/dev/null || true)"
@@ -2054,27 +2189,26 @@ wptt_tune_php_pcre_jit() {
     fi
   fi
 
+  local lsws_base="${WPTT_LSWS_DIR:-/usr/local/lsws}"
   local nullglob_was_set=0
-  if shopt -q nullglob; then
-    nullglob_was_set=1
-  fi
+  if shopt -q nullglob; then nullglob_was_set=1; fi
   shopt -s nullglob
-  local -a php_bins=(/usr/local/lsws/lsphp*/bin/php)
-  if (( nullglob_was_set == 0 )); then
-    shopt -u nullglob
-  fi
+  local -a php_bins=("${lsws_base}"/lsphp*/bin/php)
+  if (( nullglob_was_set == 0 )); then shopt -u nullglob; fi
 
   local php_bin="" php_root="" target_jit="0" ini_file="" tmp_ini="" tmp_out=""
   local -a ini_candidates=()
 
-  for php_bin in "${php_bins[@]}"; do
+  for php_bin in ${php_bins[@]+"${php_bins[@]}"}; do
     [[ -x "$php_bin" ]] || continue
 
+    # 2. Smoke-test thực tế xem PCRE2 JIT có hoạt động an toàn trên Kernel hiện tại không
     target_jit="0"
     if "$php_bin" -d pcre.jit=1 -r 'exit(@preg_match("/^[a-z0-9]+$/i", "wptt2026") === 1 ? 0 : 1);' >/dev/null 2>&1; then
       target_jit="1"
     fi
 
+    # 3. Thu thập file php.ini trên cả RHEL/AlmaLinux và Ubuntu/Debian
     php_root="${php_bin%/bin/php}"
     ini_candidates=()
     if [[ -f "${php_root}/etc/php.ini" ]]; then
@@ -2088,7 +2222,7 @@ wptt_tune_php_pcre_jit() {
     if (( ng_ub == 0 )); then shopt -u nullglob; fi
 
     local ub_ini=""
-    for ub_ini in "${ub_inis[@]}"; do
+    for ub_ini in ${ub_inis[@]+"${ub_inis[@]}"}; do
       [[ -f "$ub_ini" ]] && ini_candidates+=("$ub_ini")
     done
 
@@ -2107,27 +2241,16 @@ wptt_tune_php_pcre_jit() {
       fi
     fi
 
-    for ini_file in "${ini_candidates[@]}"; do
+    local expected_sig="SIG:${WPTT_PHP_MEM_LIMIT}|${WPTT_PHP_MAX_INPUT_VARS}|${WPTT_OPCACHE_MEM}|${WPTT_OPCACHE_STRINGS}|${WPTT_OPCACHE_FILES}|${WPTT_OPCACHE_REVAL}|${WPTT_REALPATH_SIZE}|${WPTT_REALPATH_TTL}|${target_jit}"
+    if [[ "$op_validate" == "0" ]]; then
+      expected_sig="${expected_sig}|VT0"
+    fi
+
+    for ini_file in ${ini_candidates[@]+"${ini_candidates[@]}"}; do
       [[ -f "$ini_file" && ! -L "$ini_file" ]] || continue
 
-      # Kiểm tra lũy đẳng: đã có đúng 1 dòng pcre.jit global (ngoài [HOST=...]/[PATH=...]) thì bỏ qua
-      local cur_global_jit=""
-      cur_global_jit="$(awk -F= '
-        /^[ \t]*\[(HOST|PATH)[ \t]*=/ { scoped = 1; next }
-        /^[ \t]*\[/ { scoped = 0; next }
-        /^[ \t]*pcre\.jit[ \t]*=/ {
-          if (scoped) { bad = 1 }
-          val = $2
-          gsub(/^[ \t]+/, "", val)
-          gsub(/[ \t\r;#].*$/, "", val)
-          cnt++
-        }
-        END {
-          if (!bad && cnt == 1) printf "%s", val
-        }
-      ' "$ini_file" 2>/dev/null || true)"
-
-      if [[ "$cur_global_jit" == "$target_jit" ]]; then
+      # Kiểm tra lũy đẳng siêu tốc bằng chữ ký (0 chỉnh sửa đĩa nếu thông số không đổi)
+      if grep -Fq "; WPTT_PHPINI_${expected_sig}" "$ini_file" 2>/dev/null; then
         continue
       fi
 
@@ -2149,12 +2272,100 @@ wptt_tune_php_pcre_jit() {
       fi
 
       tmp_out="${tmp_ini}.out"
-      if awk -v jit="$target_jit" '
-        BEGIN { done_jit = 0; scoped = 0 }
+      if awk \
+        -v sig="$expected_sig" \
+        -v def_mem="$WPTT_PHP_MEM_LIMIT" \
+        -v def_vars="$WPTT_PHP_MAX_INPUT_VARS" \
+        -v op_mem="$WPTT_OPCACHE_MEM" \
+        -v op_str="$WPTT_OPCACHE_STRINGS" \
+        -v op_files="$WPTT_OPCACHE_FILES" \
+        -v op_reval="$WPTT_OPCACHE_REVAL" \
+        -v op_validate="$op_validate" \
+        -v rp_size="$WPTT_REALPATH_SIZE" \
+        -v rp_ttl="$WPTT_REALPATH_TTL" \
+        -v pcre_jit="$target_jit" '
+        function parse_mb(s,   v) {
+          sub(/^[ \t"]+/, "", s)
+          sub(/[ \t\r";#].*$/, "", s)
+          v = int(s)
+          if (s ~ /[Gg]$/) return v * 1024
+          if (s ~ /[Kk]$/) return int(v / 1024)
+          if (v == -1) return 999999
+          return v
+        }
+        function clean_val(line,   v) {
+          v = line
+          sub(/^[^=]*=/, "", v)
+          sub(/^[ \t"]+/, "", v)
+          sub(/[ \t\r";#].*$/, "", v)
+          return v
+        }
+        function emit_block(   eff_mem, eff_vars) {
+          eff_mem = (user_mem_mb > parse_mb(def_mem) && user_mem_raw != "") ? user_mem_raw : def_mem
+          eff_vars = (user_vars > int(def_vars)) ? user_vars : int(def_vars)
+          printf "\n; BEGIN WPTANGTOC OLS PHP AUTO-TUNE\n"
+          printf "; WPTT_PHPINI_%s\n", sig
+          printf "memory_limit = %s\n", eff_mem
+          printf "max_input_vars = %d\n", eff_vars
+          printf "realpath_cache_size = %s\n", rp_size
+          printf "realpath_cache_ttl = %s\n", rp_ttl
+          printf "pcre.jit = %s\n", pcre_jit
+          printf "opcache.enable = 1\n"
+          printf "opcache.enable_cli = 0\n"
+          printf "opcache.memory_consumption = %s\n", op_mem
+          printf "opcache.interned_strings_buffer = %s\n", op_str
+          printf "opcache.max_accelerated_files = %s\n", op_files
+          printf "opcache.validate_timestamps = %s\n", op_validate
+          if (op_validate == "0") {
+            printf "opcache.file_update_protection = 0\n"
+          }
+          printf "opcache.revalidate_freq = %s\n", op_reval
+          printf "opcache.save_comments = 1\n"
+          printf "opcache.max_wasted_percentage = 10\n"
+          printf "opcache.huge_code_pages = 0\n"
+          printf "opcache.jit = off\n"
+          printf "opcache.jit_buffer_size = 0\n"
+          printf "; END WPTANGTOC OLS PHP AUTO-TUNE\n\n"
+        }
+        BEGIN {
+          in_wptt = 0; scoped = 0; inserted = 0
+          user_mem_mb = 0; user_mem_raw = ""; user_vars = 0
+          prev_sig_mem = ""; prev_sig_vars = ""
+        }
+        /^[ \t]*;[ \t]*BEGIN WPTANGTOC OLS PHP AUTO-TUNE/ {
+          in_wptt = 1
+          prev_sig_mem = ""
+          prev_sig_vars = ""
+          next
+        }
+        /^[ \t]*;[ \t]*END WPTANGTOC OLS PHP AUTO-TUNE/   { in_wptt = 0; next }
+        in_wptt {
+          if ($0 ~ /^[ \t]*;[ \t]*WPTT_PHPINI_SIG:/) {
+            sline = $0
+            sub(/^.*WPTT_PHPINI_SIG:/, "", sline)
+            gsub(/[ \t\r]+$/, "", sline)
+            split(sline, sp, "[|]")
+            prev_sig_mem = sp[1]
+            prev_sig_vars = sp[2]
+          } else if ($0 ~ /^[ \t]*memory_limit[ \t]*=/) {
+            val = clean_val($0)
+            if (prev_sig_mem != "" && val != prev_sig_mem) {
+              mb = parse_mb(val)
+              if (mb > user_mem_mb && mb < 999999) { user_mem_mb = mb; user_mem_raw = val }
+            }
+          } else if ($0 ~ /^[ \t]*max_input_vars[ \t]*=/) {
+            val = clean_val($0)
+            if (prev_sig_vars != "" && int(val) != int(prev_sig_vars)) {
+              if (int(val) > user_vars) { user_vars = int(val) }
+            }
+          }
+          next
+        }
+
         /^[ \t]*\[(HOST|PATH)[ \t]*=/ {
-          if (!done_jit) {
-            printf "\n[Pcre]\npcre.jit = %s\n\n", jit
-            done_jit = 1
+          if (!inserted) {
+            emit_block()
+            inserted = 1
           }
           scoped = 1
           print $0
@@ -2165,27 +2376,39 @@ wptt_tune_php_pcre_jit() {
           print $0
           next
         }
-        /^[ \t]*;?[ \t]*pcre\.jit[ \t]*=/ {
-          if (!scoped && !done_jit) {
-            printf "pcre.jit = %s\n", jit
-            done_jit = 1
-          }
+        !scoped && /^[ \t]*memory_limit[ \t]*=/ {
+          val = clean_val($0)
+          mb = parse_mb(val)
+          if (mb > user_mem_mb && mb < 999999) { user_mem_mb = mb; user_mem_raw = val }
+          next
+        }
+        !scoped && /^[ \t]*max_input_vars[ \t]*=/ {
+          val = clean_val($0)
+          if (int(val) > user_vars) { user_vars = int(val) }
+          next
+        }
+        !scoped && /^[ \t]*;?[ \t]*(realpath_cache_size|realpath_cache_ttl|pcre\.jit|opcache\.(enable|enable_cli|memory_consumption|interned_strings_buffer|max_accelerated_files|validate_timestamps|file_update_protection|revalidate_freq|save_comments|fast_shutdown|max_wasted_percentage|huge_code_pages|jit|jit_buffer_size))[ \t]*=/ {
           next
         }
         { print $0 }
         END {
-          if (!done_jit) {
-            printf "\n[Pcre]\npcre.jit = %s\n", jit
+          if (!inserted) {
+            emit_block()
           }
         }
       ' "$tmp_ini" >|"$tmp_out" 2>/dev/null && [[ -s "$tmp_out" ]]; then
-        # Ghi đè trực tiếp vào inode của tmp_ini để giữ nguyên mode 0644, owner và SELinux context
-        if cat -- "$tmp_out" >|"$tmp_ini" 2>/dev/null && [[ -s "$tmp_ini" ]]; then
-          /bin/rm -f -- "$tmp_out" 2>/dev/null || true
-          if (( use_atomic == 1 )); then
-            wptt_atomic_commit "$tmp_ini" "$ini_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+        # Kiểm định thực tế file php.ini nháp bằng chính binary lsphp trước khi commit
+        if "$php_bin" -c "$tmp_out" -r 'exit(0);' >/dev/null 2>&1; then
+          # Ghi đè trực tiếp vào inode của tmp_ini để giữ nguyên mode 0644, owner và SELinux context
+          if cat -- "$tmp_out" >|"$tmp_ini" 2>/dev/null && [[ -s "$tmp_ini" ]]; then
+            /bin/rm -f -- "$tmp_out" 2>/dev/null || true
+            if (( use_atomic == 1 )); then
+              wptt_atomic_commit "$tmp_ini" "$ini_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+            else
+              /bin/mv -fT -- "$tmp_ini" "$ini_file" 2>/dev/null || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+            fi
           else
-            /bin/mv -fT -- "$tmp_ini" "$ini_file" 2>/dev/null || /bin/rm -f -- "$tmp_ini" 2>/dev/null || true
+            /bin/rm -f -- "$tmp_out" "$tmp_ini" 2>/dev/null || true
           fi
         else
           /bin/rm -f -- "$tmp_out" "$tmp_ini" 2>/dev/null || true
@@ -2197,6 +2420,11 @@ wptt_tune_php_pcre_jit() {
   done
 
   return 0
+}
+
+# Giữ alias tương thích ngược cho các script cũ còn gọi wptt_tune_php_pcre_jit
+wptt_tune_php_pcre_jit() {
+  wptt_apply_php_ini_tuning "$@"
 }
 
 # ==============================================================================

@@ -364,9 +364,9 @@ if [[ ! -x "$lsphp_bin" ]]; then
 fi
 
 # ==============================================================================
-# 6. TỐI ƯU HÓA PHP.INI DỰA TRÊN RAM (0-SUBSHELL + ATOMIC REPLACE)
+# 6. TỐI ƯU HÓA PHP.INI DỰA TRÊN RAM & MẬT ĐỘ WEBSITE (ENTERPRISE AUTO-TUNE)
 # ==============================================================================
-task_ini="Tối ưu hóa php.ini theo dung lượng RAM thực tế"
+task_ini="Tối ưu hóa php.ini theo RAM và mật độ Website"
 _runing "$task_ini"
 
 if [[ "$OS_FAMILY" == "DEBIAN" ]]; then
@@ -381,78 +381,25 @@ if [[ ! -f "$duong_dan_php_ini" && -x "$php_cli_bin" ]]; then
   [[ -n "$detected_ini" && -f "$detected_ini" ]] && duong_dan_php_ini="$detected_ini"
 fi
 
-# Đọc RAM trực tiếp từ /proc/meminfo (Pure Bash, 0-Subshell)
-mem_total_kb=0
-if [[ -r /proc/meminfo ]]; then
-  while IFS=': ' read -r key val _; do
-    if [[ "$key" == "MemTotal" && "$val" =~ ^[0-9]+$ ]]; then
-      mem_total_kb="$val"
-      break
-    fi
-  done </proc/meminfo
-fi
-TOTAL_RAM_MB=$((mem_total_kb / 1024))
-((TOTAL_RAM_MB <= 0)) && TOTAL_RAM_MB=1024
-
-if ((TOTAL_RAM_MB <= 1200)); then
-  OPCACHE_MEM="64"
-  INTERNED_STR="8"
-  REALPATH_SIZE="512K"
-elif ((TOTAL_RAM_MB <= 2500)); then
-  OPCACHE_MEM="128"
-  INTERNED_STR="16"
-  REALPATH_SIZE="1024K"
-elif ((TOTAL_RAM_MB <= 4500)); then
-  OPCACHE_MEM="256"
-  INTERNED_STR="32"
-  REALPATH_SIZE="2048K"
-else
-  OPCACHE_MEM="512"
-  INTERNED_STR="64"
-  REALPATH_SIZE="4096K"
-fi
-
 if [[ -f "$duong_dan_php_ini" ]]; then
   tmp_php_ini="$(wptt_atomic_begin "$duong_dan_php_ini")"
   if [[ -n "$tmp_php_ini" && -f "$tmp_php_ini" ]]; then
-    awk -v r_size="$REALPATH_SIZE" \
-        -v op_mem="$OPCACHE_MEM" \
-        -v op_str="$INTERNED_STR" \
-        -v php_v="$php_ver_chon" \
-        -v giatuan="${wptangtoc_ols_giatuan:-0}" '
-      /^[ \t]*(realpath_cache_size|realpath_cache_ttl|opcache\.memory_consumption|opcache\.interned_strings_buffer|opcache\.max_accelerated_files|opcache\.revalidate_freq|opcache\.fast_shutdown|opcache\.enable_cli|pcre\.jit)[ \t]*=/ { next }
-      php_v >= 80 && /^[ \t]*(opcache\.jit_buffer_size|opcache\.jit)[ \t]*=/ { next }
-      giatuan == "1" && /^[ \t]*(opcache\.validate_timestamps|opcache\.file_update_protection)[ \t]*=/ { next }
+    if awk '
       /^[ \t]*expose_php[ \t]*=/ { print "expose_php = Off"; next }
       /^[ \t]*upload_max_filesize[ \t]*=[ \t]*2M/ { print "upload_max_filesize = 8M"; next }
       /^[ \t]*max_execution_time[ \t]*=[ \t]*30/ { print "max_execution_time = 120"; next }
       { print }
-      END {
-        print "realpath_cache_size = " r_size
-        print "realpath_cache_ttl = 7200"
-        print "opcache.memory_consumption=" op_mem
-        print "opcache.interned_strings_buffer=" op_str
-        print "opcache.max_accelerated_files=32531"
-        print "opcache.revalidate_freq=100"
-        print "opcache.fast_shutdown=1"
-        print "opcache.enable_cli=1"
-        print "pcre.jit=1"
-        if (php_v >= 80) {
-          print "opcache.jit_buffer_size=0"
-        }
-        if (giatuan == "1") {
-          print "opcache.validate_timestamps=0"
-          print "opcache.file_update_protection=0"
-        }
-      }
-    ' "$tmp_php_ini" >"${tmp_php_ini}.new" &&
-      /bin/mv -fT -- "${tmp_php_ini}.new" "$tmp_php_ini"
+    ' "$tmp_php_ini" >|"${tmp_php_ini}.new" 2>/dev/null && [[ -s "${tmp_php_ini}.new" ]]; then
+      cat -- "${tmp_php_ini}.new" >|"$tmp_php_ini" && /bin/rm -f -- "${tmp_php_ini}.new" 2>/dev/null || true
+    else
+      /bin/rm -f -- "${tmp_php_ini}.new" 2>/dev/null || true
+    fi
     wptt_atomic_commit "$tmp_php_ini" "$duong_dan_php_ini"
   fi
 fi
 
-# Đồng bộ với bộ tối ưu OPcache toàn cục nếu có
-[[ -x /etc/wptt/cache/opcache-optimize-tune ]] && /etc/wptt/cache/opcache-optimize-tune >/dev/null 2>&1 || true
+# Đồng bộ OPcache, Interned Strings, Realpath Cache, memory_limit & PCRE2 JIT chuẩn SuEXEC
+declare -F wptt_apply_php_ini_tuning >/dev/null 2>&1 && wptt_apply_php_ini_tuning >/dev/null 2>&1 || true
 _rundone "$task_ini"
 
 # ==============================================================================
