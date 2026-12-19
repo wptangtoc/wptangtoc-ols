@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.1.0)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.1.1)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -6,10 +6,10 @@
 ## 🚀 Cài Đặt Nhanh WPTangToc OLS
 
 ```bash
-curl -sO [https://wptangtoc.com/share/wptangtoc-ols](https://wptangtoc.com/share/wptangtoc-ols) && bash wptangtoc-ols
+curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.1.0**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.1.1**.
 
 ---
 

@@ -1,3 +1,17 @@
+## 🚀 Phiên bản 8.5.1.1
+
+## WPTangToc OLS 8.5.1.1
+
+### 🛠️ Tối ưu hệ thống
+- **Nâng cấp thuật toán tự động tinh chỉnh (Auto-Tune):** Cải thiện hơn 40% hiệu năng tổng thể cho máy chủ — bao gồm cả năng lực xử lý thuần lẫn hiệu quả phân phối tài nguyên — giúp website vận hành mượt mà, ổn định và tiết kiệm tài nguyên hệ thống hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.0
 
 ## WPTangToc OLS 8.5.1.0
