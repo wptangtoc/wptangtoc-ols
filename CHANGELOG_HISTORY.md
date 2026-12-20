@@ -1,3 +1,17 @@
+## 🚀 Phiên bản 8.5.1.2
+
+## WPTangToc OLS v8.5.1.2
+
+### 🛠️ Tối ưu hệ thống
+- **Cải thiện khả năng nhận diện IPv6:** Nâng cấp cơ chế kiểm tra IPv6 nhằm tương thích tốt hơn với các môi trường VPS ảo hóa một phần và hạ tầng mạng phức tạp, giúp cấu hình mạng ổn định và hạn chế phát sinh lỗi trong quá trình vận hành.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.1
 
 ## WPTangToc OLS 8.5.1.1
