@@ -1,3 +1,17 @@
+## 🚀 Phiên bản 8.5.1.3
+
+## WPTangToc OLS 8.5.1.3
+
+### 🐛 Sửa lỗi
+- **Tương thích Namespace & Worker Vault trên AlmaLinux 8:** Tự động dọn dẹp symlink dư thừa trong `crypto-policies` (`/etc/crypto-policies/back-ends/.config`), khắc phục triệt để lỗi `[Worker vault]` và giúp cơ chế cô lập tiến trình hoạt động ổn định trên máy chủ AlmaLinux 8.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.2
 
 ## WPTangToc OLS v8.5.1.2
