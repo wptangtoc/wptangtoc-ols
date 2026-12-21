@@ -26,16 +26,25 @@ dong_bo_ma_nguon_repo() {
 }
 
 setup() {
+  wptt_require_live_vps
+
   # 0. ĐỒNG BỘ MÃ NGUỒN COMMIT HIỆN TẠI TRƯỚC KHI BACKUP/MOCK
   dong_bo_ma_nguon_repo
 
+  export BAK_DIR="${BATS_TEST_TMPDIR:-/tmp}/wptt-branch-bak"
+  mkdir -p -- "$BAK_DIR"
+  export WPTT_CONF_BAK="${BAK_DIR}/wptt.conf.bak"
+  export CORE_BAK="${BAK_DIR}/core-functions.bak"
+  export STATUS2_BAK="${BAK_DIR}/wptt-status2.bak"
+  export UPDATE_MAIN_BAK="${BAK_DIR}/wptt-update-main.bak"
+
   # 1. SAO LƯU CẤU HÌNH GỐC (Bảo vệ biến môi trường hiện tại)
-  cp /etc/wptt/.wptt.conf /tmp/wptt.conf.bak 2>/dev/null || true
-  cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
+  [[ -f /etc/wptt/.wptt.conf ]] && (umask 077 && cp -a -- /etc/wptt/.wptt.conf "$WPTT_CONF_BAK") 2>/dev/null || true
+  [[ -f /etc/wptt/core-functions ]] && cp -a -- /etc/wptt/core-functions "$CORE_BAK" 2>/dev/null || true
   
   # 2. VÔ HIỆU HÓA LỆNH EXEC CUỐI FILE (Chống treo tiến trình BATS)
-  mv /etc/wptt/wptt-status2 /tmp/wptt-status2.bak 2>/dev/null || true
-  mv /etc/wptt/wptt-update-main /tmp/wptt-update-main.bak 2>/dev/null || true
+  [[ -f /etc/wptt/wptt-status2 ]] && mv -f -- /etc/wptt/wptt-status2 "$STATUS2_BAK" 2>/dev/null || true
+  [[ -f /etc/wptt/wptt-update-main ]] && mv -f -- /etc/wptt/wptt-update-main "$UPDATE_MAIN_BAK" 2>/dev/null || true
   
   echo '#!/bin/bash' > /etc/wptt/wptt-status2
   echo 'exit 0' >> /etc/wptt/wptt-status2
@@ -47,11 +56,20 @@ setup() {
 }
 
 teardown() {
-  # 3. KHÔI PHỤC NGUYÊN TRẠNG SAU KHI TEST XONG
-  cat /tmp/wptt.conf.bak > /etc/wptt/.wptt.conf 2>/dev/null || true
-  cat /tmp/core-functions.bak > /etc/wptt/core-functions 2>/dev/null || true
-  mv /tmp/wptt-status2.bak /etc/wptt/wptt-status2 2>/dev/null || true
-  mv /tmp/wptt-update-main.bak /etc/wptt/wptt-update-main 2>/dev/null || true
+  # 3. KHÔI PHỤC NGUYÊN TRẠNG AN TOÀN (tuyệt đối không dùng 'cat >' gây truncate về 0 byte nếu backup thiếu)
+  if [[ -n "${WPTT_CONF_BAK:-}" && -s "$WPTT_CONF_BAK" ]]; then
+    cp -f -- "$WPTT_CONF_BAK" /etc/wptt/.wptt.conf 2>/dev/null || true
+    chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+  fi
+  if [[ -n "${CORE_BAK:-}" && -s "$CORE_BAK" ]]; then
+    cp -f -- "$CORE_BAK" /etc/wptt/core-functions 2>/dev/null || true
+  fi
+  if [[ -n "${STATUS2_BAK:-}" && -f "$STATUS2_BAK" ]]; then
+    mv -f -- "$STATUS2_BAK" /etc/wptt/wptt-status2 2>/dev/null || true
+  fi
+  if [[ -n "${UPDATE_MAIN_BAK:-}" && -f "$UPDATE_MAIN_BAK" ]]; then
+    mv -f -- "$UPDATE_MAIN_BAK" /etc/wptt/wptt-update-main 2>/dev/null || true
+  fi
 }
 
 teardown_file() {
@@ -64,7 +82,6 @@ teardown_file() {
       chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
     fi
   fi
-  rm -f -- /tmp/wptt.conf.bak /tmp/core-functions.bak /tmp/wptt-status2.bak /tmp/wptt-update-main.bak 2>/dev/null || true
 }
 
 # --- HÀM GỠ LỖI TRỰC QUAN ---
@@ -84,8 +101,9 @@ in_log_neu_loi() {
 
 @test "Security: Chặn đứng cài đặt nhánh nếu sai chữ ký số GPG (Spoofing Attack)" {
   # MOCKING: Tiêm hàm gpg ảo để giả lập tấn công (Không nhả ra cờ GOODSIG)
-  cat << 'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
+  {
+    printf 'source %q\n' "$CORE_BAK"
+    cat << 'EOF'
 gpg() {
   if [[ "$*" == *"--verify"* ]]; then
     echo "[GNUPG:] BADSIG (Lỗi được tiêm từ BATS)!" >&1
@@ -94,6 +112,7 @@ gpg() {
   command gpg "$@"
 }
 EOF
+  } > /etc/wptt/core-functions
 
   # THỰC THI CHUYỂN NHÁNH BẤT KỲ
   run bash "$SCRIPT_GOC" "beta"
@@ -118,9 +137,9 @@ EOF
   local TEST_CORE_BIN="/usr/bin/wptangtoc"
   local TEST_USER_BIN="/usr/bin/wptangtoc-user"
   
-  rm -rf "$TEST_CORE_DIR"
-  rm -f "$TEST_CORE_BIN"
-  rm -f "$TEST_USER_BIN"
+  rm -rf -- "${TEST_CORE_DIR:?}"
+  rm -f -- "${TEST_CORE_BIN:?}"
+  rm -f -- "${TEST_USER_BIN:?}"
 
   # 2. THỰC THI LỆNH CHUYỂN SANG BETA
   run bash "$SCRIPT_GOC" "beta"
@@ -173,8 +192,8 @@ EOF
   local TEST_CORE_DIR="/etc/wptt/backup-restore"
   local TEST_USER_BIN="/usr/bin/wptangtoc"
   
-  rm -rf "$TEST_CORE_DIR"
-  rm -f "$TEST_USER_BIN"
+  rm -rf -- "${TEST_CORE_DIR:?}"
+  rm -f -- "${TEST_USER_BIN:?}"
 
   # 2. THỰC THI LỆNH CHUYỂN SANG CHÍNH THỨC
   run bash "$SCRIPT_GOC" "chinhthuc"

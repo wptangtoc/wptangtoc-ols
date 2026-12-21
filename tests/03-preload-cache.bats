@@ -28,7 +28,7 @@ _wait_ols_ready() {
   local dom="$1"
   local max_wait="${2:-30}"
   local i=0 code=""
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
   while ((i < max_wait)); do
     code=$(curl -kIs -L --max-redirs 3 -o /dev/null -w "%{http_code}" \
       --connect-timeout 3 --max-time 5 \
@@ -46,12 +46,12 @@ _wait_ols_ready() {
 
 _purge_site_cache() {
   local dom="$1"
-  bash /etc/wptt/cache/wptt-xoacache "$dom" >/dev/null 2>&1 || true
+  bash /etc/wptt/cache/wptt-xoacache "$dom" >/dev/null 2>&1 3>&- || true
   if [[ -n "$dom" && -d "/usr/local/lsws/${dom}/html/wp-content/litespeed" ]]; then
-    /bin/rm -rf -- "/usr/local/lsws/${dom}/html/wp-content/litespeed/"* 2>/dev/null || true
+    /bin/rm -rf -- "/usr/local/lsws/${dom:?}/html/wp-content/litespeed/"* 2>/dev/null || true
   fi
   if [[ -n "$dom" && -d "/usr/local/lsws/${dom}/luucache" ]]; then
-    /bin/rm -rf -- "/usr/local/lsws/${dom}/luucache/"* 2>/dev/null || true
+    /bin/rm -rf -- "/usr/local/lsws/${dom:?}/luucache/"* 2>/dev/null || true
   fi
 }
 
@@ -114,13 +114,13 @@ setup_file() {
 
   # 1. Dọn dẹp website mồi cũ nếu còn tồn đọng (đảm bảo lũy đẳng khi CI retry)
   if [[ -x "$SCRIPT_XOA" && -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" ]]; then
-    printf 'y\ny\n' | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+    printf 'y\ny\n' | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
   fi
   sed -i '/# wptt-bats-preload$/d' /etc/hosts 2>/dev/null || true
   printf '127.0.0.1 %s www.%s # wptt-bats-preload\n' "$TEST_DOMAIN" "$TEST_DOMAIN" >>/etc/hosts
 
   # 2. Khởi tạo website + cài WordPress + cài LiteSpeed Cache độc lập
-  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1
+  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 3>&-
 
   local core_bak="/tmp/core-functions.preload-setup.bak"
   local wp_install_tmp="/tmp/wptt-install-wp-preload-setup.sh"
@@ -153,7 +153,7 @@ EOF
   wp rewrite structure '/%postname%/' --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" --allow-root >/dev/null 2>&1 || true
 
   # Cài đặt và cấu hình LiteSpeed Cache chuẩn khuyến nghị
-  bash "$SCRIPT_LSCACHE" "$TEST_DOMAIN" >/dev/null 2>&1
+  bash "$SCRIPT_LSCACHE" "$TEST_DOMAIN" >/dev/null 2>&1 3>&-
 
   # Chờ OLS nạp rule xong và phản hồi HTTP 200
   _wait_ols_ready "$TEST_DOMAIN" 30 || true
@@ -167,7 +167,7 @@ EOF
 
 teardown_file() {
   if [[ -x "${SCRIPT_XOA:-/etc/wptt/domain/wptt-xoa-website}" ]]; then
-    printf 'y\ny\n' | bash "${SCRIPT_XOA:-/etc/wptt/domain/wptt-xoa-website}" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+    printf 'y\ny\n' | bash "${SCRIPT_XOA:-/etc/wptt/domain/wptt-xoa-website}" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
   fi
   sed -i '/# wptt-bats-preload$/d' /etc/hosts 2>/dev/null || true
   rm -f "${SCRIPT_TEST:-/tmp/wptt-preload-cache-test.sh}" /tmp/core-functions.preload-setup.bak /tmp/wptt-install-wp-preload-setup.sh 2>/dev/null || true

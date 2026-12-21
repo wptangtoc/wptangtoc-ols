@@ -7,10 +7,10 @@
 setup() {
   export CI="true"
   export SCRIPT_GOC="/etc/wptt/domain/wptt-chuyen-huong"
-  export SCRIPT_TEST="/tmp/wptt-chuyen-huong-test.sh"
+  export SCRIPT_TEST="${BATS_TEST_TMPDIR:-/tmp}/wptt-chuyen-huong-test.sh"
 
   # 1. TẠO FILE NHÁP ĐỘC LẬP (Không đụng chạm đến core-functions)
-  cp "$SCRIPT_GOC" "$SCRIPT_TEST"
+  cp -f -- "$SCRIPT_GOC" "$SCRIPT_TEST"
 
   # 2. VÔ HIỆU HÓA MENU CHÍNH (Chống treo BATS)
   sed -i 's/exec \/etc\/wptt\/wptt-domain-main.*/exit 0/g' "$SCRIPT_TEST"
@@ -22,7 +22,23 @@ setup() {
 
 teardown() {
   # Dọn dẹp file nháp
-  rm -f "$SCRIPT_TEST" 2>/dev/null || true
+  rm -f -- "${SCRIPT_TEST:-}" 2>/dev/null || true
+}
+
+teardown_file() {
+  # Dọn sạch cả 2 tên miền thử nghiệm (vhost ảo & website thật) tránh rò rỉ sang test sau
+  local script_xoa_ch="/etc/wptt/domain/wptt-xoa-domain-chuyen-huong"
+  local script_xoa="/etc/wptt/domain/wptt-xoa-website"
+  local dom
+  for dom in "chuyen-huong-moi.com" "website-dang-chay.com"; do
+    if [[ -f "/etc/wptt/chuyen-huong/.${dom}.conf" && -x "$script_xoa_ch" ]]; then
+      CI=true bash "$script_xoa_ch" "$dom" </dev/null >/dev/null 2>&1 3>&- || true
+    fi
+    if [[ -x "$script_xoa" && ( -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ) ]]; then
+      printf 'y\ny\n' | CI=true bash "$script_xoa" "$dom" >/dev/null 2>&1 3>&- || true
+    fi
+    rm -f -- "/etc/wptt/chuyen-huong/.${dom}.conf" 2>/dev/null || true
+  done
 }
 
 # --- HÀM VŨ KHÍ GỠ LỖI ---
@@ -98,9 +114,9 @@ in_log_neu_loi() {
   local LOCATION=""
 
   # SMART POLLING: Chờ tối đa 30s để OLS nạp file cấu hình mới và trả về 301
-  while [ $attempt -le $max_attempts ]; do
+  while (( attempt <= max_attempts )); do
       local CURL_OUT
-      CURL_OUT=$(curl -s -I -H "Host: $DOMAIN_NGUON" http://127.0.0.1/ | tr -d '\r')
+      CURL_OUT="$(curl -s -I --connect-timeout 3 --max-time 5 -H "Host: $DOMAIN_NGUON" http://127.0.0.1/ 2>/dev/null | tr -d '\r' || true)"
       
       # Lấy mã HTTP Code (dòng đầu tiên) và Header Location bằng awk cho tốc độ siêu nhanh
       HTTP_CODE=$(echo "$CURL_OUT" | awk 'NR==1 {print $2}')
@@ -152,7 +168,8 @@ in_log_neu_loi() {
   run grep -i "RewriteEngine On" "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
   if [ "$status" -ne 0 ]; then
       echo -e "\n[LỖI SCRIPT] File .htaccess thiếu chỉ thị 'RewriteEngine On'!" >&3
-      sed -i '1i RewriteEngine On\n' "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
+      cat "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess" >&3 2>/dev/null || true
+      false
   fi
 
   run grep "RewriteRule (.*)\$ https://$DOMAIN_DICH/\$1 \[L,R=301,NC\]" "/usr/local/lsws/$DOMAIN_NGUON/html/.htaccess"
@@ -172,9 +189,9 @@ in_log_neu_loi() {
   local LOCATION=""
 
   # SMART POLLING: Chờ tối đa 30s để OLS nạp htaccess và trả về 301
-  while [ $attempt -le $max_attempts ]; do
+  while (( attempt <= max_attempts )); do
       local CURL_OUT
-      CURL_OUT=$(curl -s -I -H "Host: $DOMAIN_NGUON" http://127.0.0.1/ | tr -d '\r')
+      CURL_OUT="$(curl -s -I --connect-timeout 3 --max-time 5 -H "Host: $DOMAIN_NGUON" http://127.0.0.1/ 2>/dev/null | tr -d '\r' || true)"
       
       HTTP_CODE=$(echo "$CURL_OUT" | awk 'NR==1 {print $2}')
       LOCATION=$(echo "$CURL_OUT" | awk 'tolower($1)=="location:" {print $2}')

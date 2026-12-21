@@ -272,16 +272,16 @@ EOF
 
 teardown_file() {
 
-    # Xóa fixture trước.
-    rm -rf \
-        "$VICTIM_ROOT" \
-        "$ATTACKER_ROOT" \
-        "$VICTIM_VHOST_DIR" \
-        "$ATTACKER_VHOST_DIR"
+    # Xóa fixture trước (xóa luôn thư mục domain cha tránh để sót thư mục rỗng trong /usr/local/lsws).
+    rm -rf -- \
+        "/usr/local/lsws/${VICTIM_DOMAIN:?}" \
+        "/usr/local/lsws/${ATTACKER_DOMAIN:?}" \
+        "${VICTIM_VHOST_DIR:?}" \
+        "${ATTACKER_VHOST_DIR:?}"
 
-    rm -f \
-        "$VICTIM_WPTT_CONF" \
-        "$ATTACKER_WPTT_CONF"
+    rm -f -- \
+        "${VICTIM_WPTT_CONF:?}" \
+        "${ATTACKER_WPTT_CONF:?}"
 
     # Xóa users test.
     userdel "$VICTIM_USER" >/dev/null 2>&1 || true

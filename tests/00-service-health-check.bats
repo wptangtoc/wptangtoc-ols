@@ -5,11 +5,33 @@
 #           bao gồm kiểm tra tính toàn vẹn của file cấu hình và E2E HTTP/PHP/DB.
 # ==============================================================================
 
-export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=en_US.UTF-8 2>/dev/null || true
-export LANG=C.UTF-8 2>/dev/null || export LANG=en_US.UTF-8 2>/dev/null || true
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
+
+_detect_primary_domain() {
+  if [[ -d "/usr/local/lsws/github.wptangtoc.com/html" ]]; then
+    printf 'github.wptangtoc.com'
+    return 0
+  fi
+  local conf dom
+  shopt -s nullglob
+  for conf in /etc/wptt/vhost/.*.conf; do
+    dom="$(basename -- "$conf")"
+    dom="${dom#.}"
+    dom="${dom%.conf}"
+    if [[ -n "$dom" && -d "/usr/local/lsws/${dom}/html" ]]; then
+      shopt -u nullglob
+      printf '%s' "$dom"
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  printf 'github.wptangtoc.com'
+}
 
 setup() {
-  export TEST_DOMAIN="github.wptangtoc.com"
+  export TEST_DOMAIN
+  TEST_DOMAIN="$(_detect_primary_domain)"
   export TEST_DOCROOT="/usr/local/lsws/${TEST_DOMAIN}/html"
   export TEST_HTML_FILE="${TEST_DOCROOT}/bats-test.html"
   export TEST_PHP_FILE="${TEST_DOCROOT}/bats-test.php"

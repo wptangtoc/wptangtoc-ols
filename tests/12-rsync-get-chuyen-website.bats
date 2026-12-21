@@ -22,9 +22,39 @@ in_log_neu_loi() {
 # ============================================================================
 # KHỞI TẠO & DỌN DẸP MÔI TRƯỜNG VÔ TRÙNG
 # ============================================================================
+setup_file() {
+  export FILE_BAK_DIR="${BATS_FILE_TMPDIR:-/tmp}/wptt-rsync-orig"
+  mkdir -p -- "$FILE_BAK_DIR"
+  if [[ -f /etc/wptt/domain/wptt-themwebsite ]]; then
+    cp -a -- /etc/wptt/domain/wptt-themwebsite "$FILE_BAK_DIR/wptt-themwebsite"
+  fi
+  if [[ -f /etc/wptt/core-functions ]]; then
+    cp -a -- /etc/wptt/core-functions "$FILE_BAK_DIR/core-functions"
+  fi
+  if [[ -f /etc/wptt/db/wptt-ket-noi ]]; then
+    touch "$FILE_BAK_DIR/had-ket-noi"
+  fi
+  if [[ -f /etc/wptt/wptt-phanquyen ]]; then
+    touch "$FILE_BAK_DIR/had-phanquyen"
+  fi
+}
+
+teardown_file() {
+  if [[ -n "${FILE_BAK_DIR:-}" && -d "$FILE_BAK_DIR" ]]; then
+    if [[ -f "$FILE_BAK_DIR/wptt-themwebsite" ]]; then
+      cp -a -- "$FILE_BAK_DIR/wptt-themwebsite" /etc/wptt/domain/wptt-themwebsite 2>/dev/null || true
+    fi
+    if [[ -f "$FILE_BAK_DIR/core-functions" ]]; then
+      cp -a -- "$FILE_BAK_DIR/core-functions" /etc/wptt/core-functions 2>/dev/null || true
+    fi
+    [[ ! -f "$FILE_BAK_DIR/had-ket-noi" ]] && rm -f -- /etc/wptt/db/wptt-ket-noi 2>/dev/null || true
+    [[ ! -f "$FILE_BAK_DIR/had-phanquyen" ]] && rm -f -- /etc/wptt/wptt-phanquyen 2>/dev/null || true
+  fi
+}
+
 setup() {
-  export SCRIPT_TEST="/tmp/get-rsync-move-test.sh"
-  cp "$SCRIPT_GOC" "$SCRIPT_TEST"
+  export SCRIPT_TEST="${BATS_TEST_TMPDIR:-/tmp}/get-rsync-move-test.sh"
+  cp -f -- "$SCRIPT_GOC" "$SCRIPT_TEST"
   
   # Ngăn lệnh exec cuối file giết chết BATS và chặn lệnh read (Chờ bấm phím)
   sed -i 's/exec \/etc\/wptt\/wptt-chuyen-web-main.*/exit 0/g' "$SCRIPT_TEST"
@@ -39,14 +69,16 @@ setup() {
   
   chmod +x "$SCRIPT_TEST"
 
-  # 1. Sao lưu file hệ thống để Mocking an toàn
-  cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
+  # 1. Đảm bảo bắt đầu mỗi test từ core-functions gốc sạch sẽ
+  if [[ -n "${FILE_BAK_DIR:-}" && -f "$FILE_BAK_DIR/core-functions" ]]; then
+    cp -a -- "$FILE_BAK_DIR/core-functions" /etc/wptt/core-functions 2>/dev/null || true
+  fi
 
   # 2. Tạo không gian giả lập (Workspace) cho RSYNC
   mkdir -p "$MOCK_LSWS_DIR"
   echo "$TEST_DOMAIN_1 $TEST_DOMAIN_2" > "$LIST_FILE"
 
-  # 3. MOCKING: Làm giả script khởi tạo website
+  # 3. MOCKING: Làm giả script khởi tạo website (sẽ được khôi phục nguyên bản trong teardown)
   mkdir -p /etc/wptt/domain
   cat << 'EOF' > /etc/wptt/domain/wptt-themwebsite
 #!/bin/bash
@@ -68,25 +100,28 @@ touch "/usr/local/lsws/$DOMAIN/html/.htaccess"
 EOF
   chmod +x /etc/wptt/domain/wptt-themwebsite
 
-  # Mồi file phụ trợ để không văng lỗi "No such file"
+  # Mồi file phụ trợ nếu chưa có để không văng lỗi "No such file"
   mkdir -p /etc/wptt/db
-  touch /etc/wptt/db/wptt-ket-noi
-  touch /etc/wptt/wptt-phanquyen
-  chmod +x /etc/wptt/db/wptt-ket-noi /etc/wptt/wptt-phanquyen
+  [[ -e /etc/wptt/db/wptt-ket-noi ]] || { touch /etc/wptt/db/wptt-ket-noi && chmod +x /etc/wptt/db/wptt-ket-noi; }
+  [[ -e /etc/wptt/wptt-phanquyen ]] || { touch /etc/wptt/wptt-phanquyen && chmod +x /etc/wptt/wptt-phanquyen; }
 }
 
 teardown() {
-  rm -f "$SCRIPT_TEST"
-  rm -rf /usr/local/lsws/mock-migration
-  rm -rf "/usr/local/lsws/conf/vhosts/$TEST_DOMAIN_1"
-  rm -rf "/usr/local/lsws/conf/vhosts/$TEST_DOMAIN_2"
-  rm -f "/etc/wptt/vhost/.$TEST_DOMAIN_1.conf"
-  rm -f "/etc/wptt/vhost/.$TEST_DOMAIN_2.conf"
-  rm -rf "/usr/local/lsws/$TEST_DOMAIN_1"
-  rm -rf "/usr/local/lsws/$TEST_DOMAIN_2"
+  rm -f -- "${SCRIPT_TEST:-}"
+  rm -rf -- /usr/local/lsws/mock-migration
+  rm -rf -- "/usr/local/lsws/conf/vhosts/${TEST_DOMAIN_1:?}"
+  rm -rf -- "/usr/local/lsws/conf/vhosts/${TEST_DOMAIN_2:?}"
+  rm -f -- "/etc/wptt/vhost/.${TEST_DOMAIN_1:?}.conf"
+  rm -f -- "/etc/wptt/vhost/.${TEST_DOMAIN_2:?}.conf"
+  rm -rf -- "/usr/local/lsws/${TEST_DOMAIN_1:?}"
+  rm -rf -- "/usr/local/lsws/${TEST_DOMAIN_2:?}"
   
-  if [[ -f "/tmp/core-functions.bak" ]]; then
-    mv "/tmp/core-functions.bak" /etc/wptt/core-functions
+  # Khôi phục nguyên bản wptt-themwebsite và core-functions ngay sau mỗi test
+  if [[ -n "${FILE_BAK_DIR:-}" && -f "$FILE_BAK_DIR/wptt-themwebsite" ]]; then
+    cp -a -- "$FILE_BAK_DIR/wptt-themwebsite" /etc/wptt/domain/wptt-themwebsite 2>/dev/null || true
+  fi
+  if [[ -n "${FILE_BAK_DIR:-}" && -f "$FILE_BAK_DIR/core-functions" ]]; then
+    cp -a -- "$FILE_BAK_DIR/core-functions" /etc/wptt/core-functions 2>/dev/null || true
   fi
 
   # DỌN DẸP RÁC TRÊN MARIADB THẬT
@@ -98,24 +133,7 @@ teardown() {
 # CÁC BÀI TEST TÍCH HỢP
 # ============================================================================
 
-# @test "Ngoại lệ: Chặn di cư khi MariaDB đang sập" {
-# 	cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
-# 		cat <<'EOF' >> /etc/wptt/core-functions
-# 		wptt_check_mariadb() {
-# 			printf '[LỖI] MariaDB đang bị sập (mock)\n' >&2
-# 				exit 1
-# 		}
-
-# 		run bash "$SCRIPT_TEST"
-# 		in_log_neu_loi 1
-# 		[ "$status" -ne 0 ]
-# 		[[ "$output" =~ "MariaDB" ]] || [[ "$output" =~ "tạm dừng tác vụ" ]]
-# }
-
-
-
 @test "Integration: Chặn sao lưu khi MariaDB đang sập" {
-  cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
   cat <<'EOF' >> /etc/wptt/core-functions
 wptt_check_mariadb() {
   printf '[LỖI] MariaDB đang bị sập (mock)\n' >&2

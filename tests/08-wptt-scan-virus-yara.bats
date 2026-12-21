@@ -1,26 +1,32 @@
 #!/usr/bin/env bats
 
 setup_file() {
-export CI="true"
-export TEST_DOMAIN="test-yara-scan.com"
-  
-  # 1. Khởi tạo Website
-bash /etc/wptt/domain/wptt-themwebsite "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  export CI="true"
+  export TEST_DOMAIN="test-yara-scan.com"
+  export YARA_FILE="/etc/wptt/bao-mat/wptt-scan-wp-malware.yar"
+  export YARA_BAK="${BATS_FILE_TMPDIR:-/tmp}/wptt-scan-wp-malware.yar.bak"
+  local wp_answers="${BATS_FILE_TMPDIR:-/tmp}/wp-answers-yara.txt"
+
+  # 1. Khởi tạo Website (đóng FD 3 tránh treo BATS)
+  bash /etc/wptt/domain/wptt-themwebsite "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
 
   # 2. Cài đặt WordPress Tự động (Mô phỏng nhập liệu)
-  cat <<EOF > /tmp/wp-answers-yara.txt
+  cat <<EOF > "$wp_answers"
 Website YARA Scanner
 admin_yara
 PassKh0_123!@#
 admin@${TEST_DOMAIN}
 EOF
-  cat /tmp/wp-answers-yara.txt | bash /etc/wptt/wptt-install-wordpress2 "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  bash /etc/wptt/wptt-install-wordpress2 "$TEST_DOMAIN" < "$wp_answers" >/dev/null 2>&1 3>&- || true
+  rm -f -- "$wp_answers" 2>/dev/null || true
 
-  # 3. MOCKING RULE YARA: Tạo một bộ luật giả mạo chuyên dùng cho CI/CD
+  # 3. MOCKING RULE YARA: Sao lưu file rule thật trước khi cấy rule CI/CD
   mkdir -p /etc/wptt/bao-mat
-  export YARA_FILE="/etc/wptt/bao-mat/wptt-scan-wp-malware.yar"
+  if [[ -f "$YARA_FILE" ]]; then
+    cp -a -- "$YARA_FILE" "$YARA_BAK"
+  fi
   
-  # Nếu file chưa tồn tại (hoặc ghi đè luôn để test), ta cấy 1 luật phát hiện chữ "WPTT_MALWARE_SIGNATURE_123"
+  # Cấy 1 luật phát hiện chữ "WPTT_MALWARE_SIGNATURE_123"
   cat << 'EOF' > "$YARA_FILE"
 rule WPTT_Fake_Malware {
     meta:
@@ -35,9 +41,16 @@ EOF
 }
 
 teardown_file() {
+  # Khôi phục file rule YARA gốc (tránh ghi đè vĩnh viễn rule production trên VPS)
+  if [[ -n "${YARA_BAK:-}" && -f "$YARA_BAK" ]]; then
+    cp -a -- "$YARA_BAK" "${YARA_FILE:-/etc/wptt/bao-mat/wptt-scan-wp-malware.yar}" 2>/dev/null || true
+    rm -f -- "$YARA_BAK" 2>/dev/null || true
+  else
+    rm -f -- "${YARA_FILE:-/etc/wptt/bao-mat/wptt-scan-wp-malware.yar}" 2>/dev/null || true
+  fi
+
   # Dọn dẹp sạch sẽ chiến trường sau khi tất cả các bài test chạy xong
-  bash /etc/wptt/domain/wptt-xoa-website "test-yara-scan.com" >/dev/null 2>&1 || true
-  rm -f /tmp/wp-answers-yara.txt 2>/dev/null || true
+  printf 'y\ny\n' | CI=true bash /etc/wptt/domain/wptt-xoa-website "test-yara-scan.com" >/dev/null 2>&1 3>&- || true
 }
 
 # =================================================================
@@ -46,7 +59,7 @@ teardown_file() {
 setup() {
   export CI="true"
   export SCRIPT_GOC="/etc/wptt/bao-mat/wptt-scan-virus"
-  export SCRIPT_TEST="/tmp/wptt-scan-virus-test.sh"
+  export SCRIPT_TEST="${BATS_TEST_TMPDIR:-/tmp}/wptt-scan-virus-test.sh"
   export TEST_DOMAIN="test-yara-scan.com"
   
   # 1. Tạo file Test độc lập 

@@ -241,7 +241,7 @@ teardown() {
 
   # 1. Cố tình PHÁ HỎNG cấu hình OpenLiteSpeed thực tế
   printf 'CORRUPTED_DIRECTIVE_BROKEN_SYNTAX {{{{\n' >/usr/local/lsws/conf/httpd_config.conf
-  rm -rf -- "/usr/local/lsws/conf/vhosts/${DOM_A}"
+  rm -rf -- "/usr/local/lsws/conf/vhosts/${DOM_A:?}"
   # Xác nhận OLS config thực sự đang hỏng trước khi chạy wptt-reset
   ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
 

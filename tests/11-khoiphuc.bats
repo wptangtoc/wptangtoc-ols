@@ -14,7 +14,8 @@ export SCRIPT_THEM="${WPTT_THEMWEBSITE_SCRIPT:-/etc/wptt/domain/wptt-themwebsite
 export SCRIPT_XOA="${WPTT_XOAWEBSITE_SCRIPT:-/etc/wptt/domain/wptt-xoa-website}"
 export SCRIPT_CAI_WP="${WPTT_CAI_WP_SCRIPT:-/etc/wptt/wptt-install-wordpress2}"
 export BACKUP_ROOT="/usr/local/backup-website"
-export FILE_DUNG_CHUNG="/tmp/wptt_bats_khoiphuc_$$.sh"
+export FILE_DUNG_CHUNG="${BATS_FILE_TMPDIR:-/tmp}/wptt_bats_khoiphuc_shared.sh"
+export WPTT_CONF_BAK="${BATS_FILE_TMPDIR:-/tmp}/wptt_conf_khoiphuc.bak"
 
 # --- CÁC HÀM TIỆN ÍCH ENTERPRISE ---
 in_log_neu_loi() {
@@ -44,29 +45,43 @@ set_backup_format() {
 
 setup_file() {
   export UNIT_TMP
-  UNIT_TMP="$(mktemp -d)"
+  UNIT_TMP="$(mktemp -d "${BATS_FILE_TMPDIR:-/tmp}/wptt-khoiphuc-unit-XXXXXX")"
   export TEST_DOMAIN="wptest-restore-$(date +%s)-$$.com"
-  echo "export TEST_DOMAIN=\"$TEST_DOMAIN\"" > "$FILE_DUNG_CHUNG"
+  if [[ -f /etc/wptt/.wptt.conf ]]; then
+    (umask 077 && cp -a -- /etc/wptt/.wptt.conf "$WPTT_CONF_BAK") 2>/dev/null || true
+  fi
+  printf 'export TEST_DOMAIN=%q\nexport UNIT_TMP=%q\n' "$TEST_DOMAIN" "$UNIT_TMP" > "$FILE_DUNG_CHUNG"
   return 0
 }
 
 teardown_file() {
-  rm -rf "${UNIT_TMP:-/tmp/dummy_wptt}" 2>/dev/null || true
-  
+  # Khôi phục nguyên trạng /etc/wptt/.wptt.conf (set_backup_format đã sửa trực tiếp file này)
+  if [[ -n "${WPTT_CONF_BAK:-}" && -s "$WPTT_CONF_BAK" ]]; then
+    cp -f -- "$WPTT_CONF_BAK" /etc/wptt/.wptt.conf 2>/dev/null || true
+    chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+    rm -f -- "$WPTT_CONF_BAK" 2>/dev/null || true
+  fi
+
   if [ -f "$FILE_DUNG_CHUNG" ]; then
     source "$FILE_DUNG_CHUNG" 2>/dev/null || true
-    if [ -n "$TEST_DOMAIN" ]; then
+    if [[ -n "${UNIT_TMP:-}" && -d "$UNIT_TMP" ]]; then
+      rm -rf -- "${UNIT_TMP:?}" 2>/dev/null || true
+    fi
+    if [ -n "${TEST_DOMAIN:-}" ]; then
       if [ -x "$SCRIPT_XOA" ]; then
-        cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
-        cat <<'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
-wptt_xac_nhan() { return 0; }
-EOF
-        bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
-        mv /tmp/core-functions.bak /etc/wptt/core-functions 2>/dev/null || true
+        local core_bak="${BATS_FILE_TMPDIR:-/tmp}/core-functions-restore-teardown.bak"
+        if [[ -s /etc/wptt/core-functions ]]; then
+          cp -f -- /etc/wptt/core-functions "$core_bak" 2>/dev/null || true
+          printf 'source %q\nwptt_xac_nhan() { return 0; }\n' "$core_bak" > /etc/wptt/core-functions
+        fi
+        printf 'y\ny\n' | CI=true bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
+        if [[ -s "$core_bak" ]]; then
+          cp -f -- "$core_bak" /etc/wptt/core-functions 2>/dev/null || true
+          rm -f -- "$core_bak" 2>/dev/null || true
+        fi
       fi
     fi
-    rm -f "$FILE_DUNG_CHUNG" 2>/dev/null || true
+    rm -f -- "$FILE_DUNG_CHUNG" 2>/dev/null || true
   fi
   return 0
 }
@@ -134,7 +149,7 @@ EOF
 
 @test "Integration: Khôi phục thành công định dạng truyền thống [.zip] & [.sql]" {
   set_backup_format '0' '0'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
 # QUÉT VÀ XÓA TẤT CẢ FILE NGOẠI TRỪ .zip VÀ .sql
@@ -154,7 +169,7 @@ EOF
 
 @test "Integration: Khôi phục thành công định dạng siêu tốc GZIP [.tar.gz] & [.sql.gz]" {
   set_backup_format '2' '1'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
 # QUÉT VÀ XÓA TẤT CẢ FILE NGOẠI TRỪ .gz
@@ -185,7 +200,7 @@ EOF
 
 @test "Integration: Khôi phục thành công định dạng siêu tốc ZSTD [.tar.zst] & [.sql.zst]" {
   set_backup_format '1' '2'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
 # QUÉT VÀ XÓA TẤT CẢ FILE NGOẠI TRỪ .zst
@@ -220,7 +235,7 @@ EOF
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Mã nguồn nếu ZIP bị hỏng" {
   set_backup_format '0' '0'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
   local zip_file
@@ -244,7 +259,7 @@ EOF
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Mã nguồn nếu TAR.GZ bị hỏng" {
   set_backup_format '2' '1'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
   local gz_file
@@ -266,7 +281,7 @@ EOF
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Mã nguồn nếu TAR.ZST bị hỏng" {
   set_backup_format '1' '2'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
   local zst_file
@@ -288,7 +303,7 @@ EOF
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Database nếu file SQL bị hỏng" {
   set_backup_format '0' '0'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
   local database_file_sql
@@ -308,7 +323,7 @@ EOF
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Database nếu file SQL.GZ bị hỏng" {
   set_backup_format '2' '1'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
   local gz_db
@@ -327,7 +342,7 @@ EOF
 
 @test "Integration: Bẫy Bảo Mật — Bảo toàn Database nếu file SQL.ZST bị hỏng" {
   set_backup_format '1' '2'
-  rm -rf -- "$BACKUP_ROOT/$TEST_DOMAIN"/* 2>/dev/null || true
+  rm -rf -- "${BACKUP_ROOT:?}/${TEST_DOMAIN:?}"/* 2>/dev/null || true
   bash "$SCRIPT_SAOLUU" "$TEST_DOMAIN" >/dev/null
 
   local zst_db

@@ -9,21 +9,22 @@ setup_file() {
 teardown_file() {
   export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
   if [ -x "$SCRIPT_XOA" ]; then
-      echo -e "y\ny\n" | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+      printf 'y\ny\n' | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
   fi
 }
 
 setup() {
   export CI="true"
   export SCRIPT_GOC="/etc/wptt/wptt-install-wordpress2"
-  export SCRIPT_TEST="/tmp/wptt-install-wp-test.sh"
+  export SCRIPT_TEST="${BATS_TEST_TMPDIR:-/tmp}/wptt-install-wp-test.sh"
+  export CORE_BAK="${BATS_TEST_TMPDIR:-/tmp}/core-functions.bak"
   export TEST_DOMAIN="wptest-auto.com"
   
   # 1. Sao lưu file core-functions để lát nữa tiêm Mocking
-  cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
+  cp -f -- /etc/wptt/core-functions "$CORE_BAK" 2>/dev/null || true
   
   # 2. Tạo file Test độc lập và vô hiệu hóa các lệnh exec làm sập luồng BATS
-  cp "$SCRIPT_GOC" "$SCRIPT_TEST"
+  cp -f -- "$SCRIPT_GOC" "$SCRIPT_TEST"
   sed -i 's/exec \/etc\/wptt\/wptt-wordpress-main.*/exit 0/g' "$SCRIPT_TEST"
   sed -i 's/exec \/usr\/bin\/wptangtoc.*/exit 0/g' "$SCRIPT_TEST"
   
@@ -35,8 +36,10 @@ setup() {
 
 teardown() {
   # 3. Khôi phục nguyên trạng core-functions ngay sau mỗi test
-  mv /tmp/core-functions.bak /etc/wptt/core-functions 2>/dev/null || true
-  rm -f "$SCRIPT_TEST" 2>/dev/null || true
+  if [[ -s "${CORE_BAK:-}" ]]; then
+      cp -f -- "$CORE_BAK" /etc/wptt/core-functions 2>/dev/null || true
+  fi
+  rm -f -- "${SCRIPT_TEST:-}" "${CORE_BAK:-}" 2>/dev/null || true
 }
 
 # --- HÀM GỠ LỖI ---
@@ -68,13 +71,10 @@ in_log_neu_loi() {
 @test "Integration: CÀI ĐẶT WORDPRESS TỰ ĐỘNG" {
   # 1. TIỀN ĐIỀU KIỆN: Gọi kịch bản Thêm website để hệ thống TỰ ĐỘNG sinh DB biên chế
   export SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
-  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
 
   # 2. MOCKING: Ép hàm xác nhận Y/N luôn trả về Yes (0) để lướt qua câu hỏi
-  cat << 'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
-wptt_xac_nhan() { return 0; }
-EOF
+  printf 'source %q\nwptt_xac_nhan() { return 0; }\n' "$CORE_BAK" > /etc/wptt/core-functions
 
   # 3. AUTO-FILL DỮ LIỆU ĐẦU VÀO: Khởi tạo thông tin Admin WordPress
   local WP_TITLE="Website Test Auto"
@@ -124,26 +124,42 @@ EOF
 
 
   
-  # Kích hoạt Bypass Systemd để ép nạp Rule
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
-  sleep 20
+  # Kích hoạt Bypass Systemd để ép nạp Rule (đóng FD 3) và chờ thông minh thay vì sleep 20 cứng
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
 
-  # CÚ ĐẤM THÉP: Dùng GET, xuất full header ra stdout, vứt body đi
-  local CURL_CMD="curl -s -D - -o /dev/null -L -k --resolve ${TEST_DOMAIN}:80:127.0.0.1 --resolve ${TEST_DOMAIN}:443:127.0.0.1 http://${TEST_DOMAIN}/"
+  local -a CURL_CMD=(
+    curl -s -D - -o /dev/null -L --max-redirs 5 -k
+    --connect-timeout 5 --max-time 15
+    --resolve "${TEST_DOMAIN}:80:127.0.0.1"
+    --resolve "${TEST_DOMAIN}:443:127.0.0.1"
+    "http://${TEST_DOMAIN}/"
+  )
+
+  local i=0 probe_code=""
+  while (( i < 20 )); do
+    probe_code="$(curl -sk -L --max-redirs 3 --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
+      --resolve "${TEST_DOMAIN}:80:127.0.0.1" --resolve "${TEST_DOMAIN}:443:127.0.0.1" \
+      "http://${TEST_DOMAIN}/" 2>/dev/null || echo "000")"
+    [[ "$probe_code" == "200" ]] && break
+    sleep 1
+    (( i++ ))
+  done
 
   # C. Bắn Request Lần 1 (Tạo Cache) - Tóm gọn ngay từ phát đầu tiên
-  local REQ1_HEADERS=$($CURL_CMD | tr -d '\r')
+  local REQ1_HEADERS
+  REQ1_HEADERS="$("${CURL_CMD[@]}" 2>/dev/null | tr -d '\r' || true)"
   
-  # Ở lần 1, WP sẽ nhả Cache-Control HOẶC OLS nhả luôn Miss
-  if ! echo "$REQ1_HEADERS" | grep -iqE "x-litespeed-cache-control:|x-litespeed-cache: miss"; then
+  # Ở lần 1, WP sẽ nhả Cache-Control HOẶC OLS nhả luôn Miss/Hit (do probe warmup)
+  if ! echo "$REQ1_HEADERS" | grep -iqE "x-litespeed-cache-control:|x-litespeed-cache: (miss|hit)"; then
       echo -e "\n[LỖI CACHE] Request lần 1 không có lệnh sinh Cache từ WP.\n--- HEADERS LẦN 1 ---\n$REQ1_HEADERS" >&3
       false
   fi
 
-  sleep 2 #Dừng 10 giây để OLS ghi trang HTML vào RAM
+  sleep 2 # Chờ OLS ghi trang HTML vào RAM
 
   # D. Bắn Request Lần 2 (Đọc Cache) - Lúc này 100% phải ra HIT
-  local REQ2_HEADERS=$($CURL_CMD | tr -d '\r')
+  local REQ2_HEADERS
+  REQ2_HEADERS="$("${CURL_CMD[@]}" 2>/dev/null | tr -d '\r' || true)"
   
   if ! echo "$REQ2_HEADERS" | grep -iq "x-litespeed-cache: hit"; then
       echo -e "\n[LỖI CACHE] Request lần 2 không có header HIT.\n--- HEADERS LẦN 2 ---\n$REQ2_HEADERS" >&3

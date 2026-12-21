@@ -10,21 +10,28 @@ setup_file() {
   export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
 
   # 1. Tạo Website mồi
-  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
 
   # 2. Bơm file index.html tĩnh để ép OLS nhả mã HTTP 200 OK
+  mkdir -p "/usr/local/lsws/$TEST_DOMAIN/html"
   echo "QUIC E2E TEST" > "/usr/local/lsws/$TEST_DOMAIN/html/index.html"
-  #chown -R lsadm:nobody "/usr/local/lsws/$TEST_DOMAIN/html/" 2>/dev/null || true
 
-  # 3. Khởi động lại OLS để nạp Vhost
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
-  sleep 20
+  # 3. Khởi động lại OLS để nạp Vhost và chờ thông minh (thay vì sleep 20 cứng)
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
+  local i=0 code=""
+  while (( i < 20 )); do
+    code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
+      -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null || echo "000")"
+    [[ "$code" == "200" ]] && break
+    sleep 1
+    (( i++ ))
+  done
 }
 
 teardown_file() {
   # Dọn dẹp trả lại môi trường sạch sẽ
   if [ -x "$SCRIPT_XOA" ]; then
-      echo -e "y\ny\n" | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+      printf 'y\ny\n' | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
   fi
 }
 
@@ -60,7 +67,8 @@ in_log_neu_loi() {
 
 @test "QUIC: Web Server phản hồi Header Alt-Svc báo hiệu hỗ trợ HTTP/3" {
   # CÚ ĐẤM THÉP: Bắn curl -k để bỏ qua lỗi SSL tự cấp phát, xin Header của file index.html
-  local REQ_HEADERS=$(curl -s -I -k -H "Host: $TEST_DOMAIN" https://127.0.0.1/ | tr -d '\r')
+  local REQ_HEADERS
+  REQ_HEADERS="$(curl -s -I -k --connect-timeout 5 --max-time 10 -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null | tr -d '\r' || true)"
   
   # Chốt chặn 1: Đảm bảo không bị lỗi 404 như bản cũ
   if ! echo "$REQ_HEADERS" | grep -iq "HTTP/.* 200"; then

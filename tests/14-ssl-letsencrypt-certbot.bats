@@ -89,7 +89,7 @@ teardown_file() {
   if [ -f "$BATS_FILE_TMPDIR/bien_dung_chung.sh" ]; then
     source "$BATS_FILE_TMPDIR/bien_dung_chung.sh"
     if [ -x "$SCRIPT_XOA" ] && [ -n "$WEBROOT_TEST" ] && [ -d "$WEBROOT_TEST" ]; then
-      bash "$SCRIPT_XOA" "$DOMAIN_TEST" >/dev/null 2>&1 || true
+      printf 'y\ny\n' | CI=true bash "$SCRIPT_XOA" "$DOMAIN_TEST" >/dev/null 2>&1 3>&- || true
     fi
   fi
 }
