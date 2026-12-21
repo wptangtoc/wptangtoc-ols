@@ -19,12 +19,13 @@
 
 <h2>🔥 Tại sao bạn nên chọn WPTangToc OLS?</h2>
 <ul>
-    <li>⚡ <b>Hiệu năng xé gió:</b> Tích hợp OpenLiteSpeed, LSPHP tùy biến (nhanh hơn PHP-FPM thuần), Giao thức HTTP/3 QUIC, và tối ưu Object Cache (Redis/Memcached/Valkey/KeyDB và hỗ trợ cả relay) ở mức tầng UNIX Socket.</li>
-    <li>🛡️ <b>Bảo mật cô lập:</b> Sử dụng công nghệ <code>PhpSuExec + Chroot + Namespace</code> để giam lỏng (cô lập) từng website. Nếu một trang web trên máy chủ bị hack, hacker cũng vĩnh viễn không thể "cháy lan" sang các trang web khác. nhiều lớp giúp giảm thiểu nguy cơ lây lan mã độc giữa các website.</li>
-    <li>🤖 <b>Tự động hóa thông minh:</b> Mọi thao tác cấu hình phức tạp, tối ưu Database, hay quản lý Firewall đều được giải quyết tự động chỉ bằng phím bấm.</li>
-    <li>☁️ <b>Bảo vệ dữ liệu toàn diện:</b> Hệ thống sao lưu thông minh vận hành hoàn toàn tự động đóng gói và đẩy thẳng dữ liệu của bạn lên đa nền tảng Cloud (Amazon S3, Google Drive, OneDrive, Telegram, Cloudflare R2...). Giải phóng bạn khỏi nỗi lo rủi ro phần cứng, hỏng ổ cứng... Đảm bảo website luôn có sẵn phương án khôi phục thần tốc trước mọi sự cố hay thảm họa không lường trước.</li>
-    <li>⚡<b>Triết lý thiết kế tối giản và nhẹ:</b> Code hoàn toàn hướng tới việc tối ưu trên môi trường CLI (dòng lệnh), không mang theo gánh nặng giao diện (GUI bloatware). Điều này giúp WPTangToc OLS tiêu tốn cực kỳ ít tài nguyên máy chủ, đồng thời thu hẹp bề mặt tấn công bảo mật so với các control panel truyền thống.</li>
-    <li>✅ <b>An tâm tuyệt đối (DevSecOps):</b> Quét bảo mật tự động (Trivy, Gitleaks, ShellCheck, Semgrep) và kiểm thử khắt khe qua BATS trên đa nền tảng máy ảo CI của GitHub Actions (x86_64 & ARM64), đảm bảo sự ổn định tuyệt đối trước khi đến tay bạn.</li>
+    <li>⚡ <b>Hiệu năng xé gió:</b> Tích hợp OpenLiteSpeed, LSPHP tùy biến (nhanh hơn PHP-FPM thuần), giao thức HTTP/3 QUIC, và tối ưu Object Cache (Redis/Memcached/Valkey/KeyDB, hỗ trợ cả Relay) ở tầng UNIX Socket.</li>
+    <li>🛡️ <b>Bảo mật cô lập đa lớp:</b> Sử dụng công nghệ <code>PhpSuExec + Chroot + Namespace</code> để cô lập hoàn toàn từng website. Nếu một trang web trên máy chủ bị xâm nhập, mã độc cũng không thể "cháy lan" sang các website khác.</li>
+    <li>🤖 <b>Tự động hóa thông minh:</b> Mọi thao tác cấu hình phức tạp, tối ưu Database, hay quản lý Firewall đều được giải quyết tự động chỉ bằng vài phím bấm.</li>
+    <li>☁️ <b>Bảo vệ dữ liệu toàn diện:</b> Hệ thống sao lưu thông minh vận hành hoàn toàn tự động, đóng gói và đẩy thẳng dữ liệu lên đa nền tảng Cloud (Amazon S3, Google Drive, OneDrive, Telegram, Cloudflare R2...). Giải phóng bạn khỏi nỗi lo rủi ro phần cứng và luôn sẵn sàng khôi phục thần tốc trước mọi sự cố.</li>
+    <li>🪶 <b>Triết lý thiết kế tối giản và nhẹ:</b> Code hoàn toàn hướng tới việc tối ưu trên môi trường CLI (dòng lệnh), không mang theo gánh nặng giao diện (GUI bloatware). Điều này giúp WPTangToc OLS tiêu tốn cực ít tài nguyên máy chủ, đồng thời thu hẹp bề mặt tấn công bảo mật so với các control panel truyền thống.</li>
+    <li>🔓 <b>Tự do hoàn toàn (No Vendor Lock-in):</b> Mã nguồn mở 100%, vận hành trực tiếp trên cấu hình chuẩn OpenLiteSpeed, MariaDB và LSPHP mà không lệ thuộc Cloud Panel hay máy chủ license bên thứ ba. Bạn làm chủ tuyệt đối VPS và dữ liệu — kể cả khi ngừng dùng WPTangToc OLS, mọi website vẫn hoạt động độc lập bình thường.</li>
+    <li>✅ <b>An tâm tuyệt đối (DevSecOps):</b> Quét bảo mật tự động (Trivy, Gitleaks, ShellCheck, Semgrep) và kiểm thử khắt khe qua BATS trên đa nền tảng máy ảo CI của GitHub Actions (x86_64 &amp; ARM64), đảm bảo sự ổn định cao nhất trước khi đến tay bạn.</li>
 </ul>
 
 <hr>
