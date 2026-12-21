@@ -29,9 +29,11 @@ _detect_primary_domain() {
   printf 'github.wptangtoc.com'
 }
 
+TEST_DOMAIN="$(_detect_primary_domain)"
+export TEST_DOMAIN
+
 setup() {
-  export TEST_DOMAIN
-  TEST_DOMAIN="$(_detect_primary_domain)"
+  export TEST_DOMAIN="$(_detect_primary_domain)"
   export TEST_DOCROOT="/usr/local/lsws/${TEST_DOMAIN}/html"
   export TEST_HTML_FILE="${TEST_DOCROOT}/bats-test.html"
   export TEST_PHP_FILE="${TEST_DOCROOT}/bats-test.php"
