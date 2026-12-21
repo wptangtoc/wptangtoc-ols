@@ -1,0 +1,370 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+# Bao gom /snap/bin vi LXD tren Ubuntu thuong cai qua Snap
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+
+CONTAINER="${WPTT_LXD_CONTAINER:-al9-test}"
+SNAPSHOT="${WPTT_LXD_SNAPSHOT:-e2e-clean}"
+readonly DEST_DIR="/etc/wptt"
+readonly OLS_BIN="/usr/local/lsws/bin/openlitespeed"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+
+if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --show-toplevel >/dev/null 2>&1; then
+  REPO_ROOT="$(cd -- "$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)" && pwd -P)"
+else
+  REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+fi
+readonly REPO_ROOT
+
+SRC_DIR="${WPTT_SRC_DIR:-${REPO_ROOT}/tool-wptangtoc-ols}"
+DO_RESTORE=1
+DO_SYNC=1
+RUN_TWICE=0
+BATS_TARGET=""
+REMOTE_BATS_DIR=""
+REMOTE_BATS_TARGET=""
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP ERR
+  if [[ -n "$REMOTE_BATS_DIR" ]]; then
+    case "$REMOTE_BATS_DIR" in
+      /tmp/wptt-bats.*)
+        lxc exec "$CONTAINER" -- /bin/rm -rf -- "${REMOTE_BATS_DIR:?}" </dev/null 2>/dev/null || true
+        ;;
+    esac
+  fi
+  exit "$rc"
+}
+
+on_error() {
+  printf '[E2E-ERROR] dong %s, lenh: %s (ma %s)\n' "$2" "$3" "$1" >&2
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
+
+usage() {
+  cat <<'EOF'
+Cach dung:
+  ./tests/e2e-lxd.sh [tuy chon] -- "<lenh chay trong container>"
+  ./tests/e2e-lxd.sh [tuy chon] --bats <file-hoac-thu-muc-bats>
+  ./tests/e2e-lxd.sh --restore-only
+
+Tuy chon:
+  --container <ten>  Chi dinh container LXD (mac dinh: al9-test)
+  --snapshot <ten>   Chi dinh ten snapshot goc (mac dinh: e2e-clean)
+  --src <duong-dan>  Thu muc nguon dong bo vao /etc/wptt (mac dinh: <repo>/tool-wptangtoc-ols)
+  --bats <path>      Chay file hoac thu muc test Bats ben trong container
+  --no-restore       Khong restore snapshot truoc khi chay (dung khi debug noi tiep)
+  --no-sync          Khong dong bo code tu repo vao /etc/wptt
+  --idempotent       Chay bai test 2 lan lien tiep de kiem tra tinh luy dang
+  --restore-only     Chi restore ve snapshot sach, check health roi thoat
+  -h, --help         Hien thi huong dan nay
+EOF
+}
+
+preflight() {
+  command -v lxc >/dev/null 2>&1 || {
+    printf '[FAIL] Khong tim thay lenh lxc.\n' >&2
+    exit 127
+  }
+  command -v tar >/dev/null 2>&1 || {
+    printf '[FAIL] Khong tim thay lenh tar.\n' >&2
+    exit 127
+  }
+
+  local name_re='^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
+  [[ "$CONTAINER" =~ $name_re ]] || {
+    printf '[FAIL] Ten container khong hop le: %s\n' "$CONTAINER" >&2
+    exit 2
+  }
+  [[ "$SNAPSHOT" =~ $name_re ]] || {
+    printf '[FAIL] Ten snapshot khong hop le: %s\n' "$SNAPSHOT" >&2
+    exit 2
+  }
+
+  # Khoa an toan: cam chay E2E tren container dev goc al9
+  if [[ "$CONTAINER" == "al9" ]]; then
+    printf '[FAIL] Tu choi chay E2E tren container dev goc "al9". Hay dung "al9-test".\n' >&2
+    exit 2
+  fi
+
+  if (( DO_SYNC == 1 )) && [[ ! -d "$SRC_DIR" ]]; then
+    printf '[FAIL] Thu muc nguon khong ton tai: %s\n' "$SRC_DIR" >&2
+    exit 2
+  fi
+
+  local info_err
+  if ! info_err="$(lxc info "$CONTAINER" 2>&1 >/dev/null)"; then
+    printf '[FAIL] Khong truy cap duoc container "%s".\n' "$CONTAINER" >&2
+    printf '[HINT] Chi tiet: %s\n' "$info_err" >&2
+    printf '[HINT] Kiem tra "id -nG" (can co group lxd) va "lxc list".\n' >&2
+    exit 1
+  fi
+}
+
+wait_ready() {
+  local escaped_container="${CONTAINER//./\\.}"
+  local status i
+  status="$(lxc list "^${escaped_container}$" -c s --format csv)"
+  if [[ "$status" != "RUNNING" ]]; then
+    printf '[E2E] Dang khoi dong container %s...\n' "$CONTAINER"
+    lxc start "$CONTAINER"
+  fi
+
+  for ((i = 1; i <= 30; i++)); do
+    if lxc exec "$CONTAINER" -- systemctl is-active --quiet lsws mariadb </dev/null 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+
+  printf '[FAIL] Qua 30s cho lsws/mariadb san sang sau khi khoi dong.\n' >&2
+  return 1
+}
+
+restore_snapshot() {
+  printf '[E2E] Restore %s -> snapshot "%s"...\n' "$CONTAINER" "$SNAPSHOT"
+  lxc restore "$CONTAINER" "$SNAPSHOT"
+}
+
+sync_repo() {
+  printf '[E2E] Dong bo code tu "%s" vao %s:%s (owner root:root, mode 700/600)...\n' \
+    "$SRC_DIR" "$CONTAINER" "$DEST_DIR"
+
+  # Loai tru file runtime/bi mat de khong ghi de cau hinh dang chay trong container
+  tar -C "$SRC_DIR" \
+    --exclude='.git' \
+    --exclude='.github' \
+    --exclude='.agents' \
+    --exclude='tests' \
+    --exclude='.wptt.conf' \
+    --exclude='.*.conf' \
+    -cf - . \
+    | lxc exec "$CONTAINER" -- tar -C "$DEST_DIR" --no-same-owner --no-same-permissions -xf -
+
+  # Khoi phuc quyen thuc thi 700 cho script/thu muc dong bo va khoa 600 cho file bi mat
+  lxc exec "$CONTAINER" -- bash -euo pipefail -s -- "$DEST_DIR" <<'EOF'
+dest="$1"
+[[ "$dest" == "/etc/wptt" && -d "$dest" ]] || exit 1
+chmod 700 -- "$dest"
+find "$dest" -mindepth 1 \
+  ! -name ".wptt.conf" \
+  ! -path "$dest/vhost/.*.conf" \
+  ! -type l \
+  -exec chmod 700 -- {} +
+if [[ -f "$dest/.wptt.conf" ]]; then
+  chmod 600 -- "$dest/.wptt.conf"
+fi
+if [[ -d "$dest/vhost" ]]; then
+  find "$dest/vhost" -maxdepth 1 -type f -name ".*.conf" -exec chmod 600 -- {} +
+fi
+if [[ -d "$dest/tmp" ]]; then
+  chmod 700 -- "$dest/tmp"
+fi
+EOF
+}
+
+resolve_host_path() {
+  local raw_path="$1"
+  local candidate=""
+
+  if [[ -e "$raw_path" ]]; then
+    candidate="$raw_path"
+  elif [[ -e "${REPO_ROOT}/${raw_path}" ]]; then
+    candidate="${REPO_ROOT}/${raw_path}"
+  else
+    return 1
+  fi
+
+  if [[ -d "$candidate" ]]; then
+    (cd -- "$candidate" && pwd -P)
+  else
+    local dir base
+    dir="$(cd -- "$(dirname -- "$candidate")" && pwd -P)"
+    base="$(basename -- "$candidate")"
+    printf '%s/%s\n' "$dir" "$base"
+  fi
+}
+
+prepare_bats_in_container() {
+  local resolved_target="$1"
+
+  if ! lxc exec "$CONTAINER" -- command -v bats >/dev/null 2>&1 </dev/null; then
+    printf '[FAIL] Container "%s" chua cai bats.\n' "$CONTAINER" >&2
+    printf '[HINT] Cai vao snapshot: lxc exec %s -- dnf install -y epel-release && lxc exec %s -- dnf install -y bats\n' \
+      "$CONTAINER" "$CONTAINER" >&2
+    return 127
+  fi
+
+  # Khong goi ham nay trong subshell de REMOTE_BATS_DIR duoc giu cho cleanup() don dep
+  REMOTE_BATS_DIR="$(lxc exec "$CONTAINER" -- mktemp -d /tmp/wptt-bats.XXXXXX </dev/null)"
+  case "$REMOTE_BATS_DIR" in
+    /tmp/wptt-bats.*) ;;
+    *)
+      printf '[FAIL] Khong tao duoc thu muc tam cho Bats trong container.\n' >&2
+      REMOTE_BATS_DIR=""
+      return 1
+      ;;
+  esac
+
+  local tests_dir="${REPO_ROOT}/tests"
+  if [[ "$resolved_target" == "$tests_dir" || "$resolved_target" == "${tests_dir}/"* ]]; then
+    # Dong bo ca thu muc tests/ (tru e2e-lxd.sh) de giu nguyen cac file helper cua Bats
+    tar -C "$tests_dir" --exclude='e2e-lxd.sh' -cf - . \
+      | lxc exec "$CONTAINER" -- tar -C "$REMOTE_BATS_DIR" --no-same-owner -xf -
+    if [[ "$resolved_target" == "$tests_dir" ]]; then
+      REMOTE_BATS_TARGET="$REMOTE_BATS_DIR"
+    else
+      local rel_path="${resolved_target#"${tests_dir}/"}"
+      REMOTE_BATS_TARGET="${REMOTE_BATS_DIR}/${rel_path}"
+    fi
+  else
+    local parent_dir base_name
+    parent_dir="$(dirname -- "$resolved_target")"
+    base_name="$(basename -- "$resolved_target")"
+    tar -C "$parent_dir" -cf - -- "$base_name" \
+      | lxc exec "$CONTAINER" -- tar -C "$REMOTE_BATS_DIR" --no-same-owner -xf -
+    REMOTE_BATS_TARGET="${REMOTE_BATS_DIR}/${base_name}"
+  fi
+}
+
+check_health() {
+  printf '[E2E] Kiem tra suc khoe dich vu (OLS + MariaDB)...\n'
+  # Dung duong dan tuyet doi de giu nguyen PATH mac dinh cua container khi chay bai test
+  lxc exec "$CONTAINER" -- "$OLS_BIN" -t </dev/null
+  lxc exec "$CONTAINER" -- systemctl is-active --quiet lsws mariadb </dev/null
+  printf '[E2E] Healthcheck OK.\n'
+}
+
+dump_logs() {
+  printf '\n========== [E2E FAILURE LOGS] ==========\n' >&2
+  printf -- '--- journalctl lsws (30 dong cuoi) ---\n' >&2
+  lxc exec "$CONTAINER" -- journalctl -u lsws -n 30 --no-pager </dev/null >&2 || true
+  printf -- '--- /usr/local/lsws/logs/error.log (30 dong cuoi) ---\n' >&2
+  lxc exec "$CONTAINER" -- tail -n 30 /usr/local/lsws/logs/error.log </dev/null >&2 || true
+  printf -- '--- journalctl mariadb (20 dong cuoi) ---\n' >&2
+  lxc exec "$CONTAINER" -- journalctl -u mariadb -n 20 --no-pager </dev/null >&2 || true
+  printf '========================================\n' >&2
+}
+
+main() {
+  local restore_only=0
+  local test_cmd=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --container)
+        [[ $# -ge 2 ]] || { printf '[FAIL] Thieu gia tri cho --container\n' >&2; exit 2; }
+        CONTAINER="$2"
+        shift 2
+        ;;
+      --snapshot)
+        [[ $# -ge 2 ]] || { printf '[FAIL] Thieu gia tri cho --snapshot\n' >&2; exit 2; }
+        SNAPSHOT="$2"
+        shift 2
+        ;;
+      --src)
+        [[ $# -ge 2 ]] || { printf '[FAIL] Thieu gia tri cho --src\n' >&2; exit 2; }
+        SRC_DIR="$2"
+        shift 2
+        ;;
+      --bats)
+        [[ $# -ge 2 ]] || { printf '[FAIL] Thieu gia tri cho --bats\n' >&2; exit 2; }
+        BATS_TARGET="$2"
+        shift 2
+        ;;
+      --no-restore)   DO_RESTORE=0; shift ;;
+      --no-sync)      DO_SYNC=0; shift ;;
+      --idempotent)   RUN_TWICE=1; shift ;;
+      --restore-only) restore_only=1; shift ;;
+      -h|--help)      usage; exit 0 ;;
+      --)             shift; test_cmd="${1:-}"; break ;;
+      -*)             printf '[FAIL] Tuy chon khong hop le: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+      *)              test_cmd="$1"; shift ;;
+    esac
+  done
+
+  if (( restore_only == 0 )); then
+    if [[ -n "$BATS_TARGET" && -n "$test_cmd" ]]; then
+      printf '[FAIL] Khong dung dong thoi --bats va lenh sau dau --.\n' >&2
+      usage >&2
+      exit 2
+    fi
+    if [[ -z "$BATS_TARGET" && -z "$test_cmd" ]]; then
+      usage >&2
+      exit 2
+    fi
+  fi
+
+  local resolved_bats=""
+  if [[ -n "$BATS_TARGET" ]]; then
+    if ! resolved_bats="$(resolve_host_path "$BATS_TARGET")"; then
+      printf '[FAIL] Khong tim thay file/thu muc Bats: %s\n' "$BATS_TARGET" >&2
+      exit 2
+    fi
+  fi
+
+  preflight
+
+  if (( restore_only == 1 )); then
+    restore_snapshot
+    if ! wait_ready || ! check_health; then
+      dump_logs
+      exit 1
+    fi
+    printf '[PASS] Da restore snapshot sach va xac nhan dich vu hoat dong.\n'
+    exit 0
+  fi
+
+  (( DO_RESTORE == 1 )) && restore_snapshot
+  if ! wait_ready; then
+    dump_logs
+    exit 1
+  fi
+  (( DO_SYNC == 1 )) && sync_repo
+
+  local runs=1
+  (( RUN_TWICE == 1 )) && runs=2
+
+  local run_idx
+  if [[ -n "$resolved_bats" ]]; then
+    if ! prepare_bats_in_container "$resolved_bats"; then
+      exit 1
+    fi
+
+    for ((run_idx = 1; run_idx <= runs; run_idx++)); do
+      printf '[E2E] Chay Bats lan %d/%d: %s\n' "$run_idx" "$runs" "$BATS_TARGET"
+      if ! lxc exec "$CONTAINER" -- bats "$REMOTE_BATS_TARGET" </dev/null; then
+        printf '[FAIL] Bats test that bai o lan %d.\n' "$run_idx" >&2
+        dump_logs
+        exit 1
+      fi
+    done
+  else
+    for ((run_idx = 1; run_idx <= runs; run_idx++)); do
+      printf '[E2E] Thuc thi lan %d/%d: %s\n' "$run_idx" "$runs" "$test_cmd"
+      if ! lxc exec "$CONTAINER" -- bash -lc "$test_cmd" </dev/null; then
+        printf '[FAIL] Lenh test that bai o lan %d.\n' "$run_idx" >&2
+        dump_logs
+        exit 1
+      fi
+    done
+  fi
+
+  if ! check_health; then
+    dump_logs
+    exit 1
+  fi
+
+  printf '[PASS] E2E hoan tat thanh cong.\n'
+}
+
+main "$@"
+

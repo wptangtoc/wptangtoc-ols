@@ -4,7 +4,7 @@
 # ==============================================================================
 # Dùng chung cho Ubuntu (x86_64/ARM64), AlmaLinux KVM (x86_64/ARM64) và Rocky Linux.
 # Tính năng chuẩn Enterprise:
-#   - Bỏ qua tự động các bài Tier 1 (19..29, 31..39) đã chạy ở Fast Gate.
+#   - Bỏ qua tự động các bài Tier 1 (19..29, 31..59) đã chạy ở Fast Gate.
 #   - Bọc timeout từng file (mặc định 600s) để chống treo job 3 tiếng.
 #   - Tự động gỡ rate-limit systemd & chờ dịch vụ (MariaDB/OLS) sẵn sàng.
 #   - Tự khôi phục /etc/wptt/core-functions giữa các file test & auto-retry.
@@ -78,7 +78,7 @@ run_root() {
 is_tier1_file() {
   local base="$1"
   case "$base" in
-    19-*.bats | 2[0-9]-*.bats | 3[1-9]-*.bats)
+    19-*.bats | 2[0-9]-*.bats | 3[1-9]-*.bats | 4[0-9]-*.bats | 5[0-9]-*.bats)
       return 0
       ;;
     *)
