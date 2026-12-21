@@ -4,11 +4,11 @@
 #           khởi động lại dịch vụ bị sập của hệ thống Monit trong WPTangToc OLS.
 # ==============================================================================
 
-export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=en_US.UTF-8 2>/dev/null || true
-export LANG=C.UTF-8 2>/dev/null || export LANG=en_US.UTF-8 2>/dev/null || true
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 
 setup_file() {
-  if grep -qi "ubuntu" /etc/*release 2>/dev/null; then
+  if grep -qiE "ubuntu|debian" /etc/*release 2>/dev/null; then
     export FILE_MONITRC="/etc/monit/monitrc"
     export DIR_MONIT="/etc/monit/conf.d"
   else
@@ -17,22 +17,22 @@ setup_file() {
   fi
 }
 
-# Đảm bảo mọi dịch vụ cốt lõi luôn được bật lại an toàn sau mỗi test
+# Đảm bảo mọi dịch vụ cốt lõi luôn được bật lại an toàn sau mỗi test (đóng FD 3 chống treo BATS)
 teardown() {
   if ! systemctl is-active --quiet lshttpd 2>/dev/null && ! systemctl is-active --quiet lsws 2>/dev/null; then
-    systemctl start lshttpd 2>/dev/null || systemctl start lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
+    systemctl start lshttpd >/dev/null 2>&1 3>&- || systemctl start lsws >/dev/null 2>&1 3>&- || /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 3>&- || true
   fi
   if ! systemctl is-active --quiet mariadb 2>/dev/null && ! systemctl is-active --quiet mysql 2>/dev/null; then
-    systemctl start mariadb 2>/dev/null || systemctl start mysql 2>/dev/null || true
+    systemctl start mariadb >/dev/null 2>&1 3>&- || systemctl start mysql >/dev/null 2>&1 3>&- || true
   fi
   for svc in valkey keydb redis memcached; do
     if [[ -f "${DIR_MONIT}/${svc}" ]] && ! systemctl is-active --quiet "$svc" 2>/dev/null; then
-      systemctl start "$svc" 2>/dev/null || true
+      systemctl start "$svc" >/dev/null 2>&1 3>&- || true
     fi
   done
 }
 
-# --- HÀM HỖ TRỢ: CHỜ MONIT TỰ CỨU DỊCH VỤ (TỐI ĐA 45 GIÂY) ---
+# --- HÀM HỖ TRỢ: CHỜ MONIT TỰ CỨU DỊCH VỤ (TỐI ĐA 180 GIÂY) ---
 _wait_for_monit_heal() {
   local check_cmd="$1"
   local service_name="$2"
@@ -40,10 +40,10 @@ _wait_for_monit_heal() {
   local count=0
 
   # Đánh thức Monit kiểm tra ngay lập tức
-  command -v monit >/dev/null && monit validate >/dev/null 2>&1 || true
+  command -v monit >/dev/null && monit validate >/dev/null 2>&1 3>&- || true
 
   while (( count < timeout )); do
-    if eval "$check_cmd"; then
+    if bash -c "$check_cmd" >/dev/null 2>&1; then
       return 0
     fi
     sleep 3
@@ -124,7 +124,7 @@ _wait_for_monit_heal() {
   monit monitor lshttpd >/dev/null 2>&1 || true
 
   # Tuyệt đối dùng -x (exact process name) hoặc lswsctrl stop, KHÔNG dùng pkill -f để tránh bắn nhầm BATS
-  systemctl stop lshttpd 2>/dev/null || /usr/local/lsws/bin/lswsctrl stop >/dev/null 2>&1 || true
+  systemctl stop lshttpd >/dev/null 2>&1 3>&- || /usr/local/lsws/bin/lswsctrl stop >/dev/null 2>&1 3>&- || true
   pkill -9 -x lshttpd 2>/dev/null || pkill -9 -x openlitespeed 2>/dev/null || true
   sleep 1
 

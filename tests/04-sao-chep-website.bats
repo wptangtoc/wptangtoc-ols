@@ -13,10 +13,11 @@ setup_file() {
 
 setup() {
   export CI="true"
-  export SCRIPT_TEST="/tmp/wptt-sao-chep-website-test.sh"
+  export SCRIPT_TEST="${BATS_TEST_TMPDIR:-/tmp}/wptt-sao-chep-website-test.sh"
+  export SCRIPT_WP_TMP="${BATS_TEST_TMPDIR:-/tmp}/wptt-install-wp-waf.sh"
   
   # Tạo file Test độc lập
-  cp "$SCRIPT_GOC" "$SCRIPT_TEST"
+  cp -f -- "$SCRIPT_GOC" "$SCRIPT_TEST"
   # Chặn gọi menu chính gây treo CI
   sed -i 's/exec \/etc\/wptt\/wptt-domain-main.*/exit 0/g' "$SCRIPT_TEST"
   echo "exit 0" >> "$SCRIPT_TEST"
@@ -24,13 +25,13 @@ setup() {
 }
 
 teardown() {
-  rm -f "$SCRIPT_TEST" 2>/dev/null || true
+  rm -f -- "${SCRIPT_TEST:-}" "${SCRIPT_WP_TMP:-}" 2>/dev/null || true
 }
 
 teardown_file() {
-  # Quét sạch cả 2 website và Database bằng bạo lực (bơm sẵn 'y')
-  echo -e "y\ny" | bash "$SCRIPT_XOA" "$DOMAIN_NGUON" >/dev/null 2>&1 || true
-  echo -e "y\ny" | bash "$SCRIPT_XOA" "$DOMAIN_DICH" >/dev/null 2>&1 || true
+  # Quét sạch cả 2 website và Database bằng bạo lực (bơm sẵn 'y' + đóng FD 3)
+  printf 'y\ny\n' | bash "$SCRIPT_XOA" "$DOMAIN_NGUON" >/dev/null 2>&1 3>&- || true
+  printf 'y\ny\n' | bash "$SCRIPT_XOA" "$DOMAIN_DICH" >/dev/null 2>&1 3>&- || true
 }
 
 # --- HÀM GỠ LỖI ---
@@ -57,7 +58,7 @@ in_log_neu_loi() {
 
 @test "Integration: Chặn nhân bản nếu Tên miền đích sai định dạng" {
   # FIX: Phải tạo mồi website Nguồn tồn tại thật
-  bash "$SCRIPT_THEM" "$DOMAIN_NGUON" >/dev/null 2>&1 || true
+  bash "$SCRIPT_THEM" "$DOMAIN_NGUON" >/dev/null 2>&1 3>&- || true
 
   run bash "$SCRIPT_TEST" "$DOMAIN_NGUON" "dich-sai-dinh-dang"
   
@@ -66,7 +67,7 @@ in_log_neu_loi() {
   [[ "$output" =~ "không đúng định dạng" || "$output" =~ "sai cấu trúc" ]]
   
   # Dọn mồi
-  echo -e "y\ny" | bash "$SCRIPT_XOA" "$DOMAIN_NGUON" >/dev/null 2>&1 || true
+  printf 'y\ny\n' | bash "$SCRIPT_XOA" "$DOMAIN_NGUON" >/dev/null 2>&1 3>&- || true
 }
 
 # =================================================================
@@ -75,17 +76,18 @@ in_log_neu_loi() {
 
 @test "Integration: NHÂN BẢN THÀNH CÔNG WordPress thật từ Nguồn sang Đích" {
   # 1. FIXTURE (TẠO WEBSITE NGUỒN VÀ CÀI WP THẬT)
-  bash "$SCRIPT_THEM" "$DOMAIN_NGUON" >/dev/null 2>&1 || true
+  bash "$SCRIPT_THEM" "$DOMAIN_NGUON" >/dev/null 2>&1 3>&- || true
 
-  local script_wp_test="/tmp/wptt-install-wp-waf.sh"
-  cp /etc/wptt/wptt-install-wordpress2 "$script_wp_test"
+  local script_wp_test="$SCRIPT_WP_TMP"
+  cp -f -- /etc/wptt/wptt-install-wordpress2 "$script_wp_test"
   sed -i 's/exec \/etc\/wptt\/wptt-wordpress-main.*/exit 0/g' "$script_wp_test"
   sed -i 's/exec \/usr\/bin\/wptangtoc.*/exit 0/g' "$script_wp_test"
+  echo "exit 0" >> "$script_wp_test"
   
   # Bơm data để cài WP tự động: Site Title -> User -> Pass -> Email
   local inputs="WP Nguon Test\nadmin\nPassSieuKho123!\nadmin@${DOMAIN_NGUON}\n"
-  echo -e "$inputs" | bash "$script_wp_test" "$DOMAIN_NGUON" >/dev/null 2>&1 || true
-  rm -f "$script_wp_test"
+  echo -e "$inputs" | bash "$script_wp_test" "$DOMAIN_NGUON" >/dev/null 2>&1 3>&- || true
+  rm -f -- "$script_wp_test"
 
   # Đảm bảo website nguồn đã có wp-config.php (Cài đặt thành công)
   if [ ! -f "/usr/local/lsws/$DOMAIN_NGUON/html/wp-config.php" ]; then
@@ -95,7 +97,7 @@ in_log_neu_loi() {
 
   # 2. HÀNH ĐỘNG (SAO CHÉP)
   # Bơm tự động phím Enter hoặc Yes đề phòng script sao chép có hỏi xác nhận
-  run bash -c "echo -e 'y\ny\n' | bash $SCRIPT_TEST \"$DOMAIN_NGUON\" \"$DOMAIN_DICH\""
+  run bash -c "printf 'y\ny\n' | bash \"\$1\" \"\$2\" \"\$3\" 3>&-" _ "$SCRIPT_TEST" "$DOMAIN_NGUON" "$DOMAIN_DICH"
 
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
@@ -106,8 +108,8 @@ in_log_neu_loi() {
   run grep "$DOMAIN_DICH" /usr/local/lsws/conf/httpd_config.conf
   [ "$status" -eq 0 ]
 
-  # Cú đấm thép: Ép OLS nạp cấu hình (Bypass systemd)
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+  # Cú đấm thép: Ép OLS nạp cấu hình (Bypass systemd + đóng FD 3)
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
   
   # ĐÃ XÓA SLEEP 4 CỨNG NHẮC Ở ĐÂY ĐỂ CHUYỂN SANG SMART POLLING
   
@@ -134,7 +136,7 @@ in_log_neu_loi() {
   local attempt=1
   local CODE_NGUON="000"
 
-  while [ $attempt -le $max_attempts ]; do
+  while (( attempt <= max_attempts )); do
       CODE_NGUON=$(curl -m 5 -sS -o /dev/null -w "%{http_code}" -H "Host: $DOMAIN_NGUON" http://127.0.0.1/ || echo "000")
       if [[ "$CODE_NGUON" =~ ^[23][0-9][0-9]$ ]]; then
           break
@@ -153,7 +155,7 @@ in_log_neu_loi() {
   local CODE_DICH="000"
   
   # "Đang chờ OLS phản hồi trên Đích (Tối đa 36s cho ARM)..." >&3 ARM QEMU chạy chậm nó không nhanh như native
-  while [ $attempt_dich -le $max_attempts ]; do
+  while (( attempt_dich <= max_attempts )); do
       CODE_DICH=$(curl -m 5 -sS -o /dev/null -w "%{http_code}" -H "Host: $DOMAIN_DICH" http://127.0.0.1/ || echo "000")
       if [[ "$CODE_DICH" =~ ^[23][0-9][0-9]$ ]]; then
           break

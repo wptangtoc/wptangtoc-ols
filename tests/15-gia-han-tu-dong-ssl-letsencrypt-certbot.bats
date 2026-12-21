@@ -6,57 +6,67 @@
 
 setup_file() {
   export SCRIPT_RESET="/etc/wptt/ssl/auto-reset-ssl"
+  export CGID_TS_REF="${BATS_FILE_TMPDIR:-/tmp}/cgid_orig.ref"
   
   # Tạo môi trường mồi
   mkdir -p /etc/letsencrypt/archive/wptest-ssl.com
   mkdir -p /usr/local/lsws
+  if [[ -e /usr/local/lsws/cgid ]]; then
+    touch -r /usr/local/lsws/cgid "$CGID_TS_REF" 2>/dev/null || true
+  fi
   
-  # Lấy file thật ra một chỗ an toàn
-  if [ -f /usr/bin/certbot ]; then
+  # Lấy file thật ra một chỗ an toàn (chống ghi đè backup nếu lần chạy trước bị crash giữa chừng)
+  if [[ ! -e /usr/bin/certbot_real.bak && ! -L /usr/bin/certbot_real.bak ]] \
+    && [[ -e /usr/bin/certbot || -L /usr/bin/certbot ]]; then
       mv /usr/bin/certbot /usr/bin/certbot_real.bak
   fi
 }
 
 teardown_file() {
   # Trả lại Certbot thật
-  if [ -f /usr/bin/certbot_real.bak ]; then
-      mv /usr/bin/certbot_real.bak /usr/bin/certbot
+  if [[ -e /usr/bin/certbot_real.bak || -L /usr/bin/certbot_real.bak ]]; then
+      mv -f /usr/bin/certbot_real.bak /usr/bin/certbot
   else
-      rm -f /usr/bin/certbot
+      rm -f -- /usr/bin/certbot
   fi
-  rm -rf /etc/letsencrypt/archive/wptest-ssl.com
+  if [[ -n "${CGID_TS_REF:-}" && -f "$CGID_TS_REF" && -e /usr/local/lsws/cgid ]]; then
+      touch -r "$CGID_TS_REF" /usr/local/lsws/cgid 2>/dev/null || true
+  elif [[ -e /usr/local/lsws/cgid ]]; then
+      touch /usr/local/lsws/cgid 2>/dev/null || true
+  fi
+  rm -rf -- /etc/letsencrypt/archive/wptest-ssl.com
 }
 
 setup() {
   export CI="true"
-  export MOCK_CORE="/tmp/core-functions.mock"
-  export TEST_RESET="/tmp/test-auto-reset-ssl.sh"
-  export RELOAD_FLAG="/tmp/ols_reloaded.flag"
-  export BEHAVIOR_FILE="/tmp/certbot_behavior"
+  export MOCK_CORE="${BATS_TEST_TMPDIR:-/tmp}/core-functions.mock"
+  export TEST_RESET="${BATS_TEST_TMPDIR:-/tmp}/test-auto-reset-ssl.sh"
+  export RELOAD_FLAG="${BATS_TEST_TMPDIR:-/tmp}/ols_reloaded.flag"
+  export BEHAVIOR_FILE="${BATS_TEST_TMPDIR:-/tmp}/certbot_behavior"
 
   # 1. MOCKING CORE-FUNCTIONS (Bắt tín hiệu Reload của OLS)
-  cat << 'EOF' > "$MOCK_CORE"
-wptt_logs() { echo "[LOG] $1: $2"; }
-wptt_smart_reload_lsws() { touch /tmp/ols_reloaded.flag; echo "[HÀNH ĐỘNG] Đã gọi Reload OLS!"; }
+  cat << EOF > "$MOCK_CORE"
+wptt_logs() { echo "[LOG] \$1: \$2"; }
+wptt_smart_reload_lsws() { touch "${RELOAD_FLAG}"; echo "[HÀNH ĐỘNG] Đã gọi Reload OLS!"; }
 EOF
 
-  cp /etc/wptt/ssl/auto-reset-ssl "$TEST_RESET" 2>/dev/null || true
+  cp -f -- /etc/wptt/ssl/auto-reset-ssl "$TEST_RESET" 2>/dev/null || true
   sed -i "s|\. /etc/wptt/core-functions|\. $MOCK_CORE|g" "$TEST_RESET"
   chmod +x "$TEST_RESET"
 
   # 2. DIỄN VIÊN ĐÓNG THẾ: /usr/bin/certbot
   # Nó sẽ đọc file BEHAVIOR_FILE để biết đạo diễn (BATS) muốn nó diễn cảnh gì
-  cat << 'EOF' > /usr/bin/certbot
+  cat << EOF > /usr/bin/certbot
 #!/bin/bash
-BEHAVIOR=$(cat /tmp/certbot_behavior 2>/dev/null || echo "success")
+BEHAVIOR=\$(cat "${BEHAVIOR_FILE}" 2>/dev/null || echo "success")
 
-if [ "$BEHAVIOR" == "fail" ]; then
+if [ "\$BEHAVIOR" == "fail" ]; then
     echo "Certbot Mock: Mất kết nối đến API Let's Encrypt (Lỗi 500)!" >&2
     exit 1
-elif [ "$BEHAVIOR" == "skip" ]; then
+elif [ "\$BEHAVIOR" == "skip" ]; then
     echo "Certbot Mock: Chứng chỉ còn hạn 60 ngày. Bỏ qua không gia hạn."
     exit 0
-elif [ "$BEHAVIOR" == "success" ]; then
+elif [ "\$BEHAVIOR" == "success" ]; then
     echo "Certbot Mock: Gia hạn thành công!"
     # Đóng vai tải file chứng chỉ mới về (Cập nhật thời gian thực)
     touch /etc/letsencrypt/archive/wptest-ssl.com/cert.pem
@@ -72,7 +82,7 @@ EOF
 }
 
 teardown() {
-  rm -f "$TEST_RESET" "$MOCK_CORE" "$RELOAD_FLAG" "$BEHAVIOR_FILE" 2>/dev/null
+  rm -f -- "${TEST_RESET:-}" "${MOCK_CORE:-}" "${RELOAD_FLAG:-}" "${BEHAVIOR_FILE:-}" 2>/dev/null || true
 }
 
 # --- HÀM GỠ LỖI ---

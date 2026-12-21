@@ -26,25 +26,40 @@ dong_bo_ma_nguon_repo() {
 }
 
 setup() {
+  wptt_require_live_vps
+
   # 0. ĐỒNG BỘ MÃ NGUỒN COMMIT HIỆN TẠI TRƯỚC KHI BACKUP/MOCK
   dong_bo_ma_nguon_repo
 
+  export BAK_DIR="${BATS_TEST_TMPDIR:-/tmp}/wptt-update-bak"
+  mkdir -p -- "$BAK_DIR"
+  export WPTT_CONF_BAK="${BAK_DIR}/wptt.conf.bak"
+  export CORE_BAK="${BAK_DIR}/core-functions.bak"
+  export STATUS2_BAK="${BAK_DIR}/wptt-status2.bak"
+
   # 1. SAO LƯU FILE GỐC (Bảo vệ dữ liệu thật)
-  cp /etc/wptt/.wptt.conf /tmp/wptt.conf.bak 2>/dev/null || true
-  cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
+  [[ -f /etc/wptt/.wptt.conf ]] && (umask 077 && cp -a -- /etc/wptt/.wptt.conf "$WPTT_CONF_BAK") 2>/dev/null || true
+  [[ -f /etc/wptt/core-functions ]] && cp -a -- /etc/wptt/core-functions "$CORE_BAK" 2>/dev/null || true
   
   # 2. VÔ HIỆU HÓA LỆNH EXEC CUỐI FILE (Chống treo BATS)
-  mv /etc/wptt/wptt-status2 /tmp/wptt-status2.bak 2>/dev/null || true
+  [[ -f /etc/wptt/wptt-status2 ]] && mv -f -- /etc/wptt/wptt-status2 "$STATUS2_BAK" 2>/dev/null || true
   echo '#!/bin/bash' > /etc/wptt/wptt-status2
   echo 'exit 0' >> /etc/wptt/wptt-status2
   chmod +x /etc/wptt/wptt-status2
 }
 
 teardown() {
-  # 3. KHÔI PHỤC NGUYÊN TRẠNG SAU KHI TEST XONG
-  cat /tmp/wptt.conf.bak > /etc/wptt/.wptt.conf 2>/dev/null || true
-  cat /tmp/core-functions.bak > /etc/wptt/core-functions 2>/dev/null || true
-  mv /tmp/wptt-status2.bak /etc/wptt/wptt-status2 2>/dev/null || true
+  # 3. KHÔI PHỤC NGUYÊN TRẠNG AN TOÀN (tránh 'cat >' làm trắng file nếu backup thiếu)
+  if [[ -n "${WPTT_CONF_BAK:-}" && -s "$WPTT_CONF_BAK" ]]; then
+    cp -f -- "$WPTT_CONF_BAK" /etc/wptt/.wptt.conf 2>/dev/null || true
+    chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+  fi
+  if [[ -n "${CORE_BAK:-}" && -s "$CORE_BAK" ]]; then
+    cp -f -- "$CORE_BAK" /etc/wptt/core-functions 2>/dev/null || true
+  fi
+  if [[ -n "${STATUS2_BAK:-}" && -f "$STATUS2_BAK" ]]; then
+    mv -f -- "$STATUS2_BAK" /etc/wptt/wptt-status2 2>/dev/null || true
+  fi
 }
 
 teardown_file() {
@@ -56,7 +71,6 @@ teardown_file() {
       chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
     fi
   fi
-  rm -f -- /tmp/wptt.conf.bak /tmp/core-functions.bak /tmp/wptt-status2.bak 2>/dev/null || true
 }
 
 # --- HÀM GỠ LỖI TRỰC QUAN ---
@@ -118,11 +132,10 @@ lay_phien_ban_moi_nhat() {
   echo "version_wptangtoc_ols=0.0.1" > /etc/wptt/.wptt.conf
 
   # MOCKING PROXY: Ghi đè file, chèn hàm giả
-  cat << 'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
-wptt_xac_nhan() { return 1; }
-ping() { return 0; }
-EOF
+  {
+    printf 'source %q\n' "$CORE_BAK"
+    printf 'wptt_xac_nhan() { return 1; }\nping() { return 0; }\n'
+  } > /etc/wptt/core-functions
 
   run bash -c "bash $SCRIPT_GOC < /dev/null"
 
@@ -140,8 +153,9 @@ EOF
   echo "version_wptangtoc_ols=0.0.1" > /etc/wptt/.wptt.conf
 
   # MOCKING: Tiêm hàm gpg và ping ảo
-  cat << 'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
+  {
+    printf 'source %q\n' "$CORE_BAK"
+    cat << 'EOF'
 wptt_xac_nhan() { return 0; }
 ping() { return 0; }
 
@@ -153,6 +167,7 @@ gpg() {
   command gpg "$@"
 }
 EOF
+  } > /etc/wptt/core-functions
 
   # THỰC THI
   run bash -c "bash $SCRIPT_GOC < /dev/null"
@@ -182,19 +197,18 @@ EOF
   local TEST_DIR="/etc/wptt/backup-restore"
   local TEST_BIN="/usr/bin/wptangtoc"
   
-  rm -rf "$TEST_DIR"
-  rm -f "$TEST_BIN"
+  rm -rf -- "${TEST_DIR:?}"
+  rm -f -- "${TEST_BIN:?}"
 
   # Đảm bảo đã xóa thành công trước khi test
   [ ! -d "$TEST_DIR" ]
   [ ! -f "$TEST_BIN" ]
 
   # 3. MOCKING PROXY: Đồng ý Update & Bỏ qua Ping
-  cat << 'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
-wptt_xac_nhan() { return 0; }
-ping() { return 0; }
-EOF
+  {
+    printf 'source %q\n' "$CORE_BAK"
+    printf 'wptt_xac_nhan() { return 0; }\nping() { return 0; }\n'
+  } > /etc/wptt/core-functions
 
   # 4. THỰC THI LỆNH UPDATE THẬT
   run bash -c "bash $SCRIPT_GOC < /dev/null"

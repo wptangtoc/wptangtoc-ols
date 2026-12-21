@@ -9,7 +9,18 @@ setup() {
   wptt_require_live_vps
   export CI="true"
   export SCRIPT_GOC="/etc/wptt/domain/wptt-themwebsite"
+  export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
   chmod +x "$SCRIPT_GOC" 2>/dev/null || true
+}
+
+teardown_file() {
+  local script_xoa="/etc/wptt/domain/wptt-xoa-website"
+  local dom
+  for dom in "test-sach-khoang-trang.com" "khachhang-demo.com"; do
+    if [[ -x "$script_xoa" && ( -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ) ]]; then
+      printf 'y\ny\n' | CI=true bash "$script_xoa" "$dom" >/dev/null 2>&1 3>&- || true
+    fi
+  done
 }
 
 # ==============================================================================
@@ -221,7 +232,23 @@ wait_for_ols_vhost() {
 # ==============================================================================
 
 @test "Integration: CHẶN THÀNH CÔNG Domain đã tồn tại (Trùng Domain chính)" {
-  run bash "$SCRIPT_GOC" "github.wptangtoc.com"
+  local existing_domain="github.wptangtoc.com"
+  if [[ ! -f "/etc/wptt/vhost/.${existing_domain}.conf" ]]; then
+    local conf dom
+    shopt -s nullglob
+    for conf in /etc/wptt/vhost/.*.conf; do
+      dom="$(basename -- "$conf")"
+      dom="${dom#.}"
+      dom="${dom%.conf}"
+      if [[ -n "$dom" ]]; then
+        existing_domain="$dom"
+        break
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  run bash "$SCRIPT_GOC" "$existing_domain"
 
   in_log_neu_loi 1
   [ "$status" -eq 1 ]
@@ -252,7 +279,7 @@ wait_for_ols_vhost() {
   [[ "$output" =~ "Syntax OK" || "$output" =~ "ok" || -z "$output" ]]
 
   # 4. NẠP LẠI OLS & CHỜ THÔNG MINH PHẢN HỒI HTTP (PORT 80) + HTTPS (PORT 443)
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
 
   local HTTP_CODE=""
   HTTP_CODE="$(wait_for_ols_vhost "$DOMAIN" "http" "80" 20)" || {

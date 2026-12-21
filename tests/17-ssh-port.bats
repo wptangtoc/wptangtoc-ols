@@ -42,7 +42,7 @@ _snapshot_state() {
   # --- Lớp 1: file cấu hình ---
   cp -a "$SSHD_CONFIG" "$dir/sshd_config"
   if [ -d "$SSHD_DROPIN" ]; then
-    rm -rf "$dir/sshd_config.d"
+    rm -rf -- "${dir:?}/sshd_config.d"
     cp -a "$SSHD_DROPIN" "$dir/sshd_config.d"
   else
     touch "$dir/no_dropin"
@@ -117,15 +117,15 @@ _restore_sshd_service() {
     fi
 
     unit="$(_sshd_unit)" || unit="ssh"
-    PATH="$ORIG_PATH" systemctl stop "$unit" >/dev/null 2>&1 || true
+    PATH="$ORIG_PATH" systemctl stop "$unit" >/dev/null 2>&1 3>&- || true
     if [ ! -f "$dir/ssh.service.enabled" ]; then
-      PATH="$ORIG_PATH" systemctl disable "$unit" >/dev/null 2>&1 || true
+      PATH="$ORIG_PATH" systemctl disable "$unit" >/dev/null 2>&1 3>&- || true
     fi
     if [ -f "$dir/ssh.socket.enabled" ]; then
-      PATH="$ORIG_PATH" systemctl enable ssh.socket >/dev/null 2>&1 || true
+      PATH="$ORIG_PATH" systemctl enable ssh.socket >/dev/null 2>&1 3>&- || true
     fi
-    PATH="$ORIG_PATH" systemctl daemon-reload >/dev/null 2>&1 || true
-    PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 || true
+    PATH="$ORIG_PATH" systemctl daemon-reload >/dev/null 2>&1 3>&- || true
+    PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 3>&- || true
 
     for i in 1 2 3 4 5 6 7 8 9 10; do
       now="$(_sshd_listen_ports | tr '\n' ' ')"
@@ -149,9 +149,9 @@ _restore_sshd_service() {
 
   unit="$(_sshd_unit)" || unit=""
   if [ -n "$unit" ]; then
-    PATH="$ORIG_PATH" systemctl restart "$unit" >/dev/null 2>&1 || true
+    PATH="$ORIG_PATH" systemctl restart "$unit" >/dev/null 2>&1 3>&- || true
     if PATH="$ORIG_PATH" systemctl is-active --quiet ssh.socket 2>/dev/null; then
-      PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 || true
+      PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 3>&- || true
     fi
   else
     pid="$(pgrep -o -x sshd 2>/dev/null || true)"
@@ -181,17 +181,20 @@ _restore_state() {
 
   # 2. Thư mục drop-in
   if [ -d "$dir/sshd_config.d" ]; then
-    rm -rf "$SSHD_DROPIN" 2>/dev/null || true
+    rm -rf -- "${SSHD_DROPIN:?}" 2>/dev/null || true
     cp -a "$dir/sshd_config.d" "$SSHD_DROPIN" 2>/dev/null || true
   elif [ -f "$dir/no_dropin" ]; then
-    rm -rf "$SSHD_DROPIN" 2>/dev/null || true
+    rm -rf -- "${SSHD_DROPIN:?}" 2>/dev/null || true
   fi
 
-  # 3. Xóa file rác trong /etc/ssh
+  # 3. Xóa file rác trong /etc/ssh (không parse ls, an toàn với khoảng trắng)
   if [ -f "$dir/etc_ssh.listing" ]; then
-    for f in $(ls -1 /etc/ssh 2>/dev/null); do
-      if ! grep -qxF "$f" "$dir/etc_ssh.listing"; then
-        rm -rf "/etc/ssh/$f" 2>/dev/null || true
+    local entry
+    for entry in /etc/ssh/*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      f="$(basename -- "$entry")"
+      if ! grep -qxF -- "$f" "$dir/etc_ssh.listing"; then
+        rm -rf -- "/etc/ssh/${f:?}" 2>/dev/null || true
       fi
     done
   fi
@@ -276,7 +279,9 @@ _cleanup_mock_sshd() {
   while mount | grep -q " on /usr/sbin/sshd "; do
     umount -l /usr/sbin/sshd 2>/dev/null || break
   done
-  rm -rf "$MOCK_DIR/sshd" 2>/dev/null || true
+  if [[ -n "${MOCK_DIR:-}" ]]; then
+    rm -rf -- "${MOCK_DIR:?}/sshd" 2>/dev/null || true
+  fi
 }
 
 # Kiểm tra hệ thống đã sạch hoàn toàn chưa
@@ -407,7 +412,9 @@ teardown() {
   local rc=0
   _assert_clean "$TEST_BASELINE" || rc=1
 
-  rm -rf "$MOCK_DIR" 2>/dev/null || true
+  if [[ -n "${MOCK_DIR:-}" && -d "$MOCK_DIR" ]]; then
+    rm -rf -- "${MOCK_DIR:?}" 2>/dev/null || true
+  fi
   return $rc
 }
 

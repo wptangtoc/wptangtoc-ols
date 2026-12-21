@@ -24,7 +24,7 @@ setup() {
   if [ -d "$DIR_CH" ] && [ ! -d "$DIR_CH_BAK" ]; then
     mv "$DIR_CH" "$DIR_CH_BAK"
   fi
-  rm -rf "$DIR_CH"
+  rm -rf -- "${DIR_CH:?}"
   mkdir -p "$DIR_CH" /etc/wptt/vhost
 
   # 2. TẠO BẢN SAO SCRIPT ĐỂ MOCK
@@ -61,7 +61,7 @@ teardown() {
   fi
 
   # 2. TRẢ LẠI THƯ MỤC CẤU HÌNH THẬT
-  rm -rf "$DIR_CH"
+  rm -rf -- "${DIR_CH:?}"
   if [ -d "$DIR_CH_BAK" ]; then
     mv "$DIR_CH_BAK" "$DIR_CH"
   fi
@@ -69,8 +69,8 @@ teardown() {
   # 3. DỌN FIXTURE
   local d
   for d in "$DOM_FULL" "$DOM_KEEP" "$DOM_GHOST"; do
-    rm -f "/etc/wptt/vhost/.$d.conf" 2>/dev/null || true
-    rm -rf "/usr/local/lsws/$d" 2>/dev/null || true
+    rm -f -- "/etc/wptt/vhost/.${d:?}.conf" 2>/dev/null || true
+    rm -rf -- "/usr/local/lsws/${d:?}" 2>/dev/null || true
   done
   rm -f "$SCRIPT_TEST" "$CORE_BAK" 2>/dev/null || true
 }
@@ -103,7 +103,7 @@ ep_xac_nhan_tu_choi() {
 # =================================================================
 
 @test "Exception: VPS chưa từng thiết lập chuyển hướng (thiếu thư mục) -> exit 1" {
-  rm -rf "$DIR_CH"
+  rm -rf -- "${DIR_CH:?}"
 
   run bash "$SCRIPT_TEST"
 

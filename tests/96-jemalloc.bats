@@ -35,9 +35,15 @@ setup_file() {
 teardown_file() {
   if [[ -n "${BACKUP_DROPIN:-}" && -f "$BACKUP_DROPIN" ]]; then
     mkdir -p /etc/systemd/system/mariadb.service.d
-    cp -pf "$BACKUP_DROPIN" /etc/systemd/system/mariadb.service.d/jemalloc.conf
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart mariadb >/dev/null 2>&1 || true
+    cp -pf -- "$BACKUP_DROPIN" /etc/systemd/system/mariadb.service.d/jemalloc.conf
+    systemctl daemon-reload >/dev/null 2>&1 3>&- || true
+    systemctl restart mariadb >/dev/null 2>&1 3>&- || true
+  elif [[ -f /etc/systemd/system/mariadb.service.d/jemalloc.conf ]] \
+    && grep -q "/wrong/path/" /etc/systemd/system/mariadb.service.d/jemalloc.conf 2>/dev/null; then
+    # Nếu E2E 5 thất bại trên máy vốn chưa có jemalloc.conf -> dọn cấu hình hỏng để MariaDB luôn sạch
+    rm -f -- /etc/systemd/system/mariadb.service.d/jemalloc.conf
+    systemctl daemon-reload >/dev/null 2>&1 3>&- || true
+    systemctl restart mariadb >/dev/null 2>&1 3>&- || true
   fi
 }
 
@@ -93,9 +99,9 @@ _query_malloc_library() {
 }
 
 @test "E2E 1. [Clean Install] Gỡ cấu hình cũ, chạy script kích hoạt jemalloc và nạp thành công vào MariaDB" {
-  rm -f /etc/systemd/system/mariadb.service.d/jemalloc.conf
-  systemctl daemon-reload
-  systemctl restart mariadb
+  rm -f -- /etc/systemd/system/mariadb.service.d/jemalloc.conf
+  systemctl daemon-reload >/dev/null 2>&1 3>&-
+  systemctl restart mariadb >/dev/null 2>&1 3>&-
 
   run bash "$E2E_SCRIPT"
   [ "$status" -eq 0 ]

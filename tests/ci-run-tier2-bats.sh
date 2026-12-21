@@ -192,7 +192,9 @@ for test_file in "${ALL_BATS[@]}"; do
       sleep 5
     fi
 
-    run_root cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
+    if [[ -s /tmp/core-functions-master-backup.sh ]]; then
+      run_root cp -f -- /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
+    fi
     wait_services_ready
 
     # Không bọc eatmydata khi chạy bats để tránh cảnh báo LD_PRELOAD và giữ fsync thật
@@ -224,14 +226,19 @@ for test_file in "${ALL_BATS[@]}"; do
     SUMMARY_ROWS+=("| \`${base_name}\` | ❌ Fail (exit ${last_rc}) | ${max_attempts}/${max_attempts} | ${elapsed}s |")
     FAILED_FILE="$test_file"
     printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a "$LOG_BATS"
-    run_root cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
+    if [[ -s /tmp/core-functions-master-backup.sh ]]; then
+      run_root cp -f -- /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
+    fi
     break
   fi
 
   sleep 1
 done
 
-run_root cp /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
+if [[ -s /tmp/core-functions-master-backup.sh ]]; then
+  run_root cp -f -- /tmp/core-functions-master-backup.sh /etc/wptt/core-functions 2>/dev/null || true
+fi
+run_root rm -f -- /tmp/core-functions-master-backup.sh 2>/dev/null || true
 
 # Ghi bảng tổng kết lên GITHUB_STEP_SUMMARY nếu có
 if [[ -n "$SUMMARY_FILE" ]]; then

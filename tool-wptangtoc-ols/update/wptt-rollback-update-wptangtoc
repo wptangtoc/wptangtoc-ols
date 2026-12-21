@@ -11,20 +11,32 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UX Bo Cong
 wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
-clear
+[[ -t 1 ]] && clear 2>/dev/null || true
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_YELLOW}QUẢN LÝ CẬP NHẬT ➜ Khôi phục Hệ thống (Rollback WPTangToc OLS)${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
 # ==============================================================================
-# KIỂM TRA FILE BACKUP TỒN TẠI
+# KIỂM TRA FILE BACKUP TỒN TẠI (SẮP XẾP MỚI NHẤT TRƯỚC, AN TOÀN KHOẢNG TRẮNG)
 # ==============================================================================
-backup_files=($(ls -At /etc/wptt/wptt-backup-system/ 2>/dev/null | grep '\.zip$' | grep '^wptt_backup_'))
+BACKUP_SYS_DIR="/etc/wptt/wptt-backup-system"
+backup_files=()
+if [[ -d "$BACKUP_SYS_DIR" ]]; then
+  while IFS= read -r b_entry; do
+    [[ -n "$b_entry" && -f "${BACKUP_SYS_DIR}/${b_entry}" && ! -L "${BACKUP_SYS_DIR}/${b_entry}" ]] || continue
+    backup_files+=("$b_entry")
+  done < <(
+    find "$BACKUP_SYS_DIR" -maxdepth 1 -type f -name 'wptt_backup_*.zip' -printf '%T@ %f\n' 2>/dev/null |
+      sort -rn | cut -d' ' -f2-
+  )
+fi
 
 if [[ ${#backup_files[@]} -eq 0 ]]; then
   echo -e "${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -36,21 +48,25 @@ if [[ ${#backup_files[@]} -eq 0 ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
+_wptt_parse_backup_meta() {
+  local fname="$1"
+  local rest="${fname#wptt_backup_}"
+  PARSE_VER="${rest#*:}"
+  PARSE_VER="${PARSE_VER%.zip}"
+  local time_raw="${rest%%:*}"
+  time_raw="${time_raw%_version}"
+  IFS='_' read -r PARSE_GIO PARSE_NGAY PARSE_THANG PARSE_NAM <<<"$time_raw"
+  PARSE_GIO="${PARSE_GIO%gio}"
+}
+
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_YELLOW}DANH SÁCH BẢN SAO LƯU (BACKUP) CÓ SẴN${C_RESET}"
 echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
 
 i=1
 for file in "${backup_files[@]}"; do
-  # Bóc tách Phiên bản và Thời gian từ tên file
-  # VD: wptt_backup_14_15_04_2026_version:7.1.1.5.zip
-  ver=$(echo "$file" | cut -f2 -d ':' | sed 's/\.zip//g')
-  time_raw=$(echo "$file" | sed 's/wptt_backup_//g' | cut -f1 -d ':' | sed 's/_version//g')
-
-  # Dùng IFS để cắt chuỗi 14_15_04_2026 thành các biến an toàn
-  IFS='_' read -r gio ngay thang nam <<<"$time_raw"
-
-  left_text "  ${C_CYAN}$i)${C_RESET} ${C_BOLD_WHITE}Phiên bản $ver${C_RESET} (Sao lưu lúc ${gio}h, ngày $ngay/$thang/$nam)" 2
+  _wptt_parse_backup_meta "$file"
+  left_text "  ${C_CYAN}$i)${C_RESET} ${C_BOLD_WHITE}Phiên bản ${PARSE_VER}${C_RESET} (Sao lưu lúc ${PARSE_GIO}h, ngày ${PARSE_NGAY}/${PARSE_THANG}/${PARSE_NAM})" 2
   ((i++))
 done
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
@@ -58,15 +74,18 @@ echo -e "${C_CYAN}╰───────────────────�
 # Vòng lặp lấy Input
 while true; do
   echo -en "${C_CYAN}Nhập lựa chọn của bạn (1-${#backup_files[@]}) [0=Thoát]: ${C_RESET}"
-  read -r REPLY
+  if ! read -r REPLY; then
+    echo -e "\n${C_GREEN}Đang thoát...${C_RESET}"
+    wptt_quay_ve_menu "${1:-}" 0
+  fi
 
   [[ "$REPLY" == "0" || -z "$REPLY" ]] && {
     echo -e "\n${C_GREEN}Đang thoát...${C_RESET}"
     wptt_quay_ve_menu "${1:-}" 0
   }
 
-  if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#backup_files[@]} ]; then
-    file_chon="${backup_files[$((REPLY - 1))]}"
+  if [[ "$REPLY" =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#backup_files[@]})); then
+    file_chon="${backup_files[$((10#$REPLY - 1))]}"
     break
   else
     echo -e "${C_RED}❌ Lựa chọn không hợp lệ!${C_RESET}"
@@ -74,10 +93,16 @@ while true; do
 done
 
 # ==============================================================================
-# XÁC NHẬN VÀ TIẾN HÀNH KHÔI PHỤC (ROLLBACK)
+# XÁC NHẬN, KIỂM ĐỊNH TOÀN VẸN ARCHIVE & TIẾN HÀNH KHÔI PHỤC (ROLLBACK)
 # ==============================================================================
-duong_dan_thu_muc_backup_system="/etc/wptt/wptt-backup-system/$file_chon"
-version_wptangtoc_ols_rollback=$(echo "$file_chon" | cut -f2 -d ':' | sed 's/\.zip//g')
+duong_dan_thu_muc_backup_system="${BACKUP_SYS_DIR}/${file_chon}"
+_wptt_parse_backup_meta "$file_chon"
+version_wptangtoc_ols_rollback="$PARSE_VER"
+
+if [[ ! "$version_wptangtoc_ols_rollback" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  echo -e "\n${C_RED}❌ Lỗi: Tên phiên bản trong tệp sao lưu không hợp lệ (${version_wptangtoc_ols_rollback}).${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 
 echo ""
 if ! wptt_xac_nhan "CẢNH BÁO: Hệ thống sẽ lùi về phiên bản $version_wptangtoc_ols_rollback" "Bạn có chắc chắn muốn tiến hành Rollback không?" "" "Đồng ý Khôi phục" "Hủy thao tác"; then
@@ -86,10 +111,36 @@ if ! wptt_xac_nhan "CẢNH BÁO: Hệ thống sẽ lùi về phiên bản $versi
 fi
 
 echo ""
+TASK_ROLLBACK_VERIFY="Kiểm định toàn vẹn và bảo mật tệp sao lưu (Chống Zip-Slip)"
+_runing "$TASK_ROLLBACK_VERIFY"
+if [[ ! -f "$duong_dan_thu_muc_backup_system" || -L "$duong_dan_thu_muc_backup_system" ]]; then
+  _runloi "$TASK_ROLLBACK_VERIFY"
+  echo -e "\n${C_RED}❌ Lỗi: Tệp sao lưu không tồn tại hoặc là symlink không an toàn.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+if ! unzip -tqq -- "$duong_dan_thu_muc_backup_system" >/dev/null 2>&1; then
+  _runloi "$TASK_ROLLBACK_VERIFY"
+  echo -e "\n${C_RED}❌ Lỗi: Tệp sao lưu bị hỏng (corrupt zip), đã hủy Rollback để bảo vệ /etc/wptt.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+zip_unsafe=0
+while IFS= read -r z_entry; do
+  if [[ "$z_entry" == /* || "$z_entry" == ".." || "$z_entry" == ../* || "$z_entry" == */.. || "$z_entry" == */../* ]]; then
+    zip_unsafe=1
+    break
+  fi
+done < <(unzip -Z1 -- "$duong_dan_thu_muc_backup_system" 2>/dev/null)
+if ((zip_unsafe == 1)); then
+  _runloi "$TASK_ROLLBACK_VERIFY"
+  echo -e "\n${C_RED}❌ CẢNH BÁO BẢO MẬT: Phát hiện đường dẫn Path Traversal (Zip-Slip) trong tệp sao lưu! Đã chặn giải nén.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+_rundone "$TASK_ROLLBACK_VERIFY"
+
 TASK_ROLLBACK_UNZIP="Giải nén bản sao lưu và nạp đè vào hệ thống (Silent Mode)"
 _runing "$TASK_ROLLBACK_UNZIP"
-# Thêm cờ -q (quiet) để ẩn hàng đống log xả nén rối mắt
-if ! unzip -q -o "$duong_dan_thu_muc_backup_system" -d /etc/wptt; then
+# Loại trừ file cấu hình bí mật runtime để không bao giờ ghi đè cấu hình vhost/server hiện tại
+if ! unzip -q -o "$duong_dan_thu_muc_backup_system" -x '.wptt.conf' './.wptt.conf' 'vhost/*' './vhost/*' 'wptt-backup-system/*' './wptt-backup-system/*' 'tmp/*' './tmp/*' -d /etc/wptt; then
   _runloi "$TASK_ROLLBACK_UNZIP"
   echo -e "\n${C_RED}❌ Lỗi: Không thể giải nén tệp sao lưu $duong_dan_thu_muc_backup_system.${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
@@ -98,24 +149,44 @@ _rundone "$TASK_ROLLBACK_UNZIP"
 
 TASK_ROLLBACK_PERM="Thiết lập lại Phân quyền và Lệnh môi trường (Binaries)"
 _runing "$TASK_ROLLBACK_PERM"
-\cp -f /etc/wptt/wptangtoc /usr/bin >/dev/null 2>&1
-rm -f /etc/wptt/wptangtoc
-\cp -f /etc/wptt/wptt /usr/bin >/dev/null 2>&1
-rm -f /etc/wptt/wptt
-chmod -R 700 /etc/wptt
+if [[ -f /etc/wptt/wptangtoc && ! -L /etc/wptt/wptangtoc ]]; then
+  /bin/cp -f --remove-destination -- /etc/wptt/wptangtoc /usr/bin/wptangtoc >/dev/null 2>&1
+  /bin/chmod 700 -- /usr/bin/wptangtoc 2>/dev/null || true
+  /bin/rm -f -- /etc/wptt/wptangtoc
+fi
+if [[ -f /etc/wptt/wptt && ! -L /etc/wptt/wptt ]]; then
+  /bin/cp -f --remove-destination -- /etc/wptt/wptt /usr/bin/wptt >/dev/null 2>&1
+  /bin/chmod 700 -- /usr/bin/wptt 2>/dev/null || true
+  /bin/rm -f -- /etc/wptt/wptt
+fi
+if [[ -f /etc/wptt/wtop && ! -L /etc/wptt/wtop ]]; then
+  /bin/cp -f --remove-destination -- /etc/wptt/wtop /usr/bin/wtop >/dev/null 2>&1
+  /bin/chmod 700 -- /usr/bin/wtop 2>/dev/null || true
+  /bin/rm -f -- /etc/wptt/wtop
+elif [[ -f /etc/wptt/tai-nguyen-server/wtop && ! -L /etc/wptt/tai-nguyen-server/wtop ]]; then
+  /bin/cp -f --remove-destination -- /etc/wptt/tai-nguyen-server/wtop /usr/bin/wtop >/dev/null 2>&1
+  /bin/chmod 700 -- /usr/bin/wtop 2>/dev/null || true
+fi
+
+/bin/chmod -R 700 /etc/wptt
 
 # Cấp quyền theo nhóm
-kiem_tra_ton_tai_nhom=$(grep '^wptangtoc-ols:' /etc/group)
+kiem_tra_ton_tai_nhom="$(grep '^wptangtoc-ols:' /etc/group 2>/dev/null || true)"
 if [[ -n "$kiem_tra_ton_tai_nhom" ]]; then
-  chown root:wptangtoc-ols /etc/wptt
-  chown root:wptangtoc-ols /etc/wptt/vhost
-  chmod 750 /etc/wptt
-  chmod 750 /etc/wptt/vhost
+  /bin/chown root:wptangtoc-ols /etc/wptt /etc/wptt/vhost
+  /bin/chmod 750 /etc/wptt /etc/wptt/vhost
 else
-  chown root:root /etc/wptt
-  chown root:root /etc/wptt/vhost
-  chmod 700 /etc/wptt
-  chmod 700 /etc/wptt/vhost
+  /bin/chown root:root /etc/wptt /etc/wptt/vhost
+  /bin/chmod 700 /etc/wptt /etc/wptt/vhost
+fi
+
+# Khóa chặt quyền 600 cho các file cấu hình bí mật (không để bit thực thi +x từ chmod -R 700)
+if [[ -f /etc/wptt/.wptt.conf && ! -L /etc/wptt/.wptt.conf ]]; then
+  /bin/chown root:root /etc/wptt/.wptt.conf
+  /bin/chmod 600 /etc/wptt/.wptt.conf
+fi
+if [[ -d /etc/wptt/vhost ]]; then
+  find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec /bin/chown root:root -- {} + -exec /bin/chmod 600 -- {} + 2>/dev/null || true
 fi
 _rundone "$TASK_ROLLBACK_PERM"
 
@@ -125,20 +196,17 @@ if wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "version_wptangtoc_ols=$versio
   _rundone "$TASK_ROLLBACK_VER"
 else
   _runloi "$TASK_ROLLBACK_VER"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 wptt_logs "INFO" "Rollback hệ thống phiên bản: $version_wptangtoc_ols_rollback"
-
-# Phân tích lại thời gian để in ra bảng
-time_raw=$(echo "$file_chon" | sed 's/wptt_backup_//g' | cut -f1 -d ':' | sed 's/_version//g')
-IFS='_' read -r gio ngay thang nam <<<"$time_raw"
 
 echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_BOLD_WHITE}HOÀN TẤT KHÔI PHỤC HỆ THỐNG${C_RESET}"
 echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
 left_text "Hệ thống WPTangToc OLS đã được Rollback (lùi về) thành công!" 2
 left_text "Phiên bản hiện tại : ${C_YELLOW}$version_wptangtoc_ols_rollback${C_RESET}" 2
-left_text "Mốc sao lưu        : ${C_YELLOW}Lúc ${gio}h, ngày $ngay/$thang/$nam${C_RESET}" 2
+left_text "Mốc sao lưu        : ${C_YELLOW}Lúc ${PARSE_GIO}h, ngày ${PARSE_NGAY}/${PARSE_THANG}/${PARSE_NAM}${C_RESET}" 2
 echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
 wptt_quay_ve_menu "${1:-}" 0

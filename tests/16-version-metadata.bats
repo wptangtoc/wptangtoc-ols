@@ -16,31 +16,43 @@ setup() {
 
 check_writer() {
   local file="$1" writer payload
+  local target_src="$REPO_ROOT/$file"
 
-  # [CHỮA LÀNH TỰ ĐỘNG] Nếu file đã bị kịch bản cài đặt tự động xóa mất, dùng curl kéo lại bản online
-  if [ ! -e "$REPO_ROOT/$file" ] && [ ! -L "$REPO_ROOT/$file" ]; then
-    # Kéo thẳng mã nguồn thô (raw) từ Github nhánh main để đảm bảo file luôn mới nhất
-    curl -sfL "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/main/$file" -o "$REPO_ROOT/$file" || true
+  # [CHỮA LÀNH TỰ ĐỘNG] Ưu tiên lấy từ git HEAD của chính commit đang test (nhanh, offline, đúng PR);
+  # chỉ fallback sang curl (có timeout chặt) nếu không có repo git.
+  if [ ! -e "$target_src" ] && [ ! -L "$target_src" ]; then
+    if command -v git >/dev/null 2>&1 && git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" cat-file -e "HEAD:$file" 2>/dev/null; then
+      target_src="$BATS_TEST_TMPDIR/src-$(basename -- "$file")"
+      git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" show "HEAD:$file" >"$target_src" || true
+    else
+      curl -sfL --connect-timeout 5 --max-time 15 \
+        "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/main/$file" -o "$target_src" || true
+    fi
   fi
 
-  # [BẢO MẬT CI/CD] Nếu kéo online vẫn thất bại (ví dụ: file mới tinh chưa kịp push lên Github), thì Skip
-  if [ ! -e "$REPO_ROOT/$file" ] && [ ! -L "$REPO_ROOT/$file" ]; then
-    skip "Bỏ qua test: File '$file' bị thiếu và không thể tải lại từ nguồn Online."
+  # [BẢO MẬT CI/CD] Nếu vẫn không có file nguồn, bỏ qua an toàn
+  if [ ! -s "$target_src" ]; then
+    skip "Bỏ qua test: File '$file' bị thiếu và không thể tải lại từ Git/Online."
   fi
 
   # 1. TIỀN ĐIỀU KIỆN CHO HÀM THẬT: Ép tạo thư mục tmp ảo để mktemp không báo lỗi (Đề phòng CI rỗng)
   mkdir -p /etc/wptt/tmp 2>/dev/null || true
 
-  # 2. SOURCE HÀM THẬT TỪ HỆ THỐNG
-  cat <<'EOF' >"$BATS_TEST_TMPDIR/write-config"
-source /etc/wptt/core-functions 2>/dev/null || true
-EOF
+  # 2. SOURCE HÀM THẬT TỪ HỆ THỐNG (hoặc fallback từ repo nếu chạy local không có quyền root)
+  local core_src="/etc/wptt/core-functions"
+  if [[ ! -f "$core_src" && -f "$REPO_ROOT/tool-wptangtoc-ols/core-functions" ]]; then
+    core_src="$BATS_TEST_TMPDIR/core-functions.local"
+    mkdir -p "$BATS_TEST_TMPDIR/wptt-tmp"
+    sed "s|/etc/wptt/tmp|$BATS_TEST_TMPDIR/wptt-tmp|g" \
+      "$REPO_ROOT/tool-wptangtoc-ols/core-functions" >"$core_src"
+  fi
+  printf 'source %q 2>/dev/null || true\n' "$core_src" >"$BATS_TEST_TMPDIR/write-config"
 
   # 3. Lấy lệnh gọi hàm từ code thật và đổi đích đến file Dummy
   if [[ "$file" == wptangtoc-ols-* ]]; then
-    writer=$(sed -n '/^cat > \/etc\/wptt\/\.wptt.conf <<EOF$/,/^EOF$/p' "$REPO_ROOT/$file")
+    writer=$(sed -n '/^cat > \/etc\/wptt\/\.wptt.conf <<EOF$/,/^EOF$/p' "$target_src")
   else
-    writer=$(grep -E 'wptt_atomic_edit_config.*/etc/wptt/\.wptt\.conf.*version_wptangtoc_ols' "$REPO_ROOT/$file")
+    writer=$(grep -E 'wptt_atomic_edit_config.*/etc/wptt/\.wptt\.conf.*version_wptangtoc_ols' "$target_src")
   fi
 
   [ -n "$writer" ]

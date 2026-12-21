@@ -4,8 +4,8 @@
 # @since: 2026
 # @description: Kiểm định trực tiếp trên /etc/wptt (15 Enterprise Gates)
 
-export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=en_US.UTF-8 2>/dev/null || true
-export LANG=C.UTF-8 2>/dev/null || export LANG=en_US.UTF-8 2>/dev/null || true
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 
 # ==============================================================================
 # KHỞI TẠO VÀ THU HỒI DANH SÁCH FILE (CHẠY 1 LẦN DUY NHẤT CHO TOÀN BỘ SUITE)

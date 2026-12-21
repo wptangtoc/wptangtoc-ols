@@ -8,6 +8,12 @@ function wptt_xoa_opcache() {
     local domain="${1:-}"
     [[ -z "$domain" ]] && return 1
 
+    # Chốt chặn bảo mật: chỉ chấp nhận tên miền hợp lệ (chống path traversal / command injection)
+    if [[ ! "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]]; then
+        echo -e "${C_RED}Lỗi: Tên miền không hợp lệ ($domain)${C_RESET}"
+        return 1
+    fi
+
     local web_root="/usr/local/lsws/$domain/html"
     local path_conf="/etc/wptt/vhost/.$domain.conf"
 
@@ -78,9 +84,9 @@ if (function_exists('apcu_clear_cache')) {
 }
 echo $ok ? "WPTT_OPCACHE_OK" : "WPTT_OPCACHE_FAIL";
 EOF
-        # Chown chuẩn quyền User của vhost
+        # Chown chuẩn quyền User của vhost (dùng -h để chống symlink attack)
         if [[ -n "${User_name_vhost:-}" ]]; then
-            chown "${User_name_vhost}:${User_name_vhost}" "$file_path" 2>/dev/null || true
+            chown -h "${User_name_vhost}:${User_name_vhost}" "$file_path" 2>/dev/null || true
         fi
         chmod 644 "$file_path" 2>/dev/null || true
 
@@ -106,16 +112,16 @@ EOF
     [[ -f "$watcher_file" ]] && /bin/rm -f -- "$watcher_file" 2>/dev/null || true
 
     # ==========================================================================
-    # PHƯƠNG ÁN 2 dự phòng: GRACEFUL RESTART LSAPI WORKERS
-    # Chạy khi Phương án 1 thất bại HOẶC bồi thêm SIGUSR1 để ép toàn bộ children
-    # workers đồng bộ OPcache mới ngay lập tức (Zero-Downtime)
-		#Nó vẫn tiếp tục phục vụ nốt các HTTP request đang xử lý dang dở cho đến khi hoàn tất 100%.
-		#Sau khi hoàn thành xong các request cũ, tiến trình tự động giải phóng và tái sinh (respawn) tiến trình mới với mã nguồn và RAM hoàn toàn sạch sẽ.
+    # PHƯƠNG ÁN 2 dự phòng & đồng bộ đa worker: GRACEFUL STOP LSAPI WORKERS
+    # Chạy khi Phương án 1 thất bại HOẶC đồng bộ toàn bộ các worker LSPHP trên
+    # máy chủ đa nhân (httpdWorkers > 1). Dùng SIGTERM chuẩn LiteSpeed LSAPI:
+    # hoàn tất nốt request đang xử lý, đóng socket sạch và OLS tự respawn tức thì
+    # (~50ms, Zero-Downtime, tránh lỗi treo kết nối 8s+ của SIGUSR1 trên LSAPI).
     # ==========================================================================
     if (( curl_ok == 0 )) || [[ -n "${User_name_vhost:-}" ]]; then
         if [[ -n "${User_name_vhost:-}" ]]; then
-            pkill -USR1 -U "$User_name_vhost" -x lsphp 2>/dev/null || true
-            pkill -USR1 -U "$User_name_vhost" -f "lsphp" 2>/dev/null || true
+            pkill -TERM -U "$User_name_vhost" -x lsphp 2>/dev/null \
+                || pkill -TERM -U "$User_name_vhost" -f "lsphp" 2>/dev/null || true
         fi
     fi
 

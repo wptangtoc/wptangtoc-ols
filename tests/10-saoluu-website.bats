@@ -10,7 +10,8 @@ export SCRIPT_XOA="${WPTT_XOAWEBSITE_SCRIPT:-/etc/wptt/domain/wptt-xoa-website}"
 export SCRIPT_CAI_WP="${WPTT_CAI_WP_SCRIPT:-/etc/wptt/wptt-install-wordpress2}"
 export SCRIPT_DB="${WPTT_DB_SCRIPT:-/etc/wptt/db/wptt-saoluu-database}"
 export BACKUP_ROOT="/usr/local/backup-website"
-export FILE_DUNG_CHUNG="/tmp/wptt_bats_bien_dung_chung_$$.sh"
+export FILE_DUNG_CHUNG="${BATS_FILE_TMPDIR:-/tmp}/wptt_bats_saoluu_shared.sh"
+export WPTT_CONF_BAK="${BATS_FILE_TMPDIR:-/tmp}/wptt_conf_saoluu.bak"
 
 # --- HÀM VŨ KHÍ GỠ LỖI ---
 in_log_neu_loi() {
@@ -28,32 +29,47 @@ in_log_neu_loi() {
 
 setup_file() {
   export UNIT_TMP
-  UNIT_TMP="$(mktemp -d)"
+  UNIT_TMP="$(mktemp -d "${BATS_FILE_TMPDIR:-/tmp}/wptt-saoluu-unit-XXXXXX")"
 
   export TEST_DOMAIN="wptest-saoluu-$(date +%s)-$$.com"
 
-  echo "export TEST_DOMAIN=\"$TEST_DOMAIN\"" > "$FILE_DUNG_CHUNG"
+  if [[ -f /etc/wptt/.wptt.conf ]]; then
+    (umask 077 && cp -a -- /etc/wptt/.wptt.conf "$WPTT_CONF_BAK") 2>/dev/null || true
+  fi
+
+  printf 'export TEST_DOMAIN=%q\nexport UNIT_TMP=%q\n' "$TEST_DOMAIN" "$UNIT_TMP" > "$FILE_DUNG_CHUNG"
   return 0
 }
 
 teardown_file() {
-  rm -rf "${UNIT_TMP:-/tmp/dummy_wptt}" 2>/dev/null || true
-  
+  # Khôi phục nguyên trạng /etc/wptt/.wptt.conf (các test sql_gz đã sửa trực tiếp file này)
+  if [[ -n "${WPTT_CONF_BAK:-}" && -s "$WPTT_CONF_BAK" ]]; then
+    cp -f -- "$WPTT_CONF_BAK" /etc/wptt/.wptt.conf 2>/dev/null || true
+    chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+    rm -f -- "$WPTT_CONF_BAK" 2>/dev/null || true
+  fi
+
   # Dùng IF thuần túy thay cho logic phẳng để tương thích mọi bản Bash
   if [ -f "$FILE_DUNG_CHUNG" ]; then
     source "$FILE_DUNG_CHUNG" 2>/dev/null || true
-    if [ -n "$TEST_DOMAIN" ]; then
+    if [[ -n "${UNIT_TMP:-}" && -d "$UNIT_TMP" ]]; then
+      rm -rf -- "${UNIT_TMP:?}" 2>/dev/null || true
+    fi
+    if [ -n "${TEST_DOMAIN:-}" ]; then
       if [ -x "$SCRIPT_XOA" ]; then
-        cp /etc/wptt/core-functions /tmp/core-functions.bak 2>/dev/null || true
-        cat <<'EOF' > /etc/wptt/core-functions
-source /tmp/core-functions.bak
-wptt_xac_nhan() { return 0; }
-EOF
-        bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
-        mv /tmp/core-functions.bak /etc/wptt/core-functions 2>/dev/null || true
+        local core_bak="${BATS_FILE_TMPDIR:-/tmp}/core-functions-teardown.bak"
+        if [[ -s /etc/wptt/core-functions ]]; then
+          cp -f -- /etc/wptt/core-functions "$core_bak" 2>/dev/null || true
+          printf 'source %q\nwptt_xac_nhan() { return 0; }\n' "$core_bak" > /etc/wptt/core-functions
+        fi
+        printf 'y\ny\n' | CI=true bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
+        if [[ -s "$core_bak" ]]; then
+          cp -f -- "$core_bak" /etc/wptt/core-functions 2>/dev/null || true
+          rm -f -- "$core_bak" 2>/dev/null || true
+        fi
       fi
     fi
-    rm -f "$FILE_DUNG_CHUNG" 2>/dev/null || true
+    rm -f -- "$FILE_DUNG_CHUNG" 2>/dev/null || true
   fi
   return 0
 }
@@ -348,8 +364,8 @@ EOF
   [[ ! "$output" =~ "wp-content/cache/test-object.php" ]]
   [[ ! "$output" =~ "error_log" ]]
 
-  rm -f "/usr/local/lsws/$TEST_DOMAIN/html/error_log"
-  rm -rf "/usr/local/lsws/$TEST_DOMAIN/html/wp-content/cache"
+  rm -f -- "/usr/local/lsws/${TEST_DOMAIN:?}/html/error_log"
+  rm -rf -- "/usr/local/lsws/${TEST_DOMAIN:?}/html/wp-content/cache"
 }
 
 @test "Integration: Hai lệnh sao lưu đồng thời trên CÙNG domain — lệnh 2 bị chặn" {

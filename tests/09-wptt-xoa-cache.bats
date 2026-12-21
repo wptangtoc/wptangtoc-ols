@@ -20,18 +20,18 @@ setup_file() {
   fi
 
   # 1. WEBSITE 1: Full WordPress (test xóa cache thật)
-  bash /etc/wptt/domain/wptt-themwebsite "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  bash /etc/wptt/domain/wptt-themwebsite "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
   cat <<EOF >/tmp/wp-answers-cache.txt
 Website Test Cache
 admin_cache
 PassKh0_123!@#
 admin@${TEST_DOMAIN}
 EOF
-  bash /etc/wptt/wptt-install-wordpress2 "$TEST_DOMAIN" </tmp/wp-answers-cache.txt >/dev/null 2>&1 || true
+  bash /etc/wptt/wptt-install-wordpress2 "$TEST_DOMAIN" </tmp/wp-answers-cache.txt >/dev/null 2>&1 3>&- || true
   rm -f /tmp/wp-answers-cache.txt
 
   # 2. WEBSITE 2: chỉ có Vhost, KHÔNG có WordPress (test ngoại lệ)
-  bash /etc/wptt/domain/wptt-themwebsite "$TEST_NO_WP" >/dev/null 2>&1 || true
+  bash /etc/wptt/domain/wptt-themwebsite "$TEST_NO_WP" >/dev/null 2>&1 3>&- || true
 
   # Fail sớm, nói rõ nguyên nhân: tránh các test phía sau fail mơ hồ
   if [ ! -f "/usr/local/lsws/$TEST_DOMAIN/html/wp-load.php" ] || [ ! -f "/usr/local/lsws/$TEST_DOMAIN/html/wp-config.php" ]; then
@@ -52,8 +52,8 @@ teardown_file() {
   if [ -f "/tmp/wptt-wp-cli.bak" ]; then
     cp -p /tmp/wptt-wp-cli.bak /usr/local/bin/wp && rm -f /tmp/wptt-wp-cli.bak
   fi
-  bash /etc/wptt/domain/wptt-xoa-website "test-cache-ols.com" >/dev/null 2>&1 || true
-  bash /etc/wptt/domain/wptt-xoa-website "no-wp-cache.com" >/dev/null 2>&1 || true
+  printf 'y\ny\n' | CI=true bash /etc/wptt/domain/wptt-xoa-website "test-cache-ols.com" >/dev/null 2>&1 3>&- || true
+  printf 'y\ny\n' | CI=true bash /etc/wptt/domain/wptt-xoa-website "no-wp-cache.com" >/dev/null 2>&1 3>&- || true
 }
 
 # =================================================================
@@ -91,9 +91,13 @@ EOF
 }
 
 teardown() {
-  # Luôn phục hồi WP-CLI thật, kể cả khi test fail giữa chừng
+  # Luôn phục hồi WP-CLI thật và plugin_dir nếu bị tạm đổi tên, kể cả khi test fail giữa chừng
   if [ -f "$WP_BAK" ]; then
     cp -p "$WP_BAK" "$WP_BIN" && rm -f "$WP_BAK"
+  fi
+  local plugin_dir="/usr/local/lsws/${TEST_DOMAIN}/html/wp-content/plugins/litespeed-cache"
+  if [[ -d "${plugin_dir}.off" && ! -d "$plugin_dir" ]]; then
+    mv "${plugin_dir}.off" "$plugin_dir" 2>/dev/null || true
   fi
   rm -f "$SCRIPT_TEST" "$SCRIPT_CHILD" "$CALL_LOG" "$WP_MOCK_LOG" 2>/dev/null || true
 }

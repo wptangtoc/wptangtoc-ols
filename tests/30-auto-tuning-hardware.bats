@@ -7,46 +7,47 @@
 setup_file() {
   export SCRIPT_TUNE="/etc/wptt/cau-hinh/wptt-auto-tune"
   export RAM_CACHE_FILE="/etc/wptt/.ram_hien_tai"
-  export BACKUP_DIR="/tmp/wptt-tune-backup-$(date +%s)"
-  
-  mkdir -p "$BACKUP_DIR"
+  export BACKUP_DIR
+  BACKUP_DIR="$(mktemp -d "${BATS_FILE_TMPDIR:-/tmp}/wptt-tune-backup-XXXXXX")"
 
   # 1. Sao lưu cấu hình RAM hiện tại
   if [[ -f "$RAM_CACHE_FILE" ]]; then
-      cp "$RAM_CACHE_FILE" "$BACKUP_DIR/ram_hien_tai.bak"
+      cp -f -- "$RAM_CACHE_FILE" "$BACKUP_DIR/ram_hien_tai.bak"
   fi
 
   # 2. Sao lưu cấu hình OLS
-  cp -f /usr/local/lsws/conf/httpd_config.conf "$BACKUP_DIR/" 2>/dev/null || true
-  cp -rf /usr/local/lsws/conf/vhosts "$BACKUP_DIR/" 2>/dev/null || true
+  cp -f -- /usr/local/lsws/conf/httpd_config.conf "$BACKUP_DIR/" 2>/dev/null || true
+  cp -rf -- /usr/local/lsws/conf/vhosts "$BACKUP_DIR/" 2>/dev/null || true
 
-  # 3. Sao lưu cấu hình MariaDB (Tự động nhận diện Ubuntu/RHEL)
-  if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+  # 3. Sao lưu cấu hình MariaDB (Tự động nhận diện Ubuntu/Debian vs RHEL)
+  if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
       export DB_CONF="/etc/mysql/my.cnf"
   else
       export DB_CONF="/etc/my.cnf.d/server.cnf"
   fi
-  cp -f "$DB_CONF" "$BACKUP_DIR/db.cnf.bak" 2>/dev/null || true
+  cp -f -- "$DB_CONF" "$BACKUP_DIR/db.cnf.bak" 2>/dev/null || true
 }
 
 teardown_file() {
   # 1. Khôi phục nguyên trạng để không ảnh hưởng hệ thống
-  cp -f "$BACKUP_DIR/httpd_config.conf" /usr/local/lsws/conf/ 2>/dev/null || true
-  cp -rf "$BACKUP_DIR/vhosts" /usr/local/lsws/conf/ 2>/dev/null || true
-  
-  if [[ -f "$BACKUP_DIR/db.cnf.bak" ]]; then
-      cp -f "$BACKUP_DIR/db.cnf.bak" "$DB_CONF" 2>/dev/null || true
+  if [[ -n "${BACKUP_DIR:-}" && -d "$BACKUP_DIR" ]]; then
+      cp -f -- "$BACKUP_DIR/httpd_config.conf" /usr/local/lsws/conf/ 2>/dev/null || true
+      cp -rf -- "$BACKUP_DIR/vhosts" /usr/local/lsws/conf/ 2>/dev/null || true
+      
+      if [[ -f "$BACKUP_DIR/db.cnf.bak" ]]; then
+          cp -f -- "$BACKUP_DIR/db.cnf.bak" "$DB_CONF" 2>/dev/null || true
+      fi
+
+      if [[ -f "$BACKUP_DIR/ram_hien_tai.bak" ]]; then
+          cp -f -- "$BACKUP_DIR/ram_hien_tai.bak" "$RAM_CACHE_FILE"
+      fi
+
+      rm -rf -- "${BACKUP_DIR:?}"
   fi
 
-  if [[ -f "$BACKUP_DIR/ram_hien_tai.bak" ]]; then
-      cp "$BACKUP_DIR/ram_hien_tai.bak" "$RAM_CACHE_FILE"
-  fi
-
-  rm -rf "$BACKUP_DIR"
-
-  # 2. Restart lại dịch vụ với cấu hình gốc
-  systemctl restart mariadb >/dev/null 2>&1 || systemctl restart mysql >/dev/null 2>&1 || true
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+  # 2. Restart lại dịch vụ với cấu hình gốc (đóng FD 3 chống treo BATS)
+  systemctl restart mariadb >/dev/null 2>&1 3>&- || systemctl restart mysql >/dev/null 2>&1 3>&- || true
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
 }
 
 # --- HÀM GỠ LỖI ---
@@ -151,7 +152,7 @@ in_log_neu_loi() {
 }
 
 @test "AutoTune: Cấu hình ZRAM được tạo thành công dựa theo Hệ Điều Hành" {
-  if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+  if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
     if [[ ! -f "/etc/default/zramswap" ]]; then
       {
         echo "=== DEBUG ZRAM UBUNTU ==="

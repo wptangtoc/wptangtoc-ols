@@ -3,10 +3,26 @@
 setup() {
   export CI="true"
   export SCRIPT_GOC="/etc/wptt/wptt-phanquyen"
-  export SCRIPT_TEST="/tmp/wptt-phanquyen-test.sh"
+  export SCRIPT_TEST="${BATS_TEST_TMPDIR:-/tmp}/wptt-phanquyen-test.sh"
+  export PQ_TEST_DOMAIN="github.wptangtoc.com"
+  if [[ ! -d "/usr/local/lsws/${PQ_TEST_DOMAIN}/html" ]]; then
+    local conf dom
+    shopt -s nullglob
+    for conf in /etc/wptt/vhost/.*.conf; do
+      dom="$(basename -- "$conf")"
+      dom="${dom#.}"
+      dom="${dom%.conf}"
+      if [[ -n "$dom" && -d "/usr/local/lsws/${dom}/html" ]]; then
+        PQ_TEST_DOMAIN="$dom"
+        break
+      fi
+    done
+    shopt -u nullglob
+  fi
+  export PQ_TEST_DOCROOT="/usr/local/lsws/${PQ_TEST_DOMAIN}/html"
   
   # 1. TẠO FILE NHÁP VÀ CHỐT CHẶN BASH GOTCHA
-  cp "$SCRIPT_GOC" "$SCRIPT_TEST"
+  cp -f -- "$SCRIPT_GOC" "$SCRIPT_TEST"
   echo "exit 0" >> "$SCRIPT_TEST"
   chmod +x "$SCRIPT_TEST" || true
   
@@ -20,12 +36,15 @@ setup() {
 }
 
 teardown() {
-  # Dọn dẹp chiến trường
-  rm -f "$SCRIPT_TEST" 2>/dev/null || true
-  rm -rf "/usr/local/lsws/test-pq-normal.com" 2>/dev/null || true
-  rm -rf "/usr/local/lsws/test-pq-lockdown.com" 2>/dev/null || true
-  rm -f "/etc/wptt/vhost/.test-pq-normal.com.conf" 2>/dev/null || true
-  rm -f "/etc/wptt/vhost/.test-pq-lockdown.com.conf" 2>/dev/null || true
+  # Dọn dẹp chiến trường (kể cả khi test fail giữa chừng -> không để sót file 777/root trong docroot thật)
+  rm -f -- "${SCRIPT_TEST:-}" 2>/dev/null || true
+  if [[ -n "${PQ_TEST_DOCROOT:-}" && -d "$PQ_TEST_DOCROOT" ]]; then
+    rm -rf -- "${PQ_TEST_DOCROOT:?}/index_test_bats.php" "${PQ_TEST_DOCROOT:?}/dir_test_bats" 2>/dev/null || true
+  fi
+  rm -rf -- "/usr/local/lsws/test-pq-normal.com" 2>/dev/null || true
+  rm -rf -- "/usr/local/lsws/test-pq-lockdown.com" 2>/dev/null || true
+  rm -f -- "/etc/wptt/vhost/.test-pq-normal.com.conf" 2>/dev/null || true
+  rm -f -- "/etc/wptt/vhost/.test-pq-lockdown.com.conf" 2>/dev/null || true
 }
 
 # --- HÀM VŨ KHÍ GỠ LỖI ---
@@ -49,8 +68,8 @@ in_log_neu_loi() {
 
 
 @test "Integration: Phân quyền Website đơn lẻ và xác minh tính chính xác (github.wptangtoc.com)" {
-  local domain="github.wptangtoc.com"
-  local doc_root="/usr/local/lsws/$domain/html"
+  local domain="$PQ_TEST_DOMAIN"
+  local doc_root="$PQ_TEST_DOCROOT"
 
   # Bỏ qua test nếu domain chưa được tạo (Tránh gây lỗi trên môi trường CI trắng)
   if [ ! -d "$doc_root" ]; then
@@ -101,8 +120,8 @@ in_log_neu_loi() {
   new_dir_perm=$(stat -c '%a' "$test_dir")
   [ "$new_dir_perm" == "755" ]
 
-  # 4. DỌN DẸP
-  rm -rf "$test_file" "$test_dir"
+  # 4. DỌN DẸP (teardown cũng đã bọc lưới an toàn nếu fail sớm)
+  rm -rf -- "${test_file:?}" "${test_dir:?}"
 }
 
 @test "Integration: Test vòng lặp Tất cả website phân quyền toàn bộ" {
