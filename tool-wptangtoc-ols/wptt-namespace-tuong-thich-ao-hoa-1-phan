@@ -8,10 +8,37 @@
 # - Riêng workerUser lswrkr dùng setuid/setgid chuẩn Linux nên vẫn giữ nguyên trên mọi loại ảo hóa.
 # Tắt namespace và workerVault của OpenLiteSpeed trên ảo hóa 1 phần (LXC, LXD, Incus, OpenVZ, Docker).
 # Không dùng trap và không bật set -e toàn cục để an toàn cả khi source lẫn khi chạy trực tiếp.
+# tương thích fix lỗi: al8 namespace + workerVault Dọn symlink rác crypto-policies, tránh báo lỗi [ERROR] [3775] [Worker vault] line 40: special file, directory symlink or nested filesystem '/etc/crypto-policies/back-ends/.config' note: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.8_release_notes/bug-fixes
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   set -uo pipefail
 fi
+
+
+#fix lỗi trên al8, lỗi này al9 và 10 đã fix sẵn rồi tương thích namespace + workerVault
+wptt_fix_crypto_policies_symlink() {
+  local target="/etc/crypto-policies/back-ends/.config"
+  local readlink_bin unlink_bin link_dest
+
+  # Chỉ xử lý khi tồn tại đúng symlink trỏ tới thư mục (thoát ngay 0 subshell trên máy sạch/Ubuntu)
+  [[ -L "$target" && -d "$target" ]] || return 0
+
+  readlink_bin="$(command -v readlink 2>/dev/null || true)"
+  unlink_bin="$(command -v unlink 2>/dev/null || true)"
+  [[ -n "$readlink_bin" && -n "$unlink_bin" ]] || return 0
+
+  link_dest="$("$readlink_bin" -- "$target" 2>/dev/null || true)"
+  case "$link_dest" in
+    /usr/share/crypto-policies/*)
+      if ! "$unlink_bin" -- "$target"; then
+        printf '[ERROR] Không thể gỡ symlink lỗi: %s\n' "$target" >&2
+        return 1
+      fi
+      ;;
+  esac
+
+  return 0
+}
 
 wptt_is_partial_virt() {
   local virt_type="unknown"
@@ -71,6 +98,9 @@ wptt_disable_ols_container_isolation() {
     printf '[ERROR] Cần quyền root để cập nhật %s\n' "$conf_file" >&2
     return 1
   fi
+
+	# Dọn symlink rác crypto-policies (RHEL/AlmaLinux 8 cũ) trước khi thoát sớm trên KVM/Dedicated
+  wptt_fix_crypto_policies_symlink || true
 
   [[ -e "$conf_file" ]] || return 0
   if [[ ! -f "$conf_file" || -L "$conf_file" || ! -s "$conf_file" ]]; then
