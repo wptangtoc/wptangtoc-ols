@@ -1,3 +1,22 @@
+## 🚀 Phiên bản 8.5.1.5
+
+# WPTangToc OLS v8.5.1.5
+
+### 🐛 Sửa lỗi
+- **Tương thích ghi log trên OpenLiteSpeed 1.9.6:** Khắc phục lỗi khi bật/tắt ghi log với tiến trình `workerUser lswrkr`, giúp quản trị viên kiểm soát nhật ký máy chủ chính xác và ổn định hơn.
+
+### 🛠️ Tối ưu hệ thống
+- **Cài đặt và gia hạn SSL ổn định hơn:** Nâng cao độ tin cậy cho quy trình cấp mới, gia hạn SSL và cải tiến tích hợp Cloudflare DNS API, giảm thiểu lỗi phát sinh khi xác thực tự động.
+- **Cải tiến xóa Object Cache WordPress:** Tối ưu cơ chế dọn dẹp bộ nhớ đệm đối tượng, giúp làm mới dữ liệu website nhanh chóng và chính xác hơn.
+- **Tăng cường độ ổn định hệ thống:** Tinh chỉnh tổng thể giúp máy chủ vận hành mượt mà và đáng tin cậy hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.4
 
 ## WPTangToc OLS v8.5.1.4
