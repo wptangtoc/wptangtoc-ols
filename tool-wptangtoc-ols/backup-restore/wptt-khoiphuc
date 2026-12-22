@@ -134,9 +134,9 @@ echo -e "${C_CYAN}├───────────────────�
 i=1
 for val in "${selects[@]}"; do
   if [[ -f "/usr/local/backup-website/$NAME/$val" ]]; then
-    fsize=$(du -sh "/usr/local/backup-website/$NAME/$val" 2>/dev/null | cut -f1)
+    fsize=$(du -sh --apparent-size "/usr/local/backup-website/$NAME/$val" 2>/dev/null | cut -f1)
   else
-    fsize=$(du -sh "/usr/local/lsws/$NAME/backup-website/$val" 2>/dev/null | cut -f1)
+    fsize=$(du -sh --apparent-size "/usr/local/lsws/$NAME/backup-website/$val" 2>/dev/null | cut -f1)
   fi
 
   item_row=$(printf "  ${C_CYAN}%3d)${C_RESET} [${C_GREEN}%-7s${C_RESET}] ${C_BOLD_WHITE}%s${C_RESET}" "$i" "${fsize:-???}" "$val")
@@ -150,8 +150,8 @@ echo -e "${C_CYAN}╰───────────────────�
 
 while true; do
   echo -en "${C_CYAN}Nhập số thứ tự file Mã nguồn cần khôi phục (1-${#selects[@]}) [0=Thoát]: ${C_RESET}"
-  read -r REPLY
-  [[ "$REPLY" == "0" || -z "$REPLY" ]] && exec /etc/wptt/wptt-backup-restore-main 1
+  read -r REPLY || wptt_quay_ve_menu "${1:-}" 0
+  [[ "$REPLY" == "0" || -z "$REPLY" ]] && wptt_quay_ve_menu "${1:-}" 0
   if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#selects[@]} ]; then
     idx=$((REPLY - 1))
     file="${selects[$idx]}"
@@ -232,9 +232,9 @@ echo -e "${C_CYAN}├───────────────────�
 i=1
 for val in "${selects_db[@]}"; do
   if [[ -f "/usr/local/backup-website/$NAME/$val" ]]; then
-    fsize=$(du -sh "/usr/local/backup-website/$NAME/$val" 2>/dev/null | cut -f1)
+    fsize=$(du -sh --apparent-size "/usr/local/backup-website/$NAME/$val" 2>/dev/null | cut -f1)
   else
-    fsize=$(du -sh "/usr/local/lsws/$NAME/backup-website/$val" 2>/dev/null | cut -f1)
+    fsize=$(du -sh --apparent-size "/usr/local/lsws/$NAME/backup-website/$val" 2>/dev/null | cut -f1)
   fi
 
   item_row=$(printf "  ${C_CYAN}%3d)${C_RESET} [${C_GREEN}%-7s${C_RESET}] ${C_BOLD_WHITE}%s${C_RESET}" "$i" "${fsize:-???}" "$val")
@@ -248,8 +248,8 @@ echo -e "${C_CYAN}╰───────────────────�
 
 while true; do
   echo -en "${C_CYAN}Nhập số thứ tự file Database cần khôi phục (1-${#selects_db[@]}) [0=Thoát]: ${C_RESET}"
-  read -r REPLY
-  [[ "$REPLY" == "0" || -z "$REPLY" ]] && exec /etc/wptt/wptt-backup-restore-main 1
+  read -r REPLY || wptt_quay_ve_menu "${1:-}" 0
+  [[ "$REPLY" == "0" || -z "$REPLY" ]] && wptt_quay_ve_menu "${1:-}" 0
   if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#selects_db[@]} ]; then
     idx=$((REPLY - 1))
     filesql="${selects_db[$idx]}"
@@ -286,8 +286,9 @@ if [[ -f "/usr/local/backup-website/$NAME/$filesql" && -f "/usr/local/lsws/$NAME
   done
 fi
 
-check_file_error=$(du -c "$duong_dan_thu_path_sql" | awk '{print $1}' | sed '1d')
-if ((${check_file_error:-0} < 3)); then
+# Đo kích thước byte thực (apparent size) thay vì du block để chính xác 100% trên ZFS/Btrfs/XFS
+check_file_bytes=$(stat -c '%s' -- "$duong_dan_thu_path_sql" 2>/dev/null || echo 0)
+if ((${check_file_bytes:-0} < 3072)); then
   echo -e "\n${C_RED}❌ Lỗi: File $filesql quá nhỏ (Dưới 3KB), có thể bị lỗi corrupt!${C_RESET}"
   echo "Vui lòng lựa chọn file Database backup khác."
   sleep 3
@@ -320,6 +321,33 @@ elif [[ "$duong_dan_thu_path_sql" == *".sql" ]]; then
   if ! head -c 65536 "$duong_dan_thu_path_sql" | grep -qaiE 'CREATE TABLE|INSERT INTO|DROP TABLE|MariaDB dump|MySQL dump|/\*!'; then
     _runloi "File SQL bị hỏng cấu trúc (Corrupt)!"
     rm -f "${TEMP_CNF_ROOT:-}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+fi
+
+# CHỐT CHẶN BẢO MẬT MÃ NGUỒN (Pre-flight TRƯỚC khi động vào Database để tránh lệch pha DB/Code)
+if [[ "$duong_dan_thu_muc_ma_nguon" == *".zip" ]]; then
+  if command -v unzip &>/dev/null && ! unzip -t "$duong_dan_thu_muc_ma_nguon" >/dev/null 2>&1; then
+    _runloi "File ZIP mã nguồn bị hỏng cấu trúc (Corrupt)!"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+elif [[ "$duong_dan_thu_muc_ma_nguon" == *".tar.zst" ]]; then
+  if ! command -v zstd &>/dev/null; then
+    if command -v dnf &>/dev/null; then
+      dnf install zstd -y -q >/dev/null 2>&1
+    elif command -v yum &>/dev/null; then
+      yum install zstd -y -q >/dev/null 2>&1
+    elif command -v apt-get &>/dev/null; then
+      apt-get update -q >/dev/null 2>&1 && apt-get install zstd -y -qq >/dev/null 2>&1
+    fi
+  fi
+  if ! zstd -t "$duong_dan_thu_muc_ma_nguon" >/dev/null 2>&1 || ! tar --use-compress-program="zstd" -tf "$duong_dan_thu_muc_ma_nguon" >/dev/null 2>&1; then
+    _runloi "File TAR.ZST mã nguồn bị hỏng cấu trúc (Corrupt)!"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+elif [[ "$duong_dan_thu_muc_ma_nguon" == *".tar.gz" ]]; then
+  if ! gzip -t "$duong_dan_thu_muc_ma_nguon" >/dev/null 2>&1 || ! tar -tzf "$duong_dan_thu_muc_ma_nguon" >/dev/null 2>&1; then
+    _runloi "File TAR.GZ mã nguồn bị hỏng cấu trúc (Corrupt)!"
     wptt_quay_ve_menu "${1:-}" 1
   fi
 fi
@@ -756,6 +784,9 @@ except Exception:
     else
       _runloi "Giải nén mã nguồn website $NAME"
       echo -e "${C_RED:-}Lỗi giải nén! Mất index.php. Đã hủy thao tác để bảo vệ mã nguồn gốc.${C_RESET:-}"
+      if [[ -n "${bao_tri_restore_atomic:-}" && -f "/usr/local/lsws/$NAME/html/.maintenance" ]]; then
+        rm -f "/usr/local/lsws/$NAME/html/.maintenance"
+      fi
       rm -rf "$THU_MUC_TAM"
       flock -u 200
       exec 200>&-
@@ -767,6 +798,9 @@ except Exception:
     if command -v pv &>/dev/null; then echo -en "\033[1A\033[2K\033[1A\r"; fi
     _runloi "Giải nén mã nguồn website $NAME"
     echo -e "${C_RED:-}Lỗi giải nén (Data Integrity)! File backup bị hỏng.${C_RESET:-}"
+    if [[ -n "${bao_tri_restore_atomic:-}" && -f "/usr/local/lsws/$NAME/html/.maintenance" ]]; then
+      rm -f "/usr/local/lsws/$NAME/html/.maintenance"
+    fi
     rm -rf "$THU_MUC_TAM"
     flock -u 200
     exec 200>&-
