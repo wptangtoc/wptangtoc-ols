@@ -27,7 +27,7 @@ load 'helpers/wptt_test_helper'
 
 THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
 XOA_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
-DB_PASS_SCRIPT="/etc/wptt/db/wptt-thay-doi-passwd-database"
+DB_ROTATE_SCRIPT="/etc/wptt/db/wptt-thay-doi-passwd-database"
 DB_CONNECT_SCRIPT="/etc/wptt/db/wptt-ket-noi"
 DB_BACKUP_SCRIPT="/etc/wptt/db/wptt-saoluu-database"
 DB_IMPORT_SCRIPT="/etc/wptt/db/wptt-nhapdatabase"
@@ -415,7 +415,7 @@ setup() {
   idx_b="$(_find_tenmien_index "$DOM_B")"
   [[ "$idx_b" =~ ^[0-9]+$ ]]
 
-  run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_PASS_SCRIPT" "$idx_b"
+  run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_ROTATE_SCRIPT" "$idx_b"
   wptt_assert_status 0
   wptt_assert_output_contains "HOÀN TẤT THAY ĐỔI MẬT KHẨU DATABASE"
 
