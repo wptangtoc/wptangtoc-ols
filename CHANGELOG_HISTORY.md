@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.5.1.4
+
+## WPTangToc OLS v8.5.1.4
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến trải nghiệm người dùng (UX):** Tinh chỉnh thao tác quản trị giúp sử dụng trực quan, thuận tiện và dễ nắm bắt hơn.
+- **Tối ưu cơ chế xóa cache:** Cải thiện hiệu quả làm mới bộ nhớ đệm, giúp quản trị viên cập nhật thay đổi trên website nhanh chóng hơn.
+- **Cải tiến IP Block Scan:** Nâng cao hiệu quả rà soát và chặn các địa chỉ IP bất thường, góp phần tăng cường lớp bảo vệ cho máy chủ.
+- **Nâng cao độ ổn định hệ thống:** Hoàn thiện khả năng vận hành giúp máy chủ hoạt động ổn định và tin cậy hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.3
 
 ## WPTangToc OLS 8.5.1.3
