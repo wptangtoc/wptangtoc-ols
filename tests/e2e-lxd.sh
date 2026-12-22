@@ -168,6 +168,10 @@ fi
 if [[ -d "$dest/tmp" ]]; then
   chmod 700 -- "$dest/tmp"
 fi
+if [[ -f "$dest/wptt" ]]; then
+  /bin/cp -f --remove-destination -- "$dest/wptt" /usr/bin/wptt
+  /bin/chmod 700 -- /usr/bin/wptt
+fi
 EOF
 }
 

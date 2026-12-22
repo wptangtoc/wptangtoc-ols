@@ -16,7 +16,7 @@ EOF
 
 . /etc/wptt/echo-color
 
-NAME=$1
+NAME="${1:-}"
 if [[ "$NAME" == "98" ]]; then
   NAME=""
 fi
@@ -37,15 +37,15 @@ SOCKET_PATH=""
 
 if systemctl is-active --quiet valkey 2>/dev/null || systemctl is-active --quiet valkey-server 2>/dev/null; then
   ACTIVE_CACHE="Valkey"
-  CLI_TOOL="valkey-cli"
+  CLI_TOOL="$(command -v valkey-cli 2>/dev/null || command -v redis-cli 2>/dev/null || printf 'valkey-cli')"
   SOCKET_PATH="/var/run/valkey/valkey.sock"
 elif systemctl is-active --quiet keydb 2>/dev/null || systemctl is-active --quiet keydb-server 2>/dev/null; then
   ACTIVE_CACHE="KeyDB"
-  CLI_TOOL="keydb-cli"
+  CLI_TOOL="$(command -v keydb-cli 2>/dev/null || command -v redis-cli 2>/dev/null || printf 'keydb-cli')"
   SOCKET_PATH="/var/run/keydb/keydb.sock"
 elif systemctl is-active --quiet redis 2>/dev/null || systemctl is-active --quiet redis-server 2>/dev/null; then
   ACTIVE_CACHE="Redis"
-  CLI_TOOL="redis-cli"
+  CLI_TOOL="$(command -v redis-cli 2>/dev/null || printf 'redis-cli')"
   SOCKET_PATH="/var/run/redis/redis.sock"
 fi
 
@@ -112,16 +112,14 @@ fi
   echo ""
 
   # Kiểm tra sống còn trước khi nổ bom (Gọi qua hàm bọc để vượt ải Mật khẩu)
-  if [ "$(cache_exec ping 2>/dev/null | tr -d '\r')" = "PONG" ]; then
-    _runing "Xoá toàn bộ bộ nhớ Cache $ACTIVE_CACHE"
-    
-    # Kích nổ bom hạt nhân dọn sạch RAM bằng quyền Master
-    cache_exec flushall >/dev/null 2>&1
-    
-    _rundone "Xoá toàn bộ bộ nhớ Cache $ACTIVE_CACHE"
+  task_flush_all="Xoá toàn bộ bộ nhớ Cache $ACTIVE_CACHE"
+  _runing "$task_flush_all"
+  if [[ "$(cache_exec ping 2>/dev/null | tr -d '\r')" == "PONG" ]] && cache_exec flushall >/dev/null 2>&1; then
+    _rundone "$task_flush_all"
     wptt_quay_ve_menu "${1:-}" 0
   else
-    _runloi "Dịch vụ $ACTIVE_CACHE không phản hồi hoặc Mật khẩu Master bị sai"
+    _runloi "$task_flush_all"
+    echo -e "${C_RED}Dịch vụ $ACTIVE_CACHE không phản hồi hoặc Mật khẩu Master bị sai.${C_RESET}"
     wptt_quay_ve_menu "${1:-}" 1 "enter"
   fi
 fi
@@ -135,28 +133,41 @@ fi
 # 4. NHÁNH THỰC THI ĐỘC LẬP (MỘT WEBSITE) => DÙNG WP-CLI BẮN TỈA
 # ==============================================================================
 # Đảm bảo Engine vẫn sống trước khi gọi WP-CLI
-if [ "$(cache_exec ping 2>/dev/null | tr -d '\r')" != "PONG" ]; then
+if [[ "$(cache_exec ping 2>/dev/null | tr -d '\r')" != "PONG" ]]; then
   echo -e "\n${C_RED}Dịch vụ $ACTIVE_CACHE không phản hồi. Vui lòng kiểm tra lại.${C_RESET}"
   sleep 2
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
-_runing "Xoá Object Cache cho $NAME"
+task_flush_site="Xoá Object Cache cho $NAME"
+_runing "$task_flush_site"
 
-wptt_load_vhost_conf "$NAME" 2>/dev/null
-. /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null
-WP_PATH="/usr/local/lsws/$NAME/html"
-
-# Bắn tỉa độc lập qua WP-CLI (WP tự lấy thông tin kết nối từ wp-config.php)
-WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp )
-"${WP_EXEC[@]}" cache flush --path="$WP_PATH" >/dev/null 2>&1
-if [ $? -eq 0 ]; then
-	_rundone "Xoá Object Cache cho $NAME"
-else
-	_runloi "Xoá Object Cache cho $NAME"
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == *".."* || "$NAME" == -* ]]; then
+  _runloi "$task_flush_site"
+  wptt_quay_ve_menu "${1:-}" 1
 fi
 
-check_menu_wptangtoc_active=$1
+wptt_load_vhost_conf "$NAME" 2>/dev/null || true
+# shellcheck source=/dev/null
+. /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null || true
+WP_PATH="/usr/local/lsws/$NAME/html"
+PHP_BIN="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi:-}/bin/php"
+
+if [[ -z "${User_name_vhost:-}" || ! -x "$PHP_BIN" || ! -f "$WP_PATH/wp-config.php" ]]; then
+  _runloi "$task_flush_site"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+# Bắn tỉa độc lập qua WP-CLI (WP tự lấy thông tin kết nối từ wp-config.php)
+WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- "$PHP_BIN" /usr/local/bin/wp )
+if "${WP_EXEC[@]}" cache flush --path="$WP_PATH" >/dev/null 2>&1; then
+  _rundone "$task_flush_site"
+else
+  _runloi "$task_flush_site"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+check_menu_wptangtoc_active="${1:-}"
 if [[ "$check_menu_wptangtoc_active" == "98" ]]; then
   exec /etc/wptt/wptt-cache-main 1
 fi

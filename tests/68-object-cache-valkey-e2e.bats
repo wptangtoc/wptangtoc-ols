@@ -1,0 +1,981 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Real End-to-End Test Suite:
+#   Valkey Object Cache + WordPress Multi-Site Isolation & Lifecycle
+# ==============================================================================
+# Phân tầng : Tier 2 (Live VPS E2E - AlmaLinux / Rocky / RHEL / Ubuntu / Debian)
+# Đối tượng :
+#   - /etc/wptt/cache/wptt-redis-valkey-keydb (Cài đặt & Gỡ bỏ Valkey, ACL, Runtime)
+#   - /etc/wptt/domain/wptt-themwebsite (Cấp phát tự động ACL User + DB ID cô lập)
+#   - /usr/bin/wptt (wp-redis2 / rm-wp-redis2)
+#   - /etc/wptt/cache/wptt-xoa-cache-redis-valkey-keydb (Xóa cache 1 site & toàn server)
+# Trọng tâm :
+#   1. Cài đặt Valkey thật (Unix Socket, port 0, users.acl 600, tmpfiles 0755, PhpRedis)
+#   2. Tạo 2 site WordPress thật (siteA, siteB) -> ACL user/pass/db_id tách biệt hoàn toàn
+#   3. Bật Object Cache cho cả 2 site qua `wptt wp-redis2` -> kiểm chứng HIT thực qua PHP process mới
+#   4. Kiểm chứng cô lập chéo: siteB không đọc được key/transient của siteA, ghi trùng tên không đè
+#   5. Kiểm chứng cô lập flush (WP + Valkey DB): `wp cache flush` & `wptt-xoa-cache-redis-valkey-keydb`
+#      cho 1 site (kèm case sửa trực tiếp MariaDB wp_options -> xóa cache nạp giá trị mới + DBSIZE=0)
+#      -> siteA còn nguyên; `"Tất cả website"` (FlushAll) dọn sạch mọi DB; chặn input sai/thoát 0 an toàn
+#   6. Kiểm chứng restart Valkey giữ nguyên ACL/socket & Auto-Healing khi mất /run/valkey
+#   7. Tắt Object Cache trên siteA (`wptt rm-wp-redis2`) -> dọn sạch object-cache.php + WP_REDIS_*,
+#      siteA vẫn HTTP 200 và siteB vẫn HIT bình thường
+#   8. Tắt connector trên siteB rồi gỡ hẳn Valkey Engine -> dọn sạch engine/ACL, cả siteA & siteB HTTP 200
+# ==============================================================================
+
+load 'helpers/wptt_test_helper'
+
+CACHE_ENGINE_SCRIPT="/etc/wptt/cache/wptt-redis-valkey-keydb"
+FLUSH_SCRIPT="/etc/wptt/cache/wptt-xoa-cache-redis-valkey-keydb"
+THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
+XOA_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
+WPTT_CLI="/usr/bin/wptt"
+
+DOM_A="oc-site-a.test"
+DOM_B="oc-site-b.test"
+CACHE_ENGINE_SOCK="/var/run/valkey/valkey.sock"
+STATE_DIR="/tmp/wptt-valkey-e2e-state"
+ORIG_HAD_ENGINE="${STATE_DIR}/orig-had-engine"
+BLOGNAME_DIRTY_FLAG="${STATE_DIR}/blogname-dirty-b"
+
+# ==============================================================================
+# CÁC HÀM PHỤ TRỢ E2E THẬT
+# ==============================================================================
+
+# Đóng toàn bộ FD > 2 trong subshell riêng mà giữ nguyên stdout/stderr
+_run_close_extra_fds() {
+  (
+    local _fd_path="" _fd=""
+    local -a _extra_fds=()
+    for _fd_path in /proc/self/fd/*; do
+      _fd="${_fd_path##*/}"
+      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
+        _extra_fds+=("$_fd")
+      fi
+    done
+    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
+      if [[ -e "/proc/self/fd/${_fd}" ]]; then
+        exec {_fd}>&-
+      fi
+    done
+    exec "$@"
+  )
+}
+
+_detect_valkey_unit() {
+  if systemctl list-unit-files valkey-server.service 2>/dev/null | grep -q '^valkey-server\.service'; then
+    printf 'valkey-server'
+  else
+    printf 'valkey'
+  fi
+}
+
+_detect_valkey_cli() {
+  command -v valkey-cli 2>/dev/null || command -v redis-cli 2>/dev/null
+}
+
+_valkey_dbsize() {
+  local db_num="$1"
+  local master_auth="" cli_bin=""
+  master_auth="$(_get_master_auth)"
+  cli_bin="$(_detect_valkey_cli)"
+  REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_num" DBSIZE 2>/dev/null | tr -d '\r\n'
+}
+
+_wait_for_socket() {
+  local sock="$1"
+  local max_tries="${2:-40}"
+  local i=0
+  while ((i < max_tries)); do
+    [[ -S "$sock" ]] && return 0
+    sleep 0.25
+    ((i++))
+  done
+  return 1
+}
+
+_decrypt_wptt_value() {
+  local enc_val="$1"
+  bash -c '
+    . /etc/wptt/core-functions 2>/dev/null
+    wptt_giai_ma "$1"
+  ' _ "$enc_val"
+}
+
+_get_master_auth() {
+  bash -c '
+    . /etc/wptt/core-functions 2>/dev/null
+    wptt_load_main_conf 2>/dev/null
+    [[ -n "${REDIS_MASTER_PASS:-}" ]] && wptt_giai_ma "$REDIS_MASTER_PASS"
+  '
+}
+
+_read_vhost_field() {
+  local domain="$1"
+  local field="$2"
+  local conf="/etc/wptt/vhost/.${domain}.conf"
+  [[ -f "$conf" ]] || return 1
+  awk -F'=' -v k="$field" '
+    $0 ~ "^[[:space:]]*" k "=" {
+      v = substr($0, index($0, "=") + 1)
+      gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
+      out = v
+    }
+    END { if (out != "") print out }
+  ' "$conf"
+}
+
+_get_site_php_bin() {
+  local domain="$1"
+  local ver=""
+  ver="$(bash -c '
+    . /etc/wptt/php/php-cli-domain-config "$1" 2>/dev/null || true
+    printf "%s" "${phien_ban_php_domain_thuc_thi:-}"
+  ' _ "$domain")"
+  if [[ -n "$ver" && -x "/usr/local/lsws/lsphp${ver}/bin/php" ]]; then
+    printf '/usr/local/lsws/lsphp%s/bin/php' "$ver"
+    return 0
+  fi
+  local cand=""
+  for cand in /usr/local/lsws/lsphp[0-9]*/bin/php; do
+    if [[ -x "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_wp_site() {
+  local domain="$1"
+  shift
+  local user="" php_bin="" wp_root="/usr/local/lsws/${domain}/html"
+  user="$(_read_vhost_field "$domain" "User_name_vhost")"
+  php_bin="$(_get_site_php_bin "$domain")"
+  [[ -n "$user" && -x "$php_bin" && -d "$wp_root" ]] || return 1
+  /sbin/runuser -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
+}
+
+# Gửi HTTP request thật qua OpenLiteSpeed với retry ngắn để tránh nhiễu ngay sau reload OLS
+_curl_site_http() {
+  local domain="$1"
+  local expect_text="${2:-}"
+  local body_file="${STATE_DIR}/http-${domain}.body"
+  local code="" i=0
+  while ((i < 15)); do
+    code="$(curl -sS --max-time 10 -o "$body_file" -w '%{http_code}' \
+      --resolve "${domain}:80:127.0.0.1" "http://${domain}/" 2>/dev/null || true)"
+    if [[ "$code" == "200" ]]; then
+      if [[ -z "$expect_text" ]] || grep -qF "$expect_text" "$body_file" 2>/dev/null; then
+        printf '%s' "$code"
+        return 0
+      fi
+    fi
+    sleep 0.5
+    ((i++))
+  done
+  printf '%s' "${code:-000}"
+  return 1
+}
+
+# Tìm nguồn WordPress core có sẵn trên VPS để tăng tốc cài đặt (fallback sang wp core download)
+_find_local_wp_source() {
+  local cand=""
+  for cand in /usr/local/lsws/*/html; do
+    [[ -f "${cand}/wp-includes/version.php" && -f "${cand}/wp-settings.php" && -d "${cand}/wp-admin" ]] || continue
+    case "$cand" in
+      "/usr/local/lsws/${DOM_A}/html" | "/usr/local/lsws/${DOM_B}/html") continue ;;
+    esac
+    printf '%s' "$cand"
+    return 0
+  done
+  return 1
+}
+
+_provision_real_wp_site() {
+  local domain="$1"
+  local site_title="$2"
+
+  # 1. Tạo vhost + user + MariaDB database + ACL Valkey tự động bằng script thật của WPTangToc
+  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$domain" >/dev/null 2>&1
+
+  local wp_root="/usr/local/lsws/${domain}/html"
+  local user="" db_name="" db_user="" db_enc="" db_plain="" php_bin=""
+  user="$(_read_vhost_field "$domain" "User_name_vhost")"
+  db_name="$(_read_vhost_field "$domain" "DB_Name_web")"
+  db_user="$(_read_vhost_field "$domain" "DB_User_web")"
+  db_enc="$(_read_vhost_field "$domain" "DB_Password_web")"
+  db_plain="$(_decrypt_wptt_value "$db_enc")"
+  php_bin="$(_get_site_php_bin "$domain")"
+
+  [[ -n "$user" && -n "$db_name" && -n "$db_user" && -n "$db_plain" && -x "$php_bin" ]] || return 1
+
+  # Dọn index.html mẫu để WordPress chạy trực tiếp tại /
+  /bin/rm -f -- "${wp_root}/index.html" "${wp_root}/wp-config.php" "${wp_root}/wp-content/object-cache.php"
+
+  # 2. Nạp mã nguồn WordPress thật (ưu tiên sao chép core cục bộ để nhanh và ổn định mạng)
+  local local_wp=""
+  if local_wp="$(_find_local_wp_source)"; then
+    /bin/cp -a -- "${local_wp}/wp-admin" "${local_wp}/wp-includes" "${wp_root}/"
+    local f=""
+    for f in "${local_wp}"/*.php; do
+      [[ -f "$f" ]] || continue
+      [[ "$(basename -- "$f")" == "wp-config.php" ]] && continue
+      /bin/cp -a -- "$f" "${wp_root}/"
+    done
+    /bin/mkdir -p -- "${wp_root}/wp-content/plugins" "${wp_root}/wp-content/themes" "${wp_root}/wp-content/uploads"
+    if [[ -d "${local_wp}/wp-content/themes" ]]; then
+      /bin/cp -a -- "${local_wp}/wp-content/themes/." "${wp_root}/wp-content/themes/"
+    fi
+    local grp=""
+    grp="$(id -gn -- "$user" 2>/dev/null || printf '%s' "$user")"
+    /bin/chown -R "${user}:${grp}" -- "$wp_root"
+  else
+    _wp_site "$domain" core download --locale=en_US --force >/dev/null 2>&1
+  fi
+
+  # 3. Sinh wp-config.php thật và cài đặt bảng dữ liệu WordPress thật vào MariaDB
+  _wp_site "$domain" config create \
+    --dbname="$db_name" \
+    --dbuser="$db_user" \
+    --dbpass="$db_plain" \
+    --dbhost="localhost" \
+    --skip-check >/dev/null 2>&1
+
+  local admin_cred=""
+  admin_cred="Adm$(openssl rand -hex 8)!"
+  _wp_site "$domain" core install \
+    --url="http://${domain}" \
+    --title="$site_title" \
+    --admin_user="wptte2e" \
+    --admin_password="$admin_cred" \
+    --admin_email="admin@${domain}" \
+    --skip-email >/dev/null 2>&1
+
+  # Đảm bảo OLS reload vhost mới mượt mà
+  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _wp_site "$domain" core is-installed >/dev/null 2>&1
+}
+
+_cleanup_site_safe() {
+  local domain="$1"
+  if [[ -f "/etc/wptt/vhost/.${domain}.conf" || -d "/usr/local/lsws/${domain}" ]]; then
+    if [[ -x "$XOA_SCRIPT" || -f "$XOA_SCRIPT" ]]; then
+      _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+_uninstall_valkey_if_present() {
+  if [[ -f /etc/valkey/valkey.conf || -f /etc/valkey.conf ]] \
+    || systemctl is-active --quiet valkey 2>/dev/null \
+    || systemctl is-active --quiet valkey-server 2>/dev/null; then
+    _run_close_extra_fds bash -c 'printf "1\n\n" | CI=true bash "$1"' _ "$CACHE_ENGINE_SCRIPT" >/dev/null 2>&1 || true
+  fi
+}
+
+setup_file() {
+  if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
+    return 0
+  fi
+
+  /bin/rm -rf -- "${STATE_DIR:?}"
+  /bin/mkdir -p -- "$STATE_DIR"
+  /bin/chmod 700 -- "$STATE_DIR"
+
+  local eng=""
+  for eng in valkey redis keydb; do
+    if systemctl is-active --quiet "$eng" 2>/dev/null \
+      || systemctl is-active --quiet "${eng}-server" 2>/dev/null \
+      || [[ -f "/etc/${eng}/${eng}.conf" || -f "/etc/${eng}.conf" ]]; then
+      touch "$ORIG_HAD_ENGINE"
+      break
+    fi
+  done
+
+  if [[ ! -f "$ORIG_HAD_ENGINE" ]]; then
+    # Dọn sạch site test cũ nếu còn sót từ lần chạy bị gián đoạn trước đó
+    _cleanup_site_safe "$DOM_A"
+    _cleanup_site_safe "$DOM_B"
+  fi
+}
+
+teardown_file() {
+  if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
+    return 0
+  fi
+
+  if [[ ! -f "$ORIG_HAD_ENGINE" ]]; then
+    _cleanup_site_safe "$DOM_A"
+    _cleanup_site_safe "$DOM_B"
+    # Khôi phục đúng trạng thái sạch ban đầu để chạy --idempotent sạch 100%
+    _uninstall_valkey_if_present
+    _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  fi
+
+  /bin/rm -rf -- "${STATE_DIR:?}"
+}
+
+setup() {
+  wptt_require_live_vps
+  if [[ -f "$ORIG_HAD_ENGINE" ]]; then
+    skip "Hệ thống đã cài sẵn Object Cache (Valkey/Redis/KeyDB); bỏ qua suite để không ảnh hưởng cấu hình hiện có"
+  fi
+  export CI="true"
+  export LC_ALL="C.UTF-8"
+  export LANG="C.UTF-8"
+}
+
+teardown() {
+  # Bảo vệ chống fail dây chuyền nếu Test 5A dừng giữa chừng sau khi đổi blogname trong MariaDB
+  if [[ -f "$BLOGNAME_DIRTY_FLAG" ]]; then
+    _wp_site "$DOM_B" option update blogname "WPTT Site Beta E2E" >/dev/null 2>&1 || true
+    /bin/rm -f -- "$BLOGNAME_DIRTY_FLAG"
+  fi
+}
+
+# ==============================================================================
+# TEST 1: CÀI ĐẶT VALKEY THẬT (UNIX SOCKET, ACL MASTER, PORT 0, PHPREDIS)
+# ==============================================================================
+@test "E2E 1 [Install Valkey Real]: Cài đặt Valkey qua wptt-redis-valkey-keydb, kiểm chứng Socket + ACL + Hardening + PhpRedis" {
+  run _run_close_extra_fds bash -c 'printf "1\n\n" | CI=true bash "$1"' _ "$CACHE_ENGINE_SCRIPT"
+  wptt_assert_status 0
+  wptt_assert_output_contains "HOÀN TẤT CÀI ĐẶT OBJECT CACHE"
+
+  # 1. Service & Socket & tmpfiles persistence
+  local unit=""
+  unit="$(_detect_valkey_unit)"
+  run systemctl is-active "$unit"
+  wptt_assert_status 0
+
+  run systemctl is-enabled "$unit"
+  wptt_assert_status 0
+
+  _wait_for_socket "$CACHE_ENGINE_SOCK" 40
+  [[ -S "$CACHE_ENGINE_SOCK" ]]
+
+  wptt_assert_file_mode "/run/valkey" "755"
+
+  [[ -f /etc/tmpfiles.d/00-wptt-valkey.conf ]]
+  grep -q 'd /run/valkey 0755 ' /etc/tmpfiles.d/00-wptt-valkey.conf
+  [[ -f "/etc/systemd/system/${unit}.service.d/wptt-runtime.conf" ]]
+
+  # 2. Hardening: port 0 (không mở TCP 6379), quyền file config, users.acl & .wptt.conf = 600
+  local conf_path="/etc/valkey/valkey.conf"
+  [[ -f "$conf_path" ]] || conf_path="/etc/valkey.conf"
+  [[ -f "$conf_path" ]]
+  grep -q '^port 0$' "$conf_path"
+  grep -q '^unixsocket /var/run/valkey/valkey.sock$' "$conf_path"
+  grep -q '^aclfile /etc/valkey/users.acl$' "$conf_path"
+  grep -q '^databases 1000$' "$conf_path"
+
+  wptt_assert_file_mode "$conf_path" "600"
+  [[ -f /etc/valkey/users.acl ]]
+  wptt_assert_file_mode "/etc/valkey/users.acl" "600"
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+
+  # Không lắng nghe TCP port 6379
+  run bash -c "ss -lnt 2>/dev/null | awk '\$4 ~ /:6379\$/ { found=1 } END { exit (found ? 1 : 0) }'"
+  wptt_assert_status 0
+
+  # 3. Master Auth: mã hóa trong .wptt.conf, bắt buộc auth (NOAUTH khi thiếu mật khẩu)
+  grep -q '^REDIS_MASTER_PASS=' /etc/wptt/.wptt.conf
+  local master_auth="" cli_bin=""
+  master_auth="$(_get_master_auth)"
+  [[ -n "$master_auth" && "${#master_auth}" -ge 32 ]]
+
+  cli_bin="$(_detect_valkey_cli)"
+  [[ -n "$cli_bin" ]]
+
+  run "$cli_bin" -s "$CACHE_ENGINE_SOCK" PING
+  [[ "$output" == *"NOAUTH"* ]]
+
+  run env REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" PING
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "PONG" ]]
+
+  # 4. Extension PhpRedis phải được nạp trên toàn bộ các phiên bản LSPHP đang cài trên server (không hardcode domain)
+  local php_bin="" checked_php=0
+  for php_bin in /usr/local/lsws/lsphp[0-9]*/bin/php; do
+    [[ -x "$php_bin" ]] || continue
+    run "$php_bin" -m
+    wptt_assert_status 0
+    grep -qxFi "redis" <<< "$output"
+    ((++checked_php))
+  done
+  ((checked_php >= 1))
+}
+
+# ==============================================================================
+# TEST 2: TẠO 2 SITE WORDPRESS THẬT + KIỂM CHỨNG ACL & DB ID TÁCH BIỆT + CHẶN LỆNH NGUY HIỂM
+# ==============================================================================
+@test "E2E 2 [Provision 2 WP Sites + ACL Hardening]: Tạo siteA & siteB thật, ACL User/DB tách biệt và chặn FLUSHALL/CONFIG/ACL" {
+  _provision_real_wp_site "$DOM_A" "WPTT Site Alpha E2E"
+  _provision_real_wp_site "$DOM_B" "WPTT Site Beta E2E"
+
+  # Quyền file cấu hình vhost chứa mật khẩu DB/ACL mã hóa phải khóa chặt 600
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+
+  # PHP thực thi của siteA phải nạp sẵn extension redis
+  local site_php_a=""
+  site_php_a="$(_get_site_php_bin "$DOM_A")"
+  [[ -x "$site_php_a" ]]
+  run "$site_php_a" -m
+  wptt_assert_status 0
+  grep -qxFi "redis" <<< "$output"
+
+  # Kiểm chứng HTTP 200 trước khi bật Object Cache
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  # Kiểm chứng thông số ACL & DB ID sinh tự động trong vhost .conf
+  local user_a="" user_b="" enc_a="" enc_b="" cred_a="" cred_b="" db_a="" db_b=""
+  user_a="$(_read_vhost_field "$DOM_A" "redis_acl_user")"
+  user_b="$(_read_vhost_field "$DOM_B" "redis_acl_user")"
+  enc_a="$(_read_vhost_field "$DOM_A" "redis_acl_pass")"
+  enc_b="$(_read_vhost_field "$DOM_B" "redis_acl_pass")"
+  db_a="$(_read_vhost_field "$DOM_A" "redis_db_id")"
+  db_b="$(_read_vhost_field "$DOM_B" "redis_db_id")"
+
+  [[ -n "$user_a" && -n "$user_b" && "$user_a" != "$user_b" ]]
+  [[ -n "$enc_a" && -n "$enc_b" && "$enc_a" != "$enc_b" ]]
+  [[ "$db_a" =~ ^[0-9]+$ && "$db_b" =~ ^[0-9]+$ ]]
+  ((db_a >= 1 && db_a <= 999))
+  ((db_b >= 1 && db_b <= 999))
+  [[ "$db_a" != "$db_b" ]]
+
+  cred_a="$(_decrypt_wptt_value "$enc_a")"
+  cred_b="$(_decrypt_wptt_value "$enc_b")"
+  [[ -n "$cred_a" && -n "$cred_b" && "$cred_a" != "$cred_b" ]]
+  [[ "$cred_a" != "$enc_a" && "$cred_b" != "$enc_b" ]]
+
+  # Kiểm chứng trực tiếp quyền ACL trên Valkey thật:
+  # - User siteA đăng nhập được, SELECT được DB của mình, FLUSHDB được
+  # - BỊ CHẶN hoàn toàn FLUSHALL, CONFIG GET, ACL LIST, SHUTDOWN (NOPERM)
+  local cli_bin=""
+  cli_bin="$(_detect_valkey_cli)"
+
+  run env REDISCLI_AUTH="$cred_a" "$cli_bin" -s "$CACHE_ENGINE_SOCK" --user "$user_a" PING
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "PONG" ]]
+
+  run env REDISCLI_AUTH="$cred_a" "$cli_bin" -s "$CACHE_ENGINE_SOCK" --user "$user_a" -n "$db_a" FLUSHDB
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "OK" ]]
+
+  local denied_cmd=""
+  for denied_cmd in "FLUSHALL" "CONFIG GET maxmemory" "ACL LIST" "SHUTDOWN NOSAVE"; do
+    # shellcheck disable=SC2086
+    run env REDISCLI_AUTH="$cred_a" "$cli_bin" -s "$CACHE_ENGINE_SOCK" --user "$user_a" $denied_cmd
+    [[ "$output" == *"NOPERM"* ]]
+  done
+}
+
+# ==============================================================================
+# TEST 3: BẬT OBJECT CACHE CHO CẢ 2 SITE QUA `wptt wp-redis2` + IDEMPOTENCY
+# ==============================================================================
+@test "E2E 3 [Enable Object Cache]: Bật redis-cache qua wptt wp-redis2 cho siteA & siteB, kiểm chứng drop-in + wp-config + HTTP 200" {
+  run _run_close_extra_fds bash "$WPTT_CLI" wp-redis2 -d "$DOM_A"
+  wptt_assert_status 0
+
+  run _run_close_extra_fds bash "$WPTT_CLI" wp-redis2 -d "$DOM_B"
+  wptt_assert_status 0
+
+  local dom="" wp_root="" wp_cfg="" obj_cache="" vhost_user="" db_id="" php_bin=""
+  for dom in "$DOM_A" "$DOM_B"; do
+    wp_root="/usr/local/lsws/${dom}/html"
+    wp_cfg="${wp_root}/wp-config.php"
+    obj_cache="${wp_root}/wp-content/object-cache.php"
+    vhost_user="$(_read_vhost_field "$dom" "User_name_vhost")"
+    db_id="$(_read_vhost_field "$dom" "redis_db_id")"
+    php_bin="$(_get_site_php_bin "$dom")"
+
+    # 1. Drop-in object-cache.php tồn tại và thuộc quyền user vhost (không bị kẹt root)
+    [[ -f "$obj_cache" ]]
+    grep -qiE 'Redis Object Cache|RhubarbGroup\\RedisCache' "$obj_cache"
+    [[ "$(stat -c '%U' "$obj_cache")" == "$vhost_user" ]]
+
+    # 2. wp-config.php hợp lệ cú pháp PHP, giữ đúng chủ sở hữu và có đủ hằng số chuẩn
+    run "$php_bin" -l "$wp_cfg"
+    wptt_assert_status 0
+    [[ "$(stat -c '%U' "$wp_cfg")" == "$vhost_user" ]]
+
+    grep -qF "// BEGIN WPTangToc Redis Object Cache" "$wp_cfg"
+    grep -qF "define( 'WP_REDIS_SCHEME', 'unix' );" "$wp_cfg"
+    grep -qF "define( 'WP_REDIS_PATH', '${CACHE_ENGINE_SOCK}' );" "$wp_cfg"
+    grep -qF "define( 'WP_REDIS_DATABASE', ${db_id} );" "$wp_cfg"
+    grep -qF "define( 'WP_REDIS_PASSWORD'," "$wp_cfg"
+    grep -qF "WP_CACHE_KEY_SALT" "$wp_cfg"
+    # Không ghi hằng số deprecated WP_REDIS_GRACEFUL (bị cảnh báo ở redis-cache >= 3.1.0)
+    ! grep -qF "WP_REDIS_GRACEFUL" "$wp_cfg"
+
+    # 3. WP-CLI báo kết nối Object Cache thành công (Connected)
+    run _wp_site "$dom" redis status
+    wptt_assert_status 0
+    [[ "$output" == *"Connected"* ]]
+  done
+
+  # 4. WP_CACHE_KEY_SALT giữa siteA và siteB phải khác nhau
+  local salt_a="" salt_b=""
+  salt_a="$(_wp_site "$DOM_A" config get WP_CACHE_KEY_SALT 2>/dev/null | tr -d '\r\n')"
+  salt_b="$(_wp_site "$DOM_B" config get WP_CACHE_KEY_SALT 2>/dev/null | tr -d '\r\n')"
+  [[ -n "$salt_a" && -n "$salt_b" && "$salt_a" != "$salt_b" ]]
+
+  # 5. Cả 2 site đều trả HTTP 200 thật qua OpenLiteSpeed
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  # 6. Chốt chặn idempotency: bật lại lần 2 trên site đã kích hoạt phải từ chối gọn, không nhân bản block
+  run _run_close_extra_fds bash "$WPTT_CLI" wp-redis2 -d "$DOM_A"
+  wptt_assert_status 1
+  local begin_count=""
+  begin_count="$(grep -cF "// BEGIN WPTangToc Redis Object Cache" "/usr/local/lsws/${DOM_A}/html/wp-config.php")"
+  [[ "$begin_count" == "1" ]]
+}
+
+# ==============================================================================
+# TEST 4: CACHE HIT THẬT QUA PROCESS KHÁC + CÔ LẬP CHÉO (SITEA VS SITEB)
+# ==============================================================================
+@test "E2E 4 [Real HIT & Cross-Site Isolation]: siteA ghi & đọc HIT qua Valkey; siteB không đọc được & ghi trùng tên không đè" {
+  # 1. siteA ghi Object Cache key và Transient trong process PHP #1
+  run _wp_site "$DOM_A" eval "
+    \$ok1 = wp_cache_set('wptt_iso_probe', 'payload-only-site-a', 'wptt_e2e_grp', 300);
+    \$ok2 = set_transient('wptt_e2e_tr', 'transient-only-site-a', 300);
+    echo (\$ok1 && \$ok2) ? 'SET_OK' : 'SET_FAIL';
+  "
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "SET_OK" ]]
+
+  # 2. siteA đọc lại trong process PHP #2 hoàn toàn mới -> chứng minh HIT từ RAM Valkey (không phải RAM nội bộ request)
+  run _wp_site "$DOM_A" eval "
+    echo wp_cache_get('wptt_iso_probe', 'wptt_e2e_grp') . '|' . get_transient('wptt_e2e_tr');
+  "
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "payload-only-site-a|transient-only-site-a" ]]
+
+  # 3. Xác nhận trực tiếp bằng valkey-cli: key nằm đúng DB của siteA và KHÔNG có trong DB của siteB
+  local master_auth="" cli_bin="" db_a="" db_b="" keys_a="" keys_b=""
+  master_auth="$(_get_master_auth)"
+  cli_bin="$(_detect_valkey_cli)"
+  db_a="$(_read_vhost_field "$DOM_A" "redis_db_id")"
+  db_b="$(_read_vhost_field "$DOM_B" "redis_db_id")"
+
+  keys_a="$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_a" --scan --pattern '*wptt_iso_probe*' 2>/dev/null)"
+  keys_b="$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" --scan --pattern '*wptt_iso_probe*' 2>/dev/null)"
+  [[ -n "$keys_a" ]]
+  [[ -z "$keys_b" ]]
+
+  # 4. siteB cố đọc đúng tên key & group & transient của siteA -> PHẢI MISS (false)
+  run _wp_site "$DOM_B" eval "
+    \$v1 = wp_cache_get('wptt_iso_probe', 'wptt_e2e_grp');
+    \$v2 = get_transient('wptt_e2e_tr');
+    echo ((\$v1 === false && \$v2 === false) ? 'ISOLATED_MISS' : 'LEAKED:' . var_export(\$v1, true));
+  "
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "ISOLATED_MISS" ]]
+
+  # 5. siteB ghi key trùng hệt tên & group với giá trị riêng -> không đè dữ liệu của siteA
+  run _wp_site "$DOM_B" eval "
+    echo wp_cache_set('wptt_iso_probe', 'payload-only-site-b', 'wptt_e2e_grp', 300) ? 'SET_B_OK' : 'SET_B_FAIL';
+  "
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "SET_B_OK" ]]
+
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_iso_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "payload-only-site-a" ]]
+
+  run _wp_site "$DOM_B" eval "echo wp_cache_get('wptt_iso_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "payload-only-site-b" ]]
+}
+
+# ==============================================================================
+# TEST 5A: XÓA OBJECT CACHE ĐỘC LẬP 1 SITE (`wp cache flush` & `wptt-xoa-cache-redis-valkey-keydb`)
+#          KIỂM CHỨNG CẢ TẦNG WORDPRESS (STALE wp_options -> REFRESH) LẪN VALKEY DBSIZE=0
+# ==============================================================================
+@test "E2E 5A [Single-Site Flush & DB-Stale Refresh]: wp cache flush & wptt-xoa-cache 1 site dọn sạch DB siteB, nạp lại wp_options mới, giữ nguyên siteA" {
+  local master_auth="" cli_bin="" db_a="" db_b="" size_a="" size_b=""
+  master_auth="$(_get_master_auth)"
+  cli_bin="$(_detect_valkey_cli)"
+  db_a="$(_read_vhost_field "$DOM_A" "redis_db_id")"
+  db_b="$(_read_vhost_field "$DOM_B" "redis_db_id")"
+
+  # Đảm bảo cả 2 site đều đang có key + transient WP và raw probe key trực tiếp trong Valkey DB
+  _wp_site "$DOM_A" eval "
+    wp_cache_set('wptt_flush_probe', 'alive-site-a', 'wptt_e2e_grp', 300);
+    set_transient('wptt_flush_tr_a', 'tr-alive-site-a', 300);
+  " >/dev/null
+  _wp_site "$DOM_B" eval "
+    wp_cache_set('wptt_flush_probe', 'alive-site-b', 'wptt_e2e_grp', 300);
+    set_transient('wptt_flush_tr_b', 'tr-alive-site-b', 300);
+  " >/dev/null
+  REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_a" SET "wptt:raw:probe_a" "raw-alive-a" >/dev/null
+  REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" SET "wptt:raw:probe_b" "raw-alive-b" >/dev/null
+
+  size_a="$(_valkey_dbsize "$db_a")"
+  size_b="$(_valkey_dbsize "$db_b")"
+  ((size_a > 0 && size_b > 0))
+
+  # 1. siteB chạy `wp cache flush` trực tiếp -> FLUSHDB dọn sạch raw probe + WP keys của dbB, giữ nguyên dbA 100%
+  run _wp_site "$DOM_B" cache flush
+  wptt_assert_status 0
+
+  [[ -z "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" GET "wptt:raw:probe_b" 2>/dev/null | tr -d '\r\n')" ]]
+  [[ -z "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" --scan --pattern '*wptt_flush_*' 2>/dev/null)" ]]
+  [[ "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_a" GET "wptt:raw:probe_a" 2>/dev/null | tr -d '\r\n')" == "raw-alive-a" ]]
+
+  run _wp_site "$DOM_B" eval "echo (wp_cache_get('wptt_flush_probe', 'wptt_e2e_grp') === false && get_transient('wptt_flush_tr_b') === false) ? 'B_FLUSHED' : 'B_STILL_THERE';"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "B_FLUSHED" ]]
+
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_flush_probe', 'wptt_e2e_grp') . '|' . get_transient('wptt_flush_tr_a');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "alive-site-a|tr-alive-site-a" ]]
+
+  # 2. Kịch bản thực tế DB-Stale với `cache/wptt-xoa-cache-redis-valkey-keydb "$DOM_B"`:
+  #    - Nạp lại cache & alloptions của siteB vào Valkey (qua HTTP GET + wp_cache_set + raw probe key)
+  _wp_site "$DOM_B" eval "
+    wp_cache_set('wptt_flush_probe', 'alive-site-b-v2', 'wptt_e2e_grp', 300);
+    set_transient('wptt_flush_tr_b', 'tr-alive-site-b-v2', 300);
+    get_option('blogname');
+  " >/dev/null
+  REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" SET "wptt:raw:probe_b2" "raw-alive-b2" >/dev/null
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+
+  #    - Sửa trực tiếp bảng wp_options trong MariaDB (bỏ qua WordPress API -> tạo dữ liệu cũ bị kẹt trên RAM Valkey)
+  touch "$BLOGNAME_DIRTY_FLAG"
+  run _wp_site "$DOM_B" eval "
+    global \$wpdb;
+    \$wpdb->update(\$wpdb->options, array('option_value' => 'WPTT Site Beta Updated DB'), array('option_name' => 'blogname'));
+  "
+  wptt_assert_status 0
+
+  #    - TRƯỚC khi xóa cache: WordPress vẫn trả tiêu đề CŨ từ RAM Valkey (chứng minh không false-pass!)
+  run _wp_site "$DOM_B" eval "echo get_option('blogname');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "WPTT Site Beta E2E" ]]
+
+  #    - Chạy thật /etc/wptt/cache/wptt-xoa-cache-redis-valkey-keydb cho riêng siteB
+  run _run_close_extra_fds env CI=true bash "$FLUSH_SCRIPT" "$DOM_B"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Xoá Object Cache cho ${DOM_B}"
+
+  #    - Kiểm chứng trực tiếp Valkey DB: FLUSHDB đã xóa sạch cả raw probe lẫn WP keys trong dbB, dbA vẫn còn nguyên
+  [[ -z "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" GET "wptt:raw:probe_b2" 2>/dev/null | tr -d '\r\n')" ]]
+  [[ -z "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_b" --scan --pattern '*wptt_flush_*' 2>/dev/null)" ]]
+  [[ "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n "$db_a" GET "wptt:raw:probe_a" 2>/dev/null | tr -d '\r\n')" == "raw-alive-a" ]]
+
+  #    - SAU khi xóa cache: siteB nạp ngay tiêu đề MỚI từ MariaDB cả qua WP-CLI lẫn HTTP thật, key cũ MISS
+  run _wp_site "$DOM_B" eval "
+    echo get_option('blogname') . '|' . (wp_cache_get('wptt_flush_probe', 'wptt_e2e_grp') === false ? 'MISS' : 'HIT');
+  "
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "WPTT Site Beta Updated DB|MISS" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta Updated DB"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  #    - siteA VẪN còn nguyên vẹn cả Object Cache key lẫn Transient
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_flush_probe', 'wptt_e2e_grp') . '|' . get_transient('wptt_flush_tr_a');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "alive-site-a|tr-alive-site-a" ]]
+
+  # Khôi phục tiêu đề gốc của siteB cho các bài test tiếp theo (cũng có bảo vệ trong teardown() nếu fail sớm)
+  _wp_site "$DOM_B" option update blogname "WPTT Site Beta E2E" >/dev/null
+  /bin/rm -f -- "$BLOGNAME_DIRTY_FLAG"
+}
+
+# ==============================================================================
+# TEST 5B: XÓA TOÀN BỘ SERVER ("Tất cả website" -> FLUSHALL) & CHỐT CHẶN AN TOÀN CỦA `wptt-xoa-cache-redis-valkey-keydb`
+# ==============================================================================
+@test "E2E 5B [Master FlushAll & Input Guards]: wptt-xoa-cache bảo vệ thoát 0/input độc hại và 'Tất cả website' dọn sạch mọi DB" {
+  local master_auth="" cli_bin="" db_a="" db_b="" size_a="" size_b="" size_99=""
+  master_auth="$(_get_master_auth)"
+  cli_bin="$(_detect_valkey_cli)"
+  db_a="$(_read_vhost_field "$DOM_A" "redis_db_id")"
+  db_b="$(_read_vhost_field "$DOM_B" "redis_db_id")"
+
+  # Nạp dữ liệu thật vào siteA (dbA), siteB (dbB) và thêm 1 DB độc lập (DB 99) trên Valkey
+  _wp_site "$DOM_A" eval "wp_cache_set('wptt_all_probe', 'guard-alive-a', 'wptt_e2e_grp', 300);" >/dev/null
+  _wp_site "$DOM_B" eval "wp_cache_set('wptt_all_probe', 'guard-alive-b', 'wptt_e2e_grp', 300);" >/dev/null
+  REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n 99 SET "wptt:e2e:db99" "alive-db99" >/dev/null
+
+  # 1. Thoát an toàn với "0" -> exit 0 và KHÔNG xóa nhầm cache
+  run _run_close_extra_fds env CI=true bash "$FLUSH_SCRIPT" "0"
+  wptt_assert_status 0
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_all_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "guard-alive-a" ]]
+
+  # 2. Chặn path traversal & domain không tồn tại -> exit 1 và KHÔNG xóa nhầm cache
+  run _run_close_extra_fds env CI=true bash "$FLUSH_SCRIPT" "../etc/passwd"
+  wptt_assert_status 1
+
+  run _run_close_extra_fds env CI=true bash "$FLUSH_SCRIPT" "khong-ton-tai-e2e.test"
+  wptt_assert_status 1
+
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_all_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "guard-alive-a" ]]
+
+  run _wp_site "$DOM_B" eval "echo wp_cache_get('wptt_all_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "guard-alive-b" ]]
+
+  # 3. Chạy "Tất cả website" (Master FLUSHALL) -> dọn sạch 100% mọi DB trên Valkey (dbA, dbB, DB 99 về 0)
+  run _run_close_extra_fds env CI=true bash "$FLUSH_SCRIPT" "Tất cả website"
+  wptt_assert_status 0
+  wptt_assert_output_contains "DASHBOARD THAO TÁC HÀNG LOẠT"
+  wptt_assert_output_contains "Xoá toàn bộ bộ nhớ Cache Valkey"
+
+  size_a="$(_valkey_dbsize "$db_a")"
+  size_b="$(_valkey_dbsize "$db_b")"
+  size_99="$(_valkey_dbsize 99)"
+  [[ "$size_a" == "0" && "$size_b" == "0" && "$size_99" == "0" ]]
+
+  run _wp_site "$DOM_A" eval "echo (wp_cache_get('wptt_all_probe', 'wptt_e2e_grp') === false) ? 'A_FLUSHED' : 'A_STILL_THERE';"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "A_FLUSHED" ]]
+
+  run _wp_site "$DOM_B" eval "echo (wp_cache_get('wptt_all_probe', 'wptt_e2e_grp') === false) ? 'B_FLUSHED' : 'B_STILL_THERE';"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "B_FLUSHED" ]]
+
+  # Cả 2 site tự nạp lại dữ liệu từ MariaDB và trả HTTP 200 bình thường
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
+# TEST 6: RESTART VALKEY GIỮ NGUYÊN ACL/SOCKET + AUTO-HEALING KHI MẤT /run/valkey
+# ==============================================================================
+@test "E2E 6 [Restart Persistence & Auto-Healing]: Restart Valkey giữ ACL/socket 0755; Auto-Heal khôi phục khi mất /run/valkey" {
+  local unit=""
+  unit="$(_detect_valkey_unit)"
+
+  # 1. Restart Valkey -> socket & /run/valkey 0755 & users.acl 600 phải bền vững
+  run _run_close_extra_fds systemctl restart "$unit"
+  wptt_assert_status 0
+
+  _wait_for_socket "$CACHE_ENGINE_SOCK" 40
+  [[ -S "$CACHE_ENGINE_SOCK" ]]
+  wptt_assert_file_mode "/run/valkey" "755"
+  wptt_assert_file_mode "/etc/valkey/users.acl" "600"
+
+  # Cả 2 site tự kết nối lại bằng ACL cũ và HIT bình thường
+  _wp_site "$DOM_A" eval "wp_cache_set('wptt_restart_probe', 'after-restart-a', 'wptt_e2e_grp', 300);" >/dev/null
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_restart_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "after-restart-a" ]]
+
+  run _wp_site "$DOM_B" redis status
+  wptt_assert_status 0
+  [[ "$output" == *"Connected"* ]]
+
+  # 2. Auto-Healing thực tế: giả lập lỗi sau reboot (dịch vụ bị dừng + thư mục /run/valkey biến mất)
+  run _run_close_extra_fds systemctl stop "$unit"
+  wptt_assert_status 0
+  /bin/rm -rf -- /run/valkey
+
+  # Mở menu wptt-redis-valkey-keydb rồi thoát (0) -> cơ chế Auto-Healing tự khôi phục /run/valkey & bật lại Valkey
+  run _run_close_extra_fds bash -c 'printf "0\n" | CI=true bash "$1"' _ "$CACHE_ENGINE_SCRIPT"
+  wptt_assert_status 0
+
+  run systemctl is-active "$unit"
+  wptt_assert_status 0
+  _wait_for_socket "$CACHE_ENGINE_SOCK" 40
+  [[ -S "$CACHE_ENGINE_SOCK" ]]
+  wptt_assert_file_mode "/run/valkey" "755"
+
+  # 3. Sau khi Auto-Heal, cả 2 site kết nối Connected, ghi & đọc cache HIT thật qua 2 process PHP mới và phục vụ HTTP 200
+  run _wp_site "$DOM_A" redis status
+  wptt_assert_status 0
+  [[ "$output" == *"Connected"* ]]
+
+  run _wp_site "$DOM_B" redis status
+  wptt_assert_status 0
+  [[ "$output" == *"Connected"* ]]
+
+  run _wp_site "$DOM_A" eval "echo wp_cache_set('wptt_autoheal_probe', 'after-autoheal-ok', 'wptt_e2e_grp', 300) ? 'AH_SET_OK' : 'AH_SET_FAIL';"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "AH_SET_OK" ]]
+
+  run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_autoheal_probe', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "after-autoheal-ok" ]]
+
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
+# TEST 7: TẮT OBJECT CACHE TRÊN SITEA (`wptt rm-wp-redis2`) -> DỌN SẠCH + SITEB CÒN NGUYÊN
+# ==============================================================================
+@test "E2E 7 [Disable Object Cache on siteA]: wptt rm-wp-redis2 dọn sạch object-cache.php + WP_REDIS_*, siteA HTTP 200, siteB vẫn HIT" {
+  # Ghi key trên siteB để chứng minh tắt Object Cache ở siteA không ảnh hưởng siteB
+  _wp_site "$DOM_B" eval "wp_cache_set('wptt_b_survive', 'site-b-intact', 'wptt_e2e_grp', 300);" >/dev/null
+
+  run _run_close_extra_fds bash "$WPTT_CLI" rm-wp-redis2 -d "$DOM_A"
+  wptt_assert_status 0
+
+  local wp_root_a="/usr/local/lsws/${DOM_A}/html"
+  local wp_cfg_a="${wp_root_a}/wp-config.php"
+  local obj_cache_a="${wp_root_a}/wp-content/object-cache.php"
+  local user_a="" php_a=""
+  user_a="$(_read_vhost_field "$DOM_A" "User_name_vhost")"
+  php_a="$(_get_site_php_bin "$DOM_A")"
+
+  # 1. object-cache.php bị xóa sạch
+  [[ ! -e "$obj_cache_a" && ! -L "$obj_cache_a" ]]
+
+  # 2. Mọi hằng số WP_REDIS_* & marker bị dọn sạch khỏi wp-config.php, giữ cú pháp PHP & chủ sở hữu
+  ! grep -qE "WP_REDIS_|WPTangToc Redis Object Cache" "$wp_cfg_a"
+  run "$php_a" -l "$wp_cfg_a"
+  wptt_assert_status 0
+  [[ "$(stat -c '%U' "$wp_cfg_a")" == "$user_a" ]]
+
+  # 3. Plugin redis-cache đã được gỡ bỏ khỏi siteA
+  run _wp_site "$DOM_A" plugin is-installed redis-cache
+  [[ "$status" -ne 0 ]]
+
+  # 4. siteA vẫn phục vụ HTTP 200 thật qua OpenLiteSpeed
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  # 5. Chốt chặn Idempotency: chạy lặp `wptt rm-wp-redis2` lần 2 phải báo gọn (exit 1), không phá hỏng wp-config.php
+  run _run_close_extra_fds bash "$WPTT_CLI" rm-wp-redis2 -d "$DOM_A"
+  wptt_assert_status 1
+  run "$php_a" -l "$wp_cfg_a"
+  wptt_assert_status 0
+  [[ "$(stat -c '%U' "$wp_cfg_a")" == "$user_a" ]]
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  # 6. siteB vẫn hoàn toàn bình thường (Connected + HIT + HTTP 200)
+  [[ -f "/usr/local/lsws/${DOM_B}/html/wp-content/object-cache.php" ]]
+  run _wp_site "$DOM_B" eval "echo wp_cache_get('wptt_b_survive', 'wptt_e2e_grp');"
+  wptt_assert_status 0
+  [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "site-b-intact" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
+# TEST 8: TẮT CONNECTOR SITEB + GỠ THƯ VIỆN VALKEY ENGINE -> DỌN SẠCH + CẢ 2 WEB HTTP 200
+# ==============================================================================
+@test "E2E 8 [Disable siteB & Uninstall Valkey Engine]: Tắt connector siteB + gỡ Valkey -> dọn sạch engine/ACL, cả 2 web HTTP 200" {
+  local wp_root_b="/usr/local/lsws/${DOM_B}/html"
+  local wp_cfg_b="${wp_root_b}/wp-config.php"
+  local obj_cache_b="${wp_root_b}/wp-content/object-cache.php"
+  local user_b="" php_b=""
+  user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
+  php_b="$(_get_site_php_bin "$DOM_B")"
+
+  # 1. Tắt trình kết nối Object Cache trên siteB trước khi gỡ thư viện Valkey (đúng kiến trúc WPTangToc OLS)
+  [[ -f "$obj_cache_b" ]]
+  grep -q 'WP_REDIS_' "$wp_cfg_b"
+
+  run _run_close_extra_fds bash "$WPTT_CLI" rm-wp-redis2 -d "$DOM_B"
+  wptt_assert_status 0
+
+  [[ ! -e "$obj_cache_b" && ! -L "$obj_cache_b" ]]
+  ! grep -qE "WP_REDIS_|WPTangToc Redis Object Cache" "$wp_cfg_b"
+  run "$php_b" -l "$wp_cfg_b"
+  wptt_assert_status 0
+  [[ "$(stat -c '%U' "$wp_cfg_b")" == "$user_b" ]]
+
+  run _wp_site "$DOM_B" plugin is-installed redis-cache
+  [[ "$status" -ne 0 ]]
+
+  # 2. Gỡ bỏ hoàn toàn thư viện/Engine Valkey qua wptt-redis-valkey-keydb
+  run _run_close_extra_fds bash -c 'printf "1\n\n" | CI=true bash "$1"' _ "$CACHE_ENGINE_SCRIPT"
+  wptt_assert_status 0
+  wptt_assert_output_contains "HOÀN TẤT GỠ BỎ OBJECT CACHE"
+
+  # 3. Engine, socket, thư mục cấu hình & runtime persistence bị dọn sạch
+  local unit=""
+  unit="$(_detect_valkey_unit)"
+  ! systemctl is-active --quiet "$unit" 2>/dev/null
+  [[ ! -S "$CACHE_ENGINE_SOCK" ]]
+  [[ ! -d /etc/valkey ]]
+  [[ ! -f /etc/tmpfiles.d/00-wptt-valkey.conf ]]
+  [[ ! -f "/etc/systemd/system/${unit}.service.d/wptt-runtime.conf" ]]
+
+  # 4. REDIS_MASTER_PASS và các biến ACL trong vhost .conf bị dọn sạch
+  ! grep -q '^REDIS_MASTER_PASS=' /etc/wptt/.wptt.conf
+  ! grep -qE '^(redis_acl_user|redis_acl_pass|redis_db_id)=' "/etc/wptt/vhost/.${DOM_A}.conf"
+  ! grep -qE '^(redis_acl_user|redis_acl_pass|redis_db_id)=' "/etc/wptt/vhost/.${DOM_B}.conf"
+
+  # 5. CẢ 2 website đều trả HTTP 200 thật trên OpenLiteSpeed (không lỗi 500 sau khi gỡ lsphp-pecl-redis)
+  run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  # 6. Khi chưa có engine: cả wptt wp-redis2 lẫn wptt-xoa-cache-redis-valkey-keydb đều báo lỗi gọn (exit 1)
+  run _run_close_extra_fds bash "$WPTT_CLI" wp-redis2 -d "$DOM_A"
+  wptt_assert_status 1
+  ! grep -q 'WP_REDIS_' "/usr/local/lsws/${DOM_A}/html/wp-config.php"
+
+  run _run_close_extra_fds env CI=true bash "$FLUSH_SCRIPT" "$DOM_A"
+  wptt_assert_status 1
+  wptt_assert_output_contains "Hệ thống chưa kích hoạt Object Cache"
+}
+
+# ==============================================================================
+# TEST 9: KIỂM CHỨNG TOÀN VẸN HỆ THỐNG & KHÔNG RÒ RỈ FILE TẠM
+# ==============================================================================
+@test "E2E 9 [System Integrity]: OpenLiteSpeed config hợp lệ, lsws + mariadb ổn định, quyền file bí mật 600, không rò rỉ file tạm" {
+  run /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_status 0
+
+  run systemctl is-active lsws
+  wptt_assert_status 0
+
+  run bash -c 'systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql'
+  wptt_assert_status 0
+
+  # Quyền file bí mật .wptt.conf và vhost .conf phải giữ nguyên 600 sau toàn bộ vòng đời cài/gỡ
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+
+  # Không còn file tạm .wp-config-wptt.* hay wptt_vhost_kv_* / wptt_conf_del_*
+  run bash -c '
+    shopt -s nullglob
+    leaked=(/etc/wptt/tmp/wptt_vhost_kv_* /etc/wptt/tmp/wptt_conf_del_* /usr/local/lsws/'"$DOM_A"'/html/.wp-config-wptt.* /usr/local/lsws/'"$DOM_B"'/html/.wp-config-wptt.*)
+    (( ${#leaked[@]} == 0 ))
+  '
+  wptt_assert_status 0
+}
