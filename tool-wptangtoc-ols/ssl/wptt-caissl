@@ -21,91 +21,431 @@ function huong_dan() {
 EOF
 }
 
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
+# Bảo đảm các thư mục hệ thống luôn nằm trong PATH (Cron/Systemd/Snap safe) mà vẫn giữ nguyên thứ tự ưu tiên hiện có
+export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+umask 022
 
-clear
+# shellcheck source=/dev/null
+. /etc/wptt/core-functions 2>/dev/null || true
+wptt_load_main_conf 2>/dev/null || true
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
+. /etc/wptt/echo-color 2>/dev/null || true
+
+# ==============================================================================
+# QUẢN LÝ TÀI NGUYÊN TẠM & HÀM PHỤ TRỢ CHUẨN ENTERPRISE
+# ==============================================================================
+CAISSL_DOMAINS_TMP=""
+CAISSL_CERTBOT_LOG_TMP=""
+CAISSL_VHOST_TMP=""
+CAISSL_ROUTE_ARG="${1:-}"
+
+caissl_cleanup_tmp() {
+  local f=""
+  for f in "${CAISSL_DOMAINS_TMP:-}" "${CAISSL_CERTBOT_LOG_TMP:-}" "${CAISSL_VHOST_TMP:-}"; do
+    if [[ -n "$f" && -f "$f" ]]; then
+      case "$f" in
+        /etc/wptt/tmp/*) /bin/rm -f -- "$f" 2>/dev/null || true ;;
+      esac
+    fi
+  done
+  CAISSL_DOMAINS_TMP=""
+  CAISSL_CERTBOT_LOG_TMP=""
+  CAISSL_VHOST_TMP=""
+}
+
+caissl_exit() {
+  local route_arg="${1:-}"
+  local rc="${2:-0}"
+  local wait_enter="${3:-}"
+  caissl_cleanup_tmp
+  wptt_quay_ve_menu "$route_arg" "$rc" "$wait_enter"
+}
+
+# Chỉ đặt trap EXIT/signal khi chạy trực tiếp (tránh ghi đè trap nếu được source từ wptt CLI)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap 'caissl_cleanup_tmp' EXIT
+  trap 'caissl_cleanup_tmp; exit 130' INT
+  trap 'caissl_cleanup_tmp; exit 143' TERM HUP
+fi
+
+# Validate tên miền chuẩn RFC / Punycode IDN, chống Path Traversal & Flag Injection
+caissl_is_valid_domain() {
+  local dom="${1:-}"
+  [[ -n "$dom" ]] || return 1
+  ((${#dom} <= 253)) || return 1
+  [[ "$dom" != *..* && "$dom" != */* && "$dom" != -* ]] || return 1
+  [[ "$dom" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)$ ]]
+}
+
+# Đếm độ dài ký tự UTF-8 thuần Bash (0 Subshell)
+caissl_utf8_len() {
+  local str="$1"
+  local test_char="Đ"
+  if ((${#test_char} == 1)); then
+    CAISSL_UTF8_LEN=${#str}
+  else
+    local stripped=""
+    LC_ALL=C stripped="${str//[$'\x80'-$'\xbf']/}"
+    CAISSL_UTF8_LEN=${#stripped}
+  fi
+}
+
+# Chuẩn hóa địa chỉ IPv6 về dạng canonical để so sánh chính xác (vd: 2001:0db8::1 == 2001:db8::1)
+caissl_norm_ipv6() {
+  local raw="${1:-}"
+  raw="${raw// /}"
+  [[ -n "$raw" ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$raw" <<'PY' 2>/dev/null || printf '%s' "${raw,,}"
+import ipaddress, sys
+try:
+    print(ipaddress.IPv6Address(sys.argv[1]).compressed, end="")
+except Exception:
+    print(sys.argv[1].lower(), end="")
+PY
+  else
+    printf '%s' "${raw,,}"
+  fi
+}
+
+# Chuẩn hóa & trích xuất toàn bộ bản ghi IPv4 (A) của tên miền từ nhiều nguồn tin cậy
+caissl_resolve_ipv4_records() {
+  local target="$1"
+  local -a ips=()
+  local line="" json_out=""
+
+  if command -v host >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ips+=("$line")
+    done < <(host -t A "$target" 2>/dev/null | awk '/has address/ {print $NF}')
+  fi
+
+  if ((${#ips[@]} == 0)) && command -v dig >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ips+=("$line")
+    done < <(dig +short +time=3 +tries=1 A "$target" 2>/dev/null)
+  fi
+
+  if ((${#ips[@]} == 0)) && command -v nslookup >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ips+=("$line")
+    done < <(nslookup -type=A "$target" 2>/dev/null | awk '/^Name:/ {found=1; next} found && /^Address:/ {print $2}')
+  fi
+
+  # Bổ sung truy vấn DoH (Google DNS & Cloudflare DNS) có giới hạn --max-time tránh treo mạng
+  json_out="$(curl -s --connect-timeout 5 --max-time 8 "https://dns.google/resolve?name=${target}&type=A" 2>/dev/null || true)"
+  if [[ -n "$json_out" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ips+=("$line")
+    done < <(printf '%s\n' "$json_out" | grep -Eo '"data"[[:space:]]*:[[:space:]]*"([0-9]{1,3}\.){3}[0-9]{1,3}"' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' || true)
+  fi
+
+  json_out="$(curl -s --connect-timeout 5 --max-time 8 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=${target}&type=A" 2>/dev/null || true)"
+  if [[ -n "$json_out" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ips+=("$line")
+    done < <(printf '%s\n' "$json_out" | grep -Eo '"data"[[:space:]]*:[[:space:]]*"([0-9]{1,3}\.){3}[0-9]{1,3}"' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' || true)
+  fi
+
+  if ((${#ips[@]} > 0)); then
+    printf '%s\n' "${ips[@]}" | sort -u
+  fi
+}
+
+# Trích xuất bản ghi IPv6 (AAAA) của tên miền
+caissl_resolve_ipv6_records() {
+  local target="$1"
+  local -a ips=()
+  local line="" json_out=""
+
+  if command -v host >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" == *:* ]] && ips+=("$line")
+    done < <(host -t AAAA "$target" 2>/dev/null | awk '/has IPv6 address/ {print $NF}')
+  fi
+
+  if ((${#ips[@]} == 0)) && command -v dig >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ "$line" == *:* ]] && ips+=("$line")
+    done < <(dig +short +time=3 +tries=1 AAAA "$target" 2>/dev/null)
+  fi
+
+  if ((${#ips[@]} == 0)); then
+    json_out="$(curl -s --connect-timeout 5 --max-time 8 "https://dns.google/resolve?name=${target}&type=AAAA" 2>/dev/null || true)"
+    if [[ -n "$json_out" ]]; then
+      while IFS= read -r line; do
+        [[ "$line" == *:* ]] && ips+=("$line")
+      done < <(printf '%s\n' "$json_out" | grep -Eo '"data"[[:space:]]*:[[:space:]]*"[0-9a-fA-F:]+"' | awk -F'"' '{print $4}' || true)
+    fi
+  fi
+
+  if ((${#ips[@]} > 0)); then
+    printf '%s\n' "${ips[@]}" | sort -u
+  fi
+}
+
+# Phát hiện tiến trình (không phải OpenLiteSpeed) đang chiếm Port 80 (hỗ trợ cả 0.0.0.0:80, *:80, [::]:80)
+caissl_detect_port80_conflict() {
+  local proc=""
+
+  if command -v ss >/dev/null 2>&1; then
+    proc="$(ss -tlnp 2>/dev/null | awk '
+      $4 ~ /:80$/ {
+        line = $0
+        while (match(line, /users:\(\("[^"]+"/)) {
+          p = substr(line, RSTART + 9, RLENGTH - 10)
+          if (tolower(p) !~ /(litespeed|openlite|lsws|lshttpd)/) {
+            print p
+            exit
+          }
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+    ')"
+  fi
+
+  if [[ -z "$proc" ]] && command -v netstat >/dev/null 2>&1; then
+    proc="$(netstat -tlnp 2>/dev/null | awk '
+      $4 ~ /:80$/ {
+        split($7, a, "/")
+        p = a[2]
+        if (p != "" && p != "-" && tolower(p) !~ /(litespeed|openlite|lsws|lshttpd)/) {
+          print p
+          exit
+        }
+      }
+    ')"
+  fi
+
+  printf '%s' "$proc"
+}
+
+# Kiểm tra chứng chỉ PEM hoàn chỉnh và hợp lệ bằng OpenSSL
+caissl_cert_bundle_valid() {
+  local cert_dir="$1"
+  [[ -s "${cert_dir}/cert.pem" && -s "${cert_dir}/privkey.pem" && -s "${cert_dir}/chain.pem" ]] || return 1
+  if command -v openssl >/dev/null 2>&1; then
+    openssl x509 -in "${cert_dir}/cert.pem" -noout >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+# Cập nhật block vhssl trong vhost config theo chuẩn Atomic + kiểm định openlitespeed -t + Auto-Rollback
+caissl_update_vhssl_atomic() {
+  local domain="$1"
+  local cert_dir="$2"
+  local vhost_conf="/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf"
+  local tmp_vhost=""
+
+  [[ -f "$vhost_conf" ]] || return 1
+  caissl_cert_bundle_valid "$cert_dir" || return 1
+
+  if declare -F wptt_atomic_begin >/dev/null 2>&1; then
+    tmp_vhost="$(wptt_atomic_begin "$vhost_conf")" || return 1
+  else
+    mkdir -p -- /etc/wptt/tmp && chmod 700 -- /etc/wptt/tmp
+    tmp_vhost="$(mktemp -p /etc/wptt/tmp ".${domain}.conf.tmp.XXXXXX")" || return 1
+    /bin/cp -fp -- "$vhost_conf" "$tmp_vhost" || {
+      /bin/rm -f -- "$tmp_vhost" 2>/dev/null || true
+      return 1
+    }
+  fi
+  CAISSL_VHOST_TMP="$tmp_vhost"
+
+  # Xóa mọi block vhssl cũ (kể cả có thụt lề như ở vhost wptt-chuyen-huong) theo độ sâu dấu ngoặc nhọn
+  awk '
+    BEGIN { in_vhssl = 0; depth = 0 }
+    {
+      if (!in_vhssl && $0 ~ /^[[:space:]]*vhssl[[:space:]]*\{/) {
+        in_vhssl = 1
+        depth = 0
+      }
+      if (in_vhssl) {
+        tmp = $0
+        opens = gsub(/\{/, "{", tmp)
+        closes = gsub(/\}/, "}", tmp)
+        depth += opens - closes
+        if (depth <= 0) {
+          in_vhssl = 0
+        }
+        next
+      }
+      print
+    }
+  ' "$vhost_conf" >"$tmp_vhost" || {
+    /bin/rm -f -- "$tmp_vhost" 2>/dev/null || true
+    CAISSL_VHOST_TMP=""
+    return 1
+  }
+
+  cat <<EOF >>"$tmp_vhost"
+vhssl  {
+  keyFile                 ${cert_dir}/privkey.pem
+  certFile                ${cert_dir}/cert.pem
+  certChain               0
+  CACertFile              ${cert_dir}/chain.pem
+  sslProtocol             24
+  renegProtection         1
+  sslSessionCache         1
+  sslSessionTickets       1
+  enableSpdy              15
+  enableQuic              1
+}
+EOF
+
+  if declare -F wptt_atomic_commit_with_rollback >/dev/null 2>&1 && [[ -x /usr/local/lsws/bin/openlitespeed ]]; then
+    if ! wptt_atomic_commit_with_rollback "$tmp_vhost" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+      CAISSL_VHOST_TMP=""
+      return 1
+    fi
+  elif declare -F wptt_atomic_commit >/dev/null 2>&1; then
+    if ! wptt_atomic_commit "$tmp_vhost" "$vhost_conf"; then
+      CAISSL_VHOST_TMP=""
+      return 1
+    fi
+  else
+    if ! /bin/mv -fT -- "$tmp_vhost" "$vhost_conf"; then
+      /bin/rm -f -- "$tmp_vhost" 2>/dev/null || true
+      CAISSL_VHOST_TMP=""
+      return 1
+    fi
+  fi
+
+  CAISSL_VHOST_TMP=""
+  return 0
+}
+
+# Mở cổng 443 trong CSF một cách nguyên tử, khớp chính xác số cổng (không nhầm với 8443/4430)
+caissl_ensure_csf_port443() {
+  local csf_conf="${1:-/etc/csf/csf.conf}"
+  [[ -f "$csf_conf" ]] || return 0
+
+  if grep -E '^[[:space:]]*TCP_IN[[:space:]]*=' "$csf_conf" | grep -Eq '(^|[",[:space:]])443([",[:space:]]|$)'; then
+    return 0
+  fi
+
+  local tmp_csf=""
+  if declare -F wptt_atomic_begin >/dev/null 2>&1; then
+    tmp_csf="$(wptt_atomic_begin "$csf_conf")" || return 1
+  else
+    mkdir -p -- /etc/wptt/tmp && chmod 700 -- /etc/wptt/tmp
+    tmp_csf="$(mktemp -p /etc/wptt/tmp '.csf.conf.tmp.XXXXXX')" || return 1
+    /bin/cp -fp -- "$csf_conf" "$tmp_csf" || {
+      /bin/rm -f -- "$tmp_csf" 2>/dev/null || true
+      return 1
+    }
+  fi
+
+  sed 's/^\([[:space:]]*TCP_IN[[:space:]]*=[[:space:]]*"\)/\1443,/' "$csf_conf" >"$tmp_csf" || {
+    /bin/rm -f -- "$tmp_csf" 2>/dev/null || true
+    return 1
+  }
+
+  if declare -F wptt_atomic_commit >/dev/null 2>&1; then
+    wptt_atomic_commit "$tmp_csf" "$csf_conf" || return 1
+  else
+    /bin/mv -fT -- "$tmp_csf" "$csf_conf" || {
+      /bin/rm -f -- "$tmp_csf" 2>/dev/null || true
+      return 1
+    }
+  fi
+
+  if command -v csf >/dev/null 2>&1; then
+    csf -r >/dev/null 2>&1 || { csf -x >/dev/null 2>&1 && csf -e >/dev/null 2>&1; } || true
+  fi
+  return 0
+}
+
+if [[ -t 1 ]]; then clear 2>/dev/null || true; fi
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_YELLOW}Quản lý SSL ➜ Cài đặt SSL FREE Let’s Encrypt${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-wptt_check_lsws "${1:-}"
+wptt_check_lsws "${CAISSL_ROUTE_ARG}"
 
-NAME=$1
+NAME="${1:-}"
 [[ "$NAME" == "98" ]] && NAME=""
 
 # ==============================================================================
-# HÀM MENU LỌC DOMAIN BO CONG
+# HÀM MENU LỌC DOMAIN BO CONG (0-SUBSHELL RENDER)
 # ==============================================================================
 if [[ -z "$NAME" ]]; then
   function lua_chon_NAME() {
     unset NAME selects
     selects=()
-    local box_inner_width=${box_inner_width:-71}
+    local box_inner_width="${box_inner_width:-78}"
+    local filepath="" dom="" dom2=""
 
-    local dom
-    if [[ -n $(find /etc/wptt/vhost -mindepth 1 -maxdepth 1 -type f ! -name '..conf' -print -quit 2>/dev/null) ]]; then
-      for filepath in /etc/wptt/vhost/.*.conf; do
-        [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+    shopt -s nullglob
+    for filepath in /etc/wptt/vhost/.*.conf; do
+      [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
 
-        dom="${filepath##*/}" #cắt hết / ở phía truớc chỉ dữ giá trị / ở sau còn dữ lại như: .wptangtoc.com.conf
-        dom="${dom%.conf}"    #cắt .conf ở phía sau => còn: .wptangtoc.com
-        dom="${dom#.}"        #cắt . ở phía truớc => còn wptangtoc.com
+      dom="${filepath##*/}"
+      dom="${dom%.conf}"
+      dom="${dom#.}"
 
-        if [[ "$dom" != ?*.?* ]]; then #yêu cầu phải có dấu . trong dom thì mới gọi là dom đúng, nếu không có . thì continue nhảy qua for
-          continue
-        fi
-        if [[ "$dom" == ?*.?* && -f "/usr/local/lsws/conf/vhosts/$dom/$dom.conf" ]]; then
-          selects+=("$dom")
-        fi
-      done
-    fi
+      if caissl_is_valid_domain "$dom" && [[ -f "/usr/local/lsws/conf/vhosts/$dom/$dom.conf" ]]; then
+        selects+=("$dom")
+      fi
+    done
 
     if [[ -d /etc/wptt/chuyen-huong ]]; then
-      for entry2 in $(ls -A /etc/wptt/chuyen-huong 2>/dev/null); do
-        local dom2=$(echo "$entry2" | sed 's/^.//' | sed 's/.conf//')
-        if [[ "$dom2" == ?*.?* && -f "/usr/local/lsws/conf/vhosts/$dom2/$dom2.conf" ]]; then
+      for filepath in /etc/wptt/chuyen-huong/.*.conf; do
+        [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+        dom2="${filepath##*/}"
+        dom2="${dom2%.conf}"
+        dom2="${dom2#.}"
+        if caissl_is_valid_domain "$dom2" && [[ -f "/usr/local/lsws/conf/vhosts/$dom2/$dom2.conf" ]]; then
           selects+=("$dom2")
         fi
       done
     fi
+    shopt -u nullglob
 
-    if [[ ${#selects[@]} -gt 0 ]]; then
-      mapfile -t selects < <(printf "%s\n" "${selects[@]}" | sort -uV)
+    if ((${#selects[@]} > 0)); then
+      mapfile -t selects < <(printf '%s\n' "${selects[@]}" | sort -uV)
     else
       echo -e "${C_YELLOW}⚠️ Không có domain nào tồn tại trên hệ thống của bạn${C_RESET}"
-      sleep 3
-      exec /etc/wptt/wptt-ssl-main 1
+      [[ "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]] && sleep 3
+      caissl_exit "$CAISSL_ROUTE_ARG" 1
     fi
 
     echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
     local title_text="Nhập lựa chọn website của bạn muốn Thiết lập SSL Let's Encrypt:"
-    local len=$(echo -n "$title_text" | awk '{print length($0)}')
+    local CAISSL_UTF8_LEN=0
+    caissl_utf8_len "$title_text"
+    local len="$CAISSL_UTF8_LEN"
     local pad_r=$((box_inner_width - len - 2))
-    [[ $pad_r -lt 0 ]] && pad_r=0
-    echo -e "${C_CYAN}│${C_RESET}  ${C_YELLOW}${title_text}${C_RESET}$(printf '%*s' "$pad_r" "")${C_CYAN}│${C_RESET}"
+    ((pad_r < 0)) && pad_r=0
+    local pad_r_str=""
+    printf -v pad_r_str '%*s' "$pad_r" ""
+    echo -e "${C_CYAN}│${C_RESET}  ${C_YELLOW}${title_text}${C_RESET}${pad_r_str}${C_CYAN}│${C_RESET}"
 
     local line_len=$((len + 3))
+    ((line_len > box_inner_width)) && line_len=$box_inner_width
     local pad_line_r=$((box_inner_width - line_len))
-    [[ $pad_line_r -lt 0 ]] && pad_line_r=0
-    local short_line=$(printf "%${line_len}s" "" | sed 's/ /─/g')
-    echo -e "${C_CYAN}├${short_line}$(printf '%*s' "$pad_line_r" "")│${C_RESET}"
+    ((pad_line_r < 0)) && pad_line_r=0
+    local short_line="" pad_line_str=""
+    printf -v short_line "%${line_len}s" ""
+    short_line="${short_line// /─}"
+    printf -v pad_line_str '%*s' "$pad_line_r" ""
+    echo -e "${C_CYAN}├${short_line}${pad_line_str}│${C_RESET}"
 
-    local i=1
+    local i=1 item_text="" clean_text="" item_len=0 pad=0 pad_str=""
     for dom in "${selects[@]}"; do
-      local item_text=$(printf "  ${C_CYAN}%3d)${C_RESET} ${C_BOLD_WHITE}%s${C_RESET}" "$i" "$dom")
-      local clean_text=$(printf "  %3d) %s" "$i" "$dom")
-      local item_len=$(echo -n "$clean_text" | awk '{print length($0)}')
-      local pad=$((box_inner_width - item_len))
-      [[ $pad -lt 0 ]] && pad=0
-      echo -e "${C_CYAN}│${C_RESET}${item_text}$(printf '%*s' "$pad" "")${C_CYAN}│${C_RESET}"
+      printf -v item_text "  ${C_CYAN}%3d)${C_RESET} ${C_BOLD_WHITE}%s${C_RESET}" "$i" "$dom"
+      printf -v clean_text "  %3d) %s" "$i" "$dom"
+      item_len=${#clean_text}
+      pad=$((box_inner_width - item_len))
+      ((pad < 0)) && pad=0
+      printf -v pad_str '%*s' "$pad" ""
+      echo -e "${C_CYAN}│${C_RESET}${item_text}${pad_str}${C_CYAN}│${C_RESET}"
       ((i++))
     done
     echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
 
-    local fzf_installed=false
+    local fzf_installed=false PROMPT_TEXT=""
     if command -v fzf &>/dev/null; then
       fzf_installed=true
       PROMPT_TEXT="Nhập lựa chọn (1-${#selects[@]}) [00=Tìm nhanh] [0=Thoát]: "
@@ -115,8 +455,8 @@ if [[ -z "$NAME" ]]; then
 
     while true; do
       echo -en "${C_CYAN}${PROMPT_TEXT}${C_RESET}"
-      if ! read -r REPLY; then exit 1; fi
-      REPLY="${REPLY// /}"
+      if ! read -r REPLY; then caissl_exit "$CAISSL_ROUTE_ARG" 1; fi
+      REPLY="${REPLY//[[:space:]]/}"
       REPLY="${REPLY,,}"
 
       case "$REPLY" in
@@ -126,20 +466,23 @@ if [[ -z "$NAME" ]]; then
         return 0
         ;;
       00)
-        if $fzf_installed; then
-          local selected_item=$(printf '%s\n' "${selects[@]}" | nl -w 3 -s ': ' | fzf --prompt="Tìm tên miền cài SSL >> " --height=40% --border=rounded --color=border:cyan --cycle --reverse)
-          selected_item=$(echo "$selected_item" | sed 's/^[[:space:]]*[0-9]\+\:[[:space:]]*//')
+        if [[ "$fzf_installed" == true ]]; then
+          local selected_item=""
+          selected_item="$(printf '%s\n' "${selects[@]}" | nl -w 3 -s ': ' | fzf --prompt="Tìm tên miền cài SSL >> " --height=40% --border=rounded --color=border:cyan --cycle --reverse)" || true
+          selected_item="${selected_item#*: }"
           if [[ -n "$selected_item" ]]; then
             NAME="$selected_item"
             return 0
-          else echo -e "${C_YELLOW}Đã hủy chọn. Vui lòng chọn lại.${C_RESET}"; fi
+          else
+            echo -e "${C_YELLOW}Đã hủy chọn. Vui lòng chọn lại.${C_RESET}"
+          fi
         else
           echo -e "${C_RED}Lỗi: FZF chưa cài đặt.${C_RESET}"
         fi
         ;;
       *)
-        if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#selects[@]} ]; then
-          local action_index=$((REPLY - 1))
+        if [[ "$REPLY" =~ ^[0-9]+$ ]] && ((10#$REPLY >= 1 && 10#$REPLY <= ${#selects[@]})); then
+          local action_index=$((10#$REPLY - 1))
           NAME="${selects[$action_index]}"
           return 0
         else
@@ -153,29 +496,42 @@ if [[ -z "$NAME" ]]; then
 fi
 
 [[ "$NAME" == "0" || -z "$NAME" ]] && {
-  wptt_quay_ve_menu "${1:-}" 0
+  caissl_exit "$CAISSL_ROUTE_ARG" 0
 }
 
-unset lock_down
-if [[ -f "/etc/wptt/vhost/.$NAME.conf" ]]; then
-  wptt_load_vhost_conf "/etc/wptt/vhost/.$NAME.conf"
-  if [[ -n "$lock_down" ]]; then
-    if [[ -d "/usr/local/lsws/$NAME/html/.well-known" ]]; then
-      chattr -R -i "/usr/local/lsws/$NAME/html/.well-known" >/dev/null 2>&1
-      rm -rf "/usr/local/lsws/${NAME:?}/html/.well-known"
-    fi
-  fi
+# Chuẩn hóa chữ thường và kiểm định whitelist tên miền TRƯỚC MỌI THAO TÁC HỆ THỐNG TỆP
+NAME="${NAME,,}"
+if ! caissl_is_valid_domain "$NAME"; then
+  echo -e "\n${C_RED}❌ Lỗi: Tên miền '$NAME' không hợp lệ!${C_RESET}"
+  caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
 fi
 
 if [[ ! -f "/etc/wptt/vhost/.$NAME.conf" && ! -f "/etc/wptt/chuyen-huong/.$NAME.conf" ]]; then
   echo -e "\n${C_RED}Tên miền $NAME không tồn tại trên hệ thống này!${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
 fi
 
 if [[ -f "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf.bkwptt" ]]; then
   echo -e "\n${C_RED}❌ Lỗi: Website $NAME đang bị TẠM KHÓA!${C_RESET}"
   echo -e "${C_YELLOW}Không thể cài đặt SSL khi website đang tắt. Vui lòng mở khóa trước.${C_RESET}"
-   wptt_quay_ve_menu "${1:-}" 1 "enter"
+  caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
+fi
+
+unset lock_down
+if [[ -f "/etc/wptt/vhost/.$NAME.conf" ]]; then
+  wptt_load_vhost_conf "/etc/wptt/vhost/.$NAME.conf"
+  if [[ -n "${lock_down:-}" ]]; then
+    wk_dir="/usr/local/lsws/$NAME/html/.well-known"
+    # Chống tấn công symlink: chỉ dọn .well-known nếu là thư mục thật nằm trong docroot của site
+    if [[ -d "$wk_dir" && ! -L "$wk_dir" ]]; then
+      wk_real="$(readlink -f -- "$wk_dir" 2>/dev/null || true)"
+      html_real="$(readlink -f -- "/usr/local/lsws/$NAME/html" 2>/dev/null || true)"
+      if [[ -n "$wk_real" && -n "$html_real" && "$wk_real" == "${html_real}/.well-known" ]]; then
+        chattr -R -i -- "$wk_dir" >/dev/null 2>&1 || true
+        /bin/rm -rf -- "${wk_dir:?}"
+      fi
+    fi
+  fi
 fi
 
 # --- MODULE AUTO-HEAL: KIỂM TRA & CÀI ĐẶT CERTBOT NẾU BỊ MẤT ---
@@ -183,82 +539,84 @@ if ! command -v certbot >/dev/null 2>&1; then
   UI_HEAL="Hệ thống phát hiện thiếu Certbot, đang tiến hành tự động cài đặt"
   _runing "$UI_HEAL"
 
-  # Đảm bảo thư mục tmp của WPTangToc tồn tại trước khi tạo file
-  mkdir -p /etc/wptt/tmp
+  mkdir -p -- /etc/wptt/tmp && chmod 700 -- /etc/wptt/tmp
 
-  # Sử dụng không gian an toàn của WPTangToc thay vì /tmp hệ thống
-  LOG_CERTBOT=$(mktemp -p "/etc/wptt/tmp" wptt_certbot_install_XXXXXX.log)
+  LOG_CERTBOT="$(mktemp -p "/etc/wptt/tmp" wptt_certbot_install_XXXXXX.log)"
   install_success=0
   max_attempts=3
   attempt=1
 
-  # Vòng lặp Retry an toàn
-  while ((attempt <= max_attempts)); do
-    echo "--- Thử cài đặt lần $attempt lúc $(date) ---" >>"$LOG_CERTBOT"
+  # Nhận diện họ OS chuẩn qua /etc/os-release (hỗ trợ Ubuntu, Debian, AlmaLinux, Rocky, RHEL)
+  os_family="rhel"
+  if [[ -r /etc/os-release ]]; then
+    if grep -Eqi '^(ID|ID_LIKE)=.*(ubuntu|debian)' /etc/os-release; then
+      os_family="debian"
+    fi
+  fi
 
-    if grep -qi "Ubuntu" /etc/*release 2>/dev/null; then
-      # Khử popup hỏi đáp làm treo script trên Ubuntu
+  while ((attempt <= max_attempts)); do
+    printf -- '--- Thử cài đặt lần %d lúc %(%F %T)T ---\n' "$attempt" -1 >>"$LOG_CERTBOT"
+
+    if [[ "$os_family" == "debian" ]]; then
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update -y >>"$LOG_CERTBOT" 2>&1
-      if apt-get install -y certbot >>"$LOG_CERTBOT" 2>&1; then
+      apt-get -o DPkg::Lock::Timeout=60 update -y >>"$LOG_CERTBOT" 2>&1 || true
+      if apt-get -o DPkg::Lock::Timeout=60 install -y certbot >>"$LOG_CERTBOT" 2>&1; then
         install_success=1
         break
       fi
     else
-      dnf install epel-release -y >>"$LOG_CERTBOT" 2>&1
-      # Dùng --setopt=timeout để tránh dnf bị treo quá lâu nếu repo lag
-      if dnf install certbot -y --setopt=timeout=15 >>"$LOG_CERTBOT" 2>&1; then
+      pkg_mgr="dnf"
+      command -v dnf >/dev/null 2>&1 || pkg_mgr="yum"
+      "$pkg_mgr" install epel-release -y --setopt=timeout=15 >>"$LOG_CERTBOT" 2>&1 || true
+      if "$pkg_mgr" install certbot -y --setopt=timeout=15 >>"$LOG_CERTBOT" 2>&1; then
         install_success=1
         break
       fi
     fi
 
-    # Nghỉ 3 giây trước khi retry để nhả kết nối mạng
     sleep 3
     ((attempt++))
   done
 
-  # Đánh giá kết quả cài đặt Certbot
-  if ! command -v certbot >/dev/null 2>&1 || [[ $install_success -eq 0 ]]; then
+  if ! command -v certbot >/dev/null 2>&1 || ((install_success == 0)); then
     _runloi "$UI_HEAL"
     echoDo "Lỗi nghiêm trọng: Không thể cài đặt Certbot sau $max_attempts lần thử!"
     echo "=> Chi tiết lỗi đã được lưu tại: ${LOG_CERTBOT}"
     echo "=> Bạn hãy dùng lệnh: cat ${LOG_CERTBOT} để xem nguyên nhân cụ thể."
-    sleep 5
-    wptt_quay_ve_menu "${1:-}" 1 "enter"
+    [[ "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]] && sleep 5
+    caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
   else
     _rundone "$UI_HEAL"
-    rm -f "$LOG_CERTBOT" # Dọn dẹp sạch sẽ khi thành công
+    /bin/rm -f -- "$LOG_CERTBOT"
   fi
 fi
 
 # Thiết lập cron gia hạn tự động SSL Let's Encrypt lũy đẳng
-#chọn vị trí này để chạy trước cài ssl cloudflare ssl letsencrypt api
-(/bin/bash /etc/wptt/ssl/gia-han-tu-dong-ssl-let-encrypt >/dev/null 2>&1)
-# End thiết lập cron gia hạn tự động SSL Let's Encrypt lũy đẳng
+# Chọn vị trí này để chạy trước nhánh Cloudflare API DNS
+if [[ -f /etc/wptt/ssl/gia-han-tu-dong-ssl-let-encrypt ]]; then
+  (/bin/bash /etc/wptt/ssl/gia-han-tu-dong-ssl-let-encrypt >/dev/null 2>&1) || true
+fi
 
 wptt_logs "INFO" "Cài đặt SSL free letsencrypt website $NAME"
 
 if [[ ! -d "/usr/local/lsws/$NAME/html" ]]; then
   echo -e "\n${C_RED}❌ Lỗi nghiêm trọng: Không tìm thấy thư mục mã nguồn!${C_RESET}"
   echo -e "Thư mục tiêu chuẩn (/usr/local/lsws/$NAME/html) không hợp lệ."
-	wptt_quay_ve_menu "$1" 1 "enter"
+  caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
 fi
 
-# Chuyển hướng nếu đang dùng Cloudflare API DNS
+# Chuyển hướng nếu đang dùng Cloudflare API DNS (giữ nguyên ROUTE_ARG để không đẩy CLI/cron về menu)
 if [[ -f "/etc/wptt/.cloudflare/wptt-$NAME.ini" || -f "/etc/wptt/.cloudflare/wptt-$NAME.conf" ]]; then
   echo -e "${C_YELLOW}Phát hiện cấu hình Cloudflare API. Chuyển hướng sang module cài SSL DNS...${C_RESET}"
-  . /etc/wptt/ssl/wptt-caissl-cloudflare-api-dns "$NAME" 98
-  wptt_quay_ve_menu "${1:-}" 0
+  /bin/bash /etc/wptt/ssl/wptt-caissl-cloudflare-api-dns "$NAME" "${CAISSL_ROUTE_ARG}"
+  rc_cf=$?
+  caissl_exit "$CAISSL_ROUTE_ARG" "$rc_cf"
 fi
 
 # ==============================================================================
 # KIỂM TRA XUNG ĐỘT PORT 80 (NGINX / APACHE CƯỚP PORT)
 # ==============================================================================
-conflict_process=$(ss -tlnp 2>/dev/null | grep -E '\b:80\b' | grep -oP 'users:\(\("\K[^"]+' | grep -v -iE "litespeed|openlite|lsws|lshttpd" | head -n 1)
-if [[ -z "$conflict_process" ]]; then
-  conflict_process=$(netstat -tlnp 2>/dev/null | grep -E '\b:80\b' | awk '{print $7}' | cut -d'/' -f2 | grep -v -iE "litespeed|openlite|lsws|lshttpd|-" | head -n 1)
-fi
+conflict_process="$(caissl_detect_port80_conflict)"
 
 if [[ -n "$conflict_process" ]]; then
   echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -267,81 +625,96 @@ if [[ -n "$conflict_process" ]]; then
   center_text "Hệ thống phát hiện dịch vụ ${C_YELLOW}[$conflict_process]${C_RESET} đang chiếm giữ Port 80."
   center_text "Let's Encrypt bắt buộc Port 80 phải thông suốt để xác thực gia hạn."
   center_text ""
-  center_text "Để tiếp tục gia hạn, bạn cần tắt dịch vụ xung đột này đi bằng lệnh:"
+  center_text "Để tiếp tục cài đặt SSL, bạn cần tắt dịch vụ xung đột này đi bằng lệnh:"
   center_text "${C_GREEN}systemctl stop $conflict_process${C_RESET}"
   center_text "${C_GREEN}systemctl disable $conflict_process${C_RESET}"
   echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
 fi
 
 # ==============================================================================
 # KIỂM TRA DNS VÀ BẮT LỖI XUNG ĐỘT BẢN GHI IPV6 (AAAA)
 # ==============================================================================
 echo ""
-_runing "Kiểm tra phân giải DNS cho tên miền $NAME"
+TASK_DNS="Kiểm tra phân giải DNS cho tên miền $NAME"
+_runing "$TASK_DNS"
 
 error_ssl_ipv4="1"
 
-# 1. Thu thập IP của Máy chủ hiện tại
-server_ips=$(ip a | grep -Eo '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' | sed '/127.0.0.1/d' | sed '/192.168/d' | sort -u)
-public_ip=$(curl -sf --connect-timeout 5 https://ipv4.icanhazip.com || curl -sf --connect-timeout 5 https://checkip.amazonaws.com | grep -Eo '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}')
-server_ips="$server_ips $public_ip"
-server_ipv6=$(curl -s --connect-timeout 5 https://ipv6.icanhazip.com 2>/dev/null)
+# 1. Thu thập danh sách IPv4 và IPv6 hợp lệ của máy chủ hiện tại
+local_ipv4s="$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' | grep -vE '^(127\.|192\.168\.)' || true)"
+public_ip="$({ curl -4 -sf --connect-timeout 5 --max-time 8 https://ipv4.icanhazip.com 2>/dev/null || curl -4 -sf --connect-timeout 5 --max-time 8 https://checkip.amazonaws.com 2>/dev/null; } | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1 || true)"
+server_ips="$(printf '%s\n%s\n' "$local_ipv4s" "$public_ip" | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | sort -u || true)"
 
-# 2. KIỂM TRA BẪY LETS ENCRYPT (BẢN GHI AAAA) TRƯỚC
-checkdns_v6=$(host -t AAAA "$NAME" 2>/dev/null | grep "has IPv6 address" | awk '{print $5}' | head -1)
+local_ipv6s="$(ip -6 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' || true)"
+public_ipv6="$(curl -6 -sf --connect-timeout 5 --max-time 8 https://ipv6.icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+server_ipv6_list=""
+while IFS= read -r _v6; do
+  [[ -n "$_v6" && "$_v6" == *:* ]] || continue
+  server_ipv6_list+="$(caissl_norm_ipv6 "$_v6")"$'\n'
+done < <(printf '%s\n%s\n' "$local_ipv6s" "$public_ipv6" | sort -u)
+server_ipv6_display="${public_ipv6:-$(printf '%s\n' "$local_ipv6s" | head -n 1)}"
 
-# 3. NẾU VƯỢT QUA BẪY IPV6, TIẾP TỤC KIỂM TRA BẢN GHI IPV4 (A)
-checkdns=$(host "$NAME" 2>/dev/null | grep -Eo -m 1 '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}')
-checkdns2=$(nslookup "$NAME" 2>/dev/null | grep Address | cut -f5 | grep -Eo -m 1 '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}')
-checkdns3=$(curl -s --connect-timeout 5 "https://dns.google/resolve?name=${NAME}&type=A" | grep -E -o '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1)
-checkdns4=$(curl -s --connect-timeout 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=${NAME}&type=A" | grep -E -o '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1)
+# 2. Thu thập bản ghi DNS AAAA và A của tên miền
+checkdns_v6_list="$(caissl_resolve_ipv6_records "$NAME")"
+checkdns_v4_list="$(caissl_resolve_ipv4_records "$NAME")"
+checkdns_first="$(printf '%s\n' "$checkdns_v4_list" | head -n 1)"
 
-for resolved_ip in "$checkdns" "$checkdns2" "$checkdns3" "$checkdns4"; do
-  if [[ -n "$resolved_ip" ]] && echo "$server_ips" | grep -q "\b$resolved_ip\b"; then
-    error_ssl_ipv4="0"
-    break
-  fi
-done
+if [[ -n "$server_ips" && -n "$checkdns_v4_list" ]]; then
+  while IFS= read -r resolved_ip; do
+    [[ -n "$resolved_ip" ]] || continue
+    if printf '%s\n' "$server_ips" | grep -qxF -- "$resolved_ip"; then
+      error_ssl_ipv4="0"
+      break
+    fi
+  done <<<"$checkdns_v4_list"
+fi
 
 # XỬ LÝ NẾU BẢN GHI IPV4 KHÔNG KHỚP HOẶC ĐANG BẬT PROXY CLOUDFLARE
 if [[ "$error_ssl_ipv4" == "1" ]]; then
-  _runloi "Kiểm tra phân giải DNS cho tên miền $NAME"
+  _runloi "$TASK_DNS"
   echo -e "${C_RED:-}Kiểm tra phân giải DNS thất bại${C_RESET:-}"
 
   # Kiểm tra nhanh có phải đang cắm qua proxy Cloudflare hay không
-  TRACE_OUTPUT=$(curl -Is --connect-timeout 5 --max-time 10 "https://$NAME/cdn-cgi/trace" 2>/dev/null)
+  TRACE_OUTPUT="$(curl -Is --connect-timeout 5 --max-time 10 "https://$NAME/cdn-cgi/trace" 2>/dev/null || true)"
   if grep -Eqi 'cloudflare|cf-ray' <<<"$TRACE_OUTPUT"; then
     echo -e "\n${C_YELLOW}PHÁT HIỆN TÊN MIỀN ĐANG BẬT PROXY CLOUDFLARE (ĐÁM MÂY CAM) ☁️${C_RESET}"
     echo -e "Khi bạn đã bật Đám mây Cam trên Cloudflare, website đã được bảo vệ bằng chứng chỉ của CF."
     echo -e "Bạn ${C_RED}KHÔNG CẦN${C_RESET} và ${C_RED}KHÔNG THỂ${C_RESET} cài đặt chứng chỉ SSL Let's Encrypt qua Webroot lúc này."
 
-    check_website_cdn_cloudflare_online=$(curl -Is --connect-timeout 5 --max-time 10 "https://$NAME" | head -1 | grep '200' || curl -Is --connect-timeout 5 --max-time 10 "https://www.$NAME" | head -1 | grep '200')
+    check_website_cdn_cloudflare_online="$(curl -Is --connect-timeout 5 --max-time 10 "https://$NAME" 2>/dev/null | head -1 | grep '200' || curl -Is --connect-timeout 5 --max-time 10 "https://www.$NAME" 2>/dev/null | head -1 | grep '200' || true)"
     if [[ -n "$check_website_cdn_cloudflare_online" ]]; then
       echo -e "${C_GREEN}Trạng thái: Website của bạn vẫn đang hoạt động HTTPS bình thường.${C_RESET}"
     else
       echo -e "${C_RED}Trạng thái: Website đang bị gián đoạn HTTPS.${C_RESET}"
       echo -e "Cách khắc phục: Truy cập Cloudflare Dashboard ➜ SSL/TLS ➜ Overview ➜ Đổi sang chế độ ${C_BOLD_WHITE}Full${C_RESET} hoặc ${C_BOLD_WHITE}Flexible${C_RESET}."
     fi
-    sleep 5
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+    [[ "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]] && sleep 5
+    caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
   fi
 
   # Báo lỗi tên miền không tồn tại hoặc trỏ sai IP
   echo -e "\n${C_RED}❌ LỖI: TÊN MIỀN CHƯA ĐƯỢC TRỎ BẢN GHI IPV4 VỀ MÁY CHỦ!${C_RESET}"
-  echo -e "Tên miền ${C_YELLOW}$NAME${C_RESET} hiện đang trỏ tới: ${C_YELLOW}${checkdns:-Không xác định (Name or service not known)}${C_RESET}"
-  echo -e "Vui lòng truy cập trang quản lý Tên miền, trỏ bản ghi A về IP máy chủ hiện tại: ${C_GREEN}$public_ip${C_RESET}"
+  echo -e "Tên miền ${C_YELLOW}$NAME${C_RESET} hiện đang trỏ tới: ${C_YELLOW}${checkdns_first:-Không xác định (Name or service not known)}${C_RESET}"
+  echo -e "Vui lòng truy cập trang quản lý Tên miền, trỏ bản ghi A về IP máy chủ hiện tại: ${C_GREEN}${public_ip:-$(printf '%s\n' "$server_ips" | head -n 1)}${C_RESET}"
   echo -e "Sau khi lưu DNS, hãy chờ vài phút và thử cài lại SSL."
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
 fi
 
+# Kiểm tra bẫy Let's Encrypt IPv6 (AAAA) sau khi đã loại trừ Cloudflare CDN Proxy
+if [[ -n "$checkdns_v6_list" ]]; then
+  ipv6_mismatch=""
+  while IFS= read -r v6_rec; do
+    [[ -n "$v6_rec" ]] || continue
+    v6_norm="$(caissl_norm_ipv6 "$v6_rec")"
+    if [[ -z "$server_ipv6_list" ]] || ! printf '%s\n' "$server_ipv6_list" | grep -qxF -- "$v6_norm"; then
+      ipv6_mismatch="$v6_rec"
+      break
+    fi
+  done <<<"$checkdns_v6_list"
 
-#check cloudflare CDN trước thì mới check AAAA cho nó chuẩn
-if [[ -n "$checkdns_v6" ]]; then
-  # Tồn tại bản ghi AAAA. Kiểm tra xem VPS có IPv6 không, và có khớp nhau không?
-  #để giải quyết bài toán: nguời dùng vẫn trỏ thẻ AAAA đi đâu đó trên một máy chủ không hỗ trợ ipv6, hãng ssl letsencrypt sẽ ưu tiên check IPV6 truớc ipv6 sai dù ipv4 có trỏ chuẩn thì letsencrypt vẫn báo lỗi
-  if [[ -z "$server_ipv6" ]] || ! echo "$server_ipv6" | grep -qiw "$checkdns_v6"; then
-    _runloi "Kiểm tra phân giải DNS cho tên miền $NAME"
+  if [[ -n "$ipv6_mismatch" ]]; then
+    _runloi "$TASK_DNS"
     echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
     center_text "${C_RED}CẢNH BÁO TỬ HUYỆT: TÊN MIỀN ĐANG TRỎ SAI BẢN GHI IPV6 (AAAA)${C_RESET}"
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
@@ -351,11 +724,11 @@ if [[ -n "$checkdns_v6" ]]; then
     left_text " IPv6 trỏ sai thì Let's Encrypt vẫn sẽ báo lỗi và từ chối cấp SSL." 2
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
     left_text " ${C_YELLOW}Tình trạng hiện tại:${C_RESET}" 2
-    left_text " - IPv6 (AAAA) đang trỏ : ${C_RED}$checkdns_v6${C_RESET}" 2
-    if [[ -z "$server_ipv6" ]]; then
+    left_text " - IPv6 (AAAA) đang trỏ : ${C_RED}$ipv6_mismatch${C_RESET}" 2
+    if [[ -z "$server_ipv6_display" ]]; then
       left_text " - Máy chủ (VPS) này    : ${C_YELLOW}Chưa được cấu hình / Không hỗ trợ mạng IPv6${C_RESET}" 2
     else
-      left_text " - Máy chủ (VPS) này    : ${C_GREEN}$server_ipv6${C_RESET}" 2
+      left_text " - Máy chủ (VPS) này    : ${C_GREEN}$server_ipv6_display${C_RESET}" 2
     fi
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
     left_text " ${C_GREEN}CÁCH GIẢI QUYẾT TRIỆT ĐỂ NHẤT (Chỉ 1 phút):${C_RESET}" 2
@@ -363,97 +736,108 @@ if [[ -n "$checkdns_v6" ]]; then
     left_text " 2. Tìm và ${C_RED}XÓA BỎ HOÀN TOÀN${C_RESET} bản ghi Loại AAAA của tên miền này." 2
     left_text " 3. Chờ 2-3 phút để DNS xóa bộ nhớ đệm rồi tiến hành cài lại SSL." 2
     echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-    wptt_quay_ve_menu "${1:-}" 1 "enter"
+    caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
   fi
 fi
 
-_rundone "Kiểm tra phân giải DNS cho tên miền $NAME"
+_rundone "$TASK_DNS"
 
 # ==============================================================================
 # KIỂM TRA CHỨNG CHỈ TỒN TẠI VÀ THU HỒI
 # ==============================================================================
-rm -f "/etc/wptt/tmp/ssl-${NAME:?}.txt"
-
 if [[ -f "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
   echo -e "\n${C_YELLOW}Hệ thống phát hiện chứng chỉ SSL cho $NAME đã tồn tại!${C_RESET}"
   if wptt_xac_nhan "Bạn có muốn GIA HẠN/MỞ RỘNG chứng chỉ SSL này không?" "" "" "Đồng ý Mở rộng" "Hủy bỏ"; then
     /bin/bash /etc/wptt/ssl/wptt-mo-rong-ssl-free "$NAME"
     rc_expand=$?
-    wptt_quay_ve_menu "${1:-}" "$rc_expand" "enter"
+    caissl_exit "$CAISSL_ROUTE_ARG" "$rc_expand" "enter"
   else
-    exec /etc/wptt/wptt-ssl-main 1
+    caissl_exit "$CAISSL_ROUTE_ARG" 0
   fi
 fi
 
 if [[ -f "/etc/letsencrypt/live/$NAME-0001/cert.pem" ]]; then
   echo -e "\n${C_YELLOW}Phát hiện chứng chỉ cấp phát trùng lặp ($NAME-0001).${C_RESET}"
   if wptt_xac_nhan "Bạn có muốn XÓA chứng chỉ cũ và làm sạch hệ thống không?" "" "" "Đồng ý Xóa" "Hủy bỏ"; then
-    _runing "Thu hồi và xóa chứng chỉ cũ"
-    certbot revoke --cert-path "/etc/letsencrypt/live/${NAME:?}-0001/cert.pem" >/dev/null 2>&1
-    rm -rf "/etc/letsencrypt/live/${NAME:?}-0001"
-    _rundone "Thu hồi và xóa chứng chỉ cũ"
+    TASK_REVOKE="Thu hồi và xóa chứng chỉ cũ"
+    _runing "$TASK_REVOKE"
+    # Dùng --non-interactive --delete-after-revoke để tránh treo prompt và dọn luôn renewal/archive
+    certbot revoke --non-interactive --delete-after-revoke --cert-path "/etc/letsencrypt/live/${NAME}-0001/cert.pem" >/dev/null 2>&1 \
+      || certbot delete --non-interactive --cert-name "${NAME}-0001" >/dev/null 2>&1 \
+      || true
+    /bin/rm -rf -- "/etc/letsencrypt/live/${NAME:?}-0001" "/etc/letsencrypt/archive/${NAME:?}-0001"
+    /bin/rm -f -- "/etc/letsencrypt/renewal/${NAME:?}-0001.conf"
+    _rundone "$TASK_REVOKE"
   else
-    exec /etc/wptt/wptt-ssl-main 1
+    caissl_exit "$CAISSL_ROUTE_ARG" 0
   fi
 fi
 
 # ==============================================================================
 # TIẾN HÀNH CERTBOT VÀ CẤU HÌNH LITESPEED
 # ==============================================================================
+mkdir -p -- /etc/wptt/tmp && chmod 700 -- /etc/wptt/tmp
+CAISSL_DOMAINS_TMP="$(mktemp -p /etc/wptt/tmp wptt_ssl_domains_XXXXXX.txt)"
+CAISSL_CERTBOT_LOG_TMP="$(mktemp -p /etc/wptt/tmp wptt_certbot_run_XXXXXX.log)"
+
 TASK_CERTBOT="Liên hệ với Let's Encrypt và cấp phát chứng chỉ"
 _runing "$TASK_CERTBOT"
 
-echo "$NAME" >>"/etc/wptt/tmp/ssl-$NAME.txt"
+printf '%s\n' "$NAME" >>"$CAISSL_DOMAINS_TMP"
 if [[ -f "/usr/local/lsws/$NAME/html/wp-config.php" ]] && grep -q 'MULTISITE' "/usr/local/lsws/$NAME/html/wp-config.php"; then
-  (
-    if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
-      wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
-      _runloi "$TASK_CERTBOT"
-      echo -e "${C_RED:-}Không xác định được phiên bản PHP${C_RESET:-}"
-      wptt_quay_ve_menu "${1:-}" 1
-    fi
-    WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp)
-    "${WP_EXEC[@]}" site list --field=url --skip-plugins --skip-themes --path="/usr/local/lsws/$NAME/html" 2>/dev/null | cut -f3 -d '/' | sort -u | uniq >>"/etc/wptt/tmp/ssl-$NAME.txt"
-  )
+  if ! (
+    # shellcheck source=/dev/null
+    . /etc/wptt/php/php-cli-domain-config "$NAME" >/dev/null 2>&1 || exit 1
+    WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" /usr/local/bin/wp)
+    "${WP_EXEC[@]}" site list --field=url --skip-plugins --skip-themes --path="/usr/local/lsws/$NAME/html" 2>/dev/null \
+      | cut -f3 -d '/' | sort -u >>"$CAISSL_DOMAINS_TMP"
+  ); then
+    wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
+    _runloi "$TASK_CERTBOT"
+    echo -e "${C_RED:-}Không xác định được phiên bản PHP${C_RESET:-}"
+    caissl_exit "$CAISSL_ROUTE_ARG" 1
+  fi
 fi
 
-# KIỂM TRA BẢN GHI CHO WWW (Tự động mở rộng nếu khách đã trỏ)
+# KIỂM TRA BẢN GHI CHO WWW (Tự động mở rộng nếu www đã trỏ về đúng IP máy chủ)
 unset chuyenhuongwww
-checkdns_www=$(curl -s --connect-timeout 5 "https://dns.google/resolve?name=www.${NAME}&type=A" | grep -E -o '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1) #check www bằng dns chuẩn google
-
-# Nếu DNS của www phân giải ra đúng 1 trong các IP máy chủ thì đưa vào danh sách cấp SSL
-if [[ -n "$checkdns_www" ]] && echo "$server_ips" | grep -q "\b$checkdns_www\b"; then #xác thực trỏ dns www xem đã trỏ hay chưa
-  echo "www.$NAME" >>"/etc/wptt/tmp/ssl-$NAME.txt"
-  chuyenhuongwww="y"
+checkdns_www_list="$(caissl_resolve_ipv4_records "www.$NAME")"
+if [[ -n "$checkdns_www_list" && -n "$server_ips" ]]; then
+  while IFS= read -r www_ip; do
+    [[ -n "$www_ip" ]] || continue
+    if printf '%s\n' "$server_ips" | grep -qxF -- "$www_ip"; then
+      printf 'www.%s\n' "$NAME" >>"$CAISSL_DOMAINS_TMP"
+      chuyenhuongwww="y"
+      break
+    fi
+  done <<<"$checkdns_www_list"
 fi
-
-#ý nghĩa đoạn  regex  if [[ "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)$ && "$d" != *..* ]]; then
-# wptangtoc.com Khớp (True)Tên miền chuẩnsub.demo.wptangtoc.vnKhớp (True)Subdomain nhiều cấp chuẩnxn--wptangtoc-123.comKhớp (True)Tên miền IDN (Punycode) chuẩn-d hoặc --config❌ Loại (False)Bắt đầu bằng dấu - (Chống hack tham số).wptangtoc.com❌ Loại (False)Bắt đầu bằng dấu chấmwptangtoc❌ Loại (False)Thiếu dấu chấm và đuôi TLDwptangtoc.c❌ Loại (False)Đuôi TLD chỉ có 1 ký tự (yêu cầu $\ge 2$)"" (Dòng trống)❌ Loại (False)Không có ký tự nào
 
 domain_args=()
 while IFS= read -r d; do
-  if [[ "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)$ && "$d" != *..* ]]; then
+  d="${d,,}"
+  if caissl_is_valid_domain "$d"; then
     domain_args+=("-d" "$d")
   fi
-done < <(sort -u "/etc/wptt/tmp/ssl-$NAME.txt")
+done < <(sort -u "$CAISSL_DOMAINS_TMP")
 
-# Chốt chặn: Nếu mảng rỗng (không có domain nào hợp lệ lọt qua được vòng regex)
+# Chốt chặn: Nếu mảng rỗng (không có domain nào hợp lệ lọt qua được vòng whitelist)
 if ((${#domain_args[@]} == 0)); then
   _runloi "$TASK_CERTBOT"
   echo -e "${C_RED}Lỗi: Không tìm thấy tên miền hợp lệ nào để cấp SSL.${C_RESET}"
   echo -e "Danh sách tên miền trống hoặc chứa ký tự không đúng định dạng."
-
-  # Dọn dẹp file rác an toàn tuyệt đối
-  /bin/rm -f -- "/etc/wptt/tmp/ssl-${NAME:?}.txt"
-
-  sleep 3
-  # Chuyển hướng về menu Quản lý SSL mượt mà
-  wptt_quay_ve_menu "${1:-}" 1
+  [[ "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]] && sleep 3
+  caissl_exit "$CAISSL_ROUTE_ARG" 1
 fi
 
-duong_dan_docroot_web=$(cat "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" | grep 'docRoot' | awk '{print $2}' | head -1)
+duong_dan_docroot_web="$(awk '/^[[:space:]]*docRoot[[:space:]]+/ {print $2; exit}' "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" 2>/dev/null || true)"
+# Mở rộng biến $VH_ROOT của OLS nếu cấu hình vhost sử dụng đường dẫn tương đối
+if [[ "$duong_dan_docroot_web" == *"\$VH_ROOT"* ]]; then
+  duong_dan_docroot_web="${duong_dan_docroot_web//\$VH_ROOT/\/usr\/local\/lsws\/$NAME}"
+fi
+duong_dan_docroot_web="${duong_dan_docroot_web%/}"
 # Fallback an toàn nếu không tìm thấy hoặc thư mục không tồn tại
-if [[ -z "$duong_dan_docroot_web" ]]; then
+if [[ -z "$duong_dan_docroot_web" || ! -d "$duong_dan_docroot_web" ]]; then
   duong_dan_docroot_web="/usr/local/lsws/$NAME/html"
 fi
 
@@ -461,17 +845,34 @@ LOG_FILE="/var/log/letsencrypt/letsencrypt.log"
 
 # Đếm số dòng log TRƯỚC KHI chạy
 LINE_START=0
-[[ -f "$LOG_FILE" ]] && LINE_START=$(wc -l <"$LOG_FILE")
+[[ -f "$LOG_FILE" ]] && LINE_START="$(wc -l <"$LOG_FILE")"
 
-# LỆNH THỰC THI CERTBOT
-
+# LỆNH THỰC THI CERTBOT (có timeout bảo vệ chống treo ACME, lưu log riêng phiên chạy)
 # --key-type ecdsa --elliptic-curve secp384r1 (ECDSA P-384 chuẩn CNSA 1.0 & tương thích Chrome 15/03/2027+)
-# $list_ssl_domain_all đừng bọc "" vào biến này
-certbot certonly --non-interactive --key-type ecdsa --elliptic-curve secp384r1 --agree-tos --register-unsafely-without-email --expand --webroot -w "${duong_dan_docroot_web}" --cert-name "$NAME" "${domain_args[@]}" >/dev/null 2>&1
-certbot_rc=$?
+certbot_cmd=(
+  certbot certonly
+  --non-interactive
+  --key-type ecdsa
+  --elliptic-curve secp384r1
+  --agree-tos
+  --register-unsafely-without-email
+  --expand
+  --webroot
+  -w "${duong_dan_docroot_web}"
+  --cert-name "$NAME"
+  "${domain_args[@]}"
+)
+
+if command -v timeout >/dev/null 2>&1; then
+  timeout 180 "${certbot_cmd[@]}" >"$CAISSL_CERTBOT_LOG_TMP" 2>&1
+  certbot_rc=$?
+else
+  "${certbot_cmd[@]}" >"$CAISSL_CERTBOT_LOG_TMP" 2>&1
+  certbot_rc=$?
+fi
 
 LINE_END=0
-[[ -f "$LOG_FILE" ]] && LINE_END=$(wc -l <"$LOG_FILE")
+[[ -f "$LOG_FILE" ]] && LINE_END="$(wc -l <"$LOG_FILE")"
 LINES_NEW=$((LINE_END - LINE_START))
 
 # Đề phòng file log bị hệ thống cắt (Rotate) giữa chừng khiến LINE_END nhỏ hơn
@@ -479,52 +880,65 @@ if ((LINES_NEW <= 0)); then
   LINES_NEW=150
 fi
 
-# LẤY ĐÚNG ĐOẠN LOG CỦA PHIÊN CHẠY VỪA RỒI
-# $RECENT_LOG là chuẩn hoá log 100% của phiên chạy
-RECENT_LOG=$(tail -n "$LINES_NEW" "$LOG_FILE" 2>/dev/null)
+# LẤY ĐÚNG ĐOẠN LOG CỦA PHIÊN CHẠY VỪA RỒI (kết hợp letsencrypt.log + stdout/stderr trực tiếp của certbot)
+RECENT_LOG=""
+[[ -f "$LOG_FILE" ]] && RECENT_LOG="$(tail -n "$LINES_NEW" "$LOG_FILE" 2>/dev/null || true)"
+if [[ -s "$CAISSL_CERTBOT_LOG_TMP" ]]; then
+  RECENT_LOG="${RECENT_LOG}"$'\n'"$(cat "$CAISSL_CERTBOT_LOG_TMP" 2>/dev/null || true)"
+fi
 
 # Tránh tạo symlink lồng nhau nếu /etc/letsencrypt/live/$NAME đã tồn tại
 if [[ -d "/etc/letsencrypt/live/www.$NAME" && ! -e "/etc/letsencrypt/live/$NAME" ]]; then
   ln -sfn "/etc/letsencrypt/live/www.$NAME" "/etc/letsencrypt/live/$NAME"
 fi
 
-# Chỉ cập nhật vhssl khi certbot thành công và cert.pem tồn tại hợp lệ
-if ((certbot_rc == 0)) && [[ -s "/etc/letsencrypt/live/$NAME/cert.pem" && -f "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf" ]]; then
-  sed -i -e '/^vhssl /,/^}$/d' "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-  echo "vhssl  {
-  keyFile                 /etc/letsencrypt/live/$NAME/privkey.pem
-  certFile                /etc/letsencrypt/live/$NAME/cert.pem
-  certChain               0
-  CACertFile              /etc/letsencrypt/live/$NAME/chain.pem
-  sslProtocol             24
-  renegProtection         1
-  sslSessionCache         1
-  sslSessionTickets       1
-  enableSpdy              15
-  enableQuic              1
-}" >>"/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-  wptt_smart_reload_lsws >/dev/null 2>&1
+# Chỉ cập nhật vhssl khi certbot thành công và trọn bộ PEM hợp lệ; dùng giao dịch nguyên tử + openlitespeed -t
+vhssl_updated=0
+if ((certbot_rc == 0)) && caissl_cert_bundle_valid "/etc/letsencrypt/live/$NAME"; then
+  if caissl_update_vhssl_atomic "$NAME" "/etc/letsencrypt/live/$NAME"; then
+    vhssl_updated=1
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
+  else
+    wptt_logs "ERROR" "Cập nhật cấu hình vhssl cho $NAME thất bại (openlitespeed -t từ chối, đã tự động Rollback)."
+  fi
 fi
 
 # ==============================================================================
 # KIỂM TRA THÀNH CÔNG VÀ BÁO CÁO LỖI (TÍCH HỢP BẢNG RATE LIMIT)
 # ==============================================================================
-#--resolve "$NAME:443:127.0.0.1": Chiêu thức Ép hệ thống tự gọi chính nó, bỏ qua mọi rào cản về DNS. Cứ file chứng chỉ được gắn đúng vào Vhost là báo thành công ngay lập tức.
-# cho thử 3 lần để chắc chắn đã cài đuợc ssl chuẩn xác hay chưa
+# --resolve "$NAME:443:127.0.0.1": Ép gọi trực tiếp về OLS nội bộ, kiểm chứng bắt tay TLS thật + CA chain + fingerprint
 http_status="000"
-if ((certbot_rc == 0)) && [[ -s "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
+ssl_verified=0
+if ((certbot_rc == 0 && vhssl_updated == 1)) && caissl_cert_bundle_valid "/etc/letsencrypt/live/$NAME"; then
   _rundone "$TASK_CERTBOT"
   TASK_SSL_WAIT="Chờ máy chủ nạp cấu hình SSL (có thể mất 3-20s tùy tải)"
   _runing "$TASK_SSL_WAIT"
-  for i in {1..15}; do
-    http_status=$(curl -o /dev/null -s -w "%{http_code}" --resolve "$NAME:443:127.0.0.1" --connect-timeout 5 "https://$NAME" 2>/dev/null)
 
-    if [[ "$http_status" =~ ^(200|301|302|403|404)$ ]]; then
-      break # Đã thành công, thoát vòng lặp ngay
+  local_fp=""
+  if command -v openssl >/dev/null 2>&1; then
+    local_fp="$(openssl x509 -in "/etc/letsencrypt/live/$NAME/cert.pem" -noout -fingerprint -sha256 2>/dev/null || true)"
+  fi
+
+  for ((i = 1; i <= 15; i++)); do
+    curl_rc=0
+    http_status="$(curl -o /dev/null -s -w "%{http_code}" --resolve "$NAME:443:127.0.0.1" --connect-timeout 5 --max-time 8 "https://$NAME" 2>/dev/null)" || curl_rc=$?
+
+    if ((curl_rc == 0)) && [[ "$http_status" =~ ^[1-5][0-9]{2}$ ]]; then
+      if [[ -n "$local_fp" ]]; then
+        served_fp="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$NAME" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)"
+        if [[ "$served_fp" == "$local_fp" ]]; then
+          ssl_verified=1
+          break
+        fi
+      else
+        ssl_verified=1
+        break
+      fi
     fi
-    sleep 2 # Nếu thất bại, đợi thêm 2s rồi thử lại
+    sleep 2
   done
-  if [[ "$http_status" =~ ^(200|301|302|403|404)$ ]]; then
+
+  if ((ssl_verified == 1)); then
     _rundone "$TASK_SSL_WAIT"
   else
     _runloi "$TASK_SSL_WAIT"
@@ -533,14 +947,14 @@ else
   _runloi "$TASK_CERTBOT"
 fi
 
-if ((certbot_rc != 0)) || [[ ! -s "/etc/letsencrypt/live/$NAME/cert.pem" || ! "$http_status" =~ ^(200|301|302|403|404)$ ]]; then
+if ((certbot_rc != 0 || vhssl_updated != 1 || ssl_verified != 1)); then
   echo -e "${C_RED}Lỗi: Quá trình cài đặt SSL Let's Encrypt không thành công!${C_RESET}"
 
-  if [[ -f "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
+  if [[ -s "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
     echo "Chứng chỉ đã được tải về nhưng cấu hình Web Server không nhận diện đúng HTTPS."
   else
     # 1. Quét log tìm lỗi "Ký tự không hợp lệ" (Invalid Character / Punycode)
-    INVALID_CHAR_MSG=$(echo "$RECENT_LOG" | grep -E -i "rejectedIdentifier|Invalid identifiers requested|Domain name contains an invalid character" | tail -n 1)
+    INVALID_CHAR_MSG="$(printf '%s\n' "$RECENT_LOG" | grep -E -i "rejectedIdentifier|Invalid identifiers requested|Domain name contains an invalid character" | tail -n 1 || true)"
 
     if [[ -n "$INVALID_CHAR_MSG" ]]; then
       echo -e "\n${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -557,11 +971,11 @@ if ((certbot_rc != 0)) || [[ ! -s "/etc/letsencrypt/live/$NAME/cert.pem" || ! "$
       left_text " - ${C_GREEN}Giải pháp:${C_RESET} Bạn không thể cài SSL Free cho tên miền này. Vui lòng" 2
       left_text "   kiểm tra lại tên miền hoặc sử dụng chứng chỉ SSL trả phí (Tự ký)." 2
       echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-      wptt_quay_ve_menu "${1:-}" 1 "enter"
+      caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
     fi
 
-    # Quét log tìm lỗi "Không thể truy cập file xác thực (Unauthorized / 404 / 403)"
-    UNAUTHORIZED_MSG=$(echo "$RECENT_LOG" | grep -E -i "unauthorized|Invalid response from|404 Not Found|403 Forbidden" | tail -n 1)
+    # 2. Quét log tìm lỗi "Không thể truy cập file xác thực (Unauthorized / 404 / 403)"
+    UNAUTHORIZED_MSG="$(printf '%s\n' "$RECENT_LOG" | grep -E -i "unauthorized|Invalid response from|404 Not Found|403 Forbidden" | tail -n 1 || true)"
     if [[ -n "$UNAUTHORIZED_MSG" ]]; then
       echo -e "\n${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
       center_text "${C_BOLD_WHITE}TỪ CHỐI CẤP PHÁT: KHÔNG THỂ ĐỌC FILE XÁC THỰC (UNAUTHORIZED)${C_RESET}"
@@ -581,11 +995,11 @@ if ((certbot_rc != 0)) || [[ ! -s "/etc/letsencrypt/live/$NAME/cert.pem" || ! "$
       left_text "   hoặc tắt các plugin bảo mật/Cloudflare WAF rồi thử cài lại SSL." 2
       left_text "   (Cài xong SSL thì Khôi phục lại nội dung file .htaccess lại như cũ)." 2
       echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-
-      wptt_quay_ve_menu "${1:-}" 1 "enter"
+      caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
     fi
 
-    TIMEOUT_MSG=$(echo "$RECENT_LOG" | grep -E -i "Timeout after connect|Timeout during connect|Connection refused" | tail -n 1)
+    # 3. Quét log tìm lỗi Timeout / Firewall
+    TIMEOUT_MSG="$(printf '%s\n' "$RECENT_LOG" | grep -E -i "Timeout after connect|Timeout during connect|Connection refused" | tail -n 1 || true)"
     if [[ -n "$TIMEOUT_MSG" ]]; then
       echo -e "\n${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
       center_text "${C_BOLD_WHITE}TỪ CHỐI CẤP PHÁT: HỆ THỐNG BỊ CHẶN KẾT NỐI (TIMEOUT/FIREWALL)${C_RESET}"
@@ -605,19 +1019,18 @@ if ((certbot_rc != 0)) || [[ ! -s "/etc/letsencrypt/live/$NAME/cert.pem" || ! "$
       left_text "      mở Port 80/443 ra quốc tế để tôi cài SSL Let's Encrypt\"." 2
       left_text "   3. Sau khi họ hỗ trợ mở xong, bạn hãy quay lại đây cài tiếp." 2
       echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-      wptt_quay_ve_menu "${1:-}" 1 "enter"
+      caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
     fi
 
-    # Quét log để tìm mã lỗi Rate Limit
-    if echo "$RECENT_LOG" | grep -Eqi "rateLimited|too many certificates|too many failed authorizations"; then
-      # Soi trực tiếp vào khối log để tìm chi tiết nguyên nhân, không sợ rớt dòng
-      if echo "$RECENT_LOG" | grep -qi "too many certificates already issued"; then
+    # 4. Quét log để tìm mã lỗi Rate Limit
+    if printf '%s\n' "$RECENT_LOG" | grep -Eqi "rateLimited|too many certificates|too many failed authorizations"; then
+      if printf '%s\n' "$RECENT_LOG" | grep -qi "too many certificates already issued"; then
         BAN_REASON="Cài trùng lặp quá nhiều (Giới hạn 5 lần / tuần)."
         WAIT_TIME="Vui lòng chờ hệ thống mở khóa (Tối đa 7 ngày)."
-      elif echo "$RECENT_LOG" | grep -qi "too many failed authorizations"; then
+      elif printf '%s\n' "$RECENT_LOG" | grep -qi "too many failed authorizations"; then
         BAN_REASON="Xác thực lỗi quá nhiều lần (Giới hạn 5 lần / giờ)."
         WAIT_TIME="Hãy đợi đúng 1 tiếng đồng hồ nữa rồi thử lại."
-      elif echo "$RECENT_LOG" | grep -qi "Certificates per Registered Domain"; then
+      elif printf '%s\n' "$RECENT_LOG" | grep -qi "Certificates per Registered Domain"; then
         BAN_REASON="Vượt giới hạn chứng chỉ tên miền (50 lần/tuần)."
         WAIT_TIME="Phải đợi Let's Encrypt reset lại quota trong tuần tới."
       else
@@ -638,46 +1051,55 @@ if ((certbot_rc != 0)) || [[ ! -s "/etc/letsencrypt/live/$NAME/cert.pem" || ! "$
       left_text "   cài lại quá nhiều lần hoặc xác thực thất bại liên tục)." 2
       left_text " - ${C_RED}KHÔNG thử cài lại ngay lúc này${C_RESET} để tránh bị khóa lâu hơn." 2
       echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-      wptt_quay_ve_menu "${1:-}" 1 "enter"
+      caissl_exit "$CAISSL_ROUTE_ARG" 1 "enter"
     fi
 
-    # Lựa chọn xem file log nếu lỗi không phải do Rate Limit
+    # Lựa chọn xem file log nếu đang chạy tương tác TTY (tránh treo less trong CI/Cron)
     echo -e "\nBạn có thể kiểm tra chi tiết nguyên nhân lỗi tại file log: ${C_YELLOW}$LOG_FILE${C_RESET}"
-    if wptt_xac_nhan "Bạn có muốn xem toàn bộ nội dung letsencrypt.log không?" "Mở trình đọc Log chuyên sâu để tự dò lỗi." "" "Đồng ý (xem log)" "Không đồng ý (Hủy thao tác)"; then
-      echo -e "${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-      center_text "${C_BOLD_WHITE}HƯỚNG DẪN SỬ DỤNG TRÌNH ĐỌC LOG (LESS)${C_RESET}"
-      echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-      left_text "File đang xem : ${C_YELLOW}$LOG_FILE${C_RESET}" 2
-      echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-      left_text " ⬇️ ⬆️  Nhấn phím mũi tên [Lên/Xuống] để cuộn từng dòng." 2
-      left_text " ␣    Nhấn phím [Space] để cuộn nhanh từng trang." 2
-      left_text " 🔍   Nhấn phím [/] và nhập từ khóa để TÌM KIẾM (Bấm 'n' tìm tiếp)." 2
-      left_text " ❌   ${C_RED}Nhấn phím [q] để THOÁT${C_RESET} và quay lại Menu." 2
-      echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+    if [[ -t 0 && -t 1 && "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" && -f "$LOG_FILE" ]]; then
+      if wptt_xac_nhan "Bạn có muốn xem toàn bộ nội dung letsencrypt.log không?" "Mở trình đọc Log chuyên sâu để tự dò lỗi." "" "Đồng ý (xem log)" "Không đồng ý (Hủy thao tác)"; then
+        echo -e "${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+        center_text "${C_BOLD_WHITE}HƯỚNG DẪN SỬ DỤNG TRÌNH ĐỌC LOG (LESS)${C_RESET}"
+        echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+        left_text "File đang xem : ${C_YELLOW}$LOG_FILE${C_RESET}" 2
+        echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+        left_text " ⬇️ ⬆️  Nhấn phím mũi tên [Lên/Xuống] để cuộn từng dòng." 2
+        left_text " ␣    Nhấn phím [Space] để cuộn nhanh từng trang." 2
+        left_text " 🔍   Nhấn phím [/] và nhập từ khóa để TÌM KIẾM (Bấm 'n' tìm tiếp)." 2
+        left_text " ❌   ${C_RED}Nhấn phím [q] để THOÁT${C_RESET} và quay lại Menu." 2
+        echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-      echo -e "${C_CYAN}Đang chuẩn bị dữ liệu và mở trình đọc log...${C_RESET}"
-      sleep 3
-      clear
-      less +G "$LOG_FILE"
+        echo -e "${C_CYAN}Đang chuẩn bị dữ liệu và mở trình đọc log...${C_RESET}"
+        sleep 3
+        clear
+        less +G "$LOG_FILE"
+      fi
     fi
   fi
 
-  # Auto fix bug 0001
-  if [[ -f "/etc/letsencrypt/live/$NAME-0001/cert.pem" && ! -f "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
-    _runing "Khôi phục liên kết chứng chỉ SSL (-0001)"
-    sed -i "s:/etc/letsencrypt/live/$NAME:/etc/letsencrypt/live/$NAME-0001:g" "/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-    wptt_smart_reload_lsws >/dev/null 2>&1
-    _rundone "Khôi phục liên kết chứng chỉ SSL (-0001)"
+  # Auto fix bug -0001 bằng cập nhật nguyên tử (kèm kiểm định openlitespeed -t)
+  if caissl_cert_bundle_valid "/etc/letsencrypt/live/$NAME-0001" && [[ ! -f "/etc/letsencrypt/live/$NAME/cert.pem" ]]; then
+    TASK_FIX0001="Khôi phục liên kết chứng chỉ SSL (-0001)"
+    _runing "$TASK_FIX0001"
+    if caissl_update_vhssl_atomic "$NAME" "/etc/letsencrypt/live/$NAME-0001"; then
+      wptt_smart_reload_lsws >/dev/null 2>&1 || true
+      _rundone "$TASK_FIX0001"
+    else
+      _runloi "$TASK_FIX0001"
+    fi
   fi
-  wptt_quay_ve_menu "${1:-}" 1
+  caissl_exit "$CAISSL_ROUTE_ARG" 1
 fi
 
 # Cấu hình Redirect HTTPS
-_runing "Cấu hình Redirect HTTP ➜ HTTPS"
+TASK_REDIRECT="Cấu hình Redirect HTTP ➜ HTTPS"
+_runing "$TASK_REDIRECT"
+redirect_ok=0
 if /bin/bash /etc/wptt/ssl/wptt-renew-chuyen-huong "$NAME" >/dev/null 2>&1; then
-  _rundone "Cấu hình Redirect HTTP ➜ HTTPS"
+  redirect_ok=1
+  _rundone "$TASK_REDIRECT"
 else
-  _runloi "Cấu hình Redirect HTTP ➜ HTTPS"
+  _runloi "$TASK_REDIRECT"
 fi
 
 # ==============================================================================
@@ -688,22 +1110,23 @@ center_text "${C_BOLD_WHITE}CÀI ĐẶT SSL LET'S ENCRYPT THÀNH CÔNG${C_RESET}
 echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
 left_text "  Website được bảo vệ : ${C_YELLOW}https://$NAME${C_RESET}" 2
 left_text "  Trạng thái ổ khóa   : ${C_GREEN}An toàn (Valid Certificate)${C_RESET}" 2
-left_text "  Chuyển hướng (301)  : Đã BẬT (HTTP ➜ HTTPS)" 2
-if [[ -n "$chuyenhuongwww" ]]; then
+if ((redirect_ok == 1)); then
+  left_text "  Chuyển hướng (301)  : Đã BẬT (HTTP ➜ HTTPS)" 2
+else
+  left_text "  Chuyển hướng (301)  : ${C_YELLOW}Chưa áp dụng tự động (hãy chạy Renew chuyển hướng)${C_RESET}" 2
+fi
+if [[ -n "${chuyenhuongwww:-}" ]]; then
   left_text "  Kèm Subdomain       : Đã tích hợp www.$NAME" 2
 fi
 left_text "  Ngày hết hạn SSL    : WPTangToc OLS sẽ tự động gia hạn vĩnh viễn" 2
 echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-wptt_smart_reload_lsws >/dev/null 2>&1
-
-# Fix CSF Firewall mở Port 443
-if [[ -f /etc/csf/csf.conf ]]; then
-  if ! grep '^TCP_IN' /etc/csf/csf.conf | grep -q "443"; then
-    sed -i 's/^TCP_IN = "/TCP_IN = "443,/g' /etc/csf/csf.conf
-    csf -x >/dev/null 2>&1
-    csf -e >/dev/null 2>&1
-  fi
+# Chỉ reload OLS nếu wptt-renew-chuyen-huong chưa tự reload (tránh reload kép không cần thiết)
+if ((redirect_ok == 0)); then
+  wptt_smart_reload_lsws >/dev/null 2>&1 || true
 fi
 
-wptt_quay_ve_menu "${1:-}" 0
+# Mở Port 443 trên CSF Firewall (nguyên tử, không nhầm 8443)
+caissl_ensure_csf_port443 "/etc/csf/csf.conf" >/dev/null 2>&1 || true
+
+caissl_exit "$CAISSL_ROUTE_ARG" 0

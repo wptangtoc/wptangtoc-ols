@@ -277,16 +277,22 @@ _ensure_paid_deploy_hook() {
 
   cat >"$hook_script" <<'EOF'
 #!/bin/bash
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 077
 
 if [[ -z "${RENEWED_LINEAGE:-}" ]]; then
   exit 0
 fi
 
-cert_name="$(basename "$RENEWED_LINEAGE")"
+cert_name="$(basename -- "$RENEWED_LINEAGE")"
 # Cắt bỏ hậu tố -paid để lấy đúng tên miền gốc (VD: wptangtoc.com-paid -> wptangtoc.com)
 domain_name="${cert_name%-paid}"
+
+# Chốt chặn validate tên miền (chống path traversal)
+if [[ -z "$domain_name" || "$domain_name" == *..* || "$domain_name" == */* || ! "$domain_name" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  exit 1
+fi
+
 target_ssl_dir="/usr/local/lsws/${domain_name}/ssl"
 vhost_conf="/usr/local/lsws/conf/vhosts/${domain_name}/${domain_name}.conf"
 
@@ -296,20 +302,39 @@ if [[ -f "$vhost_conf" ]] && ! grep -q "$target_ssl_dir" "$vhost_conf" 2>/dev/nu
   exit 0
 fi
 
+_atomic_deploy_pem() {
+  local src="$1" dst="$2" mode="$3"
+  [[ -f "$src" ]] || return 0
+  local tmp_f=""
+  tmp_f="$(mktemp -p "$target_ssl_dir" ".paid_deploy.XXXXXX")" || return 1
+  if /bin/cp -fL -- "$src" "$tmp_f" 2>/dev/null; then
+    /bin/chmod "$mode" -- "$tmp_f" 2>/dev/null || true
+    /bin/mv -fT -- "$tmp_f" "$dst" 2>/dev/null || /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+  else
+    /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+  fi
+}
+
 if [[ -d "/usr/local/lsws/${domain_name}" ]]; then
   /bin/mkdir -p -- "$target_ssl_dir"
-  [[ -f "${RENEWED_LINEAGE}/privkey.pem" ]] && /bin/cp -fL -- "${RENEWED_LINEAGE}/privkey.pem" "${target_ssl_dir}/${domain_name}.key"
-  [[ -f "${RENEWED_LINEAGE}/cert.pem" ]] && /bin/cp -fL -- "${RENEWED_LINEAGE}/cert.pem" "${target_ssl_dir}/cert.crt"
-  [[ -f "${RENEWED_LINEAGE}/chain.pem" ]] && /bin/cp -fL -- "${RENEWED_LINEAGE}/chain.pem" "${target_ssl_dir}/ca_bundle.crt"
-  [[ -f "${RENEWED_LINEAGE}/fullchain.pem" ]] && /bin/cp -fL -- "${RENEWED_LINEAGE}/fullchain.pem" "${target_ssl_dir}/fullchain.pem"
+  /bin/chmod 700 -- "$target_ssl_dir" 2>/dev/null || true
 
-  /bin/chmod 600 -- "${target_ssl_dir}/${domain_name}.key" 2>/dev/null || true
-  /bin/chmod 644 -- "${target_ssl_dir}/cert.crt" "${target_ssl_dir}/ca_bundle.crt" "${target_ssl_dir}/fullchain.pem" 2>/dev/null || true
+  _atomic_deploy_pem "${RENEWED_LINEAGE}/privkey.pem" "${target_ssl_dir}/${domain_name}.key" 600
+  _atomic_deploy_pem "${RENEWED_LINEAGE}/cert.pem" "${target_ssl_dir}/cert.crt" 644
+  _atomic_deploy_pem "${RENEWED_LINEAGE}/chain.pem" "${target_ssl_dir}/ca_bundle.crt" 644
+  _atomic_deploy_pem "${RENEWED_LINEAGE}/fullchain.pem" "${target_ssl_dir}/fullchain.pem" 644
 
-  if [[ -x /etc/wptt/service/wptt-reload-lsws ]]; then
-    /bin/bash /etc/wptt/service/wptt-reload-lsws >/dev/null 2>&1 || true
+  # Nạp thư viện lõi để gọi Zero-Downtime Graceful Reload (fallback lswsctrl reload)
+  # shellcheck source=/dev/null
+  [[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null || true
+  if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
   else
     /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  fi
+
+  if [[ -d /etc/wptt/tmp ]]; then
+    : >/etc/wptt/tmp/ssl-last-reload.marker 2>/dev/null || true
   fi
 fi
 EOF

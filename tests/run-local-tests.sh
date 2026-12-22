@@ -117,7 +117,15 @@ run_changed_shellcheck() {
   printf '%b🔍 Đang chạy bash -n và shellcheck (-S error) trên %d file đang sửa...%b\n' \
     "$C_CYAN" "${#changed_files[@]}" "$C_RESET"
 
-  bash -n "${changed_files[@]}"
+  local f="" syntax_failed=0
+  for f in "${changed_files[@]}"; do
+    if ! bash -n "$f"; then
+      syntax_failed=1
+    fi
+  done
+  if ((syntax_failed != 0)); then
+    return 1
+  fi
   shellcheck -S error "${changed_files[@]}"
   printf '%b✅ Syntax & ShellCheck sạch 100%%!%b\n' "$C_GREEN" "$C_RESET"
 }

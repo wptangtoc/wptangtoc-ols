@@ -24,6 +24,9 @@ nft_was_stopped=0
 log_certbot_install=""
 
 _restore_firewall_and_cleanup() {
+  if [[ -f /etc/wptt/ssl/wptt-cf-renew-hook.sh ]]; then
+    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup-all >/dev/null 2>&1 || true
+  fi
   if ((csf_was_disabled == 1)); then
     csf -e >/dev/null 2>&1 || true
     csf_was_disabled=0
@@ -196,7 +199,7 @@ total_ssl_count=$((free_ssl_count + paid_acme_count))
 
 if ((total_ssl_count == 0)); then
   echo -e "${C_RED}❌ Hệ thống hiện chưa có tên miền nào cài đặt SSL Let's Encrypt hoặc Paid / Custom ACME.${C_RESET}"
-  sleep 2.5
+  [[ "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]] && sleep 2.5
   wptt_quay_ve_menu "$route_arg" 1
 fi
 
@@ -272,11 +275,35 @@ if wptt_xac_nhan "Bạn muốn chạy kiểm tra & gia hạn chứng chỉ SSL t
   fi
 
   # ============================================================================
-  # KIỂM TRA XUNG ĐỘT PORT 80 TRƯỚC KHI CHẠY CERTBOT
+  # KIỂM TRA XUNG ĐỘT PORT 80 TRƯỚC KHI CHẠY CERTBOT (hỗ trợ 0.0.0.0:80, *:80, [::]:80)
   # ============================================================================
-  conflict_process="$(ss -tlnp 2>/dev/null | grep -E '\b:80\b' | grep -oP 'users:\(\("\K[^"]+' | grep -v -iE "litespeed|openlite|lsws|lshttpd" | head -n 1 || true)"
-  if [[ -z "$conflict_process" ]]; then
-    conflict_process="$(netstat -tlnp 2>/dev/null | grep -E '\b:80\b' | awk '{print $7}' | cut -d'/' -f2 | grep -v -iE "litespeed|openlite|lsws|lshttpd|-" | head -n 1 || true)"
+  conflict_process=""
+  if command -v ss >/dev/null 2>&1; then
+    conflict_process="$(ss -tlnp 2>/dev/null | awk '
+      $4 ~ /:80$/ {
+        line = $0
+        while (match(line, /users:\(\("[^"]+"/)) {
+          p = substr(line, RSTART + 9, RLENGTH - 10)
+          if (tolower(p) !~ /(litespeed|openlite|lsws|lshttpd)/) {
+            print p
+            exit
+          }
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+    ')"
+  fi
+  if [[ -z "$conflict_process" ]] && command -v netstat >/dev/null 2>&1; then
+    conflict_process="$(netstat -tlnp 2>/dev/null | awk '
+      $4 ~ /:80$/ {
+        split($7, a, "/")
+        p = a[2]
+        if (p != "" && p != "-" && tolower(p) !~ /(litespeed|openlite|lsws|lshttpd)/) {
+          print p
+          exit
+        }
+      }
+    ')"
   fi
 
   if [[ -n "$conflict_process" ]]; then
@@ -303,15 +330,15 @@ if wptt_xac_nhan "Bạn muốn chạy kiểm tra & gia hạn chứng chỉ SSL t
   _runing "$UI_STRING"
   wptt_logs "INFO" "Gia hạn thủ công chứng chỉ SSL toàn hệ thống"
 
-  # 1. Mở khóa thư mục .well-known nếu có website đang bật tính năng Lock Down
+  # 1. Mở khóa thư mục .well-known nếu có website đang bật tính năng Lock Down (chống symlink)
   shopt -s nullglob
   for vconf in /etc/wptt/vhost/.*.conf; do
     [[ ! -f "$vconf" || "$vconf" == *"/..conf" ]] && continue
     vdom="${vconf##*/}"
     vdom="${vdom%.conf}"
     vdom="${vdom#.}"
-    if [[ -d "/usr/local/lsws/$vdom/html/.well-known" ]] && grep -q "lock_down" "$vconf" 2>/dev/null; then
-      chattr -R -i "/usr/local/lsws/$vdom/html/.well-known" >/dev/null 2>&1 || true
+    if [[ -d "/usr/local/lsws/$vdom/html/.well-known" && ! -L "/usr/local/lsws/$vdom/html/.well-known" ]] && grep -q "lock_down" "$vconf" 2>/dev/null; then
+      chattr -R -i -- "/usr/local/lsws/$vdom/html/.well-known" >/dev/null 2>&1 || true
     fi
   done
   shopt -u nullglob
@@ -345,8 +372,18 @@ if wptt_xac_nhan "Bạn muốn chạy kiểm tra & gia hạn chứng chỉ SSL t
   LINE_START=0
   [[ -f "$LOG_FILE" ]] && LINE_START=$(wc -l <"$LOG_FILE" 2>/dev/null || echo 0)
 
+  # Giải mã tạm Cloudflare API Key lên RAM (và tự chữa lành renewal/*.conf cũ) trước khi chạy certbot renew
+  if [[ -f /etc/wptt/ssl/wptt-cf-renew-hook.sh ]]; then
+    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare-all >/dev/null 2>&1 || true
+  fi
+
   certbot_bin="$(command -v certbot 2>/dev/null || echo "/usr/bin/certbot")"
   certbot_cli_output="$("$certbot_bin" renew 2>&1 || true)"
+
+  # Dọn sạch ngay mọi file Cloudflare credential tạm trên RAM sau khi certbot renew kết thúc
+  if [[ -f /etc/wptt/ssl/wptt-cf-renew-hook.sh ]]; then
+    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup-all >/dev/null 2>&1 || true
+  fi
 
   LINE_END=0
   [[ -f "$LOG_FILE" ]] && LINE_END=$(wc -l <"$LOG_FILE" 2>/dev/null || echo 0)
@@ -356,7 +393,7 @@ if wptt_xac_nhan "Bạn muốn chạy kiểm tra & gia hạn chứng chỉ SSL t
   RECENT_LOG="$(tail -n "$LINES_NEW" "$LOG_FILE" 2>/dev/null || true)"
 
   # ============================================================================
-  # ĐỒNG BỘ CHỨNG CHỈ ${DOMAIN}-PAID VỀ /usr/local/lsws/${DOMAIN}/ssl (CHỈ KHI MỚI HƠN)
+  # ĐỒNG BỘ CHỨNG CHỈ ${DOMAIN}-PAID VỀ /usr/local/lsws/${DOMAIN}/ssl NGUYÊN TỬ (CHỈ KHI MỚI HƠN)
   # ============================================================================
   for pdom in "${paid_domains[@]+"${paid_domains[@]}"}"; do
     [[ -z "$pdom" ]] && continue
@@ -368,13 +405,23 @@ if wptt_xac_nhan "Bạn muốn chạy kiểm tra & gia hạn chứng chỉ SSL t
       if [[ ! -f "${target_sdir}/cert.crt" || "${live_pdir}/cert.pem" -nt "${target_sdir}/cert.crt" ]]; then
         old_umask=$(umask)
         umask 077
-        [[ -f "${live_pdir}/privkey.pem" ]] && /bin/cp -fL -- "${live_pdir}/privkey.pem" "${target_sdir}/${pdom}.key"
-        [[ -f "${live_pdir}/cert.pem" ]] && /bin/cp -fL -- "${live_pdir}/cert.pem" "${target_sdir}/cert.crt"
-        [[ -f "${live_pdir}/chain.pem" ]] && /bin/cp -fL -- "${live_pdir}/chain.pem" "${target_sdir}/ca_bundle.crt"
-        [[ -f "${live_pdir}/fullchain.pem" ]] && /bin/cp -fL -- "${live_pdir}/fullchain.pem" "${target_sdir}/fullchain.pem"
+        for _pair in \
+          "privkey.pem:${pdom}.key:600" \
+          "cert.pem:cert.crt:644" \
+          "chain.pem:ca_bundle.crt:644" \
+          "fullchain.pem:fullchain.pem:644"; do
+          IFS=: read -r _src_f _dst_f _mode_f <<<"$_pair"
+          if [[ -f "${live_pdir}/${_src_f}" ]]; then
+            _tmp_p="$(mktemp -p "$target_sdir" ".ssl_renew.XXXXXX")" || continue
+            if /bin/cp -fL -- "${live_pdir}/${_src_f}" "$_tmp_p" 2>/dev/null; then
+              /bin/chmod "$_mode_f" -- "$_tmp_p" 2>/dev/null || true
+              /bin/mv -fT -- "$_tmp_p" "${target_sdir}/${_dst_f}" 2>/dev/null || /bin/rm -f -- "$_tmp_p" 2>/dev/null || true
+            else
+              /bin/rm -f -- "$_tmp_p" 2>/dev/null || true
+            fi
+          fi
+        done
         umask "$old_umask"
-        /bin/chmod 600 -- "${target_sdir}/${pdom}.key" 2>/dev/null || true
-        /bin/chmod 644 -- "${target_sdir}/cert.crt" "${target_sdir}/ca_bundle.crt" "${target_sdir}/fullchain.pem" 2>/dev/null || true
       fi
     fi
   done
@@ -384,6 +431,9 @@ if wptt_xac_nhan "Bạn muốn chạy kiểm tra & gia hạn chứng chỉ SSL t
   # ============================================================================
   _restore_firewall_and_cleanup
   declare -F wptt_smart_reload_lsws >/dev/null 2>&1 && wptt_smart_reload_lsws >/dev/null 2>&1
+  if [[ -d /etc/wptt/tmp ]]; then
+    : >/etc/wptt/tmp/ssl-last-reload.marker 2>/dev/null || true
+  fi
 
   _rundone "$UI_STRING"
 

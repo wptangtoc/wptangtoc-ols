@@ -4,34 +4,42 @@
 # Áp dụng chiến thuật kiểm tra Cổng UDP và Header Alt-Svc
 #
 
+load 'helpers/wptt_test_helper'
+
 setup_file() {
+  export CI="true"
   export TEST_DOMAIN="quic-test-protocol.com"
   export SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
   export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
 
-  # 1. Tạo Website mồi
-  bash "$SCRIPT_THEM" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
+  # 0. Dọn domain cũ nếu tồn đọng từ lần chạy trước (đảm bảo lũy đẳng khi CI retry)
+  if [[ -x "$SCRIPT_XOA" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
+    printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_XOA" "$TEST_DOMAIN" || true
+  fi
+
+  # 1. Tạo Website mồi (đóng toàn bộ FD > 2 để daemon/worker không giữ mở TAP pipe của BATS)
+  CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_THEM" "$TEST_DOMAIN" </dev/null || true
 
   # 2. Bơm file index.html tĩnh để ép OLS nhả mã HTTP 200 OK
   mkdir -p "/usr/local/lsws/$TEST_DOMAIN/html"
   echo "QUIC E2E TEST" > "/usr/local/lsws/$TEST_DOMAIN/html/index.html"
 
   # 3. Khởi động lại OLS để nạp Vhost và chờ thông minh (thay vì sleep 20 cứng)
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
+  wptt_run_detached /usr/local/lsws/bin/lswsctrl restart </dev/null || true
   local i=0 code=""
   while (( i < 20 )); do
     code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
       -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null || echo "000")"
     [[ "$code" == "200" ]] && break
     sleep 1
-    (( i++ ))
+    i=$((i + 1))
   done
 }
 
 teardown_file() {
   # Dọn dẹp trả lại môi trường sạch sẽ
   if [ -x "$SCRIPT_XOA" ]; then
-      printf 'y\ny\n' | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
+      printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_XOA" "$TEST_DOMAIN" || true
   fi
 }
 

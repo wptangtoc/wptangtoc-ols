@@ -198,3 +198,39 @@ EOF
   [[ "$output" =~ ^[0-9]+$ ]]
   ((output >= 128))
 }
+
+@test "Core 7. [FD Leak Defense] wptt_smart_reload_lsws async và wptt_run_detached đóng sạch FD > 2, không treo BATS pipe" {
+  # Mock lswsctrl phát sinh tiến trình ngầm ngủ 10s (mô phỏng daemon openlitespeed/lscgid)
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<'EOF'
+#!/usr/bin/env bash
+sleep 10 &
+exit 0
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  # Đặt PID hiện tại để nhánh graceful reload chạy ngay vào lswsctrl
+  printf '%s\n' "$$" >"$TEST_TMP/lshttpd.pid"
+
+  local mini_bats="$TEST_TMP/fd-leak-repro.bats"
+  local at_kw="@test"
+  cat >"$mini_bats" <<EOF
+#!/usr/bin/env bats
+load '${REPO_ROOT}/tests/helpers/wptt_test_helper'
+
+setup_file() {
+  # 1. Gọi wptt_smart_reload_lsws async trực tiếp trong setup_file (nơi BATS 1.10.0 giữ FD 3, 4, 10, 11)
+  (source '${SANDBOX_CORE}'; wptt_smart_reload_lsws)
+  # 2. Gọi wptt_run_detached bọc daemon trực tiếp (như lswsctrl restart)
+  wptt_run_detached '${TEST_TMP}/lsws/bin/lswsctrl' restart </dev/null
+}
+
+${at_kw} "nhanh chong thoat khong bi treo TAP pipe" {
+  true
+}
+EOF
+
+  # Chạy qua pipe giống CI (bats ... | cat) với timeout 5s: nếu rò rỉ FD 4/10/11 sẽ treo và exit 124
+  run bash -c 'timeout 5 bats "$1" 2>&1 | cat; exit "${PIPESTATUS[0]}"' _ "$mini_bats"
+  wptt_assert_status 0
+  wptt_assert_output_contains "ok 1 nhanh chong thoat khong bi treo TAP pipe"
+}

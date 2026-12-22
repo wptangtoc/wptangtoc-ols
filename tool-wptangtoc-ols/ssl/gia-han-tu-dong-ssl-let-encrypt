@@ -3,29 +3,44 @@
 # @website: https://wptangtoc.com
 # @email: giatuan@wptangtoc.com
 # @since: 2026
-# @description: Thiết lập lịch tự động gia hạn SSL (Let's Encrypt & Paid ACME EAB) lũy đẳng
+# @description: Thiết lập lịch tự động gia hạn SSL (Let's Encrypt Free, Cloudflare API DNS, ZeroSSL & GTS ACME EAB) lũy đẳng
 
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 umask 022
 
 # shellcheck source=/dev/null
-[[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null || true
+if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null || true; fi
 
 CERTBOT_BIN="$(command -v certbot 2>/dev/null || echo "/usr/bin/certbot")"
+CF_HOOK="/etc/wptt/ssl/wptt-cf-renew-hook.sh"
 CURRENT_CRON="$(crontab -l 2>/dev/null || true)"
 
-# Kiểm tra xem dịch vụ Cron có đang hoạt động không (hỗ trợ cả crond trên RHEL/AlmaLinux và cron trên Ubuntu)
+# Xây dựng lệnh renew chuẩn hỗ trợ giải mã Cloudflare API trên RAM + dọn sạch ngay sau đó
+if [[ -f "$CF_HOOK" ]]; then
+  RENEW_CMD="/bin/bash ${CF_HOOK} prepare-all >/dev/null 2>&1 || true; ${CERTBOT_BIN} renew --quiet; /bin/bash ${CF_HOOK} cleanup-all >/dev/null 2>&1 || true"
+else
+  RENEW_CMD="${CERTBOT_BIN} renew --quiet"
+fi
+
+# Kiểm tra xem dịch vụ Cron có đang hoạt động không (hỗ trợ cả crond trên RHEL/AlmaLinux và cron trên Ubuntu/Debian)
 if systemctl is-active --quiet crond 2>/dev/null || systemctl is-active --quiet cron 2>/dev/null; then
 
-  # [KẾ HOẠCH A]: DÙNG CRON (Lũy đẳng 100% - Dùng chung cho cả Let's Encrypt và SSL Trả phí Certbot EAB)
+  # [KẾ HOẠCH A]: DÙNG CRON (Lũy đẳng 100%, tự nâng cấp cron cũ chưa tích hợp Cloudflare hook)
+  need_cron_update=0
   if ! grep -q "certbot renew" <<<"$CURRENT_CRON" || ! grep -q "/etc/wptt/ssl/auto-reset-ssl" <<<"$CURRENT_CRON"; then
+    need_cron_update=1
+  elif [[ -f "$CF_HOOK" ]] && ! grep -q "wptt-cf-renew-hook.sh" <<<"$CURRENT_CRON"; then
+    need_cron_update=1
+  fi
+
+  if ((need_cron_update == 1)); then
     R_VAL=${RANDOM:-14}
     CERTBOT_MIN=$((R_VAL % 26))
     CERTBOT_HOUR=$((R_VAL % 12))
 
     {
-      [[ -n "$CURRENT_CRON" ]] && grep -v -E "certbot renew|/etc/wptt/ssl/auto-reset-ssl" <<<"$CURRENT_CRON" || true
-      printf '%d %d,%d * * * %s renew --quiet\n' "$CERTBOT_MIN" "$CERTBOT_HOUR" "$((CERTBOT_HOUR + 12))" "$CERTBOT_BIN"
+      if [[ -n "$CURRENT_CRON" ]]; then grep -v -E "certbot renew|/etc/wptt/ssl/auto-reset-ssl" <<<"$CURRENT_CRON" || true; fi
+      printf '%d %d,%d * * * %s\n' "$CERTBOT_MIN" "$CERTBOT_HOUR" "$((CERTBOT_HOUR + 12))" "$RENEW_CMD"
       printf '%d %d,%d * * * /etc/wptt/ssl/auto-reset-ssl >/dev/null 2>&1\n' "$((CERTBOT_MIN + 30))" "$CERTBOT_HOUR" "$((CERTBOT_HOUR + 12))"
     } | crontab -
 
@@ -35,18 +50,26 @@ if systemctl is-active --quiet crond 2>/dev/null || systemctl is-active --quiet 
 
 else
   # [KẾ HOẠCH B]: CRON ĐÃ CHẾT HOẶC BỊ MASK -> DÙNG SYSTEMD TIMERS
-  if [[ ! -f /etc/systemd/system/wptt-certbot.timer ]]; then
+  need_timer_update=0
+  if [[ ! -f /etc/systemd/system/wptt-certbot.timer || ! -f /etc/systemd/system/wptt-certbot.service ]]; then
+    need_timer_update=1
+  elif [[ -f "$CF_HOOK" ]] && ! grep -q "wptt-cf-renew-hook.sh" /etc/systemd/system/wptt-certbot.service 2>/dev/null; then
+    need_timer_update=1
+  fi
 
+  if ((need_timer_update == 1)); then
     cat <<EOF >/etc/systemd/system/wptt-certbot.service
 [Unit]
-Description=WPTangToc SSL Auto Renew Service (Free & Paid ACME)
+Description=WPTangToc SSL Auto Renew Service (Free, Cloudflare API & Paid ACME)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
+ExecStartPre=-/bin/bash -c "[[ -f ${CF_HOOK} ]] && /bin/bash ${CF_HOOK} prepare-all >/dev/null 2>&1 || true"
 ExecStart=${CERTBOT_BIN} renew --quiet
-ExecStartPost=/bin/bash -c "sleep 60 && /etc/wptt/ssl/auto-reset-ssl >/dev/null 2>&1"
+ExecStartPost=-/bin/bash -c "sleep 60 && /etc/wptt/ssl/auto-reset-ssl >/dev/null 2>&1"
+ExecStopPost=-/bin/bash -c "[[ -f ${CF_HOOK} ]] && /bin/bash ${CF_HOOK} cleanup-all >/dev/null 2>&1 || true"
 EOF
 
     cat <<'EOF' >/etc/systemd/system/wptt-certbot.timer

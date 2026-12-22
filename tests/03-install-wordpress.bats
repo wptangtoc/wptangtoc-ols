@@ -1,5 +1,7 @@
 #!/usr/bin/env bats
 
+load 'helpers/wptt_test_helper'
+
 setup_file() {
   # Dọn dẹp ở cấp độ File (Chạy 1 lần sau khi xong tất cả các test trong file)
   # Đảm bảo dọn dẹp sạch sẽ website mồi để không ảnh hưởng đến các file BATS khác
@@ -9,7 +11,7 @@ setup_file() {
 teardown_file() {
   export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
   if [ -x "$SCRIPT_XOA" ]; then
-      printf 'y\ny\n' | bash "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 3>&- || true
+      printf 'y\ny\n' | CI=true wptt_run_detached bash "$SCRIPT_XOA" "$TEST_DOMAIN" || true
   fi
 }
 
@@ -124,8 +126,8 @@ in_log_neu_loi() {
 
 
   
-  # Kích hoạt Bypass Systemd để ép nạp Rule (đóng FD 3) và chờ thông minh thay vì sleep 20 cứng
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
+  # Kích hoạt Bypass Systemd để ép nạp Rule (đóng toàn bộ FD > 2) và chờ thông minh thay vì sleep 20 cứng
+  wptt_run_detached /usr/local/lsws/bin/lswsctrl restart </dev/null || true
 
   local -a CURL_CMD=(
     curl -s -D - -o /dev/null -L --max-redirs 5 -k
@@ -142,7 +144,7 @@ in_log_neu_loi() {
       "http://${TEST_DOMAIN}/" 2>/dev/null || echo "000")"
     [[ "$probe_code" == "200" ]] && break
     sleep 1
-    (( i++ ))
+    i=$((i + 1))
   done
 
   # C. Bắn Request Lần 1 (Tạo Cache) - Tóm gọn ngay từ phát đầu tiên

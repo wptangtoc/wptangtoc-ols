@@ -16,7 +16,7 @@ teardown_file() {
   local dom="website-demo.com"
   local script_xoa="/etc/wptt/domain/wptt-xoa-website"
   if [[ -x "$script_xoa" && ( -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ) ]]; then
-    printf 'y\ny\n' | CI=true bash "$script_xoa" "$dom" >/dev/null 2>&1 3>&- || true
+    printf 'y\ny\n' | CI=true wptt_run_detached bash "$script_xoa" "$dom" || true
   fi
 }
 
@@ -77,8 +77,8 @@ in_log_neu_loi() {
   run grep "$TEST_DOMAIN" /usr/local/lsws/conf/httpd_config.conf
   [ "$status" -eq 1 ]
 
-  # Kích hoạt quá trình xóa trên RAM (Bypass systemctl) & đóng FD 3
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
+  # Kích hoạt quá trình xóa trên RAM (Bypass systemctl) & đóng toàn bộ FD > 2
+  wptt_run_detached /usr/local/lsws/bin/lswsctrl restart </dev/null || true
   local i=0 HTTP_CODE="000"
   while (( i < 20 )); do
     HTTP_CODE="$(curl -m 3 -s -o /dev/null -w "%{http_code}" -H "Host: $TEST_DOMAIN" http://127.0.0.1/ 2>/dev/null || echo "000")"
@@ -86,7 +86,7 @@ in_log_neu_loi() {
       break
     fi
     sleep 1
-    (( i++ ))
+    i=$((i + 1))
   done
   # =================================================================
   # CHỐT CHẶN ENTERPRISE 1: KIỂM TRA CÚ PHÁP OLS

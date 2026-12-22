@@ -81,7 +81,8 @@ teardown_file() {
   [[ -s "$SCRIPT_LIST_FILE" ]]
 
   local err_out=""
-  err_out="$(timeout 15 xargs -r -P 4 -n 50 bash -n <"$SCRIPT_LIST_FILE" 2>&1)" || {
+  # Lưu ý: bash -n bắt buộc chạy -n 1 vì bash chỉ kiểm tra cú pháp file đầu tiên trong danh sách đối số
+  err_out="$(timeout 30 xargs -r -P 4 -n 1 bash -n <"$SCRIPT_LIST_FILE" 2>&1)" || {
     printf '\n[LỖI CÚ PHÁP BASH -N]:\n%s\n' "$err_out" >&2
     return 1
   }

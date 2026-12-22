@@ -3,22 +3,50 @@
 # @website: https://wptangtoc.com
 # @email: giatuan@wptangtoc.com
 # @since: 2026
-# @description: Thư viện Cron kiểm tra chứng chỉ SSL mới (Let's Encrypt & Paid ACME) và Reload OLS Zero-Downtime
+# @description: Thư viện Cron kiểm tra chứng chỉ SSL mới (Let's Encrypt Free, Cloudflare API, ZeroSSL, GTS) và Reload OLS Zero-Downtime
 
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 022
 
 # Chốt chặn an toàn: Nếu mốc /usr/local/lsws/cgid chưa tồn tại (OLS chưa chạy), thoát sớm
 [[ -e /usr/local/lsws/cgid ]] || exit 0
 
+RELOAD_MARKER="/etc/wptt/tmp/ssl-last-reload.marker"
+
+# Chọn mốc thời gian mới hơn giữa /usr/local/lsws/cgid và marker lần reload gần nhất
+# (do `lswsctrl reload` graceful không cập nhật mtime của cgid, dùng marker tránh reload lặp 27 giờ liền)
+ref_ts_file="/usr/local/lsws/cgid"
+if [[ -f "$RELOAD_MARKER" && "$RELOAD_MARKER" -nt /usr/local/lsws/cgid ]]; then
+  ref_ts_file="$RELOAD_MARKER"
+fi
+
+_atomic_copy_ssl_file() {
+  local src="$1" dst="$2" mode="$3"
+  [[ -f "$src" ]] || return 0
+  local dst_dir tmp_f old_um
+  dst_dir="$(dirname -- "$dst")"
+  old_um="$(umask)"
+  umask 077
+  tmp_f="$(mktemp -p "$dst_dir" ".ssl_sync.XXXXXX")" || {
+    umask "$old_um"
+    return 1
+  }
+  if /bin/cp -fL -- "$src" "$tmp_f" 2>/dev/null; then
+    /bin/chmod "$mode" -- "$tmp_f" 2>/dev/null || true
+    /bin/mv -fT -- "$tmp_f" "$dst" 2>/dev/null || /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+  else
+    /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+  fi
+  umask "$old_um"
+}
+
 need_reload=0
 reload_log_msg=""
 
 # ==============================================================================
-# 1. KIỂM TRA & ĐỒNG BỘ SSL TRẢ PHÍ TỰ ĐỘNG (/etc/letsencrypt/live/*-paid)
+# 1. KIỂM TRA & ĐỒNG BỘ SSL TRẢ PHÍ / ZEROSSL / GTS (/etc/letsencrypt/live/*-paid)
 # ==============================================================================
-# Chỉ quét khi tính năng SSL trả phí ACME EAB đã được kích hoạt trên hệ thống
-if [[ -f /etc/wptt/ssl/wptt-paid-ssl-deploy-hook.sh && -d /etc/letsencrypt/live ]]; then
+if [[ -d /etc/letsencrypt/live ]]; then
   shopt -s nullglob
   for paid_live_dir in /etc/letsencrypt/live/*-paid; do
     [[ -d "$paid_live_dir" ]] || continue
@@ -41,12 +69,11 @@ if [[ -f /etc/wptt/ssl/wptt-paid-ssl-deploy-hook.sh && -d /etc/letsencrypt/live 
     # Đồng bộ khi:
     # 1. File đích cert.crt chưa tồn tại, HOẶC
     # 2. Chứng chỉ nguồn (cert.pem qua symlink) mới hơn file đích (cert.crt), HOẶC
-    # 3. Chứng chỉ nguồn vừa được cấp mới sau mốc khởi chạy OLS (/usr/local/lsws/cgid) nhưng chưa reload
+    # 3. Chứng chỉ nguồn mới hơn mốc reload gần nhất và nội dung khác cert.crt
     sync_this_domain=0
     if [[ ! -s "${target_ssl_dir}/cert.crt" ]] || [[ "${paid_live_dir}/cert.pem" -nt "${target_ssl_dir}/cert.crt" ]]; then
       sync_this_domain=1
-    elif [[ -n $(find -L "$paid_live_dir" -maxdepth 1 -type f -name "*.pem" -mmin -1640 -newer /usr/local/lsws/cgid -print -quit 2>/dev/null) ]]; then
-      # Kiểm tra thêm nội dung cert.pem và cert.crt có khác nhau không để tránh reload lặp
+    elif [[ -n "$(find -L "$paid_live_dir" -maxdepth 1 -type f -name "*.pem" -mmin -1640 -newer "$ref_ts_file" -print -quit 2>/dev/null)" ]]; then
       if ! cmp -s "${paid_live_dir}/cert.pem" "${target_ssl_dir}/cert.crt" 2>/dev/null; then
         sync_this_domain=1
       fi
@@ -56,17 +83,11 @@ if [[ -f /etc/wptt/ssl/wptt-paid-ssl-deploy-hook.sh && -d /etc/letsencrypt/live 
       /bin/mkdir -p -- "$target_ssl_dir"
       /bin/chmod 700 -- "$target_ssl_dir" 2>/dev/null || true
 
-      old_umask=$(umask)
-      umask 077
-      # Dùng -fL (không dùng -p) để cập nhật mtime mới nhất cho cert.crt, chống lặp ở lần Cron sau, để sau này đổi chiếu: nếu archive lớn file lớn hơn trong đường dẫn ssl thì thực thi, nếu ngược lại file mtime trong thư mục: /usr/local/lsws/$NAME/ssl/cert.crt mà lớn thì archive thì không cần phải thực thi bypas bỏ qua, không dùng -p để đối chiếu mtime
-      [[ -f "${paid_live_dir}/privkey.pem" ]] && /bin/cp -fL -- "${paid_live_dir}/privkey.pem" "${target_ssl_dir}/${domain_name}.key" 2>/dev/null || true
-      [[ -f "${paid_live_dir}/cert.pem" ]] && /bin/cp -fL -- "${paid_live_dir}/cert.pem" "${target_ssl_dir}/cert.crt" 2>/dev/null || true
-      [[ -f "${paid_live_dir}/chain.pem" ]] && /bin/cp -fL -- "${paid_live_dir}/chain.pem" "${target_ssl_dir}/ca_bundle.crt" 2>/dev/null || true
-      [[ -f "${paid_live_dir}/fullchain.pem" ]] && /bin/cp -fL -- "${paid_live_dir}/fullchain.pem" "${target_ssl_dir}/fullchain.pem" 2>/dev/null || true
-      umask "$old_umask"
-
-      /bin/chmod 600 -- "${target_ssl_dir}/${domain_name}.key" 2>/dev/null || true
-      /bin/chmod 644 -- "${target_ssl_dir}/cert.crt" "${target_ssl_dir}/ca_bundle.crt" "${target_ssl_dir}/fullchain.pem" 2>/dev/null || true
+      # Ghi nguyên tử (mv -fT) trong cùng thư mục để OLS không bao giờ đọc phải PEM ghi dở
+      _atomic_copy_ssl_file "${paid_live_dir}/privkey.pem" "${target_ssl_dir}/${domain_name}.key" 600
+      _atomic_copy_ssl_file "${paid_live_dir}/cert.pem" "${target_ssl_dir}/cert.crt" 644
+      _atomic_copy_ssl_file "${paid_live_dir}/chain.pem" "${target_ssl_dir}/ca_bundle.crt" 644
+      _atomic_copy_ssl_file "${paid_live_dir}/fullchain.pem" "${target_ssl_dir}/fullchain.pem" 644
 
       need_reload=1
       reload_log_msg="Gia hạn tự động SSL trả phí / ZeroSSL / GTS ($domain_name)"
@@ -76,11 +97,12 @@ if [[ -f /etc/wptt/ssl/wptt-paid-ssl-deploy-hook.sh && -d /etc/letsencrypt/live 
 fi
 
 # ==============================================================================
-# 2. KIỂM TRA SSL LET'S ENCRYPT MIỄN PHÍ (/etc/letsencrypt/archive)
+# 2. KIỂM TRA SSL LET'S ENCRYPT MIỄN PHÍ & CLOUDFLARE API (/etc/letsencrypt/archive)
 # ==============================================================================
-# Tối ưu I/O: Chỉ chạy lệnh find này nếu Bước 1 chưa bật cờ need_reload
+# Tối ưu I/O: Chỉ chạy lệnh find này nếu Bước 1 chưa bật cờ need_reload;
+# loại trừ /*-paid/* vì nhánh Paid ACME đã được kiểm định riêng theo vhost ở Bước 1
 if ((need_reload == 0)) && [[ -d /etc/letsencrypt/archive ]]; then
-  if [[ -n $(find /etc/letsencrypt/archive -type f -name "*.pem" -mmin -1640 -newer /usr/local/lsws/cgid -print -quit 2>/dev/null) ]]; then
+  if [[ -n "$(find /etc/letsencrypt/archive -type f -name "*.pem" ! -path '/etc/letsencrypt/archive/*-paid/*' -mmin -1640 -newer "$ref_ts_file" -print -quit 2>/dev/null)" ]]; then
     need_reload=1
     reload_log_msg="Gia hạn tự động SSL Let's Encrypt"
   fi
@@ -91,7 +113,7 @@ fi
 # ==============================================================================
 if ((need_reload == 1)); then
   # shellcheck source=/dev/null
-  [[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null || true
+  if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null || true; fi
   if declare -F wptt_logs >/dev/null 2>&1; then
     wptt_logs "INFO" "$reload_log_msg"
   fi
@@ -99,5 +121,8 @@ if ((need_reload == 1)); then
     wptt_smart_reload_lsws >/dev/null 2>&1 || true
   else
     /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  fi
+  if [[ -d /etc/wptt/tmp ]]; then
+    : >"$RELOAD_MARKER" 2>/dev/null || true
   fi
 fi

@@ -28,7 +28,7 @@ _wait_ols_ready() {
   local dom="$1"
   local max_wait="${2:-30}"
   local i=0 code=""
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
+  wptt_run_detached /usr/local/lsws/bin/lswsctrl restart </dev/null || true
   while ((i < max_wait)); do
     code=$(curl -kIs -L --max-redirs 3 -o /dev/null -w "%{http_code}" \
       --connect-timeout 3 --max-time 5 \
@@ -39,7 +39,7 @@ _wait_ols_ready() {
       return 0
     fi
     sleep 1
-    ((i++))
+    i=$((i + 1))
   done
   return 1
 }
@@ -265,7 +265,7 @@ in_log_neu_loi() {
       break
     fi
     sleep 1
-    ((i++))
+    i=$((i + 1))
   done
 
   run bash "$SCRIPT_TEST" "$TEST_DOMAIN"

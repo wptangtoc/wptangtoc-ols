@@ -47,7 +47,8 @@ _collect_repo_scripts() {
   _collect_repo_scripts "$list_file"
   [[ -s "$list_file" ]]
 
-  run bash -c 'xargs -r -P 4 -n 50 bash -n < "$1"' _ "$list_file"
+  # Lưu ý: bash -n bắt buộc chạy -n 1 vì bash chỉ phân tích cú pháp file đầu tiên trong danh sách đối số
+  run bash -c 'xargs -r -P 4 -n 1 bash -n < "$1"' _ "$list_file"
   wptt_assert_status 0
 }
 
