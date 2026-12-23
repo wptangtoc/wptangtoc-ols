@@ -322,6 +322,7 @@ def main() -> int:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     all_chunks = []
     clean_buf = ""
+    dsr_tail = b""
     cursor = 0
     total_bytes = 0
     child_exited = False
@@ -350,7 +351,7 @@ def main() -> int:
         return False
 
     def pump(timeout: float) -> str:
-        nonlocal clean_buf, total_bytes
+        nonlocal clean_buf, total_bytes, dsr_tail
         if timeout < 0:
             timeout = 0
         try:
@@ -367,6 +368,16 @@ def main() -> int:
             raise
         if not data:
             return "eof"
+        # Trả lời tự động ANSI DSR Cursor Position Query (\x1b[6n -> \x1b[1;1R) như terminal thật (cần cho fzf --height, v.v.)
+        combined = dsr_tail + data
+        dsr_count = combined.count(b"\x1b[6n")
+        if dsr_count:
+            for _ in range(dsr_count):
+                try:
+                    os.write(master_fd, b"\x1b[1;1R")
+                except OSError:
+                    break
+        dsr_tail = combined[-3:]
         total_bytes += len(data)
         text = decoder.decode(data, final=False)
         all_chunks.append(text)

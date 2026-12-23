@@ -6,6 +6,36 @@
 
 load 'helpers/wptt_test_helper'
 
+_wait_quic_ready() {
+  local max_wait="${1:-15}"
+  local i=0 code=""
+  while (( i < max_wait )); do
+    if ss -uln 2>/dev/null | grep -qE ':(443)[[:space:]]'; then
+      code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
+        -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null || echo "000")"
+      [[ "$code" == "200" ]] && return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+_dump_quic_diagnostics() {
+  echo "--- [CHẨN ĐOÁN OLS / QUIC] ---" >&3
+  echo "openlitespeed -t:" >&3
+  /usr/local/lsws/bin/openlitespeed -t 2>&1 | head -n 15 >&3 || true
+  echo "TCP listeners (80/443/7080):" >&3
+  ss -tlnp 2>/dev/null | grep -E ':(80|443|7080)[[:space:]]' >&3 || true
+  echo "UDP listeners:" >&3
+  ss -ulnp 2>/dev/null >&3 || true
+  echo "listener https trong httpd_config.conf:" >&3
+  sed -n -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/p' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null >&3 || true
+  echo "20 dòng cuối /usr/local/lsws/logs/error.log:" >&3
+  tail -n 20 /usr/local/lsws/logs/error.log 2>/dev/null >&3 || true
+  echo "------------------------------" >&3
+}
+
 setup_file() {
   export CI="true"
   export TEST_DOMAIN="quic-test-protocol.com"
@@ -17,23 +47,28 @@ setup_file() {
     printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_XOA" "$TEST_DOMAIN" || true
   fi
 
-  # 1. Tạo Website mồi (đóng toàn bộ FD > 2 để daemon/worker không giữ mở TAP pipe của BATS)
+  # 1. Tạo Website mồi (WPTT_RELOAD_SYNC=1 đã tự gọi 1 lần reload đồng bộ có khóa flock — KHÔNG bắn thêm lswsctrl restart chồng SIGUSR1)
   CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_THEM" "$TEST_DOMAIN" </dev/null || true
 
   # 2. Bơm file index.html tĩnh để ép OLS nhả mã HTTP 200 OK
   mkdir -p "/usr/local/lsws/$TEST_DOMAIN/html"
-  echo "QUIC E2E TEST" > "/usr/local/lsws/$TEST_DOMAIN/html/index.html"
+  printf 'QUIC E2E TEST\n' > "/usr/local/lsws/$TEST_DOMAIN/html/index.html"
+  chmod 644 "/usr/local/lsws/$TEST_DOMAIN/html/index.html" 2>/dev/null || true
 
-  # 3. Khởi động lại OLS để nạp Vhost và chờ thông minh (thay vì sleep 20 cứng)
-  wptt_run_detached /usr/local/lsws/bin/lswsctrl restart </dev/null || true
-  local i=0 code=""
-  while (( i < 20 )); do
-    code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
-      -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null || echo "000")"
-    [[ "$code" == "200" ]] && break
-    sleep 1
-    i=$((i + 1))
-  done
+  # 3. Chờ thông minh sau lần reload đồng bộ của wptt-themwebsite; nếu UDP 443 / HTTPS chưa sẵn sàng (ví dụ OLS vừa trải qua graceful reload cũ bị kẹt socket QUIC), thực hiện 1 lần hard restart sạch (stop -> start) thay vì SIGUSR1 chồng chéo
+  if ! _wait_quic_ready 15; then
+    echo "[WARN 01-quic-http3] UDP 443 / HTTPS chưa sẵn sàng sau graceful reload — thực hiện hard restart OLS sạch (stop -> start)..." >&3
+    wptt_run_detached bash -c '
+      if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -qE "^(lsws|lshttpd)\.service"; then
+        systemctl restart lsws 2>/dev/null || systemctl restart lshttpd 2>/dev/null || true
+      else
+        /usr/local/lsws/bin/lswsctrl stop 2>/dev/null || true
+        sleep 1
+        /usr/local/lsws/bin/lswsctrl start 2>/dev/null || true
+      fi
+    ' </dev/null || true
+    _wait_quic_ready 20 || true
+  fi
 }
 
 teardown_file() {
@@ -62,8 +97,7 @@ in_log_neu_loi() {
   
   if [ "$status" -ne 0 ]; then
       echo -e "\n[LỖI CRITICAL] Cổng 443 UDP đang đóng! OpenLiteSpeed chưa bind được QUIC." >&3
-      run bash -c "ss -uln"
-      echo "Danh sách cổng UDP hiện tại: $output" >&3
+      _dump_quic_diagnostics
       false
   fi
   [ "$status" -eq 0 ]
@@ -81,6 +115,7 @@ in_log_neu_loi() {
   # Chốt chặn 1: Đảm bảo không bị lỗi 404 như bản cũ
   if ! echo "$REQ_HEADERS" | grep -iq "HTTP/.* 200"; then
       echo -e "\n[LỖI TIỀN ĐIỀU KIỆN] Không thể lấy được mã 200 OK. Web mồi bị lỗi.\n--- HEADERS THỰC TẾ ---\n$REQ_HEADERS" >&3
+      _dump_quic_diagnostics
       false
   fi
 

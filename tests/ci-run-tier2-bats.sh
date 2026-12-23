@@ -115,6 +115,13 @@ wait_services_ready() {
   fi
 
   if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
+    # Chờ worker reload nền (nếu đang chạy dở giữa chừng từ bài test trước) hoàn tất tối đa 15s
+    i=0
+    while ((i < 15)) && run_root test -f /etc/wptt/tmp/run/lsws-reload.processing 2>/dev/null; do
+      sleep 1
+      i=$((i + 1))
+    done
+
     if ! systemctl is-active --quiet lsws 2>/dev/null && ! pgrep -x openlitespeed >/dev/null 2>&1; then
       run_root /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
     fi

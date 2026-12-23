@@ -329,10 +329,23 @@ wptt_smart_reload_lsws() {
   fi
 
   # Hỗ trợ chế độ đồng bộ (--sync) khi cần xác nhận kết quả ngay lập tức
+  # Luôn đồng bộ qua flock trên cùng lock_file để KHÔNG BAO GIỜ chồng chéo SIGUSR1 với worker nền đang chạy
   if [[ "$mode" == "--sync" || "${WPTT_RELOAD_SYNC:-0}" == "1" ]]; then
     [[ -x "$lswsctrl" ]] || return 1
-    "$lswsctrl" reload >/dev/null 2>&1 || return 1
-    return 0
+    local sync_rc=0
+    if command -v flock >/dev/null 2>&1; then
+      (
+        flock -w 30 9 || exit 1
+        # Đóng FD 9 (9>&-) để tiến trình OLS con không kế thừa khóa flock
+        "$lswsctrl" reload >/dev/null 2>&1 9>&- || exit $?
+        # Xóa pending cũ vì vừa nạp cấu hình mới nhất thành công, tránh worker nền reload trùng ngay sau đó
+        /bin/rm -f -- "$pending_file" 2>/dev/null || true
+      ) 9>"$lock_file" || sync_rc=$?
+    else
+      "$lswsctrl" reload >/dev/null 2>&1 || sync_rc=$?
+      ((sync_rc == 0)) && /bin/rm -f -- "$pending_file" 2>/dev/null || true
+    fi
+    return "$sync_rc"
   fi
 
   # ========================================================
@@ -1306,10 +1319,10 @@ wptt_flush_stdin() {
 
   # 2. Tắt tạm thời xtrace (set -x) nếu đang bật để chống lộ mật khẩu khách lỡ paste nhầm
   local _wptt_xtrace_was_on=0
-  [[ $- == *x* ]] && {
+  if [[ $- == *x* ]]; then
     _wptt_xtrace_was_on=1
-    set +x
-  } 2>/dev/null
+    set +x 2>/dev/null || true
+  fi
 
   local _wptt_trash=""
   local _wptt_iter=0
@@ -1325,7 +1338,7 @@ wptt_flush_stdin() {
   _wptt_trash=""
   unset -v _wptt_trash _wptt_iter
 
-  ((_wptt_xtrace_was_on == 1)) && set -x
+  if ((_wptt_xtrace_was_on == 1)); then set -o xtrace; fi
   return 0
 }
 

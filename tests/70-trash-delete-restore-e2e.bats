@@ -154,7 +154,7 @@ _curl_site_http() {
   local expect_text="${2:-}"
   local body_file="${STATE_DIR}/http-${domain}.body"
   local code="" i=0
-  while ((i < 15)); do
+  while ((i < 40)); do
     code="$(curl -sS --max-time 10 -o "$body_file" -w '%{http_code}' \
       --resolve "${domain}:80:127.0.0.1" "http://${domain}/" 2>/dev/null || true)"
     if [[ "$code" == "200" ]]; then
@@ -187,7 +187,7 @@ _provision_real_wp_site() {
   local domain="$1"
   local site_title="$2"
 
-  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$domain" >/dev/null 2>&1
+  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$domain" >/dev/null 2>&1
 
   local wp_root="/usr/local/lsws/${domain}/html"
   local user="" db_name="" db_user="" db_enc="" db_plain="" php_bin=""
@@ -371,7 +371,7 @@ setup() {
   old_db_user_b="$(_read_vhost_field "$DOM_B" "DB_User_web")"
   old_user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
 
-  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
+  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   wptt_assert_rundone "Xoá website ${DOM_B} trên hệ thống"
 
@@ -441,8 +441,8 @@ setup() {
   wptt_assert_status 0
   [[ -d "$trash_entry" ]]
 
-  # Chọn đúng số thứ tự để hồi sinh siteB
-  run _run_close_extra_fds bash -c 'printf "%s\n\n" "$2" | CI=true bash "$1"' _ "$TRASH_RESTORE" "$idx"
+  # Chọn đúng số thứ tự để hồi sinh siteB (dùng WPTT_RELOAD_SYNC=1 để nạp Vhost ngay, không kẹt cửa sổ gộp 15s sau E2E 2)
+  run _run_close_extra_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$idx"
   wptt_assert_status 0
   wptt_assert_output_contains "WEBSITE ĐÃ HỒI SINH HOÀN TOÀN"
 
@@ -481,7 +481,7 @@ setup() {
 # ==============================================================================
 @test "E2E 4 [Collision Guard on Restore]: Tạo lại domain trùng tên trong thùng rác -> wptt-trash-restore từ chối bảo vệ site đang chạy" {
   # Xóa siteB lần 2 vào thùng rác, rồi tạo mới 1 siteB khác đang chạy -> thử restore phải bị chặn!
-  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
+  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
   local trash_entry=""
@@ -489,7 +489,7 @@ setup() {
   [[ -n "$trash_entry" ]]
 
   # Tạo siteB mới tinh (đang chạy trên hệ thống)
-  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$DOM_B" >/dev/null 2>&1
+  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_B" >/dev/null 2>&1
   printf 'brand-new-live-site-b\n' >"/usr/local/lsws/${DOM_B}/html/live-guard.txt"
 
   local idx=""
@@ -580,7 +580,7 @@ setup() {
   wptt_assert_status 1
 
   # Xóa vĩnh viễn siteB
-  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
+  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
   [[ ! -d "/usr/local/lsws/${DOM_B}" ]]
