@@ -73,7 +73,7 @@ in_log_neu_loi() {
 
 @test "✅ Cổng 80 (HTTP) và 443 (HTTPS) đang mở và lắng nghe" {
   local ss_out=""
-  ss_out="$(ss -tln)"
+  ss_out="$(ss -tlnp 2>/dev/null || ss -tln)"
 
   if ! grep -qE ':80[[:space:]]' <<<"$ss_out"; then
     printf '\n[LỖI] Cổng 80 không lắng nghe!\n%s\n' "$ss_out" >&3
@@ -83,6 +83,14 @@ in_log_neu_loi() {
   if ! grep -qE ':443[[:space:]]' <<<"$ss_out"; then
     printf '\n[LỖI] Cổng 443 không lắng nghe!\n%s\n' "$ss_out" >&3
     return 1
+  fi
+
+  # Khi chạy với quyền root (thấy tên tiến trình), đảm bảo chính litespeed đang giữ cổng 443 (tránh xanh giả do outbound-proxy trên 127.0.0.2:443)
+  if grep -q 'users:((' <<<"$ss_out"; then
+    if ! grep -E ':443[[:space:]]' <<<"$ss_out" | grep -q 'litespeed'; then
+      printf '\n[LỖI] Cổng 443 không thuộc về OpenLiteSpeed (litespeed)!\n%s\n' "$ss_out" >&3
+      return 1
+    fi
   fi
 }
 

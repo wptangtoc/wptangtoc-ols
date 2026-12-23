@@ -754,6 +754,35 @@ jobs:
             env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
             eatmydata bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com
 
+          # Một số Ubuntu runner của GitHub Actions chạy `outbound-proxy` trên 127.0.0.2:443,
+          # làm OLS không thể bind wildcard *:443 (EADDRINUSE). Khi phát hiện tiến trình khác chiếm 443/80,
+          # chỉ gắn listener OLS vào 127.0.0.1:<port> để cùng tồn tại an toàn với hạ tầng runner.
+          ols_rebind=0
+          if sudo ss -tlnp 2>/dev/null | grep -E ':443[[:space:]]' | grep -vq 'litespeed'; then
+            echo "⚠️ Phát hiện tiến trình hạ tầng runner chiếm cổng 443 -> gắn listener https OLS vào 127.0.0.1:443"
+            sudo sed -i -E \
+              '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/ s/^[[:space:]]*address[[:space:]]+.*/  address                 127.0.0.1:443/' \
+              /usr/local/lsws/conf/httpd_config.conf
+            ols_rebind=1
+          fi
+          if sudo ss -tlnp 2>/dev/null | grep -E ':80[[:space:]]' | grep -vq 'litespeed'; then
+            echo "⚠️ Phát hiện tiến trình hạ tầng runner chiếm cổng 80 -> gắn listener http OLS vào 127.0.0.1:80"
+            sudo sed -i -E \
+              '/^[[:space:]]*listener[[:space:]]+(http|HTTP)[[:space:]]*\{/,/^[[:space:]]*\}/ s/^[[:space:]]*address[[:space:]]+.*/  address                 127.0.0.1:80/' \
+              /usr/local/lsws/conf/httpd_config.conf
+            ols_rebind=1
+          fi
+          if (( ols_rebind == 1 )); then
+            sudo systemctl restart lsws >/dev/null 2>&1 \
+              || sudo /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+            for _w in 1 2 3 4 5 6 7 8 9 10; do
+              if sudo ss -tlnp 2>/dev/null | grep -E '127\.0\.0\.1:443[[:space:]]' | grep -q 'litespeed'; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+
           stub_wptt_menus
 
           cat << 'EOF' | sudo tee /usr/local/bin/ionice >/dev/null
