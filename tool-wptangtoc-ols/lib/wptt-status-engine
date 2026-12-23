@@ -96,22 +96,62 @@ _wptt_status_hangup() {
   exit 129
 }
 
-_wptt_status_exit_to_shell() {
-  local parent_comm="" live_ppid="${PPID:-0}"
-  if ((${SHLVL:-1} >= 2 && live_ppid > 1)) && [[ -r "/proc/${live_ppid}/comm" ]]; then
-    IFS= read -r parent_comm <"/proc/${live_ppid}/comm" || true
-  fi
-  case "$parent_comm" in
-    bash | sh | zsh | fish | dash | ash | ksh)
-      exit 0
-      ;;
+# Trả về 0 chỉ khi tiến trình cha thực sự là interactive shell đang chờ prompt
+# (loại bỏ wrapper `bash -c "..."` do ssh/expect/CI sinh ra)
+_wptt_parent_is_interactive_shell() {
+  local ppid_val="${1:-0}"
+  (( ppid_val > 1 )) || return 1
+  [[ -r "/proc/${ppid_val}/comm" && -r "/proc/${ppid_val}/cmdline" ]] || return 1
+
+  local pcomm=""
+  IFS= read -r pcomm < "/proc/${ppid_val}/comm" 2>/dev/null || return 1
+  case "$pcomm" in
+    bash|zsh|sh|dash|ash|ksh|fish) ;;
+    *) return 1 ;;
   esac
+
+  local -a pargs=()
+  local arg=""
+  while IFS= read -r -d '' arg; do
+    pargs+=("$arg")
+  done < "/proc/${ppid_val}/cmdline"
+
+  local i
+  for (( i = 1; i < ${#pargs[@]}; i++ )); do
+    case "${pargs[i]}" in
+      --) (( i + 1 < ${#pargs[@]} )) && return 1; break ;;
+      --rcfile|--init-file|-o|+o) ((i++)) ;;
+      --*) continue ;;
+      -c|-[!-]*c*) return 1 ;; # Wrapper chạy lệnh (-c / -lc), thoát child sẽ đóng luôn SSH
+      -*) continue ;;
+      *)  return 1 ;;          # Cha đang chạy file script, không phải shell tương tác
+    esac
+  done
+
+  return 0
+}
+
+_wptt_status_exit_to_shell() {
+  # 1. Đang bị source trực tiếp trong interactive shell (.bashrc) -> return thẳng về prompt
+  if [[ $- == *i* ]]; then
+    return 0
+  fi
+
+  # 2. Đang chạy dưới dạng tiến trình riêng (wptt-status2 / sau exec):
+  #    chỉ exit 0 khi cha thực sự là interactive shell đang chờ
+  local live_ppid="${PPID:-0}"
+  if (( ${SHLVL:-1} >= 2 )) && _wptt_parent_is_interactive_shell "$live_ppid"; then
+    exit 0
+  fi
+
+  # 3. Cha là sshd hoặc wrapper `bash -c` -> thay thế bằng login shell sạch (giữ nguyên $PWD)
   export WPTT_BYPASS=1
   exec bash --login
 }
 
 _wptt_status_ctrl_c() {
   trap - SIGINT SIGTERM SIGQUIT SIGHUP WINCH EXIT
+  _WPTT_STATUS_EXITING=1
   # TUYỆT KỸ DIỆT ALARM: Mượn lệnh read ảo ép Linux hủy đồng hồ cũ ngay lập tức
   read -r -t 1 </dev/null 2>/dev/null || true
   _wptt_status_cleanup
@@ -773,6 +813,7 @@ wptt_status_run() {
 
   local ACTION="menu"
   local counter=0
+  local _WPTT_STATUS_EXITING=0
   local rx_rate=0 tx_rate=0 diff_total=0 diff_idle=0 cpu_now=0
   local key_input="" READ_STATUS=0 wptangtocols_version=""
 
@@ -851,9 +892,11 @@ wptt_status_run() {
     # Vòng chờ phím trong khung 1s: bỏ qua phím rác/escape sequence mà không vẽ lại ồ ạt (chống bão output khi paste)
     local _key_done=0 _junk_cnt=0 _drain_c=""
     while true; do
+      ((_WPTT_STATUS_EXITING == 1)) && return 0
       key_input=""
       READ_STATUS=0
       IFS= read -r -t 1 -n 1 -s key_input || READ_STATUS=$?
+      ((_WPTT_STATUS_EXITING == 1)) && return 0
 
       if ((READ_STATUS == 0)); then
         # Chặn trọn bộ chuỗi Escape / phím mũi tên (không cắt giữa chừng bằng -n 10)
@@ -872,6 +915,7 @@ wptt_status_run() {
           exit 0
         elif [[ "$key_input" == $'\x03' ]]; then
           _wptt_status_ctrl_c
+          return 0
         elif [[ "$key_input" == "0" ]]; then
           ACTION="exit"
           _key_done=1
@@ -925,6 +969,7 @@ wptt_status_run() {
       [[ -t 1 ]] && clear 2>/dev/null || true
       echo -e "Đã thoát ra WPTangToc OLS. Nhập lệnh ${C_GREEN}1${C_RESET} để quay lại menu."
       _wptt_status_exit_to_shell
+      return 0
       ;;
 
     "search")

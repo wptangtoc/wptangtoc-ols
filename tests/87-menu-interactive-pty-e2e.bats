@@ -540,14 +540,29 @@ teardown() {
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
 
-    # 2. Ctrl+C (0ms raw-mode) khi gọi từ shell cha thật (SHLVL >= 2, parent=bash) -> thoát sạch < 3s
-    run _pty --unset-ci --timeout 10 \
-      --step "WAIT:${wait_pat}:${wait_sec}" \
-      --step "CTRL_C" \
-      -- bash -c 'bash "$1"; exit $?' _ "$m"
-    _assert_not_timeout_or_loop "$status" "$m (CTRL_C)"
-    [[ "$status" -eq 0 || "$status" -eq 130 ]]
-    _assert_no_bash_errors "$output"
+    # 2. Ctrl+C (0ms raw-mode) trong shell tương tác thật (parent là interactive bash, KHÔNG phải wrapper -c) -> thoát sạch về prompt < 3s
+    if [[ "$m" == "/etc/wptt/wptt-status" || "$m" == "/etc/wptt/wptt-status2" ]]; then
+      run _pty --unset-ci --timeout 12 \
+        --step "WAIT:__WPTT_PS1__:4" \
+        --step "SENDLINE:bash '${m}'; echo __DONE_RC__=\$?" \
+        --step "WAIT:${wait_pat}:${wait_sec}" \
+        --step "CTRL_C" \
+        --step "WAIT:__DONE_RC__=(0|130):5" \
+        --step "SENDLINE:exit 0" \
+        -- env PS1='__WPTT_PS1__ ' bash --norc --noprofile -i
+      _assert_not_timeout_or_loop "$status" "$m (CTRL_C interactive parent)"
+      wptt_assert_status 0
+      _assert_no_bash_errors "$output"
+      [[ "$output" == *"__DONE_RC__=0"* || "$output" == *"__DONE_RC__=130"* ]]
+    else
+      run _pty --unset-ci --timeout 10 \
+        --step "WAIT:${wait_pat}:${wait_sec}" \
+        --step "CTRL_C" \
+        -- bash -c 'bash "$1"; exit $?' _ "$m"
+      _assert_not_timeout_or_loop "$status" "$m (CTRL_C)"
+      [[ "$status" -eq 0 || "$status" -eq 130 ]]
+      _assert_no_bash_errors "$output"
+    fi
 
     # 3. SIGHUP (giả lập đứt kết nối SSH đột ngột) -> thoát sạch bằng mã hợp lệ (0/1/129/143)
     run _pty --unset-ci --timeout 10 \
@@ -1089,8 +1104,11 @@ teardown() {
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
 
-  # 2b. Gọi từ shell cha thật (SHLVL >= 2, CHECK_NO_NESTED_BASH:1): bấm phím 0 thoát ra Bash CLI -> exit 0 trong < 2s
+  # 2b. Gọi từ interactive shell cha thật (SHLVL >= 2, không có -c):
+  #     vòng khép wptt-status2 -> Enter -> wptangtoc -> 0 -> wptt-status2 -> r -> 0 -> thoát sạch về đúng prompt cha (0 shell thừa)
   run _pty --unset-ci --timeout 25 \
+    --step "WAIT:__WPTT_PS1__:4" \
+    --step "SENDLINE:bash /etc/wptt/wptt-status2; echo __DASH_RC__=\$?" \
     --step "WAIT:Thoát \(Bash CLI\):8" \
     --step "CHECK_NO_NESTED_BASH:1" \
     --step "SENDLINE:" \
@@ -1104,15 +1122,50 @@ teardown() {
     --step "WAIT:Thoát \(Bash CLI\):5" \
     --step "CHECK_NO_NESTED_BASH:1" \
     --step "SEND:0" \
-    -- bash -c 'bash /etc/wptt/wptt-status2; exit $?'
-  _assert_not_timeout_or_loop "$status" "wptt-status2 closed-loop exec (exit 0)"
+    --step "WAIT:__DASH_RC__=0:5" \
+    --step "SENDLINE:exit 0" \
+    -- env PS1='__WPTT_PS1__ ' bash --norc --noprofile -i
+  _assert_not_timeout_or_loop "$status" "wptt-status2 closed-loop exec (interactive parent)"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
   wptt_assert_output_contains "Đã thoát ra WPTangToc OLS"
+  wptt_assert_output_contains "__DASH_RC__=0"
+
+  # 2c. Tương thích SSH `expect` / `ssh -t "cd ... ; exec bash -l"`:
+  #     - Source trực tiếp `. /etc/wptt/wptt-status` trong interactive shell -> bấm 0 phải `return 0` về đúng prompt (giữ nguyên $PWD, không đóng SSH!)
+  run _pty --unset-ci --timeout 15 \
+    --step "WAIT:__WPTT_PS1__:4" \
+    --step "SENDLINE:cd /tmp && . /etc/wptt/wptt-status; echo __SRC_ALIVE__:\$PWD" \
+    --step "WAIT:Thoát \(Bash CLI\):8" \
+    --step "SEND:0" \
+    --step "WAIT:__SRC_ALIVE__:/tmp:5" \
+    --step "SENDLINE:exit 0" \
+    -- env PS1='__WPTT_PS1__ ' bash --norc --noprofile -i
+  _assert_not_timeout_or_loop "$status" "wptt-status sourced in interactive bash (SSH -t exec bash -l)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_contains "__SRC_ALIVE__:/tmp"
+
+  #     - Chạy dưới wrapper `bash -c` (mô phỏng `ssh -t "..."` không có interactive shell chờ) -> bấm 0 phải `exec bash --login` với WPTT_BYPASS=1 (KHÔNG văng SSH!)
+  run _pty --unset-ci --timeout 15 \
+    --step "WAIT:Thoát \(Bash CLI\):8" \
+    --step "SEND:0" \
+    --step "WAIT:Đã thoát ra WPTangToc OLS:5" \
+    --step "SLEEP:0.4" \
+    --step "SENDLINE:echo __SSH_STILL_ALIVE__:\${WPTT_BYPASS:-0}" \
+    --step "WAIT:__SSH_STILL_ALIVE__:1:5" \
+    --step "SENDLINE:exit 0" \
+    -- bash -c '/etc/wptt/wptt-status2'
+  _assert_not_timeout_or_loop "$status" "wptt-status2 under bash -c wrapper (no SSH kick on key 0)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_contains "__SSH_STILL_ALIVE__:1"
 
   # 3. Fuzzing & Chống Injection trên wptt-status2 (dùng các phím không phải phím tắt 0/2/9/r/Enter)
   /bin/rm -f -- "$PWN_MARKER"
   run _pty --unset-ci --timeout 20 --max-bytes 65536 \
+    --step "WAIT:__WPTT_PS1__:4" \
+    --step "SENDLINE:bash /etc/wptt/wptt-status2; echo __FUZZ_RC__=\$?" \
     --step "WAIT:Thoát \(Bash CLI\):8" \
     --step "SEND:x" \
     --step "SLEEP:0.15" \
@@ -1129,7 +1182,9 @@ teardown() {
     --step "SEND:r" \
     --step "WAIT:Thoát \(Bash CLI\):5" \
     --step "SEND:0" \
-    -- bash -c 'bash /etc/wptt/wptt-status2; exit $?'
+    --step "WAIT:__FUZZ_RC__=0:5" \
+    --step "SENDLINE:exit 0" \
+    -- env PS1='__WPTT_PS1__ ' bash --norc --noprofile -i
   _assert_not_timeout_or_loop "$status" "wptt-status2 fuzzing"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
@@ -1177,15 +1232,19 @@ teardown() {
   local spam_15_nl='\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n'
   local esc_burst='\x1b[A\x1b[B\x1b[C\x1b[D\x1b\x7f\x7f'
 
-  # 2a. wptt-status2: bơm escape burst + backspace -> vẫn ở Dashboard và thoát 0 gọn
-  run _pty --unset-ci --timeout 10 --max-bytes 65536 \
+  # 2a. wptt-status2: bơm escape burst + backspace -> vẫn ở Dashboard và thoát 0 gọn về interactive shell
+  run _pty --unset-ci --timeout 12 --max-bytes 65536 \
+    --step "WAIT:__WPTT_PS1__:4" \
+    --step "SENDLINE:bash /etc/wptt/wptt-status2; echo __ESC_RC__=\$?" \
     --step "WAIT:Thoát \(Bash CLI\):8" \
     --step "SEND:${esc_burst}" \
     --step "SLEEP:0.3" \
     --step "SEND:r" \
     --step "WAIT:Thoát \(Bash CLI\):5" \
     --step "SEND:0" \
-    -- bash -c 'bash /etc/wptt/wptt-status2; exit $?'
+    --step "WAIT:__ESC_RC__=0:5" \
+    --step "SENDLINE:exit 0" \
+    -- env PS1='__WPTT_PS1__ ' bash --norc --noprofile -i
   _assert_not_timeout_or_loop "$status" "wptt-status2 escape burst"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
