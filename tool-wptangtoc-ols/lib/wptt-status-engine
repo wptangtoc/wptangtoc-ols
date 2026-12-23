@@ -90,8 +90,28 @@ _wptt_status_cleanup() {
   stty sane 2>/dev/null || true
 }
 
+_wptt_status_hangup() {
+  trap - EXIT SIGINT SIGTERM SIGQUIT SIGHUP WINCH
+  _wptt_status_cleanup
+  exit 129
+}
+
+_wptt_status_exit_to_shell() {
+  local parent_comm="" live_ppid="${PPID:-0}"
+  if ((${SHLVL:-1} >= 2 && live_ppid > 1)) && [[ -r "/proc/${live_ppid}/comm" ]]; then
+    IFS= read -r parent_comm <"/proc/${live_ppid}/comm" || true
+  fi
+  case "$parent_comm" in
+    bash | sh | zsh | fish | dash | ash | ksh)
+      exit 0
+      ;;
+  esac
+  export WPTT_BYPASS=1
+  exec bash --login
+}
+
 _wptt_status_ctrl_c() {
-  trap - SIGINT SIGTERM SIGQUIT WINCH EXIT
+  trap - SIGINT SIGTERM SIGQUIT SIGHUP WINCH EXIT
   # TUYỆT KỸ DIỆT ALARM: Mượn lệnh read ảo ép Linux hủy đồng hồ cũ ngay lập tức
   read -r -t 1 </dev/null 2>/dev/null || true
   _wptt_status_cleanup
@@ -104,12 +124,11 @@ _wptt_status_ctrl_c() {
     echo -e "\n\nĐã thoát ra WPTangToc OLS. Nhập lệnh ${C_GREEN}1${C_RESET} để quay lại menu."
     echo -e "${C_GREEN}Chào mừng bạn quay lại màn hình Shell!${C_RESET}"
   else
-    clear
+    [[ -t 1 ]] && clear 2>/dev/null || true
     echo -e "Đã thoát ra WPTangToc OLS. Nhập lệnh ${C_GREEN}1${C_RESET} để quay lại menu."
   fi
 
-  export WPTT_BYPASS=1
-  exec bash --login
+  _wptt_status_exit_to_shell
 }
 
 _wptt_status_on_winch() {
@@ -130,30 +149,34 @@ _wptt_status_check_update_async() {
     wptangtocols_version="${wptangtocols_version//[$'\r\n\t ']/}"
   fi
 
-  # Nếu chưa có file cache hoặc file đã cũ quá 6 giờ -> Kiểm tra ngầm
-  (
-    /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
-    /bin/chmod 700 /etc/wptt/tmp 2>/dev/null || true
-    need_fetch=0
-    if [[ ! -s "$VERSION_CACHE_FILE" ]]; then
-      need_fetch=1
-    else
-      file_mtime=$(stat -c %Y "$VERSION_CACHE_FILE" 2>/dev/null || echo 0)
-      now_ts=0
-      printf -v now_ts '%(%s)T' -1 2>/dev/null || now_ts="$(date +%s)"
-      ((now_ts - file_mtime > 21600)) && need_fetch=1
-    fi
+  # Nếu chưa có file cache hoặc file đã cũ quá 6 giờ -> Kiểm tra ngầm (double-fork tách khỏi process tree, không tạo zombie)
+  local need_fetch=0 file_mtime=0 now_ts=0
+  if [[ ! -s "$VERSION_CACHE_FILE" ]]; then
+    need_fetch=1
+  else
+    file_mtime=$(stat -c %Y "$VERSION_CACHE_FILE" 2>/dev/null || echo 0)
+    printf -v now_ts '%(%s)T' -1 2>/dev/null || now_ts="$(date +%s)"
+    ((now_ts - file_mtime > 21600)) && need_fetch=1
+  fi
 
-    if ((need_fetch == 1)); then
-      remote_ver=$(curl --tlsv1.3 -sf --connect-timeout 3 --max-time 5 "https://wptangtoc.com/share/version-wptangtoc-ols.txt" 2>/dev/null | head -n 1 || curl --tlsv1.2 -sf --connect-timeout 2 --max-time 5 "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/version-wptangtoc-ols.txt" 2>/dev/null | head -n 1 || true)
-      remote_ver="${remote_ver//[$'\r\n\t ']/}"
-      if [[ "$remote_ver" =~ ^[0-9]+\.[0-9]+ ]]; then
-        tmp_ver="${VERSION_CACHE_FILE}.$$.tmp"
-        printf '%s\n' "$remote_ver" >"$tmp_ver" 2>/dev/null && /bin/mv -fT -- "$tmp_ver" "$VERSION_CACHE_FILE" 2>/dev/null || /bin/rm -f -- "$tmp_ver" 2>/dev/null || true
-      fi
-    fi
-  ) </dev/null >/dev/null 2>&1 &
-  disown 2>/dev/null || true
+  if ((need_fetch == 1)); then
+    (
+      (
+        /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
+        /bin/chmod 700 /etc/wptt/tmp 2>/dev/null || true
+        remote_ver=$(curl --tlsv1.3 -sf --connect-timeout 3 --max-time 5 "https://wptangtoc.com/share/version-wptangtoc-ols.txt" 2>/dev/null | head -n 1 || curl --tlsv1.2 -sf --connect-timeout 2 --max-time 5 "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/version-wptangtoc-ols.txt" 2>/dev/null | head -n 1 || true)
+        remote_ver="${remote_ver//[$'\r\n\t ']/}"
+        if [[ "$remote_ver" =~ ^[0-9]+\.[0-9]+ ]]; then
+          tmp_ver="${VERSION_CACHE_FILE}.${BASHPID:-$$}.tmp"
+          if printf '%s\n' "$remote_ver" >"$tmp_ver" 2>/dev/null; then
+            /bin/mv -fT -- "$tmp_ver" "$VERSION_CACHE_FILE" 2>/dev/null || /bin/rm -f -- "$tmp_ver" 2>/dev/null || true
+          else
+            /bin/rm -f -- "$tmp_ver" 2>/dev/null || true
+          fi
+        fi
+      ) </dev/null >/dev/null 2>&1 &
+    )
+  fi
 
   if [[ -n "$wptangtocols_version" && "$wptangtocols_version" != "${version_wptangtoc_ols:-}" ]]; then
     SHOW_UPDATE=1
@@ -731,9 +754,10 @@ wptt_status_run() {
 
   trap '_wptt_status_cleanup' EXIT
   trap '_wptt_status_ctrl_c' SIGINT SIGTERM SIGQUIT
+  trap '_wptt_status_hangup' SIGHUP
   trap '_wptt_status_on_winch' WINCH
 
-  clear
+  [[ -t 1 ]] && clear 2>/dev/null || true
   _wptt_status_check_update_async
 
   _read_cpu_stat
@@ -824,50 +848,91 @@ wptt_status_run() {
     fi
     prev_lines=$DASHBOARD_LINES
 
-    key_input=""
-    read -r -t 1 -n 1 -s key_input
-    READ_STATUS=$?
+    # Vòng chờ phím trong khung 1s: bỏ qua phím rác/escape sequence mà không vẽ lại ồ ạt (chống bão output khi paste)
+    local _key_done=0 _junk_cnt=0 _drain_c=""
+    while true; do
+      key_input=""
+      READ_STATUS=0
+      IFS= read -r -t 1 -n 1 -s key_input || READ_STATUS=$?
 
-    if ((READ_STATUS == 0)); then
-      # Chặn phím mũi tên / Escape sequence để không bị văng nhầm vào Menu
-      if [[ "$key_input" == $'\e' ]]; then
-        read -r -t 0.05 -n 10 -s _ 2>/dev/null || true
-        continue
-      fi
+      if ((READ_STATUS == 0)); then
+        # Chặn trọn bộ chuỗi Escape / phím mũi tên (không cắt giữa chừng bằng -n 10)
+        if [[ "$key_input" == $'\e' ]]; then
+          _junk_cnt=0
+          while ((_junk_cnt < 64)) && IFS= read -r -t 0.02 -n 1 -s _drain_c; do
+            ((++_junk_cnt))
+          done
+          continue
+        fi
 
-      if [[ "$key_input" == "0" ]]; then
-        ACTION="exit"
-      elif [[ "$key_input" == "2" ]]; then
-        ACTION="search"
-      elif [[ "$key_input" == "9" && "$SHOW_UPDATE" == "1" ]]; then
-        ACTION="update"
+        if [[ "$key_input" == $'\x04' ]]; then
+          trap - EXIT SIGINT SIGTERM SIGQUIT SIGHUP WINCH
+          _wptt_status_cleanup
+          printf '\n'
+          exit 0
+        elif [[ "$key_input" == $'\x03' ]]; then
+          _wptt_status_ctrl_c
+        elif [[ "$key_input" == "0" ]]; then
+          ACTION="exit"
+          _key_done=1
+          break
+        elif [[ "$key_input" == "2" ]]; then
+          ACTION="search"
+          _key_done=1
+          break
+        elif [[ "$key_input" == "9" && "$SHOW_UPDATE" == "1" ]]; then
+          ACTION="update"
+          _key_done=1
+          break
+        elif [[ "$key_input" == "r" || "$key_input" == "R" ]]; then
+          # Làm mới Dashboard ngay lập tức
+          break
+        elif [[ -z "$key_input" || "$key_input" == $'\n' || "$key_input" == $'\r' ]]; then
+          ACTION="menu"
+          _key_done=1
+          break
+        else
+          # Phím lạ / Backspace / chuỗi paste bẩn: xả nhẹ buffer dính liền và giữ nguyên Dashboard
+          _junk_cnt=0
+          while ((_junk_cnt < 128)) && IFS= read -r -t 0.01 -n 1 -s _drain_c; do
+            ((++_junk_cnt))
+          done
+          continue
+        fi
+      elif ((READ_STATUS > 128)); then
+        # Hết 1s timeout -> vẽ nhịp cập nhật kế tiếp
+        break
       else
-        ACTION="menu"
+        # EOF / EIO khi mất kết nối Terminal hoặc chạy phi-TTY -> thoát sạch không ăn CPU
+        trap - EXIT SIGINT SIGTERM SIGQUIT SIGHUP WINCH
+        _wptt_status_cleanup
+        printf '\n'
+        exit 0
       fi
+    done
+
+    if ((_key_done == 1)); then
       break
-    elif ((READ_STATUS == 1 || READ_STATUS == 255)); then
-      echo -e "\n${C_RED}Mất kết nối Terminal (EOF). Đang thoát để bảo vệ CPU...${C_RESET}"
-      exit 1
     fi
   done
 
   # Dọn dẹp trap & khôi phục con trỏ trước khi gọi exec
-  trap - EXIT SIGINT SIGTERM SIGQUIT WINCH
+  trap - EXIT SIGINT SIGTERM SIGQUIT SIGHUP WINCH
   _wptt_status_cleanup
 
   case "$ACTION" in
     "exit")
-      clear
+      [[ -t 1 ]] && clear 2>/dev/null || true
       echo -e "Đã thoát ra WPTangToc OLS. Nhập lệnh ${C_GREEN}1${C_RESET} để quay lại menu."
-      export WPTT_BYPASS=1
-      exec bash --login
+      _wptt_status_exit_to_shell
       ;;
 
     "search")
       if [[ -f "/etc/wptt/search-wptangtoc" ]]; then
         exec /etc/wptt/search-wptangtoc
       else
-        clear && exec /usr/bin/wptangtoc
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        exec /usr/bin/wptangtoc
       fi
       ;;
 
@@ -875,12 +940,13 @@ wptt_status_run() {
       if [[ -f "/etc/wptt/wptt-update" ]]; then
         exec /etc/wptt/wptt-update
       else
-        clear && exec /usr/bin/wptangtoc
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        exec /usr/bin/wptangtoc
       fi
       ;;
 
     *)
-      clear
+      [[ -t 1 ]] && clear 2>/dev/null || true
       exec /usr/bin/wptangtoc
       ;;
   esac

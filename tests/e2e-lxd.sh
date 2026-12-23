@@ -172,7 +172,40 @@ if [[ -f "$dest/wptt" ]]; then
   /bin/cp -f --remove-destination -- "$dest/wptt" /usr/bin/wptt
   /bin/chmod 700 -- /usr/bin/wptt
 fi
+if [[ -f "$dest/wptangtoc" ]]; then
+  /bin/cp -f --remove-destination -- "$dest/wptangtoc" /usr/bin/wptangtoc
+  /bin/chmod 700 -- /usr/bin/wptangtoc
+fi
 EOF
+
+  local user_src_dir="${REPO_ROOT}/tool-wptangtoc-ols-user"
+  if [[ -d "$user_src_dir" ]] && lxc exec "$CONTAINER" -- test -d /etc/wptt-user </dev/null; then
+    printf '[E2E] Dong bo User Panel tu "%s" vao %s:/etc/wptt-user...\n' "$user_src_dir" "$CONTAINER"
+    tar -C "$user_src_dir" \
+      --exclude='.git' \
+      -cf - . \
+      | lxc exec "$CONTAINER" -- tar -C /etc/wptt-user --no-same-owner --no-same-permissions -xf -
+
+    lxc exec "$CONTAINER" -- bash -euo pipefail <<'EOF'
+if getent group wptangtoc-ols >/dev/null 2>&1; then
+  chown -hR root:wptangtoc-ols /etc/wptt-user
+  chmod -R 750 /etc/wptt-user
+  if [[ -f /etc/wptt-user/wptangtoc-user ]]; then
+    /bin/cp -f --remove-destination -- /etc/wptt-user/wptangtoc-user /usr/bin/wptangtoc-user
+    chown root:wptangtoc-ols /usr/bin/wptangtoc-user
+    chmod 750 /usr/bin/wptangtoc-user
+  fi
+else
+  chown -hR root:root /etc/wptt-user
+  chmod -R 700 /etc/wptt-user
+  if [[ -f /etc/wptt-user/wptangtoc-user ]]; then
+    /bin/cp -f --remove-destination -- /etc/wptt-user/wptangtoc-user /usr/bin/wptangtoc-user
+    chown root:root /usr/bin/wptangtoc-user
+    chmod 700 /usr/bin/wptangtoc-user
+  fi
+fi
+EOF
+  fi
 }
 
 resolve_host_path() {
