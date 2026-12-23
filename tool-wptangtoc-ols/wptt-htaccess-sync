@@ -384,6 +384,7 @@ _compile_htaccess_to_ols_block() {
 
     in_files_block = 0
     cur_files_regex = ""
+    cur_files_is_regex = 0
     cur_files_deny_all = 0
     cur_files_allow_all = 0
     cur_files_hdr_count = 0
@@ -397,6 +398,7 @@ _compile_htaccess_to_ols_block() {
   FNR == 1 {
     in_files_block = 0
     cur_files_regex = ""
+    cur_files_is_regex = 0
     cur_files_deny_all = 0
     cur_files_allow_all = 0
     cur_files_hdr_count = 0
@@ -436,7 +438,9 @@ _compile_htaccess_to_ols_block() {
         if (fpat ~ /[{}[:space:]\r\000-\037]/ || fpat ~ /END_extraHeaders|END_rules/) {
           add_warn("SECURITY-BLOCKED", "Đã chặn biểu thức Files/FilesMatch chứa ký tự không an toàn: " sanitize_ols_val(fpat))
           cur_files_regex = ""
+          cur_files_is_regex = 0
         } else {
+          cur_files_is_regex = is_fmatch
           cur_files_regex = sanitize_ols_val(is_fmatch ? fpat : glob_to_regex(fpat))
         }
         cur_files_deny_all = 0
@@ -448,18 +452,29 @@ _compile_htaccess_to_ols_block() {
 
     if (raw_line ~ /^<\/[Ff]iles([Mm]atch)?>/) {
       if (in_files_block == 1 && cur_files_regex != "") {
+        has_start_anchor = (cur_files_regex ~ /^\^/)
+        has_end_anchor = (cur_files_regex ~ /\$$/)
         clean_rx = cur_files_regex
         sub(/^\^/, "", clean_rx)
         sub(/\$$/, "", clean_rx)
 
+        # FilesMatch / Files ~ khớp regex con trên tên file (không neo đầu/cuối nếu thiếu ^/$)
+        if (cur_files_is_regex) {
+          rx_pre = has_start_anchor ? "" : "[^/]*"
+          rx_suf = has_end_anchor ? "" : "[^/]*"
+          compiled_fctx = "exp:(^|/)" rx_pre "(" clean_rx ")" rx_suf "$"
+        } else {
+          compiled_fctx = "exp:(^|/)(" clean_rx ")$"
+        }
+
         if (cur_files_deny_all && !cur_files_allow_all) {
           fctx_idx = ++fctx_count
-          fctx_regex[fctx_idx] = "exp:(^|/)(" clean_rx ")$"
+          fctx_regex[fctx_idx] = compiled_fctx
           fctx_browse[fctx_idx] = 0
           fctx_hdrs[fctx_idx] = ""
         } else if (cur_files_hdr_count > 0) {
           fctx_idx = ++fctx_count
-          fctx_regex[fctx_idx] = "exp:(^|/)(" clean_rx ")$"
+          fctx_regex[fctx_idx] = compiled_fctx
           fctx_browse[fctx_idx] = 1
           joined_fh = ""
           for (fi = 1; fi <= cur_files_hdr_count; fi++) {
@@ -470,6 +485,7 @@ _compile_htaccess_to_ols_block() {
       }
       if (in_files_block > 0) in_files_block--
       cur_files_regex = ""
+      cur_files_is_regex = 0
       next
     }
 
@@ -933,16 +949,17 @@ _compile_htaccess_to_ols_block() {
 
     if (final_allow_count > 0 || final_deny_count > 0) {
       print "accessControl  {"
+      allow_str = ""
       if (final_allow_count > 0) {
-        allow_str = ""
         for (i = 1; i <= final_allow_count; i++) {
           if (final_allow[i] == "*" && ("*" in deny_seen) && ip_order_mode == "deny,allow" && final_allow_count > 1) continue
           allow_str = (allow_str == "" ? final_allow[i] : allow_str ", " final_allow[i])
         }
-        if (allow_str != "") print "  allow                   " allow_str
-      } else if (!("*" in deny_seen)) {
-        print "  allow                   *"
       }
+      # OpenLiteSpeed bắt buộc khối accessControl phải có ít nhất 1 mục allow (nếu thiếu openlitespeed -t trả mã lỗi 1);
+      # khi đi kèm "deny *", OLS vẫn chặn toàn bộ bằng 403.
+      if (allow_str == "") allow_str = "*"
+      print "  allow                   " allow_str
       if (final_deny_count > 0) {
         deny_str = ""
         for (i = 1; i <= final_deny_count; i++) {

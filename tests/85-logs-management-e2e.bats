@@ -300,10 +300,16 @@ _restore_host_state() {
   else
     /bin/rm -f -- "$AUTOLOG_CRON" 2>/dev/null || true
   fi
+  touch /etc/cron.d 2>/dev/null || true
+  local cron_svc="crond.service"
   if _is_ubuntu; then
-    _run_close_extra_fds bash -c 'systemctl reload cron.service >/dev/null 2>&1 || systemctl restart cron.service >/dev/null 2>&1' || true
+    cron_svc="cron.service"
+  fi
+  if systemctl is-active --quiet "$cron_svc" 2>/dev/null; then
+    _run_close_extra_fds systemctl reload "$cron_svc" >/dev/null 2>&1 || true
   else
-    _run_close_extra_fds bash -c 'systemctl reload crond.service >/dev/null 2>&1 || systemctl restart crond.service >/dev/null 2>&1' || true
+    _run_close_extra_fds systemctl reset-failed "$cron_svc" >/dev/null 2>&1 || true
+    _run_close_extra_fds systemctl start "$cron_svc" >/dev/null 2>&1 || true
   fi
 
   shopt -s nullglob
@@ -777,6 +783,10 @@ setup() {
   run _run_close_extra_fds env CI=true TERM=xterm bash "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
   [[ ! -e "$AUTOLOG_CRON" ]]
+
+  # Đảm bảo 6 thao tác bật/tắt hẹn giờ liên tiếp trong ~1s không làm cron.service/crond.service
+  # đụng systemd StartLimitBurst=5/10s và ngừng hoạt động
+  _assert_cron_service_active
 }
 
 @test "E2E 7 [System Integrity & Health]: openlitespeed -t pass, OLS/MariaDB/Cron đều active, quyền 600 và HTTP 200 ổn định" {

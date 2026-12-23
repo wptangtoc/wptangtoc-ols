@@ -331,10 +331,16 @@ _restore_existing_crons() {
     done
   fi
   shopt -u nullglob
+  touch /etc/cron.d 2>/dev/null || true
+  local cron_svc="crond.service"
   if _is_ubuntu; then
-    _run_close_extra_fds systemctl restart cron.service >/dev/null 2>&1 || true
+    cron_svc="cron.service"
+  fi
+  if systemctl is-active --quiet "$cron_svc" 2>/dev/null; then
+    _run_close_extra_fds systemctl reload "$cron_svc" >/dev/null 2>&1 || true
   else
-    _run_close_extra_fds systemctl restart crond.service >/dev/null 2>&1 || true
+    _run_close_extra_fds systemctl reset-failed "$cron_svc" >/dev/null 2>&1 || true
+    _run_close_extra_fds systemctl start "$cron_svc" >/dev/null 2>&1 || true
   fi
 }
 
@@ -602,6 +608,10 @@ setup() {
   run _run_close_extra_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "$DOM_A" "off"
   wptt_assert_status 0
   [[ ! -e "$cron_a" ]]
+
+  # Đảm bảo thao tác CLI liên tiếp (5 lần trong <1s) không làm cron.service/crond.service
+  # đụng systemd StartLimitBurst=5/10s và chết dịch vụ
+  _assert_cron_service_active
 }
 
 @test "E2E 6 [Interactive Menu UI Flow]: Bật, hiển thị trạng thái giới hạn trong Menu, giữ nguyên và gỡ bỏ qua giao diện tương tác" {
