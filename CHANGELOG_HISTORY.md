@@ -1,3 +1,22 @@
+## 🚀 Phiên bản 8.5.1.6
+
+## WPTangToc OLS v8.5.1.6
+
+### 🐛 Sửa lỗi
+- **Đồng bộ quy tắc kiểm soát truy cập (`.htaccess`):** Vá lỗi trong quá trình đồng bộ Access Control từ `.htaccess`, đảm bảo các thiết lập giới hạn và bảo vệ truy cập website hoạt động chính xác.
+
+### 🛠️ Tối ưu hệ thống
+- **Menu tương tác WPTangToc OLS:** Nâng cao độ ổn định của giao diện menu tương tác, giúp thao tác quản trị trên dòng lệnh mượt mà và hạn chế lỗi gián đoạn.
+- **Chọn website quản lý:** Cải thiện độ ổn định của bộ chọn website/tên miền, giúp quản trị viên chọn đúng website cần thao tác nhanh chóng và tin cậy hơn.
+- **Độ ổn định hệ thống:** Bổ sung các tinh chỉnh giúp tăng cường tính ổn định tổng thể khi vận hành máy chủ.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.5
 
 # WPTangToc OLS v8.5.1.5
