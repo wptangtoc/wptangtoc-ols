@@ -542,7 +542,7 @@ _live_assert_lsws_active() {
   local def_ver_num def_ini expected_mem
   def_ver_num="$(/usr/bin/php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)"
   def_ini="/usr/local/lsws/lsphp${def_ver_num}/etc/php.ini"
-  [[ -f "$def_ini" ]] || def_ini="$(/usr/bin/php --ini | awk -F': ' '/Loaded Configuration File/{print $2; exit}')"
+  [[ -f "$def_ini" ]] || def_ini="$(/usr/bin/php --ini 2>/dev/null | awk -F': ' '/Loaded Configuration File/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}')"
   expected_mem="$(awk -F'=' '/^opcache\.memory_consumption[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); val=$2} END{print val}' "$def_ini")"
 
   local op_probe='<?php $st = function_exists("opcache_get_status") ? opcache_get_status(false) : false; echo ((is_array($st) && !empty($st["opcache_enabled"])) ? "1" : "0") . "|" . ini_get("opcache.memory_consumption");'
