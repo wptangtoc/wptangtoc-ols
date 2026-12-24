@@ -115,9 +115,9 @@ wait_services_ready() {
   fi
 
   if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
-    # Chờ worker reload nền (nếu đang chạy dở giữa chừng từ bài test trước) hoàn tất tối đa 15s
+    # Chờ worker reload nền (cả đang xử lý lẫn đang ngủ gộp pending) hoàn tất tối đa 20s
     i=0
-    while ((i < 15)) && run_root test -f /etc/wptt/tmp/run/lsws-reload.processing 2>/dev/null; do
+    while ((i < 20)) && { run_root test -f /etc/wptt/tmp/run/lsws-reload.processing 2>/dev/null || run_root test -f /etc/wptt/tmp/run/lsws-reload.pending 2>/dev/null; }; do
       sleep 1
       i=$((i + 1))
     done

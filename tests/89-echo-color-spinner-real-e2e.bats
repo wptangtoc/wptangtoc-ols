@@ -681,28 +681,35 @@ EOF
       . /etc/wptt/echo-color
 
       ln -sf "$(command -v python3)" "'"$TEST_TMP"'/wget"
-      "'"$TEST_TMP"'/wget" -c "import time; time.sleep(1.5)" --show-progress &
+      "'"$TEST_TMP"'/wget" -c "import time; time.sleep(2.5)" --show-progress &
       wpid=$!
-      sleep 0.15
-
-      if _wptt_has_active_progress_child "$$" "0"; then
-        printf "WGET_PROGRESS_DETECTED=1\n"
-      else
-        printf "WGET_PROGRESS_DETECTED=0\n"
-      fi
+      wget_ok=0
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if _wptt_has_active_progress_child "$$" "0"; then
+          wget_ok=1
+          break
+        fi
+        sleep 0.05
+      done
+      printf "WGET_PROGRESS_DETECTED=%d\n" "$wget_ok"
       kill "$wpid" 2>/dev/null || true
       wait "$wpid" 2>/dev/null || true
 
-      # Kiểm tra thêm cháu (grandchild) dạng `bash -c "pv ...; true"` (tránh bash exec-optimize)
-      ln -sf /bin/sleep "'"$TEST_TMP"'/pv"
-      bash -c "'"$TEST_TMP"'/pv 1.5; true" &
+      # Kiểm tra thêm cháu (grandchild) dạng `bash -c "pv ...; true"` (tránh bash exec-optimize).
+      # Dùng python3 thay vì symlink /bin/sleep vì Rust uutils-coreutils (Ubuntu 25.10+)
+      # từ chối chạy khi argv[0] (`pv`) không khớp tên nhị phân (`sleep`).
+      ln -sf "$(command -v python3)" "'"$TEST_TMP"'/pv"
+      bash -c "'"$TEST_TMP"'/pv -c \"import time; time.sleep(2.5)\"; true" &
       pv_parent=$!
-      sleep 0.15
-      if _wptt_has_active_progress_child "$$" "0"; then
-        printf "PV_GRANDCHILD_DETECTED=1\n"
-      else
-        printf "PV_GRANDCHILD_DETECTED=0\n"
-      fi
+      pv_ok=0
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if _wptt_has_active_progress_child "$$" "0"; then
+          pv_ok=1
+          break
+        fi
+        sleep 0.05
+      done
+      printf "PV_GRANDCHILD_DETECTED=%d\n" "$pv_ok"
       pkill -P "$pv_parent" 2>/dev/null || true
       kill "$pv_parent" 2>/dev/null || true
       wait "$pv_parent" 2>/dev/null || true

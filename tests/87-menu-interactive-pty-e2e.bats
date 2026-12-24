@@ -439,7 +439,7 @@ setup() {
   wptt_require_live_vps
   command -v python3 >/dev/null 2>&1 || skip "Cần python3 để chạy pty_driver.py"
   PTY_DRIVER="$(cd "$(dirname "$BATS_TEST_FILENAME")/helpers" && pwd)/pty_driver.py"
-  [[ -x "$PTY_DRIVER" ]] || skip "Không tìm thấy hoặc thiếu quyền thực thi: $PTY_DRIVER"
+  [[ -r "$PTY_DRIVER" ]] || skip "Không tìm thấy $PTY_DRIVER"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
   /bin/rm -f -- "$PWN_MARKER" 2>/dev/null || true

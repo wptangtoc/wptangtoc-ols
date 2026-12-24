@@ -25,6 +25,7 @@ DOM_A="sec-canary-a.test"
 DOM_B="sec-target-b.test"
 DOM_NOWP="sec-nowp.test"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-security-hardening"
+HTACCESS_WATCHER_FLAG="/tmp/wptt-bats-78-htaccess-watcher.flag"
 
 _run_close_extra_fds() {
   (
@@ -59,11 +60,27 @@ _vhost_conf_val() {
   ' "$conf"
 }
 
+_sync_reload_ols() {
+  _run_close_extra_fds bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || true
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
+    else
+      /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1
+    fi
+  ' || true
+}
+
 _wait_ols_ready() {
   local tries=0
+  while (( tries < 20 )) && { [[ -f /etc/wptt/tmp/run/lsws-reload.processing ]] || [[ -f /etc/wptt/tmp/run/lsws-reload.pending ]]; }; do
+    sleep 1
+    ((++tries))
+  done
+  tries=0
   while (( tries < 15 )); do
-    if (pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws 2>/dev/null) \
-      && curl -sS --max-time 3 -o /dev/null "http://127.0.0.1/" 2>/dev/null; then
+    if (pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws 2>/dev/null) \
+      && { curl -sS --max-time 3 -o /dev/null "http://127.0.0.1/" 2>/dev/null || (exec 3<>/dev/tcp/127.0.0.1/80) 2>/dev/null; }; then
       return 0
     fi
     sleep 1
@@ -81,12 +98,6 @@ _curl_http_code() {
   printf '%s' "${code:-000}"
 }
 
-_curl_http_body() {
-  local host="$1"
-  local path="${2:-/}"
-  curl -sS --max-time 15 -A "Mozilla/5.0 WPTT-E2E" --resolve "${host}:80:127.0.0.1" "http://${host}${path}" 2>/dev/null || true
-}
-
 _wait_http_code() {
   local host="$1"
   local path="$2"
@@ -100,6 +111,33 @@ _wait_http_code() {
     ((++tries))
   done
   echo "HTTP ${host}${path} kỳ vọng ${expected} nhưng nhận: ${code}" >&2
+  return 1
+}
+
+# Kiểm tra nguyên tử cả HTTP code và nội dung body (có retry chống rớt kết nối ngắn lúc reload OLS)
+_wait_http_expect_body() {
+  local host="$1"
+  local path="$2"
+  local expected_code="$3"
+  local mode="$4" # contains | equals | not_contains
+  local needle="$5"
+  local ua="${6:-Mozilla/5.0 WPTT-E2E}"
+  local tries=0 resp="" code="000" body=""
+  while (( tries < 25 )); do
+    resp="$(curl -sS --max-time 15 -A "$ua" --resolve "${host}:80:127.0.0.1" -w $'\n%{http_code}' "http://${host}${path}" 2>/dev/null || true)"
+    code="${resp##*$'\n'}"
+    body="${resp%$'\n'*}"
+    if [[ "$code" == "$expected_code" ]]; then
+      case "$mode" in
+        contains) [[ "$body" == *"$needle"* ]] && return 0 ;;
+        equals) [[ "$body" == "$needle" ]] && return 0 ;;
+        not_contains) [[ "$body" != *"$needle"* ]] && return 0 ;;
+      esac
+    fi
+    sleep 1
+    ((++tries))
+  done
+  echo "HTTP ${host}${path} kỳ vọng code=${expected_code} (${mode} '${needle}') nhưng nhận code=${code} body='${body:0:120}'" >&2
   return 1
 }
 
@@ -149,7 +187,7 @@ _provision_wp_site() {
   local title="$2"
 
   _cleanup_domain "$dom"
-  CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
 
   local db_name db_user db_enc db_plain user_vhost grp wp_root="/usr/local/lsws/${dom}/html"
@@ -198,16 +236,16 @@ _provision_wp_site() {
     --admin_password="$admin_cred" \
     --admin_email="admin@${dom}" \
     --skip-email >/dev/null 2>&1
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 }
 
 _cleanup_domain() {
   local dom="$1"
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]; then
-    CI=true _run_close_extra_fds bash "$LOCKDOWN_SCRIPT" "$dom" off >/dev/null 2>&1 || true
+    WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$LOCKDOWN_SCRIPT" "$dom" off >/dev/null 2>&1 || true
   fi
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    _run_close_extra_fds bash -c 'printf "y\ny\n" | WPTT_RELOAD_SYNC=1 CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
   fi
 }
 
@@ -215,6 +253,14 @@ setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
+  # Tạm dừng wptt-htaccess-watcher để tránh race condition (attrib từ wptt-phanquyen hoặc
+  # RestartSec=5 sau khi tạo vhost kích hoạt wptt-htaccess-sync ghi đè vhost.conf song song
+  # với wptt-bao-mat-uploads / wptt-firewall-7g).
+  if systemctl is-active --quiet wptt-htaccess 2>/dev/null; then
+    : >"$HTACCESS_WATCHER_FLAG"
+    systemctl stop wptt-htaccess >/dev/null 2>&1 || true
+  fi
+  _wait_ols_ready
   /bin/rm -rf -- "${STATE_DIR:?}"
   /bin/mkdir -p -- "$STATE_DIR"
   /bin/chmod 700 -- "$STATE_DIR"
@@ -231,13 +277,18 @@ teardown_file() {
   _cleanup_domain "$DOM_B"
   _cleanup_domain "$DOM_A"
   /bin/rm -rf -- "${STATE_DIR:?}"
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
+  if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
+    /bin/rm -f -- "$HTACCESS_WATCHER_FLAG"
+    systemctl start wptt-htaccess >/dev/null 2>&1 || true
+  fi
 }
 
 setup() {
   wptt_require_live_vps
   [[ -x /usr/local/bin/wp ]] || skip "Chưa cài WP-CLI tại /usr/local/bin/wp"
   export CI="true"
+  export WPTT_RELOAD_SYNC="1"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
 }
@@ -245,7 +296,7 @@ setup() {
 @test "E2E 1 [Provision Multi-Site & Guards]: Tạo 2 site WP thật + 1 vhost không WP; chặn domain không tồn tại" {
   _provision_wp_site "$DOM_A" "Security Canary Site A"
   _provision_wp_site "$DOM_B" "Security Target Site B"
-  CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$DOM_NOWP" >/dev/null 2>&1
+  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$DOM_NOWP" >/dev/null 2>&1
 
   _wait_ols_ready
   _wait_http_code "$DOM_A" "/" "200"
@@ -334,31 +385,27 @@ setup() {
   chown -R "${user_a}:${user_a}" "${root_a}/wp-content/uploads"
 
   # Trước khi bật bảo mật, PHP trong uploads vẫn chạy bình thường
-  _wait_http_code "$DOM_B" "/wp-content/uploads/evil-shell.php" "200"
-  [[ "$(_curl_http_body "$DOM_B" "/wp-content/uploads/evil-shell.php")" == *"UPLOAD_EXEC_78_B"* ]]
+  _wait_http_expect_body "$DOM_B" "/wp-content/uploads/evil-shell.php" "200" "contains" "UPLOAD_EXEC_78_B"
 
   # Kích hoạt Whitelist Uploads cho RIÊNG DOM_B
-  run _run_close_extra_fds env CI=true bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   # Idempotency: Chạy lần 2 phải thoát 0 an toàn, không nhân bản block WHITELIST
-  run _run_close_extra_fds env CI=true bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   [[ "$(grep -c 'WHITELIST' "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf")" -eq 1 ]]
 
   _wait_ols_ready
 
   # KIỂM CHỨNG HTTP THẬT: PHP trong uploads của DOM_B bị chặn cứng (HTTP 403), KHÔNG thực thi
-  _wait_http_code "$DOM_B" "/wp-content/uploads/evil-shell.php" "403"
-  [[ "$(_curl_http_body "$DOM_B" "/wp-content/uploads/evil-shell.php")" != *"UPLOAD_EXEC_78_B"* ]]
+  _wait_http_expect_body "$DOM_B" "/wp-content/uploads/evil-shell.php" "403" "not_contains" "UPLOAD_EXEC_78_B"
 
   # Media hợp lệ (.jpg) & trang chủ WordPress trên DOM_B vẫn trả HTTP 200
-  _wait_http_code "$DOM_B" "/wp-content/uploads/safe-photo.jpg" "200"
-  [[ "$(_curl_http_body "$DOM_B" "/wp-content/uploads/safe-photo.jpg")" == "VALID_IMAGE_BYTES_78" ]]
+  _wait_http_expect_body "$DOM_B" "/wp-content/uploads/safe-photo.jpg" "200" "equals" "VALID_IMAGE_BYTES_78"
   _wait_http_code "$DOM_B" "/" "200"
 
   # CÔ LẬP ĐA SITE: DOM_A không bị áp Whitelist (probe-a.php vẫn HTTP 200)
-  _wait_http_code "$DOM_A" "/wp-content/uploads/probe-a.php" "200"
-  [[ "$(_curl_http_body "$DOM_A" "/wp-content/uploads/probe-a.php")" == *"UPLOAD_EXEC_78_A"* ]]
+  _wait_http_expect_body "$DOM_A" "/wp-content/uploads/probe-a.php" "200" "contains" "UPLOAD_EXEC_78_A"
 
   rm -f -- "${root_b}/wp-content/uploads/evil-shell.php" "${root_b}/wp-content/uploads/safe-photo.jpg" "${root_a}/wp-content/uploads/probe-a.php"
 }
@@ -374,7 +421,7 @@ setup() {
   wptt_assert_status 0
 
   # Bật Tường lửa 8G cho RIÊNG DOM_B
-  run _run_close_extra_fds env CI=true bash "$FW8G_SCRIPT" "$DOM_B" on
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_B" on
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -387,15 +434,14 @@ setup() {
   _wait_http_code "$DOM_B" "/" "403" "sqlmap/1.7"
 
   # Request hợp lệ trên DOM_B vẫn HTTP 200 đúng nội dung WordPress
-  _wait_http_code "$DOM_B" "/" "200"
-  [[ "$(_curl_http_body "$DOM_B" "/")" == *"Security Target Site B"* ]]
+  _wait_http_expect_body "$DOM_B" "/" "200" "contains" "Security Target Site B"
 
   # CÔ LẬP ĐA SITE: DOM_A không có block 8G và vẫn HTTP 200
-  ! grep -q '#begin-tuong-lua-bao-mat-8g' "$ht_a"
+  ! grep -q '#begin-tuong-lua-bao-mat-8g' "$ht_a" 2>/dev/null
   _wait_http_code "$DOM_A" "/" "200"
 
   # Tắt Tường lửa 8G trên DOM_B -> gỡ sạch block & khôi phục
-  run _run_close_extra_fds env CI=true bash "$FW8G_SCRIPT" "$DOM_B" off
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -445,7 +491,7 @@ setup() {
   run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
+  pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
   systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
 
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
