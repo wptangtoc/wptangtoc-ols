@@ -22,6 +22,7 @@ load 'helpers/wptt_test_helper'
 PTY_DRIVER=""
 CALLBACK_LIB="/etc/wptt/wptt-callback-menu-chon"
 PWN_MARKER="/tmp/wptt_cb_pwned_90"
+STATE_DIR="/etc/wptt/tmp/wptt-e2e-menu-callback-90"
 
 _run_close_extra_fds() {
   (
@@ -161,9 +162,103 @@ _assert_not_timeout_or_loop() {
   fi
 }
 
+# Trên GitHub Actions CI, ci.yml stub /usr/bin/wptangtoc, /etc/wptt/wptt-status* và wptt-*-main thành "exit 0"
+# để chống treo các bài test Tier 2 cũ. Khi chạy bài 90 (Real PTY Menu Callback E2E), tự động sao lưu stub CI,
+# nạp lại bản menu THẬT từ commit hiện tại của repo rồi hoàn nguyên nguyên trạng stub trong teardown_file().
+_is_ci_menu_stub() {
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  local lines=0
+  lines="$(wc -l < "$f" 2>/dev/null || printf '0')"
+  (( lines <= 5 )) && grep -qxF 'exit 0' "$f" 2>/dev/null
+}
+
+_restore_ci_stubbed_menus() {
+  local bak_root="${STATE_DIR}/ci_menu_stubs"
+  local manifest="${bak_root}/manifest.tsv"
+  if [[ -f "$manifest" ]]; then
+    local orig_path="" rel_bak=""
+    while IFS=$'\t' read -r orig_path rel_bak; do
+      [[ -n "$orig_path" && -n "$rel_bak" && -f "${bak_root}/${rel_bak}" ]] || continue
+      /bin/cp -a -- "${bak_root}/${rel_bak}" "$orig_path" 2>/dev/null || true
+    done < "$manifest"
+    /bin/rm -rf -- "$bak_root" 2>/dev/null || true
+  fi
+}
+
+_unmask_ci_stubbed_menus() {
+  local repo_root=""
+  repo_root="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." 2>/dev/null && pwd)" || return 0
+  local src_admin="${repo_root}/tool-wptangtoc-ols"
+  [[ -d "$src_admin" ]] || return 0
+
+  local need_unmask=0
+  if _is_ci_menu_stub /usr/bin/wptangtoc \
+    || _is_ci_menu_stub /etc/wptt/wptangtoc \
+    || _is_ci_menu_stub /etc/wptt/wptt-status \
+    || _is_ci_menu_stub /etc/wptt/wptt-status2 \
+    || _is_ci_menu_stub /etc/wptt/wptt-domain-main \
+    || _is_ci_menu_stub /etc/wptt/wptt-swap-main \
+    || _is_ci_menu_stub /etc/wptt/wptt-disk-main; then
+    need_unmask=1
+  fi
+
+  (( need_unmask == 1 )) || return 0
+
+  local bak_root="${STATE_DIR}/ci_menu_stubs"
+  local manifest="${bak_root}/manifest.tsv"
+  /bin/mkdir -p -- "$bak_root"
+  /bin/chmod 700 -- "$bak_root"
+  : > "$manifest"
+
+  local idx=0
+  _backup_and_install_menu() {
+    local src="$1" dst="$2"
+    [[ -f "$src" ]] || return 0
+    idx=$((idx + 1))
+    if [[ -f "$dst" ]]; then
+      /bin/cp -a -- "$dst" "${bak_root}/f_${idx}"
+      printf '%s\t%s\n' "$dst" "f_${idx}" >> "$manifest"
+    fi
+    /bin/cp -f -- "$src" "$dst"
+    /bin/chmod 755 -- "$dst"
+  }
+
+  _backup_and_install_menu "${src_admin}/wptangtoc" /usr/bin/wptangtoc
+  if _is_ci_menu_stub /etc/wptt/wptangtoc; then
+    _backup_and_install_menu "${src_admin}/wptangtoc" /etc/wptt/wptangtoc
+  fi
+  _backup_and_install_menu "${src_admin}/wptt-status" /etc/wptt/wptt-status
+  _backup_and_install_menu "${src_admin}/wptt-status2" /etc/wptt/wptt-status2
+
+  local mfile="" rel=""
+  while IFS= read -r mfile; do
+    [[ -f "$mfile" ]] || continue
+    rel="${mfile#"${src_admin}/"}"
+    if _is_ci_menu_stub "/etc/wptt/${rel}"; then
+      _backup_and_install_menu "$mfile" "/etc/wptt/${rel}"
+    fi
+  done < <(find "$src_admin" -maxdepth 3 -type f -name '*-main' 2>/dev/null | sort)
+}
+
 setup_file() {
-  rm -f -- "$PWN_MARKER"
-  rm -rf -- /etc/wptt/tmp/wptt_sub_* 2>/dev/null || true
+  if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
+    return 0
+  fi
+  # Fail-safe: nếu lượt trước bị SIGKILL giữa chừng -> hoàn trả CI menu stub TRƯỚC khi xóa STATE_DIR
+  _restore_ci_stubbed_menus
+  /bin/rm -rf -- "${STATE_DIR:?}" "$PWN_MARKER" /etc/wptt/tmp/wptt_sub_* 2>/dev/null || true
+  /bin/mkdir -p -- "$STATE_DIR"
+  /bin/chmod 700 -- "$STATE_DIR"
+  _unmask_ci_stubbed_menus
+}
+
+teardown_file() {
+  if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
+    return 0
+  fi
+  _restore_ci_stubbed_menus
+  /bin/rm -rf -- "${STATE_DIR:?}" "$PWN_MARKER" /etc/wptt/tmp/wptt_sub_* 2>/dev/null || true
 }
 
 setup() {

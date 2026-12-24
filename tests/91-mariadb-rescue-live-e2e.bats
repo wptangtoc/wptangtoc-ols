@@ -1,0 +1,348 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - MariaDB Rescue & Lifecycle Live E2E Test Suite
+# ==============================================================================
+# Phân tầng : Tier 2 (Live VPS / LXD E2E - AlmaLinux / Rocky / Ubuntu / Debian)
+# Tách từ   : tests/40-mariadb-rescue-and-lifecycle.bats (giữ 40 thuần Tier 1 Hermetic)
+# Chạy CI   : Tự động thực thi qua ./tests/ci-run-tier2-bats.sh và ./tests/e2e-lxd.sh
+#
+# Phạm vi kiểm chứng thực chiến trên MariaDB thật:
+#   1. Preflight & --dry-run trên Rescue InnoDB, Rebuild MariaDB & Update MariaDB
+#   2. Chaos Rescue: dừng thật MariaDB + cấy tc.log 0-byte -> --auto tự cứu sống & 0 mất dữ liệu
+#   3. Remote DB Full Cycle: bật TCP cổng 13307 (test SQL TCP thật) -> tắt & khóa skip-networking
+#   4. Environment & Tuning: xác minh hàm nhận diện MariaDB, datadir & RAM tuning trên VPS thật
+# ==============================================================================
+
+load 'helpers/wptt_test_helper'
+
+setup() {
+  wptt_test_init
+  wptt_require_live_vps
+
+  if [[ -d "/etc/wptt" ]]; then
+    export WPTT_SRC_ROOT="/etc/wptt"
+  elif [[ -d "${REPO_ROOT}/tool-wptangtoc-ols" ]]; then
+    export WPTT_SRC_ROOT="${REPO_ROOT}/tool-wptangtoc-ols"
+  else
+    printf 'Không tìm thấy thư mục nguồn /etc/wptt hoặc tool-wptangtoc-ols\n' >&3
+    return 1
+  fi
+
+  export S_RESCUE="${WPTT_SRC_ROOT}/db/wptt-cap-cuu-mariadb-innodb"
+  export S_SWITCH="${WPTT_SRC_ROOT}/db/wptt-thay-doi-phien-ban-mariadb"
+  export S_REBUILD="${WPTT_SRC_ROOT}/db/wptt-rebuild-mariadb"
+  export S_UPDATE="${WPTT_SRC_ROOT}/update/update-mariadb"
+  export S_REMOTE="${WPTT_SRC_ROOT}/db/wptt-remote-database"
+}
+
+teardown() {
+  wptt_test_cleanup
+}
+
+# Trích xuất chính xác định nghĩa một hàm top-level từ script (không thực thi phần main)
+_extract_func() {
+  local src_file="$1"
+  local func_name="$2"
+  awk -v fn="$func_name" '
+    $0 ~ "^" fn "\\(\\)\\s*\\{" { in_fn = 1 }
+    in_fn { print }
+    in_fn && /^\}$/ { exit }
+  ' "$src_file"
+}
+
+_live_make_admin_cnf() {
+  local out_cnf="$1"
+  local admin_user="" admin_pass="" raw_pass=""
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+  wptt_load_main_conf 2>/dev/null
+  admin_user="${database_admin_username:-wordpressadmin}"
+  raw_pass="${database_admin_password:-}"
+  admin_pass="$(wptt_giai_ma "$raw_pass" 2>/dev/null || true)"
+  [[ -z "$admin_pass" ]] && admin_pass="$raw_pass"
+
+  local esc_u="${admin_user//\\/\\\\}"
+  esc_u="${esc_u//\"/\\\"}"
+  local esc_p="${admin_pass//\\/\\\\}"
+  esc_p="${esc_p//\"/\\\"}"
+  (
+    umask 077
+    printf '[client]\nuser="%s"\npassword="%s"\nhost=localhost\n' "$esc_u" "$esc_p" >"$out_cnf"
+  )
+}
+
+_live_find_tenmien_index() {
+  local target="$1"
+  local -a domains=()
+  local filepath="" domain="" idx=0
+  shopt -s nullglob
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+    domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+    if [[ "$domain" == ?*.?* && "$domain" != *..* ]]; then
+      domains+=("$domain")
+    fi
+  done
+  shopt -u nullglob
+
+  (( ${#domains[@]} > 0 )) || return 1
+  while IFS= read -r domain; do
+    [[ -n "$domain" ]] || continue
+    idx=$((idx + 1))
+    if [[ "$domain" == "$target" ]]; then
+      printf '%d\n' "$idx"
+      return 0
+    fi
+  done < <(printf '%s\n' "${domains[@]}" | sort -uV)
+  return 1
+}
+
+# ==============================================================================
+# 1. LIVE E2E — PREFLIGHT & DRY-RUN
+# ==============================================================================
+@test "1. [Live E2E — Preflight & Dry-Run] Chạy thật --dry-run trên Rescue InnoDB, Rebuild MariaDB & Update MariaDB" {
+  # 1. Rescue InnoDB --dry-run (chẩn đoán pháp y không sửa hệ thống)
+  run bash -c "CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --dry-run </dev/null 3>&-"
+  wptt_assert_status 0
+  wptt_assert_output_contains "dry-run"
+
+  # 2. Rebuild MariaDB --dry-run
+  run bash -c "CI=true bash /etc/wptt/db/wptt-rebuild-mariadb --dry-run </dev/null 3>&-"
+  wptt_assert_status 0
+  wptt_assert_output_contains "dry-run"
+
+  # 3. Update MariaDB --dry-run
+  run bash -c "CI=true bash /etc/wptt/update/update-mariadb --dry-run </dev/null 3>&-"
+  wptt_assert_status 0
+
+  # 4. Tuyệt đối không để sót file mật khẩu tạm /etc/wptt/tmp/wptt_db_*.cnf sau khi thoát
+  shopt -s nullglob
+  local -a leftover_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf)
+  shopt -u nullglob
+  [ "${#leftover_cnfs[@]}" -eq 0 ]
+
+  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+}
+
+# ==============================================================================
+# 2. LIVE E2E — CHAOS RESCUE (TC.LOG 0-BYTE + RECOVERY)
+# ==============================================================================
+@test "2. [Live E2E — Chaos Rescue] Dừng thật MariaDB + cấy tc.log 0-byte -> wptt-cap-cuu-mariadb-innodb --auto tự cứu sống & bảo toàn dữ liệu" {
+  local admin_cnf="${TEST_TMP}/live_admin.cnf"
+  _live_make_admin_cnf "$admin_cnf"
+
+  local probe_db="wptt_e2e_rescue_probe"
+  local sentinel="WPTT_RESCUE_OK_$(date +%s)"
+  local cnf_backup="${TEST_TMP}/server_cnf_backup"
+  mkdir -p "$cnf_backup"
+  [[ -d /etc/my.cnf.d ]] && cp -a /etc/my.cnf.d/. "$cnf_backup/" 2>/dev/null || true
+
+  # 1. Tạo dữ liệu thật trong MariaDB để kiểm chứng 0 mất mát dữ liệu sau cấp cứu
+  mariadb --defaults-extra-file="$admin_cnf" <<SQL
+CREATE DATABASE IF NOT EXISTS \`${probe_db}\`;
+CREATE TABLE IF NOT EXISTS \`${probe_db}\`.sentinel (id INT PRIMARY KEY, val VARCHAR(64));
+REPLACE INTO \`${probe_db}\`.sentinel VALUES (1, '${sentinel}');
+SQL
+
+  # 2. Mô phỏng sự cố thực tế: dừng MariaDB + cấy file tc.log 0-byte
+  local svc="mariadb"
+  if ! systemctl is-active --quiet mariadb 2>/dev/null && systemctl is-active --quiet mysql 2>/dev/null; then
+    svc="mysql"
+  elif ! systemctl list-unit-files mariadb.service >/dev/null 2>&1; then
+    svc="mysql"
+  fi
+  systemctl stop "$svc" 3>&-
+  ! systemctl is-active --quiet "$svc"
+
+  : >/var/lib/mysql/tc.log
+  chown mysql:mysql /var/lib/mysql/tc.log 2>/dev/null || true
+
+  # 3. Chạy thật wptt-cap-cuu-mariadb-innodb --auto để hồi sinh MariaDB
+  run bash -c "CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --auto </dev/null 3>&-"
+  local rescue_rc="$status"
+
+  # Đảm bảo nếu có sự cố vẫn khôi phục được cấu hình & dọn probe DB trước khi assert
+  if [[ "$rescue_rc" -ne 0 ]]; then
+    systemctl start "$svc" 3>&- 2>/dev/null || true
+  fi
+
+  # 4. Xác minh MariaDB thực sự hồi sinh, đọc lại đúng dữ liệu gốc và không sót file tạm rescue
+  local got_val=""
+  got_val="$(mariadb --defaults-extra-file="$admin_cnf" -NBe "SELECT val FROM \`${probe_db}\`.sentinel WHERE id=1;" 2>/dev/null || true)"
+  mariadb --defaults-extra-file="$admin_cnf" -e "DROP DATABASE IF EXISTS \`${probe_db}\`;" 2>/dev/null || true
+
+  [ "$rescue_rc" -eq 0 ]
+  systemctl is-active --quiet "$svc"
+  [ "$got_val" = "$sentinel" ]
+  [ ! -e /etc/my.cnf.d/zz_wptt_innodb_rescue.cnf ]
+  [ ! -e /etc/mysql/mariadb.conf.d/zz_wptt_innodb_rescue.cnf ]
+
+  shopt -s nullglob
+  local -a leftover_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf)
+  shopt -u nullglob
+  [ "${#leftover_cnfs[@]}" -eq 0 ]
+}
+
+# ==============================================================================
+# 3. LIVE E2E — REMOTE DB FULL CYCLE (TCP 13307 + SEAL SKIP-NETWORKING)
+# ==============================================================================
+@test "3. [Live E2E — Remote DB Full Cycle] Bật Remote DB trên cổng thật 13307 (test SQL TCP thật) -> Tắt & niêm phong skip-networking" {
+  local test_domain="e2e-mdb-remote.test"
+  local test_port="13307"
+  local admin_cnf="${TEST_TMP}/live_admin.cnf"
+  local user_cnf="${TEST_TMP}/live_remote_user.cnf"
+  _live_make_admin_cnf "$admin_cnf"
+
+  # Dọn sạch nếu lần trước chạy bị ngắt
+  if [[ -f "/etc/wptt/vhost/.${test_domain}.conf" ]]; then
+    WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null >/dev/null 2>&1 3>&- || true
+  fi
+
+  # Sao lưu file server.cnf gốc để bảo vệ hệ thống nếu test lỗi giữa chừng
+  local lib_rem="${TEST_TMP}/live_rem_funcs.sh"
+  _extract_func "$S_REMOTE" "detect_mariadb_config_path" >"$lib_rem"
+  _extract_func "$S_REMOTE" "read_mariadb_network_state" >>"$lib_rem"
+  # shellcheck source=/dev/null
+  . "$lib_rem"
+  local real_cnf
+  real_cnf="$(detect_mariadb_config_path)"
+  [ -f "$real_cnf" ]
+  local orig_cnf_bak="${TEST_TMP}/orig_server.cnf.bak"
+  cp -a "$real_cnf" "$orig_cnf_bak"
+
+  # 1. Tạo website thật + Database thật qua script chính thức của WPTangToc OLS
+  run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite '${test_domain}' </dev/null 3>&-"
+  wptt_assert_status 0
+
+  local dom_idx
+  dom_idx="$(_live_find_tenmien_index "$test_domain")"
+  [ -n "$dom_idx" ]
+
+  run bash -c "CI=true bash /etc/wptt/db/wptt-them-database 3>&-" <<<"${dom_idx}"
+  wptt_assert_status 0
+
+  # Đọc DB user/name/password vừa tạo từ file vhost thật
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+  DB_Name_web="" DB_User_web="" DB_Password_web=""
+  wptt_load_vhost_conf "/etc/wptt/vhost/.${test_domain}.conf"
+  local db_pass_plain=""
+  db_pass_plain="$(wptt_giai_ma "$DB_Password_web" 2>/dev/null || true)"
+  [[ -z "$db_pass_plain" ]] && db_pass_plain="$DB_Password_web"
+  [ -n "$DB_Name_web" ]
+  [ -n "$DB_User_web" ]
+  [ -n "$db_pass_plain" ]
+
+  # 2. BẬT Remote Database thật trên cổng 13307
+  run bash -c "CI=true bash /etc/wptt/db/wptt-remote-database 3>&-" <<<"$(printf '%s\n%s\n' "$dom_idx" "$test_port")"
+  local on_rc="$status"
+  local on_out="$output"
+
+  local has_remote_user="" tcp_listen="" tcp_sql_result="" net_state_on=""
+  if [[ "$on_rc" -eq 0 ]]; then
+    has_remote_user="$(mariadb --defaults-extra-file="$admin_cnf" -NBe \
+      "SELECT COUNT(*) FROM mysql.user WHERE User='${DB_User_web}' AND Host='%';" 2>/dev/null || printf '0')"
+    tcp_listen="$(ss -H -tlnp "sport = :${test_port}" 2>/dev/null || true)"
+    net_state_on="$(read_mariadb_network_state "$real_cnf")"
+
+    local esc_u="${DB_User_web//\\/\\\\}"
+    esc_u="${esc_u//\"/\\\"}"
+    local esc_p="${db_pass_plain//\\/\\\\}"
+    esc_p="${esc_p//\"/\\\"}"
+    (
+      umask 077
+      printf '[client]\nuser="%s"\npassword="%s"\n' "$esc_u" "$esc_p" >"$user_cnf"
+    )
+    # Kiểm chứng KẾT NỐI SQL TCP THẬT qua 127.0.0.1:13307 bằng user remote!
+    tcp_sql_result="$(mariadb --defaults-extra-file="$user_cnf" --protocol=TCP -h 127.0.0.1 -P "$test_port" "$DB_Name_web" -NBe "SELECT 42;" 2>/dev/null || true)"
+  fi
+
+  # 3. TẮT Remote Database thật -> thu hồi user@'%' và niêm phong lại skip-networking
+  run bash -c "CI=true bash /etc/wptt/db/wptt-remote-database 3>&-" <<<"${dom_idx}"
+  local off_rc="$status"
+  local off_out="$output"
+
+  local after_remote_user="" after_tcp_listen="" net_state_off="" local_ping=""
+  after_remote_user="$(mariadb --defaults-extra-file="$admin_cnf" -NBe \
+    "SELECT COUNT(*) FROM mysql.user WHERE User='${DB_User_web}' AND Host='%';" 2>/dev/null || printf '9')"
+  after_tcp_listen="$(ss -H -tlnp "sport = :${test_port}" 2>/dev/null || true)"
+  net_state_off="$(read_mariadb_network_state "$real_cnf")"
+  local_ping="$(mariadb --defaults-extra-file="$admin_cnf" -NBe "SELECT 1;" 2>/dev/null || true)"
+
+  # 4. Dọn sạch website test & hoàn nguyên nếu có lỗi
+  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null >/dev/null 2>&1 3>&- || true
+  if [[ "$off_rc" -ne 0 || "$net_state_off" != "1||" ]]; then
+    cp -a "$orig_cnf_bak" "$real_cnf"
+    systemctl restart mariadb 3>&- 2>/dev/null || systemctl restart mysql 3>&- 2>/dev/null || true
+  fi
+
+  # Assertions sau khi đã dọn dẹp sạch môi trường
+  if [[ "$on_rc" -ne 0 ]]; then
+    printf '\n[ENABLE REMOTE FAILED rc=%s]\n%s\n' "$on_rc" "$on_out" >&3
+    return 1
+  fi
+  [ "$has_remote_user" = "1" ]
+  [ "$net_state_on" = "0|${test_port}|0.0.0.0" ]
+  [[ "$tcp_listen" == *"mariadbd"* || "$tcp_listen" == *"mysqld"* ]]
+  [ "$tcp_sql_result" = "42" ]
+
+  if [[ "$off_rc" -ne 0 ]]; then
+    printf '\n[DISABLE REMOTE FAILED rc=%s]\n%s\n' "$off_rc" "$off_out" >&3
+    return 1
+  fi
+  [ "$after_remote_user" = "0" ]
+  [ -z "$after_tcp_listen" ]
+  [ "$net_state_off" = "1||" ]
+  [ "$local_ping" = "1" ]
+}
+
+# ==============================================================================
+# 4. LIVE E2E — ENVIRONMENT & TUNING VERIFICATION
+# ==============================================================================
+@test "4. [Live E2E — Environment & Tuning] Xác minh thực tế các hàm nhận diện MariaDB, datadir & RAM tuning trên máy chủ thật" {
+  local lib_rescue="${TEST_TMP}/live_rescue.sh"
+  local lib_switch="${TEST_TMP}/live_switch.sh"
+  local lib_rebuild="${TEST_TMP}/live_rebuild.sh"
+  local lib_remote="${TEST_TMP}/live_remote.sh"
+
+  _extract_func "$S_RESCUE" "detect_os_and_mariadb_env" >"$lib_rescue"
+  _extract_func "$S_RESCUE" "is_safe_datadir_path" >>"$lib_rescue"
+  _extract_func "$S_SWITCH" "detect_installed_binary_series" >"$lib_switch"
+  _extract_func "$S_REBUILD" "calculate_hardware_tuning" >"$lib_rebuild"
+  _extract_func "$S_REMOTE" "detect_mariadb_config_path" >"$lib_remote"
+  _extract_func "$S_REMOTE" "read_mariadb_network_state" >>"$lib_remote"
+
+  run bash -c "
+    set -euo pipefail
+    MARIADB_SVC='mariadb.service'
+    OS_ID=''; OS_MAJOR=''; OS_FAMILY=''; MARIADB_CONF_DIR=''; PRIMARY_SERVER_CNF=''; EPHEMERAL_RESCUE_CNF=''
+    SQL_BIN=''; DUMP_BIN=''; CHECK_BIN=''; UPGRADE_BIN=''; MARIADB_SERIES=''
+    . '${lib_rescue}'
+    . '${lib_switch}'
+    . '${lib_rebuild}'
+    . '${lib_remote}'
+
+    detect_os_and_mariadb_env
+    [[ \"\$OS_FAMILY\" == 'rhel' || \"\$OS_FAMILY\" == 'debian' ]]
+    [[ -n \"\$SQL_BIN\" && -x \"\$SQL_BIN\" ]]
+    [[ \"\$MARIADB_SERIES\" =~ ^[0-9]+\.[0-9]+$ ]]
+
+    bin_series=\"\$(detect_installed_binary_series)\"
+    [[ \"\$bin_series\" == \"\$MARIADB_SERIES\" ]]
+
+    is_safe_datadir_path '/var/lib/mysql'
+
+    real_cnf=\"\$(detect_mariadb_config_path)\"
+    [[ -f \"\$real_cnf\" ]]
+    net_state=\"\$(read_mariadb_network_state \"\$real_cnf\")\"
+    [[ \"\$net_state\" =~ ^[01]\| ]]
+
+    tune_out=\"\$(calculate_hardware_tuning)\"
+    [[ \"\$tune_out\" =~ ^[0-9]+(\|[0-9]+){7}$ ]]
+
+    systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+  "
+  wptt_assert_status 0
+}

@@ -28,9 +28,51 @@ RESET_SCRIPT="/etc/wptt/wptt-reset"
 DOM_A="e2e-reset-a.test"
 DOM_B="e2e-reset-b.test"
 SSHD_BAK="/tmp/wptt-bats-reset-sshd.bak"
+HTACCESS_WATCHER_FLAG="/tmp/wptt-bats-reset-htaccess-watcher.flag"
 LE_BASE="/etc/letsencrypt/live"
 
 # --- Helpers nội bộ cho Real E2E ---
+
+_wait_lsws_reload_idle() {
+  local tries=0
+  while (( tries < 20 )) && { [[ -f /etc/wptt/tmp/run/lsws-reload.processing ]] || [[ -f /etc/wptt/tmp/run/lsws-reload.pending ]]; }; do
+    sleep 1
+    ((++tries))
+  done
+  return 0
+}
+
+_wait_lsws_active() {
+  local max_tries="${1:-15}" i
+  for ((i = 1; i <= max_tries; i++)); do
+    if systemctl is-active --quiet lsws 2>/dev/null \
+      || pgrep -x openlitespeed >/dev/null 2>&1 \
+      || pgrep -x litespeed >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  printf '\n[OLS NOT ACTIVE] Dịch vụ OpenLiteSpeed không hoạt động sau %ss\n' "$max_tries" >&3
+  return 1
+}
+
+_http_headers_expect() {
+  local domain="$1"
+  local path="$2"
+  local max_tries="${3:-10}"
+  local i hdrs=""
+  for ((i = 1; i <= max_tries; i++)); do
+    hdrs="$(curl -sSI --max-time 5 --resolve "${domain}:80:127.0.0.1" "http://${domain}${path}" 2>/dev/null || true)"
+    if grep -qi 'X-Frame-Options:.*SAMEORIGIN' <<<"$hdrs" \
+      && grep -qi 'X-Content-Type-Options:.*nosniff' <<<"$hdrs" \
+      && grep -qi 'X-Powered-By:.*WPTangTocOLS' <<<"$hdrs"; then
+      return 0
+    fi
+    sleep 1
+  done
+  printf '\n[HTTP HEADERS MISMATCH] http://%s%s\n%s\n' "$domain" "$path" "$hdrs" >&3
+  return 1
+}
 
 _http_probe_expect() {
   local proto="$1" # http | https
@@ -117,6 +159,15 @@ setup_file() {
     return 0
   fi
 
+  # Tạm dừng wptt-htaccess-watcher trong suốt bài test phá hủy/tái tạo OLS:
+  # khi setup_file tạo vhost mới, watcher thoát và systemd khởi động lại sau RestartSec=5
+  # rồi chạy wptt-htaccess-sync --all + async reload ngay giữa lúc Test #2 phá hỏng httpd_config.conf.
+  if systemctl is-active --quiet wptt-htaccess 2>/dev/null; then
+    : >"$HTACCESS_WATCHER_FLAG"
+    systemctl stop wptt-htaccess >/dev/null 2>&1 3>&- || true
+  fi
+  _wait_lsws_reload_idle
+
   # Sao lưu sshd_config trước khi thêm user test
   if [[ -f /etc/ssh/sshd_config ]]; then
     (umask 077 && /bin/cp -a -- /etc/ssh/sshd_config "$SSHD_BAK") 2>/dev/null || true
@@ -143,9 +194,6 @@ setup_file() {
   _write_vhost_file "$DOM_A" "sentinel.php" "$probe_php"
   _write_vhost_file "$DOM_B" "sentinel.php" "$probe_php"
   _write_vhost_file "$DOM_A" ".htaccess" $'# WPTT_RESET_HTACCESS_SENTINEL\nRewriteEngine On\n'
-
-  # Chờ ngắn cho inotify watcher (wptt-htaccess-watcher) hoàn tất sự kiện .htaccess trước khi vào Test #2
-  sleep 2
 
   # Gán phiên bản PHP riêng cho DOM_B nếu VPS có >= 2 phiên bản lsphp
   local ver_pair def_num def_dot alt_num alt_dot
@@ -197,6 +245,11 @@ teardown_file() {
 
   # Chạy wptt-reset cuối cùng để bảo đảm cấu hình OLS & SSL tự ký sạch sẽ 100%
   CI=true bash "$RESET_SCRIPT" </dev/null >/dev/null 2>&1 3>&- || true
+
+  if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
+    rm -f -- "$HTACCESS_WATCHER_FLAG"
+    systemctl start wptt-htaccess >/dev/null 2>&1 3>&- || true
+  fi
 }
 
 setup() {
@@ -253,7 +306,7 @@ teardown() {
   # 3. Xác minh OpenLiteSpeed & MariaDB thực sự hồi sinh khỏe mạnh
   run /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
-  systemctl is-active --quiet lsws
+  _wait_lsws_active 15
   systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
 
   # 4. Xác minh HTTP 200 THẬT & phiên bản PHP riêng của từng website được bảo toàn chính xác!
@@ -263,12 +316,8 @@ teardown() {
   # 5. Xác minh HTTPS 200 THẬT hoạt động ngay với SSL tự ký mới tái tạo
   _http_probe_expect "https" "$DOM_A" "/sentinel.php" "RESET_OK|${def_dot}" 15
 
-  # 6. Xác minh Security Headers thực tế trong phản hồi HTTP
-  local hdrs
-  hdrs="$(curl -sSI --max-time 5 --resolve "${DOM_A}:80:127.0.0.1" "http://${DOM_A}/sentinel.php")"
-  grep -qi 'X-Frame-Options:.*SAMEORIGIN' <<<"$hdrs"
-  grep -qi 'X-Content-Type-Options:.*nosniff' <<<"$hdrs"
-  grep -qi 'X-Powered-By:.*WPTangTocOLS' <<<"$hdrs"
+  # 6. Xác minh Security Headers thực tế trong phản hồi HTTP (có retry chống race sau pkill lsphp)
+  _http_headers_expect "$DOM_A" "/sentinel.php" 10
 
   # 7. Xác minh ZERO DATA LOSS: .htaccess & dữ liệu bảng MariaDB của DOM_A còn nguyên 100%
   grep -qF '# WPTT_RESET_HTACCESS_SENTINEL' "/usr/local/lsws/${DOM_A}/html/.htaccess"
@@ -516,7 +565,7 @@ teardown() {
 
   # Xóa bỏ sentinel bằng cách chạy lại openlitespeed -t và xác nhận không sót bản backup tạm
   /usr/local/lsws/bin/openlitespeed -t
-  systemctl is-active --quiet lsws
+  _wait_lsws_active 15
 
   shopt -s nullglob
   local -a leftovers=(/etc/wptt/tmp/lsws_conf_bak.*)
