@@ -1,11 +1,14 @@
 #!/bin/bash
-. /etc/wptt/core-functions 2>/dev/null
+if [[ -r /etc/wptt/core-functions ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null || true
+fi
 
 # ==============================================================================
 # 1. NẠP CẤU HÌNH & NGÔN NGỮ
 # ==============================================================================
-if [[ -f /etc/wptt/.wptt.conf ]]; then
-  wptt_load_main_conf
+if [[ -f /etc/wptt/.wptt.conf ]] && declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf || true
 fi
 
 if [[ -z "${ngon_ngu:-}" ]]; then
@@ -19,13 +22,13 @@ export PATH="/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin
 # ==============================================================================
 # 2. KHAI BÁO BẢNG MÀU CHUẨN (CHO ECHO)
 # ==============================================================================
-function echoVang { echo -e "\033[38;5;148m${1}\033[39m"; }
-function echoDo { echo -e "\033[38;5;9m${1}\033[39m"; }
-function echoBlue { echo -e "\033[38;5;21m${1}\033[39m"; }
-function echoXanhlacay { echo -e "\033[38;5;28m${1}\033[39m"; }
-function echoDone { echo -e "\033[38;5;41m${1}\033[39m"; }
-function echoCam { echo -e "\033[38;5;203m${1}\033[39m"; }
-function echoXam { echo -e "\033[1;3;94m${1}\033[0m"; }
+function echoVang { echo -e "\033[38;5;148m${1:-}\033[39m"; }
+function echoDo { echo -e "\033[38;5;9m${1:-}\033[39m"; }
+function echoBlue { echo -e "\033[38;5;21m${1:-}\033[39m"; }
+function echoXanhlacay { echo -e "\033[38;5;28m${1:-}\033[39m"; }
+function echoDone { echo -e "\033[38;5;41m${1:-}\033[39m"; }
+function echoCam { echo -e "\033[38;5;203m${1:-}\033[39m"; }
+function echoXam { echo -e "\033[1;3;94m${1:-}\033[0m"; }
 
 # ==============================================================================
 # BỘ HÀM TRẠNG THÁI TÁC VỤ ENTERPRISE
@@ -60,7 +63,9 @@ WPTT_LAST_RUN_MSG=""
 WPTT_LAST_RUN_SUB=""
 WPTT_SPINNER_PID=""
 WPTT_SPINNER_STIME=""
+WPTT_SPINNER_OWNER_PID=""
 WPTT_SPINNER_HIDE=0
+WPTT_SPINNER_HAS_SUB=0
 WPTT_RUN_START_TS=0
 WPTT_RESUME_TS=0
 WPTT_ALIGNED_LINE=""
@@ -70,6 +75,8 @@ WPTT_SPLIT_SUB=""
 WPTT_NOW_VAL=0
 WPTT_DUR_STR=""
 WPTT_CLEAN_STR=""
+WPTT_TRUNC_STR=""
+WPTT_DISP_W=0
 WPTT_FP=""
 WPTT_PROC_STIME=""
 WPTT_TERM_COLS=0
@@ -226,6 +233,44 @@ _wptt_disp_width() {
   return 0
 }
 
+# 4c. Cắt chuỗi theo độ rộng hiển thị tối đa (tránh vỡ dòng trên terminal hẹp, 0-subshell).
+_wptt_truncate_width() {
+  local s="$1" max_w="$2" n=${#1} i=0 w=0 ch="" cp=0 ch_w=1 out=""
+  WPTT_TRUNC_STR="$s"
+  ((max_w < 4)) && return 0
+  _wptt_disp_width "$s"
+  ((WPTT_DISP_W <= max_w)) && return 0
+
+  local limit=$((max_w - 3))
+  for ((i = 0; i < n; i++)); do
+    ch="${s:i:1}"
+    printf -v cp -- '%d' "'$ch" 2>/dev/null || cp=0
+    if ((cp >= 0x1100 && (
+      cp <= 0x115F ||
+      (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
+      (cp >= 0xAC00 && cp <= 0xD7A3) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0xFE10 && cp <= 0xFE19) ||
+      (cp >= 0xFE30 && cp <= 0xFE6F) ||
+      (cp >= 0xFF00 && cp <= 0xFF60) ||
+      (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+      (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+      (cp >= 0x20000 && cp <= 0x2FFFD)
+    ))); then
+      ch_w=2
+    else
+      ch_w=1
+    fi
+    if ((w + ch_w > limit)); then
+      break
+    fi
+    out+="$ch"
+    w=$((w + ch_w))
+  done
+  WPTT_TRUNC_STR="${out}..."
+  return 0
+}
+
 # 5a. Lấy riêng `starttime` bất biến (field 22 trong /proc/pid/stat) cho Spinner PID.
 _wptt_get_proc_stime() {
   WPTT_PROC_STIME=""
@@ -269,8 +314,9 @@ _wptt_fingerprint() {
 
 # 5c. Phát hiện tiến trình con của Cha đang vẽ Progress Bar (pv / wget --show-progress).
 _wptt_has_active_progress_child() {
-  local ppid="$1" spid="$2" kids="" kpid="" gkids="" gkpid="" comm="" cmdline=""
-  { IFS= read -r kids <"/proc/$ppid/task/$ppid/children"; } 2>/dev/null || return 1
+  local ppid="$1" spid="$2" kids="" kpid="" gkids="" gkpid="" comm="" cmdline="" chunk="" n=0
+  # Lưu ý: /proc/<pid>/task/<pid>/children KHÔNG có ký tự xuống dòng cuối nên `read` luôn trả mã 1 ở EOF
+  { IFS= read -r kids <"/proc/$ppid/task/$ppid/children"; } 2>/dev/null || true
   [[ -n "$kids" ]] || return 1
 
   for kpid in $kids; do
@@ -281,16 +327,36 @@ _wptt_has_active_progress_child() {
       pv | dialog | whiptail) return 0 ;;
       wget)
         cmdline=""
-        { IFS= read -r -d '' cmdline <"/proc/$kpid/cmdline"; } 2>/dev/null || true
+        n=0
+        {
+          while ((n < 32)) && IFS= read -r -d '' chunk; do
+            cmdline+="${chunk} "
+            n=$((n + 1))
+          done <"/proc/$kpid/cmdline"
+        } 2>/dev/null || true
         [[ "$cmdline" == *"show-progress"* ]] && return 0
         ;;
     esac
     gkids=""
-    { IFS= read -r gkids <"/proc/$kpid/task/$kpid/children"; } 2>/dev/null || continue
+    { IFS= read -r gkids <"/proc/$kpid/task/$kpid/children"; } 2>/dev/null || true
+    [[ -n "$gkids" ]] || continue
     for gkpid in $gkids; do
       comm=""
       { IFS= read -r comm <"/proc/$gkpid/comm"; } 2>/dev/null || continue
-      [[ "$comm" == "pv" ]] && return 0
+      case "$comm" in
+        pv | dialog | whiptail) return 0 ;;
+        wget)
+          cmdline=""
+          n=0
+          {
+            while ((n < 32)) && IFS= read -r -d '' chunk; do
+              cmdline+="${chunk} "
+              n=$((n + 1))
+            done <"/proc/$gkpid/cmdline"
+          } 2>/dev/null || true
+          [[ "$cmdline" == *"show-progress"* ]] && return 0
+          ;;
+      esac
     done
   done
   return 1
@@ -303,25 +369,47 @@ _wptt_get_cols() {
     return 0
   fi
   _wptt_now_ts
-  if ((WPTT_TERM_COLS > 0 && WPTT_NOW_VAL - WPTT_TERM_COLS_TS < 5)); then
+  if ((WPTT_TERM_COLS_TS > 0 && WPTT_NOW_VAL - WPTT_TERM_COLS_TS < 5)); then
     return 0
   fi
-  local rows="" cols=""
-  read -r -t 1 rows cols < <({ stty size </dev/tty; } 2>/dev/null) || true
+  WPTT_TERM_COLS_TS="$WPTT_NOW_VAL"
+  local _rows="" cols=""
+  # shellcheck disable=SC2034
+  read -r -t 1 _rows cols < <({ stty size </dev/tty; } 2>/dev/null) || true
   if [[ "$cols" =~ ^[0-9]+$ ]] && ((cols > 0)); then
     WPTT_TERM_COLS="$cols"
-    WPTT_TERM_COLS_TS="$WPTT_NOW_VAL"
   fi
   return 0
 }
 
-# 7. Dừng spinner: Tức thời, KHÔNG wait, gom sạch cả tiến trình con (sleep).
+# 7a. Xóa sạch dòng spinner đang hiển thị (kể cả dòng phụ `╰─▸` nếu có).
+_wptt_clear_live_lines() {
+  if [[ -t 1 ]]; then
+    if [[ "${WPTT_SPINNER_HAS_SUB:-0}" == "1" ]]; then
+      { printf '\r\033[2K\n\r\033[2K\033[1A\r' >/dev/tty; } 2>/dev/null || true
+    else
+      { printf '\r\033[2K' >/dev/tty; } 2>/dev/null || true
+    fi
+  fi
+  WPTT_SPINNER_HAS_SUB=0
+  return 0
+}
+
+# 7. Dừng spinner: Tức thời, KHÔNG wait, đóng băng trước khi gom sạch tiến trình con (sleep).
 _wptt_stop_spinner() {
   local spid="${WPTT_SPINNER_PID:-}" sstime="${WPTT_SPINNER_STIME:-}"
+  local owner="${WPTT_SPINNER_OWNER_PID:-}"
   local hide="${WPTT_SPINNER_HIDE:-0}"
+  local my_pid="${BASHPID:-$$}"
   WPTT_SPINNER_PID=""
   WPTT_SPINNER_STIME=""
+  WPTT_SPINNER_OWNER_PID=""
   WPTT_SPINNER_HIDE=0
+
+  # Nếu đang ở trong subshell kế thừa biến của shell cha -> tuyệt đối không giết spinner của cha
+  if [[ -n "$owner" && "$owner" != "$my_pid" ]]; then
+    return 0
+  fi
 
   if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
     local same=1
@@ -332,6 +420,8 @@ _wptt_stop_spinner() {
       fi
     fi
     if ((same)); then
+      # Đóng băng spinner trước khi đọc children để chặn tuyệt đối race-condition fork sleep mới hoặc ghi frame trễ
+      kill -STOP "$spid" 2>/dev/null || true
       local kids=""
       { IFS= read -r kids <"/proc/$spid/task/$spid/children"; } 2>/dev/null || true
       kill -KILL "$spid" 2>/dev/null || true
@@ -461,9 +551,9 @@ _wptt_extract_subtarget() {
   if [[ "$in_msg" =~ $dom_re ]]; then
     local prefix="${BASH_REMATCH[1]}"
     local matched_dom="${BASH_REMATCH[2]}"
-    # Loại trừ tên file cấu hình hoặc số phiên bản (wp-config.php, 5.2.3...)
+    # Loại trừ tên file cấu hình hoặc số phiên bản / IP (wp-config.php, 5.2.3, 127.0.0.1...)
     case "$matched_dom" in
-      *.php | *.conf | *.sh | *.zip | *.gz | *.sql | *.tar | *.ini | *.log | *[0-9].[0-9]*)
+      *.php | *.conf | *.sh | *.zip | *.gz | *.sql | *.tar | *.ini | *.log | *.pem | *.crt | *.key | *.json | *.yml | *.yaml | *.txt | *.bak | *.service | *.so | *.sock | *.pid | *.[0-9]*)
         return 0
         ;;
     esac
@@ -555,6 +645,9 @@ function _runing {
   local raw_input_msg="${1:-Đang xử lý tác vụ...}"
   local raw_input_sub="${2:-}"
   _wptt_stop_spinner
+  if [[ "${WPTT_SPINNER_HAS_SUB:-0}" == "1" ]]; then
+    _wptt_clear_live_lines
+  fi
 
   _wptt_now_ts
   if [[ "${WPTT_RESUME_TS:-0}" =~ ^[0-9]+$ ]] && ((WPTT_RESUME_TS > 0)); then
@@ -663,31 +756,52 @@ function _runing {
       init_icon="${ic_color}[-]"$'\033[0m'
     fi
 
+    local live_biw="${box_inner_width:-78}"
+    [[ "$live_biw" =~ ^[0-9]+$ ]] || live_biw=78
+    local live_total_w=$((live_biw + 2))
+    if ((WPTT_TERM_COLS > 0 && live_total_w > WPTT_TERM_COLS)); then
+      live_total_w=$WPTT_TERM_COLS
+    fi
+    ((live_total_w < 30)) && live_total_w=30
+
+    local live_clean="$msg"
+    local esc=$'\033'
+    [[ "$live_clean" == *'\033'* ]] && live_clean="${live_clean//\\033/$esc}"
+    [[ "$live_clean" == *'\e['* ]] && live_clean="${live_clean//\\e\[/${esc}[}"
+    if [[ "$live_clean" == *"$esc"* ]]; then
+      _wptt_strip_ansi "$live_clean"
+      live_clean="$WPTT_CLEAN_STR"
+    fi
+    live_clean="${live_clean//$'\n'/ }"
+    live_clean="${live_clean//$'\r'/}"
+    ((${#live_clean} > 200)) && live_clean="${live_clean:0:200}"
+
+    # Cắt gọn riêng trên dòng live spinner nếu quá dài so với khung/terminal (chống vỡ dòng lặp vô hạn trên SSH hẹp)
+    _wptt_disp_width "[${label_run}...]"
+    local live_right_w=$WPTT_DISP_W
+    local live_max_msg_w=$((live_total_w - 11 - live_right_w))
+    if ((WPTT_TERM_COLS > 0 && live_max_msg_w >= 8)); then
+      _wptt_truncate_width "$live_clean" "$live_max_msg_w"
+      live_clean="$WPTT_TRUNC_STR"
+    fi
+
     # Khung hình khởi tạo đồng bộ màu với sóng shimmer (tránh nhấp nháy khi chuyển sang vòng lặp)
     if ((cdepth > 0)); then
-      local esc=$'\033' init_clean="$msg"
-      [[ "$init_clean" == *'\033'* ]] && init_clean="${init_clean//\\033/$esc}"
-      [[ "$init_clean" == *'\e['* ]] && init_clean="${init_clean//\\e\[/${esc}[}"
-      if [[ "$init_clean" == *"$esc"* ]]; then
-        _wptt_strip_ansi "$init_clean"
-        init_clean="$WPTT_CLEAN_STR"
-      fi
-      init_clean="${init_clean//$'\n'/ }"
-      init_clean="${init_clean//$'\r'/}"
-      ((${#init_clean} > 200)) && init_clean="${init_clean:0:200}"
-      _wptt_render_shimmer_seg "$init_clean" -2 "$m_base" "$m_c3" "$m_c2" "$m_c1" "$m_c0"
+      _wptt_render_shimmer_seg "$live_clean" -2 "$m_base" "$m_c3" "$m_c2" "$m_c1" "$m_c0"
       local init_msg_colored="$WPTT_SHIMMER_OUT"
       init_color="${l_base}[${label_run}...]"$'\033[0m'
       _wptt_build_aligned_line "$init_icon" "$init_msg_colored" "$init_plain" "$init_color" "$sub_target"
     else
-      _wptt_build_aligned_line "$init_icon" "$msg" "$init_plain" "$init_color" "$sub_target"
+      _wptt_build_aligned_line "$init_icon" "$live_clean" "$init_plain" "$init_color" "$sub_target"
     fi
 
     if [[ -n "$WPTT_SUB_LINE" ]]; then
       # Vẽ dòng chính + xuống dòng vẽ nhánh `╰─▸ domain` + lùi con trỏ về lại dòng chính (\033[1A\r)
       { printf '\r\033[2K%s\n\r\033[2K%s\033[1A\r' "$WPTT_ALIGNED_LINE" "$WPTT_SUB_LINE" >/dev/tty; } 2>/dev/null || true
+      WPTT_SPINNER_HAS_SUB=1
     else
       { printf '\r\033[2K%s\r' "$WPTT_ALIGNED_LINE" >/dev/tty; } 2>/dev/null || true
+      WPTT_SPINNER_HAS_SUB=0
     fi
 
     local hide="${WPTT_HIDE_CURSOR:-0}"
@@ -698,8 +812,7 @@ function _runing {
     ((max_sec > 86400)) && max_sec=86400
     local max_iter=$((max_sec * 16 + 120))
     local cols="$WPTT_TERM_COLS"
-    local biw_snap="${box_inner_width:-78}"
-    [[ "$biw_snap" =~ ^[0-9]+$ ]] || biw_snap=78
+    local biw_snap="$live_biw"
     local shimmer_mode="${WPTT_SHIMMER_MODE:-sweep}"
 
     if [[ "$hide" == "1" ]]; then
@@ -719,10 +832,10 @@ function _runing {
         local _fdp _fdn _fd_guard=0
         for _fdp in /proc/self/fd/*; do
           _fd_guard=$((_fd_guard + 1))
-          ((_fd_guard > 64)) && break
+          ((_fd_guard > 256)) && break
           _fdn="${_fdp##*/}"
           if [[ "$_fdn" =~ ^[0-9]+$ ]] && ((_fdn > 2 && _fdn < 250)); then
-            eval "exec ${_fdn}>&-" 2>/dev/null
+            exec {_fdn}>&- 2>/dev/null || true
           fi
         done
 
@@ -732,6 +845,7 @@ function _runing {
 
         # Dùng khung xoay ASCII đối xứng 100% [- \ | /]: luôn căn chính giữa [ ] trên mọi font terminal
         # (tránh lệch nửa ô và giãn chiều rộng của ký tự Braille trên Ubuntu Mono / PuTTY / SSH).
+        # shellcheck disable=SC1003
         local -a frames=('-' '\' '|' '/')
         local n_frames=4
 
@@ -742,17 +856,8 @@ function _runing {
         fi
         ((total_width < 30)) && total_width=30
 
-        local esc=$'\033' rst=$'\033[0m'
-        local clean_msg="$msg"
-        [[ "$clean_msg" == *'\033'* ]] && clean_msg="${clean_msg//\\033/$esc}"
-        [[ "$clean_msg" == *'\e['* ]] && clean_msg="${clean_msg//\\e\[/${esc}[}"
-        if [[ "$clean_msg" == *"$esc"* ]]; then
-          _wptt_strip_ansi "$clean_msg"
-          clean_msg="$WPTT_CLEAN_STR"
-        fi
-        clean_msg="${clean_msg//$'\n'/ }"
-        clean_msg="${clean_msg//$'\r'/}"
-        ((${#clean_msg} > 200)) && clean_msg="${clean_msg:0:200}"
+        local rst=$'\033[0m'
+        local clean_msg="$live_clean"
 
         local WPTT_DISP_W=0
         _wptt_disp_width "$clean_msg"
@@ -781,6 +886,7 @@ function _runing {
 
         local idx=1 elapsed=0 last_elapsed=-1 f_char="" sleep_rc=0 sleep_dur="0.08"
         local dur_suffix="" cur_r_plain="" s_msg="" s_dots="" s_lbl=""
+        local base_clean_msg="$clean_msg" cur_max_msg_w=0
 
         # Chống loop vô tận 3 lớp độc lập: (1) idx <= max_iter, (2) SECONDS < max_sec, (3) elapsed < max_sec
         while ((idx <= max_iter && SECONDS < max_sec)); do
@@ -816,6 +922,16 @@ function _runing {
                 fi
                 break
               fi
+            elif [[ -r /proc/self/stat ]]; then
+              # Dự phòng khi parent_fp rỗng: vẫn bắt trạng thái Zombie (Z/X) của tiến trình cha
+              if ! _wptt_get_proc_stime "$parent_pid"; then
+                if [[ -n "$sub_target" ]]; then
+                  printf '\r\033[2K\n\r\033[2K\033[1A\r' 2>/dev/null || true
+                else
+                  printf '\r\033[2K' 2>/dev/null || true
+                fi
+                break
+              fi
             fi
 
             _wptt_now_ts
@@ -834,7 +950,7 @@ function _runing {
               continue
             fi
 
-            # Chỉ tính lại độ dài dấu chấm (dots) khi số giây thay đổi
+            # Chỉ tính lại độ dài dấu chấm (dots) và cắt gọn chữ nếu cần khi số giây thay đổi
             if ((elapsed != last_elapsed)); then
               last_elapsed=$elapsed
               if ((elapsed > 0)); then
@@ -842,7 +958,18 @@ function _runing {
                 dur_suffix=" (${WPTT_DUR_STR})"
                 cur_r_plain="[${label_full}${dur_suffix}]"
                 _wptt_disp_width "$cur_r_plain"
-                pad_len=$((total_width - 8 - msg_disp_w - WPTT_DISP_W))
+                local cur_r_w=$WPTT_DISP_W
+                if ((cols > 0)); then
+                  cur_max_msg_w=$((total_width - 11 - cur_r_w))
+                  if ((cur_max_msg_w >= 8)); then
+                    _wptt_truncate_width "$base_clean_msg" "$cur_max_msg_w"
+                    clean_msg="$WPTT_TRUNC_STR"
+                    _wptt_disp_width "$clean_msg"
+                    msg_disp_w=$WPTT_DISP_W
+                    msg_chars_len=${#clean_msg}
+                  fi
+                fi
+                pad_len=$((total_width - 8 - msg_disp_w - cur_r_w))
               else
                 dur_suffix=""
                 pad_len=$((total_width - 8 - msg_disp_w - right_base_w))
@@ -908,9 +1035,14 @@ function _runing {
     } 2>/dev/null
 
     disown "$WPTT_SPINNER_PID" 2>/dev/null || true
+    WPTT_SPINNER_OWNER_PID="$parent_pid"
     WPTT_SPINNER_HIDE="$hide"
     if _wptt_get_proc_stime "$WPTT_SPINNER_PID"; then
       WPTT_SPINNER_STIME="$WPTT_PROC_STIME"
+    elif ! kill -0 "$WPTT_SPINNER_PID" 2>/dev/null; then
+      WPTT_SPINNER_PID=""
+      WPTT_SPINNER_STIME=""
+      WPTT_SPINNER_OWNER_PID=""
     else
       WPTT_SPINNER_STIME=""
     fi
@@ -965,7 +1097,11 @@ _wptt_emit_final() {
   if [[ -t 1 && -z "${BATS_TEST_FILENAME:-}" && -n "$sub_target" ]]; then
     _wptt_build_aligned_line "$icon_str" "$msg" "$r_plain" "$r_color" "$sub_target"
     printf '\r\033[2K%s\033[K\n\r\033[2K%s\033[K\n' "$WPTT_ALIGNED_LINE" "$WPTT_SUB_LINE"
+    WPTT_SPINNER_HAS_SUB=0
   else
+    if [[ "${WPTT_SPINNER_HAS_SUB:-0}" == "1" ]]; then
+      _wptt_clear_live_lines
+    fi
     _wptt_build_aligned_line "$icon_str" "$raw_msg" "$r_plain" "$r_color"
     printf '\r\033[2K%s\033[K\n' "$WPTT_ALIGNED_LINE"
   fi
@@ -977,7 +1113,10 @@ function _rundone {
   _wptt_stop_spinner
 
   local msg="${1:-$WPTT_LAST_RUN_MSG}"
-  local sub="${2:-$WPTT_LAST_RUN_SUB}"
+  local sub="${2:-}"
+  if (($# == 0)); then
+    sub="$WPTT_LAST_RUN_SUB"
+  fi
   [[ -z "$msg" ]] && msg="Hoàn tất tác vụ"
 
   _wptt_emit_final $'\033[1;32m' '✔' "Hoàn tất" "$msg" "$sub"
@@ -988,6 +1127,8 @@ function _rundone {
   if [[ -t 1 && -z "${BATS_TEST_FILENAME:-}" ]]; then
     sleep 0.08 2>/dev/null || true
   fi
+  # Trong chế độ strict (set -e), hàm hiển thị UI không được trả mã lỗi cũ (VD từ nhánh `else` hoặc `[[ ... ]] &&`) làm sập script
+  [[ $- == *e* ]] && return 0
   return "$prev_rc"
 }
 
@@ -996,7 +1137,10 @@ function _runloi {
   _wptt_stop_spinner
 
   local msg="${1:-$WPTT_LAST_RUN_MSG}"
-  local sub="${2:-$WPTT_LAST_RUN_SUB}"
+  local sub="${2:-}"
+  if (($# == 0)); then
+    sub="$WPTT_LAST_RUN_SUB"
+  fi
   [[ -z "$msg" ]] && msg="Xảy ra sự cố khi thực thi"
 
   _wptt_emit_final $'\033[1;31m' '✖' "Xảy ra sự cố" "$msg" "$sub"
@@ -1007,15 +1151,15 @@ function _runloi {
   if [[ -t 1 && -z "${BATS_TEST_FILENAME:-}" ]]; then
     sleep 0.2 2>/dev/null || true
   fi
+  # Trong chế độ strict (set -e), trả 0 để không cắt ngang khối rollback/cleanup sau `_runloi` trong `cmd || { _runloi ...; rollback; exit 1; }`
+  [[ $- == *e* ]] && return 0
   return "$prev_rc"
 }
 
 # 11. Thay thế an toàn cho `exec` khi liên kết menu.
 _wptt_exec() {
   _wptt_stop_spinner
-  if [[ -t 1 ]]; then
-    { printf '\r\033[2K' >/dev/tty; } 2>/dev/null || true
-  fi
+  _wptt_clear_live_lines
   exec "$@"
 }
 
@@ -1031,6 +1175,8 @@ _wptt_tty_reset() {
 _wptt_pause_spinner() {
   local saved_rc=$?
   _wptt_stop_spinner
+  _wptt_clear_live_lines
+  [[ $- == *e* ]] && return 0
   return "$saved_rc"
 }
 
@@ -1044,11 +1190,13 @@ _wptt_resume_spinner() {
   WPTT_RESUME_TS="$keep_ts"
   _runing "$msg" "$sub"
   ((keep_ts > 0)) && WPTT_RUN_START_TS="$keep_ts"
+  [[ $- == *e* ]] && return 0
   return "$saved_rc"
 }
 # ==============================================================================
 # 4. KHAI BÁO BIẾN MÀU UI & KÍCH THƯỚC KHUNG (Dùng cho Giao diện bo cong)
 # ==============================================================================
+# shellcheck disable=SC2034
 C_RED='\033[1;31m'
 C_GREEN='\033[1;32m'
 C_YELLOW='\033[1;33m'
@@ -1143,7 +1291,7 @@ print_full_row() {
     [[ $pad -lt 0 ]] && pad=0
 
     # In tiêu đề: Chữ trắng in đậm viết hoa trên nền viền Cyan
-    echo -e "${MARGIN}${C_CYAN}│${C_RESET}   ${C_YELLOW}▶${C_RESET} ${C_BOLD_WHITE}${text^^}${C_RESET}$(printf '%*s' "$pad" "")${C_CYAN}│${C_RESET}"
+    echo -e "${MARGIN:-}${C_CYAN}│${C_RESET}   ${C_YELLOW}▶${C_RESET} ${C_BOLD_WHITE}${text^^}${C_RESET}$(printf '%*s' "$pad" "")${C_CYAN}│${C_RESET}"
   else
     # --- DÒNG TÍNH NĂNG (Căn lề chuẩn 3 khoảng trắng) ---
     local formatted_index
@@ -1157,7 +1305,7 @@ print_full_row() {
     [[ $pad -lt 0 ]] && pad=0
 
     # In dòng tính năng: Số màu xanh lá, chữ màu Cyan nhạt
-    echo -e "${MARGIN}${C_CYAN}│${C_RESET}   ${C_GREEN}[${formatted_index}]${C_RESET} ${C_CYAN}${text}${C_RESET}$(printf '%*s' "$pad" "")${C_CYAN}│${C_RESET}"
+    echo -e "${MARGIN:-}${C_CYAN}│${C_RESET}   ${C_GREEN}[${formatted_index}]${C_RESET} ${C_CYAN}${text}${C_RESET}$(printf '%*s' "$pad" "")${C_CYAN}│${C_RESET}"
   fi
 }
 
