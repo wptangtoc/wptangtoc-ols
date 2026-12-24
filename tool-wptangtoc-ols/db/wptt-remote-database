@@ -173,6 +173,35 @@ detect_mariadb_config_path() {
   fi
 
   if [[ "$os_id" == "ubuntu" || "$os_id" == "debian" || "$os_like" == *"debian"* || "$os_like" == *"ubuntu"* ]]; then
+    # Trên Ubuntu/Debian: chỉ dùng 50-server.cnf khi /etc/mysql/my.cnf thực sự có !includedir mariadb.conf.d.
+    # Với các VPS cũ mà /etc/mysql/my.cnf bị ghi đè trực tiếp không có !includedir,
+    # phải sửa đúng file đích thực tế của /etc/mysql/my.cnf (giải symlink alternatives an toàn)
+    # nếu không MariaDB sẽ bỏ qua 50-server.cnf và giữ nguyên skip-networking (port=0).
+    local my_cnf_includes_d=0
+    if [[ ! -e /etc/mysql/my.cnf ]] \
+      || grep -qE '^[[:space:]]*!includedir[[:space:]]+/etc/mysql/mariadb\.conf\.d/?([[:space:]]|$)' /etc/mysql/my.cnf 2>/dev/null \
+      || grep -qE '^[[:space:]]*!includedir[[:space:]]+/etc/mysql/mariadb\.conf\.d/?([[:space:]]|$)' /etc/my.cnf 2>/dev/null; then
+      my_cnf_includes_d=1
+    fi
+
+    if ((my_cnf_includes_d == 1)) && [[ -f /etc/mysql/mariadb.conf.d/50-server.cnf && ! -L /etc/mysql/mariadb.conf.d/50-server.cnf ]]; then
+      printf '%s' "/etc/mysql/mariadb.conf.d/50-server.cnf"
+      return 0
+    fi
+
+    if [[ -f /etc/mysql/my.cnf ]]; then
+      local real_my_cnf=""
+      real_my_cnf="$(realpath -e -- /etc/mysql/my.cnf 2>/dev/null || true)"
+      case "$real_my_cnf" in
+        /etc/mysql/*.cnf | /etc/my.cnf)
+          if [[ -f "$real_my_cnf" && ! -L "$real_my_cnf" ]]; then
+            printf '%s' "$real_my_cnf"
+            return 0
+          fi
+          ;;
+      esac
+    fi
+
     for candidate in \
       /etc/mysql/mariadb.conf.d/50-server.cnf \
       /etc/mysql/my.cnf \
@@ -335,15 +364,24 @@ build_mariadb_network_cnf() {
   ' "$src_file" "$src_file" >"$dst_file"
 }
 
-# Khởi động lại MariaDB kèm kiểm tra kết nối SQL thực tế
+# Khởi động lại MariaDB kèm kiểm tra kết nối SQL thực tế (và kiểm chứng Port TCP thực khi bật Remote)
 restart_and_verify_mariadb() {
   local svc_name="$1"
+  local expected_port="${2:-}"
   systemctl restart "$svc_name" >/dev/null 2>&1 || return 1
   systemctl is-active --quiet "$svc_name" 2>/dev/null || return 1
 
   local ping_ok=""
   ping_ok="$(mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT 1;" 2>/dev/null || true)"
-  [[ "$ping_ok" == "1" ]]
+  [[ "$ping_ok" == "1" ]] || return 1
+
+  if [[ -n "$expected_port" && "$expected_port" =~ ^[0-9]+$ ]]; then
+    local live_port="" live_skip=""
+    live_port="$(mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT @@GLOBAL.port;" 2>/dev/null || true)"
+    live_skip="$(mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -NBe "SELECT @@GLOBAL.skip_networking;" 2>/dev/null || true)"
+    [[ "$live_port" == "$expected_port" && ( "$live_skip" == "0" || "${live_skip^^}" == "OFF" ) ]] || return 1
+  fi
+  return 0
 }
 
 # Đăng ký/gỡ nhãn SELinux mysqld_port_t cho Port tùy chỉnh trên AlmaLinux/Rocky/RHEL
@@ -915,7 +953,7 @@ SQL
 
       local task_db_on="Khởi động lại và kiểm tra dịch vụ MariaDB trên Port $port"
       _runing "$task_db_on"
-      if restart_and_verify_mariadb "$mariadb_service"; then
+      if restart_and_verify_mariadb "$mariadb_service" "$port"; then
         _rundone "$task_db_on"
       else
         _runloi "$task_db_on"
