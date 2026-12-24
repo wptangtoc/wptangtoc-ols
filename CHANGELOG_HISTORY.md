@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.5.1.7
+
+## WPTangToc OLS v8.5.1.7
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến xác thực OneDrive:** Nâng cao độ tin cậy và sự ổn định khi xác thực, kết nối tới dịch vụ lưu trữ OneDrive.
+- **Ổn định điều hướng menu:** Cải thiện khả năng xử lý tình huống bất ngờ khi kết nối mạng bị gián đoạn (mất mạng/rớt Wi-Fi), hạn chế lỗi văng hoặc treo giao diện menu trong lúc quản trị.
+- **Cải tiến hiệu ứng chờ (Spinner UX):** Nâng cao độ ổn định của chỉ báo tiến trình trên giao diện dòng lệnh, giúp theo dõi tác vụ mượt mà và trực quan hơn.
+- **Cập nhật thư viện `wptt-status-engine`:** Nâng cấp engine theo dõi trạng thái để cải thiện độ ổn định khi vận hành và kiểm tra hệ thống.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.6
 
 ## WPTangToc OLS v8.5.1.6
