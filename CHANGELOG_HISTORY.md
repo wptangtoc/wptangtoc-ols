@@ -1,3 +1,24 @@
+## 🚀 Phiên bản 8.5.1.8
+
+## WPTangToc OLS 8.5.1.8
+
+### 🐛 Sửa lỗi
+- **Remote MariaDB trên Ubuntu:** Khắc phục lỗi khi sử dụng tính năng truy cập MariaDB từ xa trên hệ điều hành Ubuntu.
+
+### 🛠️ Tối ưu hệ thống
+- **Cài đặt PHP Extension trên Ubuntu:** Cải tiến quy trình cài đặt các phần mở rộng PHP trên Ubuntu, giúp thiết lập môi trường ổn định và hạn chế lỗi phát sinh.
+- **Xác thực OneDrive:** Cải tiến cơ chế xác thực OneDrive, giúp kết nối ổn định và tin cậy hơn.
+- **Điều hướng menu:** Tăng cường độ ổn định khi thao tác menu quản trị trong các tình huống gián đoạn kết nối mạng bất ngờ.
+- **Hiển thị tiến trình (Spinner):** Cải thiện độ ổn định và trải nghiệm hiển thị hiệu ứng chờ trên giao diện dòng lệnh khi thực thi tác vụ.
+- **Cập nhật `wptt-status-engine`:** Nâng cấp thư viện theo dõi trạng thái nhằm tăng cường độ ổn định trong quá trình vận hành máy chủ.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.7
 
 ## WPTangToc OLS v8.5.1.7
