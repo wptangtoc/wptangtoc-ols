@@ -17,220 +17,478 @@ function huong_dan() {
 EOF
 }
 
-[[ -t 0 ]] && stty iutf8 2>/dev/null || true # Tương thích với bộ gõ tiếng Việt Telex
-
-# ==============================================================================
-# NẠP CẤU HÌNH, NGÔN NGỮ VÀ MÀU SẮC
-# ==============================================================================
-. /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
-
-clear
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_YELLOW}SAO LƯU & KHÔI PHỤC ➜ Thiết lập Rclone (Microsoft OneDrive)${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-
-# ==============================================================================
-# KIỂM TRA TRẠNG THÁI CÀI ĐẶT TRƯỚC ĐÓ
-# ==============================================================================
-if [[ ! -d /root/.config/rclone ]]; then
-  mkdir -p /root/.config/rclone
-  chmod 700 /root/.config
+if [[ -t 0 ]]; then
+  stty iutf8 2>/dev/null || true # Tương thích với bộ gõ tiếng Việt Telex
 fi
 
-duong_dan_rclone="/root/.config/rclone/rclone.conf"
-if [[ -f "$duong_dan_rclone" && -s "$duong_dan_rclone" ]]; then
-  raw_type=$(grep -A 8 '\[wptangtoc\]' "$duong_dan_rclone" 2>/dev/null | grep -E '^[[:space:]]*type[[:space:]]*=' | head -n 1 | awk -F '=' '{print $2}' | tr -d ' ')
-  if [[ -n $raw_type ]]; then
-    case "$raw_type" in
-    drive) cloud_name="Google Drive" ;;
-    onedrive) cloud_name="Microsoft OneDrive" ;;
-    s3) cloud_name="S3 Storage (AWS/R2/MinIO...)" ;;
-    *) cloud_name="Cloud Khác ($raw_type)" ;;
-    esac
-    echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-    center_text "${C_YELLOW}PHÁT HIỆN KẾT NỐI CLOUD TỒN TẠI${C_RESET}"
-    echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-    left_text "Hệ thống phát hiện VPS đã được cấu hình lưu trữ Đám mây từ trước."
-    left_text "Trạng thái hiện tại: Đang kết nối nền tảng [ ${C_GREEN}${cloud_name}${C_RESET} ]"
-    echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+# ==============================================================================
+# CÁC HÀM XỬ LÝ JSON & TOKEN CHUẨN ENTERPRISE (AUTO-HEALING + GRACEFUL DEGRADATION)
+# ==============================================================================
 
-    msg_title="BẠN CÓ MUỐN GỠ KẾT NỐI CŨ VÀ CÀI ĐẶT LẠI KHÔNG?"
-    msg_sub1="Đang dùng : ${C_GREEN}$cloud_name${C_RESET}"
-    msg_sub2="Ghi chú  : Dữ liệu cũ trên $cloud_name sẽ không bị xóa."
+# Tự động cài đặt jq nếu thiếu (hỗ trợ cả RHEL/AlmaLinux/Rocky và Ubuntu/Debian).
+# Nếu môi trường không cài được jq, script vẫn vận hành an toàn qua fallback (python3 / bash).
+_wptt_onedrive_ensure_jq() {
+  if command -v jq >/dev/null 2>&1; then
+    return 0
+  fi
 
-    if ! wptt_xac_nhan "$msg_title" "$msg_sub1" "$msg_sub2" "Đồng ý Xóa và Cài Mới" "Giữ nguyên (Thoát)"; then
-      wptt_quay_ve_menu "${1:-}" 0
+  local os_id="" os_id_like=""
+  if [[ -r /etc/os-release ]]; then
+    os_id="$(awk -F= '$1=="ID"{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null)"
+    os_id_like="$(awk -F= '$1=="ID_LIKE"{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null)"
+  fi
+
+  local task_jq="Cài đặt công cụ xử lý JSON (jq)"
+  declare -F _runing >/dev/null 2>&1 && _runing "$task_jq"
+
+  if [[ -f /etc/redhat-release || "$os_id_like" == *rhel* || "$os_id_like" == *fedora* ]]; then
+    if command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q jq >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q jq >/dev/null 2>&1 || true
+    fi
+  elif [[ -f /etc/debian_version || "$os_id" == "ubuntu" || "$os_id" == "debian" || "$os_id_like" == *debian* ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq >/dev/null 2>&1 || true
+  fi
+
+  if command -v jq >/dev/null 2>&1; then
+    declare -F _rundone >/dev/null 2>&1 && _rundone "$task_jq"
+    return 0
+  fi
+
+  declare -F _runloi >/dev/null 2>&1 && _runloi "$task_jq"
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "WARN" "Không thể tự cài đặt jq cho OneDrive; chuyển sang chế độ dự phòng (fallback parser)."
+  fi
+  return 1
+}
+
+# Làm sạch chuỗi token dán từ Clipboard/Terminal (gỡ CRLF, ANSI/bracketed-paste, khung rclone, khoảng trắng biên)
+_wptt_onedrive_clean_input() {
+  local raw="${1:-}"
+  local cleaned=""
+
+  raw="${raw//$'\r'/}"
+  raw="${raw//$'\n'/}"
+
+  cleaned="$(
+    printf '%s\n' "$raw" \
+      | sed -E 's/\x1B\[[0-9;]*[~a-zA-Z]//g' \
+      | sed 's/.*Paste the following into your remote machine --->//Ig' \
+      | sed 's/<---End paste.*//Ig' \
+      | tr -d '\n\r'
+  )"
+
+  # Cắt khoảng trắng đầu/cuối để tránh báo lỗi sai khi copy dính dấu cách thừa
+  cleaned="${cleaned#"${cleaned%%[![:space:]]*}"}"
+  cleaned="${cleaned%"${cleaned##*[![:space:]]}"}"
+
+  printf '%s\n' "$cleaned"
+}
+
+# Giải mã token Base64 (eyJ...) và bóc trường .token (nếu được bọc trong {"token":...})
+_wptt_onedrive_extract_b64_token() {
+  local b64_input="${1:-}"
+  local b64_compact="" decoded_json="" extracted=""
+
+  # Gỡ toàn bộ khoảng trắng/xuống dòng phát sinh khi copy chuỗi Base64 dài
+  b64_compact="${b64_input//[[:space:]]/}"
+  [[ -n "$b64_compact" ]] || return 1
+
+  decoded_json="$(printf '%s' "$b64_compact" | base64 -d 2>/dev/null)" || return 1
+  [[ -n "$decoded_json" ]] || return 1
+
+  if command -v jq >/dev/null 2>&1; then
+    extracted="$(
+      printf '%s\n' "$decoded_json" | jq -r '
+        if type == "object" and has("token") then
+          if (.token | type) == "string" then .token
+          elif (.token | type) == "object" then (.token | tojson)
+          else empty
+          end
+        else empty
+        end
+      ' 2>/dev/null || true
+    )"
+  elif command -v python3 >/dev/null 2>&1; then
+    extracted="$(
+      printf '%s\n' "$decoded_json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if isinstance(d, dict) and "token" in d:
+    v = d["token"]
+    if isinstance(v, str):
+        print(v)
+    elif isinstance(v, dict):
+        print(json.dumps(v, separators=(",", ":")))
+' 2>/dev/null || true
+    )"
+  else
+    # Fallback thuần Bash/sed khi thiếu cả jq và python3
+    if [[ "$decoded_json" == '{"token":"'*'"}' ]]; then
+      extracted="${decoded_json#\{\"token\":\"}"
+      extracted="${extracted%\"\}}"
+      extracted="${extracted//\\\"/\"}"
     fi
   fi
-  rm -f "${duong_dan_rclone:?}"
+
+  if [[ -n "$extracted" ]]; then
+    printf '%s\n' "$extracted"
+  else
+    printf '%s\n' "$decoded_json"
+  fi
+  return 0
+}
+
+# Kiểm tra JSON hợp lệ (phải là JSON Object) và chuẩn hóa thành 1 dòng gọn cho rclone.conf
+_wptt_onedrive_validate_and_compact_json() {
+  local raw_json="${1:-}"
+  local compact=""
+
+  [[ -n "$raw_json" ]] || return 1
+
+  if command -v jq >/dev/null 2>&1; then
+    compact="$(printf '%s\n' "$raw_json" | jq -ce 'select(type == "object")' 2>/dev/null)" || return 1
+    printf '%s\n' "$compact"
+    return 0
+  elif command -v python3 >/dev/null 2>&1; then
+    compact="$(
+      printf '%s\n' "$raw_json" | python3 -c '
+import json, sys
+obj = json.load(sys.stdin)
+if not isinstance(obj, dict):
+    sys.exit(1)
+print(json.dumps(obj, separators=(",", ":")))
+' 2>/dev/null
+    )" || return 1
+    printf '%s\n' "$compact"
+    return 0
+  else
+    # Fallback tối thiểu khi cả jq và python3 đều không có trên hệ thống
+    compact="${raw_json//$'\r'/}"
+    compact="${compact//$'\n'/}"
+    compact="${compact#"${compact%%[![:space:]]*}"}"
+    compact="${compact%"${compact##*[![:space:]]}"}"
+    if [[ "$compact" == \{*\} && "$compact" == *'"access_token"'* && "$compact" == *':'* ]]; then
+      printf '%s\n' "$compact"
+      return 0
+    fi
+    return 1
+  fi
+}
+
+# Trích xuất giá trị chuỗi theo key từ JSON Object (hỗ trợ jq -> python3 -> grep/sed)
+_wptt_onedrive_json_get_str() {
+  local json_str="${1:-}"
+  local key="${2:-}"
+
+  [[ -n "$json_str" && -n "$key" ]] || return 0
+
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "$json_str" | jq -r --arg k "$key" 'if type == "object" and (.[$k] | type) == "string" then .[$k] else empty end' 2>/dev/null || true
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$json_str" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v = d.get(sys.argv[1]) if isinstance(d, dict) else None
+if isinstance(v, str):
+    print(v)
+' "$key" 2>/dev/null || true
+  else
+    printf '%s\n' "$json_str" \
+      | grep -oE "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
+      | head -n 1 \
+      | sed -E "s/^\"${key}\"[[:space:]]*:[[:space:]]*\"//; s/\"$//" || true
+  fi
+}
+
+# Gọi Microsoft Graph API an toàn (truyền Bearer token qua stdin -K - để không lộ trong ps/proc)
+_wptt_onedrive_fetch_drive_info() {
+  local access_token="${1:-}"
+  local safe_token=""
+
+  [[ -n "$access_token" ]] || return 0
+  safe_token="${access_token//\\/\\\\}"
+  safe_token="${safe_token//\"/\\\"}"
+
+  printf 'header = "Authorization: Bearer %s"\n' "$safe_token" \
+    | curl --fail --silent --connect-timeout 10 --max-time 20 --proto '=https' --tlsv1.2 \
+      -K - "https://graph.microsoft.com/v1.0/me/drive" 2>/dev/null || true
+}
+
+wptt_rclone_onedrive_main() {
+  local route_arg="${1:-}"
+  local tmp_rclone_conf=""
+
+  _wptt_onedrive_cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    if [[ -n "$tmp_rclone_conf" && -f "$tmp_rclone_conf" ]]; then
+      /bin/rm -f -- "$tmp_rclone_conf" 2>/dev/null || true
+    fi
+    exit "$rc"
+  }
+  trap _wptt_onedrive_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+
+  _wptt_onedrive_return() {
+    local code="${1:-0}"
+    local wait_enter="${2:-}"
+    trap - EXIT INT TERM HUP
+    if [[ -n "$tmp_rclone_conf" && -f "$tmp_rclone_conf" ]]; then
+      /bin/rm -f -- "$tmp_rclone_conf" 2>/dev/null || true
+    fi
+    wptt_quay_ve_menu "$route_arg" "$code" "$wait_enter"
+  }
+
+  # ============================================================================
+  # NẠP CẤU HÌNH, NGÔN NGỮ VÀ MÀU SẮC
+  # ============================================================================
+  # shellcheck source=/dev/null
+  . /etc/wptt/core-functions 2>/dev/null
+  wptt_load_main_conf 2>/dev/null
+  [[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+  # shellcheck source=/dev/null
+  . /etc/wptt/echo-color 2>/dev/null
+
   clear
-fi
+  echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+  center_text "${C_YELLOW}SAO LƯU & KHÔI PHỤC ➜ Thiết lập Rclone (Microsoft OneDrive)${C_RESET}"
+  echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-# CÀI ĐẶT RCLONE (DOWNLOAD + GPG SIGNATURE + SHA256 + FINGERPRINT PINNING)
-if [[ ! -f /etc/wptt/backup-restore/wptt-install-rclone ]]; then
-  _runloi "Không tìm thấy thư viện cài đặt Rclone (/etc/wptt/backup-restore/wptt-install-rclone)."
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-# shellcheck source=/etc/wptt/backup-restore/wptt-install-rclone
-. /etc/wptt/backup-restore/wptt-install-rclone
-if ! wptt_install_rclone; then
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-
-# ==============================================================================
-# HƯỚNG DẪN LẤY TOKEN
-# ==============================================================================
-box_inner_width=${box_inner_width:-78}
-echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_BOLD_WHITE}HƯỚNG DẪN XÁC THỰC MICROSOFT ONEDRIVE${C_RESET}"
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-left_text "${C_RED}CHÚ Ý: KHÔNG CHẠY LỆNH DƯỚI ĐÂY TRÊN VPS NÀY!${C_RESET}" 2
-left_text "1. Mở CMD/Terminal trên ${C_YELLOW}MÁY TÍNH CÁ NHÂN${C_RESET} và chạy lệnh sau:" 2
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-center_text "${C_YELLOW}rclone authorize \"onedrive\"${C_RESET}"
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-left_text "2. Trình duyệt mở ra, đăng nhập tài khoản Microsoft." 2
-left_text "3. Copy toàn bộ đoạn mã (JSON) được xuất ra." 2
-echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-left_text "Hoặc truy cập URL này để xem hướng dẫn chi tiết:" 2
-center_text "${C_GREEN}https://wptangtoc.com/xac-thuc-drive/${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-echo -en "${C_CYAN}Dán TOÀN BỘ mã Token OneDrive của bạn vào đây [0=Thoát]: ${C_RESET}"
-
-#để clear hết input bàn phím trước đó cho đoạn read -r checkid sạch tuyệt đối, dù người dùng khi chưa hỏi mà đã nhập input để nó clear
-if declare -F wptt_flush_stdin >/dev/null 2>&1; then
-  wptt_flush_stdin
-fi
-
-read -r checkid
-
-if [[ "$checkid" == "0" || -z "$checkid" ]]; then
-  echo -e "\n${C_YELLOW}Đã hủy thao tác thiết lập.${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 0
-fi
-
-# Hút nốt bộ đệm nếu khách copy thừa xuống dòng
-while read -r -t 0.1 extra_line; do
-  checkid="$checkid$extra_line"
-done
-
-# BẢN VÁ: Tiêu diệt triệt CRLF từ Windows Clipboard khi nhập token rclone
-checkid="${checkid//$'\r'/}"
-checkid="${checkid//$'\n'/}"
-
-_runing "Giải mã và thiết lập cấu hình OneDrive"
-
-# ==============================================================================
-# LỌC, GIẢI MÃ VÀ BÓC TÁCH JSON BẰNG JQ (HỖ TRỢ CẢ BASE64 & RAW JSON)
-# ==============================================================================
-# Đã xóa khoảng trắng ở cuối lệnh tr -d để bảo vệ định dạng Raw JSON
-clean_token=$(echo "$checkid" | sed 's/.*Paste the following into your remote machine --->//Ig' | sed 's/<---End paste.*//Ig' | tr -d '\n\r')
-
-if [[ "$clean_token" == eyJ* ]]; then
-  # 1. Giải mã Base64
-  decoded_json=$(echo "$clean_token" | base64 -d 2>/dev/null)
-
-  # 2. Dùng JQ để bóc tách an toàn
-  token_str=$(echo "$decoded_json" | jq -r '.token // empty' 2>/dev/null)
-  [[ -z "$token_str" ]] && token_str="$decoded_json"
-elif [[ "$clean_token" == \{*\} ]]; then
-  # Là cục JSON nguyên bản
-  token_str="$clean_token"
-else
-  _runloi "Giải mã và thiết lập cấu hình OneDrive"
-  echo -e "${C_RED}❌ Mã Token không đúng định dạng JSON hoặc Base64 của Rclone.${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-
-# Đảm bảo cục token_str là JSON hợp lệ
-if ! echo "$token_str" | jq . >/dev/null 2>&1; then
-  _runloi "Giải mã và thiết lập cấu hình OneDrive"
-  echo -e "${C_RED}❌ Dữ liệu JSON bị hỏng hoặc copy thiếu ký tự.${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-
-# ==============================================================================
-# TRUY XUẤT DRIVE_ID VÀ DRIVE_TYPE TỪ MICROSOFT GRAPH API
-# ==============================================================================
-_rundone "Giải mã và thiết lập cấu hình OneDrive"
-_runing "Kết nối Microsoft API để trích xuất Drive ID"
-
-access_token=$(echo "$token_str" | jq -r '.access_token // empty')
-drive_id=""
-drive_type=""
-
-if [[ -n "$access_token" ]]; then
-  # Gọi thẳng vào Microsoft Graph API bằng chính access_token của khách
-  drive_info=$(curl -s -X GET "https://graph.microsoft.com/v1.0/me/drive" -H "Authorization: Bearer $access_token")
-
-  drive_id=$(echo "$drive_info" | jq -r '.id // empty')
-  drive_type=$(echo "$drive_info" | jq -r '.driveType // empty')
-fi
-
-# ==============================================================================
-# TIÊM CẤU HÌNH VÀO RCLONE.CONF
-# ==============================================================================
-old_umask=$(umask) #nâng cao bảo mật
-umask 077          #tự động hạ quyền cấp tốc
-
-cat <<EOF >"$duong_dan_rclone"
-[wptangtoc]
-type = onedrive
-token = $token_str
-EOF
-
-# Chỉ ghi vào file nếu API lấy được dữ liệu thành công (không bị null)
-if [[ -n "$drive_id" && "$drive_id" != "null" ]]; then
-  echo "drive_id = $drive_id" >>"$duong_dan_rclone"
-fi
-if [[ -n "$drive_type" && "$drive_type" != "null" ]]; then
-  echo "drive_type = $drive_type" >>"$duong_dan_rclone"
-fi
-
-umask "$old_umask" #trả về quyền cũ
-
-# ==============================================================================
-# KIỂM TRA VÀ KHỞI TẠO THƯ MỤC BACKUP
-# ==============================================================================
-if grep -q 'wptangtoc' "$duong_dan_rclone" 2>/dev/null; then
-  check_tao_thu_muc=$(rclone lsd wptangtoc: 2>/dev/null | grep 'wptangtoc_ols_backup')
-  if [[ -z "$check_tao_thu_muc" ]]; then
-    rclone mkdir wptangtoc:wptangtoc_ols_backup >/dev/null 2>&1
+  # ============================================================================
+  # KIỂM TRA TRẠNG THÁI CÀI ĐẶT TRƯỚC ĐÓ
+  # ============================================================================
+  if [[ ! -d /root/.config/rclone ]]; then
+    /bin/mkdir -p /root/.config/rclone
+    /bin/chmod 700 /root/.config /root/.config/rclone
   fi
-fi
 
-# ==============================================================================
-# BÁO CÁO KẾT QUẢ
-# ==============================================================================
-if rclone lsd wptangtoc: 2>/dev/null | grep -q 'wptangtoc_ols_backup'; then
-  _rundone "Kết nối Microsoft API để trích xuất Drive ID"
+  local duong_dan_rclone="/root/.config/rclone/rclone.conf"
+  local raw_type="" cloud_name="" msg_title="" msg_sub1="" msg_sub2=""
+  if [[ -f "$duong_dan_rclone" && -s "$duong_dan_rclone" ]]; then
+    raw_type="$(grep -A 8 '\[wptangtoc\]' "$duong_dan_rclone" 2>/dev/null | grep -E '^[[:space:]]*type[[:space:]]*=' | head -n 1 | awk -F '=' '{print $2}' | tr -d ' ')"
+    if [[ -n "$raw_type" ]]; then
+      case "$raw_type" in
+      drive) cloud_name="Google Drive" ;;
+      onedrive) cloud_name="Microsoft OneDrive" ;;
+      s3) cloud_name="S3 Storage (AWS/R2/MinIO...)" ;;
+      *) cloud_name="Cloud Khác ($raw_type)" ;;
+      esac
+      echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+      center_text "${C_YELLOW}PHÁT HIỆN KẾT NỐI CLOUD TỒN TẠI${C_RESET}"
+      echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+      left_text "Hệ thống phát hiện VPS đã được cấu hình lưu trữ Đám mây từ trước."
+      left_text "Trạng thái hiện tại: Đang kết nối nền tảng [ ${C_GREEN}${cloud_name}${C_RESET} ]"
+      echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-  display_type="Không xác định"
-  [[ "$drive_type" == "personal" ]] && display_type="Personal"
-  [[ "$drive_type" == "business" ]] && display_type="Business"
-  [[ "$drive_type" == "documentLibrary" ]] && display_type="SharePoint"
+      msg_title="BẠN CÓ MUỐN GỠ KẾT NỐI CŨ VÀ CÀI ĐẶT LẠI KHÔNG?"
+      msg_sub1="Đang dùng : ${C_GREEN}$cloud_name${C_RESET}"
+      msg_sub2="Ghi chú  : Dữ liệu cũ trên $cloud_name sẽ không bị xóa."
 
-  echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_BOLD_WHITE}HOÀN TẤT KẾT NỐI CLOUD${C_RESET}"
-  echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  left_text "Nền tảng    : ${C_YELLOW}Microsoft OneDrive ($display_type)${C_RESET}"
-  left_text "Drive ID    : ${C_CYAN}${drive_id:-Tự động nhận diện}${C_RESET}"
-  left_text "Trạng thái  : ${C_GREEN}Kết nối API Token hợp lệ.${C_RESET}"
-  left_text "Thư mục lưu : Khởi tạo thành công [wptangtoc_ols_backup/]"
-  echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
-
-  if ls /etc/cron.d/backup*.cron 1>/dev/null 2>&1; then
-    echo -e "${C_YELLOW}Ghi chú:${C_RESET} Bạn đang có tiến trình Auto Backup."
-    echo -e "Hệ thống sẽ dùng OneDrive làm kho lưu trữ chính trong chu kỳ tới."
+      if ! wptt_xac_nhan "$msg_title" "$msg_sub1" "$msg_sub2" "Đồng ý Xóa và Cài Mới" "Giữ nguyên (Thoát)"; then
+        _wptt_onedrive_return 0
+      fi
+    fi
+    /bin/rm -f -- "${duong_dan_rclone:?}"
+    clear
   fi
-else
-  _runloi "Kết nối Microsoft API để trích xuất Drive ID"
-  echo -e "${C_RED}Lỗi: Máy chủ không thể kết nối tới Microsoft API. Token có thể đã hết hạn hoặc thiếu quyền.${C_RESET}"
-  rm -f "${duong_dan_rclone:?}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
 
-wptt_quay_ve_menu "${1:-}" 0
+  # CÀI ĐẶT RCLONE (DOWNLOAD + GPG SIGNATURE + SHA256 + FINGERPRINT PINNING)
+  if [[ ! -f /etc/wptt/backup-restore/wptt-install-rclone ]]; then
+    _runloi "Không tìm thấy thư viện cài đặt Rclone (/etc/wptt/backup-restore/wptt-install-rclone)."
+    _wptt_onedrive_return 1 "enter"
+  fi
+  # shellcheck source=/dev/null
+  . /etc/wptt/backup-restore/wptt-install-rclone
+  if ! wptt_install_rclone; then
+    _wptt_onedrive_return 1 "enter"
+  fi
+
+  # Đảm bảo công cụ xử lý JSON (jq) sẵn sàng; nếu không cài được sẽ tự dùng fallback
+  _wptt_onedrive_ensure_jq || true
+
+  # ============================================================================
+  # HƯỚNG DẪN LẤY TOKEN
+  # ============================================================================
+  box_inner_width=${box_inner_width:-78}
+  echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+  center_text "${C_BOLD_WHITE}HƯỚNG DẪN XÁC THỰC MICROSOFT ONEDRIVE${C_RESET}"
+  echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  left_text "${C_RED}CHÚ Ý: KHÔNG CHẠY LỆNH DƯỚI ĐÂY TRÊN VPS NÀY!${C_RESET}" 2
+  left_text "1. Mở CMD/Terminal trên ${C_YELLOW}MÁY TÍNH CÁ NHÂN${C_RESET} và chạy lệnh sau:" 2
+  echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  center_text "${C_YELLOW}rclone authorize \"onedrive\"${C_RESET}"
+  echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  left_text "2. Trình duyệt mở ra, đăng nhập tài khoản Microsoft." 2
+  left_text "3. Copy toàn bộ đoạn mã (JSON) được xuất ra." 2
+  echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  left_text "Hoặc truy cập URL này để xem hướng dẫn chi tiết:" 2
+  center_text "${C_GREEN}https://wptangtoc.com/xac-thuc-drive/${C_RESET}"
+  echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+  echo -en "${C_CYAN}Dán TOÀN BỘ mã Token OneDrive của bạn vào đây [0=Thoát]: ${C_RESET}"
+
+  # Clear input bàn phím tồn đọng trước khi đọc token
+  if declare -F wptt_flush_stdin >/dev/null 2>&1; then
+    wptt_flush_stdin
+  fi
+
+  local checkid="" extra_line=""
+  IFS= read -r checkid || true
+
+  # Hút nốt bộ đệm nếu khách copy thừa xuống dòng
+  while IFS= read -r -t 0.1 extra_line; do
+    checkid="${checkid}${extra_line}"
+  done
+
+  # Chuẩn hóa đầu vào (gỡ CRLF, ANSI/bracketed paste, khung rclone, khoảng trắng biên)
+  local clean_token=""
+  clean_token="$(_wptt_onedrive_clean_input "$checkid")"
+
+  if [[ "$clean_token" == "0" || -z "$clean_token" ]]; then
+    echo -e "\n${C_YELLOW}Đã hủy thao tác thiết lập.${C_RESET}"
+    _wptt_onedrive_return 0
+  fi
+
+  local task_parse="Giải mã và thiết lập cấu hình OneDrive"
+  _runing "$task_parse"
+
+  # ============================================================================
+  # LỌC, GIẢI MÃ VÀ XÁC THỰC JSON (HỖ TRỢ CẢ BASE64 & RAW JSON)
+  # ============================================================================
+  local token_str="" validated_json=""
+
+  if [[ "$clean_token" == eyJ* ]]; then
+    if ! token_str="$(_wptt_onedrive_extract_b64_token "$clean_token")"; then
+      _runloi "$task_parse"
+      echo -e "${C_RED}❌ Không thể giải mã chuỗi Base64. Vui lòng copy lại đầy đủ mã Token từ Rclone.${C_RESET}"
+      _wptt_onedrive_return 1 "enter"
+    fi
+  elif [[ "$clean_token" == \{*\} ]]; then
+    token_str="$clean_token"
+  else
+    _runloi "$task_parse"
+    echo -e "${C_RED}❌ Mã Token không đúng định dạng JSON hoặc Base64 của Rclone.${C_RESET}"
+    _wptt_onedrive_return 1 "enter"
+  fi
+
+  # Đảm bảo cục token_str là JSON Object hợp lệ và gọn thành 1 dòng cho rclone.conf
+  if ! validated_json="$(_wptt_onedrive_validate_and_compact_json "$token_str")"; then
+    _runloi "$task_parse"
+    echo -e "${C_RED}❌ Dữ liệu JSON bị hỏng hoặc copy thiếu ký tự.${C_RESET}"
+    _wptt_onedrive_return 1 "enter"
+  fi
+  token_str="$validated_json"
+
+  # ============================================================================
+  # TRUY XUẤT DRIVE_ID VÀ DRIVE_TYPE TỪ MICROSOFT GRAPH API
+  # ============================================================================
+  _rundone "$task_parse"
+  local task_api="Kết nối Microsoft API để trích xuất Drive ID"
+  _runing "$task_api"
+
+  local access_token="" drive_info="" drive_id="" drive_type=""
+  access_token="$(_wptt_onedrive_json_get_str "$token_str" "access_token")"
+
+  if [[ -n "$access_token" ]]; then
+    drive_info="$(_wptt_onedrive_fetch_drive_info "$access_token")"
+    if [[ -n "$drive_info" ]]; then
+      drive_id="$(_wptt_onedrive_json_get_str "$drive_info" "id")"
+      drive_type="$(_wptt_onedrive_json_get_str "$drive_info" "driveType")"
+    fi
+  fi
+
+  # ============================================================================
+  # TIÊM CẤU HÌNH VÀO RCLONE.CONF (ATOMIC + QUYỀN 600 TỪ LÚC TẠO)
+  # ============================================================================
+  /bin/mkdir -p /root/.config/rclone
+  /bin/chmod 700 /root/.config /root/.config/rclone
+
+  local old_umask=""
+  old_umask="$(umask)"
+  umask 077
+
+  tmp_rclone_conf="$(mktemp /root/.config/rclone/.rclone.conf.XXXXXX)" || {
+    umask "$old_umask"
+    _runloi "$task_api"
+    echo -e "${C_RED}❌ Không thể khởi tạo file cấu hình tạm cho Rclone.${C_RESET}"
+    _wptt_onedrive_return 1 "enter"
+  }
+
+  {
+    printf '[wptangtoc]\n'
+    printf 'type = onedrive\n'
+    printf 'token = %s\n' "$token_str"
+    if [[ -n "$drive_id" && "$drive_id" != "null" ]]; then
+      printf 'drive_id = %s\n' "$drive_id"
+    fi
+    if [[ -n "$drive_type" && "$drive_type" != "null" ]]; then
+      printf 'drive_type = %s\n' "$drive_type"
+    fi
+  } >"$tmp_rclone_conf"
+
+  umask "$old_umask"
+
+  if ! /bin/mv -f -T -- "$tmp_rclone_conf" "$duong_dan_rclone"; then
+    _runloi "$task_api"
+    echo -e "${C_RED}❌ Không thể ghi cấu hình Rclone vào ${duong_dan_rclone}.${C_RESET}"
+    _wptt_onedrive_return 1 "enter"
+  fi
+  tmp_rclone_conf=""
+
+  # ============================================================================
+  # KIỂM TRA VÀ KHỞI TẠO THƯ MỤC BACKUP
+  # ============================================================================
+  local check_tao_thu_muc=""
+  if grep -q 'wptangtoc' "$duong_dan_rclone" 2>/dev/null; then
+    check_tao_thu_muc="$(rclone lsd wptangtoc: --contimeout 15s --timeout 30s --retries 2 2>/dev/null | grep 'wptangtoc_ols_backup' || true)"
+    if [[ -z "$check_tao_thu_muc" ]]; then
+      rclone mkdir wptangtoc:wptangtoc_ols_backup --contimeout 15s --timeout 30s --retries 2 >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # ============================================================================
+  # BÁO CÁO KẾT QUẢ
+  # ============================================================================
+  if rclone lsd wptangtoc: --contimeout 15s --timeout 30s --retries 2 2>/dev/null | grep -q 'wptangtoc_ols_backup'; then
+    _rundone "$task_api"
+
+    local display_type="Không xác định"
+    [[ "$drive_type" == "personal" ]] && display_type="Personal"
+    [[ "$drive_type" == "business" ]] && display_type="Business"
+    [[ "$drive_type" == "documentLibrary" ]] && display_type="SharePoint"
+
+    echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+    center_text "${C_BOLD_WHITE}HOÀN TẤT KẾT NỐI CLOUD${C_RESET}"
+    echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+    left_text "Nền tảng    : ${C_YELLOW}Microsoft OneDrive ($display_type)${C_RESET}"
+    left_text "Drive ID    : ${C_CYAN}${drive_id:-Tự động nhận diện}${C_RESET}"
+    left_text "Trạng thái  : ${C_GREEN}Kết nối API Token hợp lệ.${C_RESET}"
+    left_text "Thư mục lưu : Khởi tạo thành công [wptangtoc_ols_backup/]"
+    echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+
+    if compgen -G '/etc/cron.d/backup*.cron' >/dev/null 2>&1; then
+      echo -e "${C_YELLOW}Ghi chú:${C_RESET} Bạn đang có tiến trình Auto Backup."
+      echo -e "Hệ thống sẽ dùng OneDrive làm kho lưu trữ chính trong chu kỳ tới."
+    fi
+  else
+    _runloi "$task_api"
+    echo -e "${C_RED}Lỗi: Máy chủ không thể kết nối tới Microsoft API. Token có thể đã hết hạn hoặc thiếu quyền.${C_RESET}"
+    /bin/rm -f -- "${duong_dan_rclone:?}"
+    _wptt_onedrive_return 1 "enter"
+  fi
+
+  _wptt_onedrive_return 0
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  wptt_rclone_onedrive_main "$@"
+fi
