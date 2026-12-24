@@ -89,6 +89,10 @@ WPTT_MAX_MENU_LOOPS="${WPTT_MAX_MENU_LOOPS:-500}"  # Chốt chặn số vòng l�
 WPTT_DSR_INTERVAL="${WPTT_DSR_INTERVAL:-30}"       # Chu kỳ gửi nhịp tim ANSI DSR khi nhàn rỗi (giây)
 WPTT_DSR_TIMEOUT="${WPTT_DSR_TIMEOUT:-3.0}"        # Thời gian chờ phản hồi 1 nhịp tim DSR (giây)
 WPTT_DSR_MAX_MISS="${WPTT_DSR_MAX_MISS:-3}"        # Mất 3 nhịp liên tiếp (~9s im lặng) mới kết luận đứt kết nối
+[[ "$WPTT_MENU_IDLE_SEC" =~ ^[0-9]+$ ]] && ((WPTT_MENU_IDLE_SEC >= 1)) || WPTT_MENU_IDLE_SEC=3600
+[[ "$WPTT_MAX_MENU_LOOPS" =~ ^[0-9]+$ ]] && ((WPTT_MAX_MENU_LOOPS >= 1)) || WPTT_MAX_MENU_LOOPS=500
+[[ "$WPTT_DSR_INTERVAL" =~ ^[0-9]+$ ]] && ((WPTT_DSR_INTERVAL >= 1)) || WPTT_DSR_INTERVAL=30
+[[ "$WPTT_DSR_MAX_MISS" =~ ^[0-9]+$ ]] && ((WPTT_DSR_MAX_MISS >= 1)) || WPTT_DSR_MAX_MISS=3
 
 # ==============================================================================
 # 2. XÁC ĐỊNH ROUTE ĐIỀU HƯỚNG & NHẬN DIỆN MENU CHÍNH / MENU CON
@@ -133,13 +137,14 @@ _get_cli_menu_num() {
 WPTT_LIVE_PPID=0
 WPTT_LIVE_SID=0
 _wptt_read_proc_ids() {
-  local stat_line="" after_comm="" st="" ppid="" pgrp="" sid=""
+  local stat_line="" after_comm="" _st="" ppid="" _pgrp="" sid=""
   WPTT_LIVE_PPID="${PPID:-0}"
   WPTT_LIVE_SID=0
   if [[ -r "/proc/$$/stat" ]]; then
     IFS= read -r stat_line <"/proc/$$/stat" || true
     after_comm="${stat_line##*) }"
-    read -r st ppid pgrp sid _ <<<"$after_comm" || true
+    # shellcheck disable=SC2034
+    read -r _st ppid _pgrp sid _ <<<"$after_comm" || true
     if [[ "$ppid" =~ ^[0-9]+$ ]]; then
       WPTT_LIVE_PPID="$ppid"
     fi
@@ -458,6 +463,8 @@ _wptt_pause_brief() {
 # Chờ nhấn Enter có kiểm tra sống TTY + DSR Heartbeat + Ctrl+C 0ms
 _wptt_wait_enter() {
   local rc=0 elapsed=0 idle_probe=0 probe_miss=0 poll_sec=5 ch=""
+  ((WPTT_MENU_IDLE_SEC < poll_sec)) && poll_sec="$WPTT_MENU_IDLE_SEC"
+  ((WPTT_DSR_INTERVAL < poll_sec)) && poll_sec="$WPTT_DSR_INTERVAL"
   if ! _wptt_is_interactive_tty; then
     IFS= read -r -t "$WPTT_MENU_IDLE_SEC" _ || return 1
     return 0
@@ -872,6 +879,7 @@ print_spacer() {
 draw_default_grid() {
   local item_count=1
   local opt="" clean_opt=""
+  # shellcheck disable=SC2154  # Mảng options được khai báo bởi script *-main trước khi nạp thư viện
   for opt in "${options[@]+"${options[@]}"}"; do
     if [[ "$opt" == *"───"* ]]; then
       print_spacer
@@ -1071,6 +1079,8 @@ _wptt_read_interactive_choice() {
 
   local char="" rest="" REPLY_ESC_TAIL="" key_guard=0 WPTT_NAV_TARGET=0
   local rc=0 idle_elapsed=0 idle_since_probe=0 probe_miss=0 poll_sec=5
+  ((WPTT_MENU_IDLE_SEC < poll_sec)) && poll_sec="$WPTT_MENU_IDLE_SEC"
+  ((WPTT_DSR_INTERVAL < poll_sec)) && poll_sec="$WPTT_DSR_INTERVAL"
 
   while ((key_guard < 4096)); do
     key_guard=$((key_guard + 1))
@@ -1351,13 +1361,16 @@ wptt_sub_fzf_previewer() {
     fi
 
     if [[ -n "$re" && "$line" =~ $re ]]; then
-      local out="" rest="$line" m_str="" prefix=""
-      while [[ "$rest" =~ $re ]]; do
+      local out="" rest="$line" m_str="" prefix="" next_rest="" hl_guard=0
+      while ((hl_guard < 200)) && [[ "$rest" =~ $re ]]; do
+        hl_guard=$((hl_guard + 1))
         m_str="${BASH_REMATCH[1]}"
         if [[ -z "$m_str" ]]; then break; fi
         prefix="${rest%%"$m_str"*}"
+        next_rest="${rest#*"$m_str"}"
+        if [[ "$next_rest" == "$rest" ]]; then break; fi
         out+="${prefix}"$'\033[1;33;4m'"${m_str}"$'\033[0m'
-        rest="${rest#*"$m_str"}"
+        rest="$next_rest"
       done
       line="${out}${rest}"
     fi
@@ -1371,7 +1384,7 @@ wptt_sub_fzf_previewer() {
 _run_submenu_seo_fzf() {
   # Luôn dùng /etc/wptt/tmp (0700 root-only), tuyệt đối không ghi vào /dev/shm dùng chung
   local rt_dir="/etc/wptt/tmp"
-  /bin/mkdir -p -m 0700 "$rt_dir" 2>/dev/null || true
+  /bin/mkdir -p "$rt_dir" 2>/dev/null || true
   /bin/chmod 0700 -- "$rt_dir" 2>/dev/null || true
 
   WPTT_SUB_TMPDIR="$(mktemp -d -p "$rt_dir" "wptt_sub_XXXXXX" 2>/dev/null || true)"
@@ -1694,7 +1707,8 @@ _wptt_record_search_hit() {
     return 0
   fi
 
-  /bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || return 0
+  /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || return 0
+  /bin/chmod 0700 -- /etc/wptt/tmp 2>/dev/null || true
   local hits_file="/etc/wptt/tmp/wptt_hits_search.tsv"
   if [[ ! -f "$hits_file" ]]; then
     : >"$hits_file" 2>/dev/null || return 0
