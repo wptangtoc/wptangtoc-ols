@@ -135,7 +135,7 @@ _assert_no_sub_tmp_leaks() {
 }
 
 _assert_no_bash_errors() {
-  local txt="${1-${output:-}}"
+  local txt="${output:-}"
   local err_re='syntax error|command not found|unbound variable|integer expression expected|bad substitution|unary operator expected|too many arguments|value too great for base|line [0-9]+:'
   if printf '%s\n' "$txt" | grep -qE "$err_re"; then
     printf '\n[LỖI BASH RUNTIME TRONG MENU]:\n' >&3
@@ -221,7 +221,8 @@ _unmask_ci_stubbed_menus() {
       printf '%s\t%s\n' "$dst" "f_${idx}" >> "$manifest"
     fi
     /bin/cp -f -- "$src" "$dst"
-    /bin/chmod 755 -- "$dst"
+    /bin/chown root:root -- "$dst"
+    /bin/chmod 700 -- "$dst"
   }
 
   _backup_and_install_menu "${src_admin}/wptangtoc" /usr/bin/wptangtoc

@@ -45,10 +45,10 @@ _run_close_extra_fds() {
 }
 
 # Chạy pty_driver.py trong môi trường sạch (gỡ BATS_TEST_FILENAME để KHÔNG đi vào
-# nhánh fallback phi-TTY của wptt-callback-menu-chon)
+# nhánh fallback phi-TTY của wptt-callback-menu-chon; tắt ghi bytecode .pyc)
 _pty() {
   _run_close_extra_fds env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR \
-    python3 "$PTY_DRIVER" "$@"
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "$PTY_DRIVER" "$@"
 }
 
 _vhost_conf_val() {
@@ -62,7 +62,13 @@ _vhost_conf_val() {
       gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
       out = v
     }
-    END { if (out != "") print out }
+    END {
+      if (out != "") {
+        print out
+      } else {
+        exit 1
+      }
+    }
   ' "$conf"
 }
 
@@ -96,7 +102,7 @@ _discover_admin_main_routes() {
   local has_wp=0
   _has_any_wp_site && has_wp=1
 
-  local raw_entry="" choice_num="" script_path="" title="" title_re=""
+  local choice_num="" script_path="" title="" title_re=""
   while IFS='|' read -r choice_num script_path; do
     [[ -n "$choice_num" && -n "$script_path" ]] || continue
     [[ -f "$script_path" ]] || continue
@@ -136,7 +142,7 @@ _discover_admin_main_routes() {
           sub(/\).*$/, "", tmp)
           cur_idx = tmp + 0
         }
-        if (cur_idx >= 0 && $0 ~ /script_path="\/etc\/wptt\/wptt-[A-Za-z0-9_-]+-main"/) {
+        if (cur_idx >= 0 && $0 ~ /script_path="\/etc\/wptt\/([A-Za-z0-9_-]+\/)?wptt-[A-Za-z0-9_-]+-main"/) {
           sp = $0
           sub(/^.*script_path="/, "", sp)
           sub(/".*$/, "", sp)
@@ -230,9 +236,17 @@ _find_menu_choice_for_script() {
         n = split(sp, parts, "/")
         if (parts[n] == target) {
           print (cur_idx in idx_to_choice) ? idx_to_choice[cur_idx] : (cur_idx + 1)
+          found = 1
           exit 0
         }
+      }
+      if ($0 ~ /;;/) {
         cur_idx = -1
+      }
+    }
+    END {
+      if (!found) {
+        exit 1
       }
     }
   ' "$menu_file"
@@ -271,24 +285,34 @@ _assert_not_timeout_or_loop() {
   fi
 }
 
+_stash_vhosts() {
+  /bin/mkdir -p -- "${STATE_DIR}/stashed-vhosts"
+  /bin/chmod 700 -- "${STATE_DIR}/stashed-vhosts"
+  shopt -s nullglob dotglob
+  local f=""
+  for f in /etc/wptt/vhost/.*.conf; do
+    [[ -f "$f" ]] || continue
+    /bin/mv -f -- "$f" "${STATE_DIR}/stashed-vhosts/"
+  done
+  shopt -u nullglob dotglob
+}
+
 _restore_stashed_vhosts() {
-  if [[ -f "${STATE_DIR}/vhosts_stashed" ]]; then
-    if [[ -d "${STATE_DIR}/stashed-vhosts" ]]; then
-      shopt -s nullglob dotglob
-      local f=""
-      for f in "${STATE_DIR}/stashed-vhosts"/.*.conf; do
-        [[ -f "$f" ]] || continue
-        /bin/mv -f -- "$f" /etc/wptt/vhost/ 2>/dev/null || true
-      done
-      shopt -u nullglob dotglob
-    fi
-    /bin/rm -f -- "${STATE_DIR}/vhosts_stashed" 2>/dev/null || true
+  if [[ -d "${STATE_DIR}/stashed-vhosts" ]]; then
+    shopt -s nullglob dotglob
+    local f=""
+    for f in "${STATE_DIR}/stashed-vhosts"/.*.conf; do
+      [[ -f "$f" ]] || continue
+      /bin/mv -f -- "$f" /etc/wptt/vhost/ 2>/dev/null || true
+    done
+    shopt -u nullglob dotglob
+    /bin/rmdir -- "${STATE_DIR}/stashed-vhosts" 2>/dev/null || true
   fi
 }
 
 _cleanup_user_test_site() {
   if [[ -f "/etc/wptt/vhost/.${DOM_U}.conf" || -d "/usr/local/lsws/${DOM_U}" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$DOM_U" >/dev/null 2>&1 || true
+    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$DOM_U" >/dev/null 2>&1 || true
   fi
 
   # Chỉ khôi phục quyền /etc/wptt-user & nhóm wptangtoc-ols nếu chính E2E 7 đã tạo/chỉnh sửa
@@ -383,31 +407,49 @@ _unmask_ci_stubbed_menus() {
 
   local idx=0
   _backup_and_install_menu() {
-    local src="$1" dst="$2"
+    local src="$1" dst="$2" scope="${3:-admin}"
     [[ -f "$src" ]] || return 0
     idx=$((idx + 1))
+    local had_dst=0 orig_owner="" orig_mode=""
     if [[ -f "$dst" ]]; then
+      had_dst=1
+      orig_owner="$(stat -c '%U:%G' -- "$dst" 2>/dev/null || true)"
+      orig_mode="$(stat -c '%a' -- "$dst" 2>/dev/null || true)"
       /bin/cp -a -- "$dst" "${bak_root}/f_${idx}"
       printf '%s\t%s\n' "$dst" "f_${idx}" >> "$manifest"
     fi
     /bin/cp -f -- "$src" "$dst"
-    /bin/chmod 755 -- "$dst"
+    if [[ "$scope" == "user" ]]; then
+      if (( had_dst == 1 )) && [[ -n "$orig_owner" && -n "$orig_mode" ]]; then
+        /bin/chown -- "$orig_owner" "$dst"
+        /bin/chmod -- "$orig_mode" "$dst"
+      elif getent group wptangtoc-ols >/dev/null 2>&1; then
+        /bin/chown root:wptangtoc-ols -- "$dst"
+        /bin/chmod 750 -- "$dst"
+      else
+        /bin/chown root:root -- "$dst"
+        /bin/chmod 700 -- "$dst"
+      fi
+    else
+      /bin/chown root:root -- "$dst"
+      /bin/chmod 700 -- "$dst"
+    fi
   }
 
   if (( need_unmask == 1 )); then
-    _backup_and_install_menu "${src_admin}/wptangtoc" /usr/bin/wptangtoc
-    _backup_and_install_menu "${src_admin}/wptt-status" /etc/wptt/wptt-status
-    _backup_and_install_menu "${src_admin}/wptt-status2" /etc/wptt/wptt-status2
+    _backup_and_install_menu "${src_admin}/wptangtoc" /usr/bin/wptangtoc admin
+    _backup_and_install_menu "${src_admin}/wptt-status" /etc/wptt/wptt-status admin
+    _backup_and_install_menu "${src_admin}/wptt-status2" /etc/wptt/wptt-status2 admin
     local mfile="" rel=""
     while IFS= read -r mfile; do
       [[ -f "$mfile" ]] || continue
       rel="${mfile#"${src_admin}/"}"
-      _backup_and_install_menu "$mfile" "/etc/wptt/${rel}"
+      _backup_and_install_menu "$mfile" "/etc/wptt/${rel}" admin
     done < <(find "$src_admin" -maxdepth 2 -type f -name 'wptt-*-main' 2>/dev/null | sort)
   fi
 
   if (( need_user_bin == 1 )); then
-    _backup_and_install_menu "${src_user}/wptangtoc-user" /usr/bin/wptangtoc-user
+    _backup_and_install_menu "${src_user}/wptangtoc-user" /usr/bin/wptangtoc-user user
   fi
 }
 
@@ -454,7 +496,7 @@ teardown() {
 # E2E 1: Preflight & Anti-Pipe-EOF Infinite Loop (--stdin-eof)
 # ==============================================================================
 @test "E2E 1 [Preflight & Anti-Pipe-EOF Infinite Loop]: Quét /usr/bin/wptangtoc, toàn bộ /etc/wptt/wptt-*-main và User Panel chống treo EOF" {
-  python3 -m py_compile "$PTY_DRIVER"
+  python3 -B -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), filename=sys.argv[1])' "$PTY_DRIVER"
   [[ -f /usr/bin/wptangtoc ]]
   bash -n /usr/bin/wptangtoc
   bash -n /etc/wptt/wptt-callback-menu-chon
@@ -480,14 +522,15 @@ teardown() {
 
   (( ${#admin_menus[@]} >= 10 ))
 
-  # Quét toàn bộ menu Admin với stdin đóng ngay (--stdin-eof) -> PHẢI thoát sạch < 4s, không 124/125, 0 lỗi Bash
+  # Quét toàn bộ menu Admin với stdin đóng ngay (--stdin-eof) -> PHẢI thoát sạch mã 0 < 4s, không 124/125, 0 lỗi Bash
   for m in "${admin_menus[@]}"; do
     run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- bash "$m"
     _assert_not_timeout_or_loop "$status" "$m (--stdin-eof)"
+    wptt_assert_status 0
     _assert_no_bash_errors "$output"
   done
 
-  # Quét luôn toàn bộ menu User Panel dưới chế độ --stdin-eof
+  # Quét luôn toàn bộ menu User Panel dưới chế độ --stdin-eof -> thoát sạch mã 0
   if [[ -d /etc/wptt-user ]]; then
     local -a user_menus=()
     [[ -f /usr/bin/wptangtoc-user ]] && user_menus+=(/usr/bin/wptangtoc-user)
@@ -502,6 +545,7 @@ teardown() {
     for m in "${user_menus[@]}"; do
       run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- bash "$m"
       _assert_not_timeout_or_loop "$status" "$m (--stdin-eof)"
+      wptt_assert_status 0
       _assert_no_bash_errors "$output"
     done
   fi
@@ -540,7 +584,8 @@ teardown() {
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
 
-    # 2. Ctrl+C (0ms raw-mode) trong shell tương tác thật (parent là interactive bash, KHÔNG phải wrapper -c) -> thoát sạch về prompt < 3s
+    # 2. Ctrl+C (0ms raw-mode) trong shell tương tác thật (parent là interactive bash, KHÔNG phải wrapper -c)
+    #    -> thoát sạch về prompt < 3s và khôi phục đủ stty echo / icanon / isig
     if [[ "$m" == "/etc/wptt/wptt-status" || "$m" == "/etc/wptt/wptt-status2" ]]; then
       run _pty --unset-ci --timeout 12 \
         --step "WAIT:__WPTT_PS1__:4" \
@@ -548,12 +593,15 @@ teardown() {
         --step "WAIT:${wait_pat}:${wait_sec}" \
         --step "CTRL_C" \
         --step "WAIT:__DONE_RC__=(0|130):5" \
+        --step 'SENDLINE:stty_out="$(stty -a </dev/tty 2>/dev/null || true)"; ok_e=0; ok_i=0; ok_s=0; printf "%s\n" "$stty_out" | grep -qE "(^|[[:space:]])echo([[:space:];]|$)" && ok_e=1; printf "%s\n" "$stty_out" | grep -qE "(^|[[:space:]])icanon([[:space:];]|$)" && ok_i=1; printf "%s\n" "$stty_out" | grep -qE "(^|[[:space:]])isig([[:space:];]|$)" && ok_s=1; printf "__STTY_OK__=%d:%d:%d\n" "$ok_e" "$ok_i" "$ok_s"' \
+        --step "WAIT:__STTY_OK__=1:1:1:5" \
         --step "SENDLINE:exit 0" \
         -- env PS1='__WPTT_PS1__ ' bash --norc --noprofile -i
       _assert_not_timeout_or_loop "$status" "$m (CTRL_C interactive parent)"
       wptt_assert_status 0
       _assert_no_bash_errors "$output"
       [[ "$output" == *"__DONE_RC__=0"* || "$output" == *"__DONE_RC__=130"* ]]
+      wptt_assert_output_contains "__STTY_OK__=1:1:1"
     else
       run _pty --unset-ci --timeout 10 \
         --step "WAIT:${wait_pat}:${wait_sec}" \
@@ -771,17 +819,7 @@ teardown() {
 # E2E 6: Menu trên VPS 0 website / danh sách domain rỗng (Auto-Discovery)
 # ==============================================================================
 @test "E2E 6 [Zero-Website VPS Resilience]: Menu phụ thuộc website (WordPress, Backup, Domain, DB, Cache) không treo vòng lặp chọn domain khi 0 website" {
-  /bin/mkdir -p -- "${STATE_DIR}/stashed-vhosts"
-  /bin/chmod 700 -- "${STATE_DIR}/stashed-vhosts"
-  : > "${STATE_DIR}/vhosts_stashed"
-
-  shopt -s nullglob dotglob
-  local f=""
-  for f in /etc/wptt/vhost/.*.conf; do
-    [[ -f "$f" ]] || continue
-    /bin/mv -f -- "$f" "${STATE_DIR}/stashed-vhosts/"
-  done
-  shopt -u nullglob dotglob
+  _stash_vhosts
 
   # Xác nhận trạng thái 0 website thật sự
   shopt -s nullglob dotglob
@@ -885,9 +923,18 @@ teardown() {
   printf '# [Auto-Discovery E2E 7] Đã tự khám phá %d tuyến menu con wptt-*-main từ /usr/bin/wptangtoc-user\n' "$total_user_routes" >&3
   (( total_user_routes >= 2 ))
 
+  local runuser_bin=""
+  runuser_bin="$(command -v runuser 2>/dev/null || true)"
+  [[ -x "$runuser_bin" ]]
+
   # 1. Dựng website mồi tạm để lấy user Linux non-root thật và cấp quyền nhóm wptangtoc-ols (bảo toàn quyền cũ nếu VPS đã bật sẵn)
   _cleanup_user_test_site
-  CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$DOM_U" >/dev/null 2>&1
+  local setup_log="${STATE_DIR}/setup-user-site.log"
+  if ! CI=true WPTT_RELOAD_SYNC=1 _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$DOM_U" >"$setup_log" 2>&1; then
+    printf '[E2E 7 SETUP ERROR] wptt-themwebsite thất bại cho %s:\n' "$DOM_U" >&2
+    cat "$setup_log" >&2
+    return 1
+  fi
   [[ -f "/etc/wptt/vhost/.${DOM_U}.conf" ]]
 
   local vuser=""
@@ -921,10 +968,11 @@ teardown() {
     /bin/chmod 750 /usr/bin/wptangtoc-user
   fi
 
-  # 2. --stdin-eof dưới quyền non-root thật -> thoát sạch < 4s, không infinite loop, không Permission denied
+  # 2. --stdin-eof dưới quyền non-root thật -> thoát sạch mã 0 < 4s, không infinite loop, không Permission denied
   run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- \
-    /sbin/runuser -u "$vuser" -- /usr/bin/wptangtoc-user
+    "$runuser_bin" -u "$vuser" -- /usr/bin/wptangtoc-user
   _assert_not_timeout_or_loop "$status" "wptangtoc-user (--stdin-eof non-root)"
+  wptt_assert_status 0
   _assert_no_bash_errors "$output"
   wptt_assert_output_not_contains "Permission denied"
 
@@ -976,7 +1024,7 @@ teardown() {
   )
 
   run _pty --unset-ci --timeout 40 "${user_steps[@]}" -- \
-    /sbin/runuser -u "$vuser" -- /usr/bin/wptangtoc-user
+    "$runuser_bin" -u "$vuser" -- /usr/bin/wptangtoc-user
   _assert_not_timeout_or_loop "$status" "wptangtoc-user interactive flow"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
@@ -987,7 +1035,7 @@ teardown() {
   run _pty --unset-ci --term UNSET --timeout 10 \
     --step "WAIT:Nhập lựa chọn của bạn:5" \
     --step "EOF" \
-    -- /sbin/runuser -u "$vuser" -- /usr/bin/wptangtoc-user
+    -- "$runuser_bin" -u "$vuser" -- /usr/bin/wptangtoc-user
   _assert_not_timeout_or_loop "$status" "wptangtoc-user (EOF + TERM=UNSET)"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
@@ -996,8 +1044,9 @@ teardown() {
   # 5. Kiểm chứng trực tiếp /etc/wptt-user/wptt-status dưới non-root thật (--stdin-eof, PTY chuẩn, TERM=UNSET, 40x15)
   if [[ -f /etc/wptt-user/wptt-status ]]; then
     run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- \
-      /sbin/runuser -u "$vuser" -- /etc/wptt-user/wptt-status
+      "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
     _assert_not_timeout_or_loop "$status" "user wptt-status (--stdin-eof)"
+    wptt_assert_status 0
     _assert_no_bash_errors "$output"
     wptt_assert_output_not_contains "Permission denied"
 
@@ -1006,7 +1055,7 @@ teardown() {
       --step "WAIT:Thoát ra dòng lệnh:4" \
       --step "CHECK_NO_NESTED_BASH:1" \
       --step "SEND:0" \
-      -- /sbin/runuser -u "$vuser" -- /etc/wptt-user/wptt-status
+      -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
     _assert_not_timeout_or_loop "$status" "user wptt-status (PTY)"
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
@@ -1015,7 +1064,7 @@ teardown() {
     run _pty --unset-ci --term UNSET --timeout 10 \
       --step "WAIT:Thoát ra dòng lệnh:5" \
       --step "SEND:0" \
-      -- /sbin/runuser -u "$vuser" -- /etc/wptt-user/wptt-status
+      -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
     _assert_not_timeout_or_loop "$status" "user wptt-status (TERM=UNSET)"
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
@@ -1024,7 +1073,7 @@ teardown() {
     run _pty --unset-ci --cols 40 --rows 15 --timeout 10 \
       --step "WAIT:Thoát ra dòng lệnh:5" \
       --step "SEND:0" \
-      -- /sbin/runuser -u "$vuser" -- /etc/wptt-user/wptt-status
+      -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
     _assert_not_timeout_or_loop "$status" "user wptt-status (40x15)"
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
@@ -1059,16 +1108,7 @@ teardown() {
   done
 
   # Kiểm chứng lại Dashboard trên trạng thái 0 website (không chia cho 0 / unbound variable)
-  /bin/mkdir -p -- "${STATE_DIR}/stashed-vhosts"
-  /bin/chmod 700 -- "${STATE_DIR}/stashed-vhosts"
-  : > "${STATE_DIR}/vhosts_stashed"
-  shopt -s nullglob dotglob
-  local f=""
-  for f in /etc/wptt/vhost/.*.conf; do
-    [[ -f "$f" ]] || continue
-    /bin/mv -f -- "$f" "${STATE_DIR}/stashed-vhosts/"
-  done
-  shopt -u nullglob dotglob
+  _stash_vhosts
 
   run _pty --unset-ci --timeout 12 \
     --step "WAIT:OpenLiteSpeed:8" \
@@ -1161,7 +1201,7 @@ teardown() {
   _assert_no_bash_errors "$output"
   wptt_assert_output_contains "__SSH_STILL_ALIVE__:1"
 
-  # 3. Fuzzing & Chống Injection trên wptt-status2 (dùng các phím không phải phím tắt 0/2/9/r/Enter)
+  # 3. Fuzzing & Chống Injection trên wptt-status2 (dùng SEND: không kèm \n để không kích hoạt phím tắt Enter nhảy sang wptangtoc)
   /bin/rm -f -- "$PWN_MARKER"
   run _pty --unset-ci --timeout 20 --max-bytes 65536 \
     --step "WAIT:__WPTT_PS1__:4" \
@@ -1175,9 +1215,9 @@ teardown() {
     --step "SLEEP:0.15" \
     --step "SEND:*" \
     --step "SLEEP:0.15" \
-    --step "SENDLINE:; touch ${PWN_MARKER}" \
+    --step "SEND:; touch ${PWN_MARKER}" \
     --step "SLEEP:0.2" \
-    --step "SENDLINE:\$(touch ${PWN_MARKER})" \
+    --step "SEND:\$(touch ${PWN_MARKER})" \
     --step "SLEEP:0.2" \
     --step "SEND:r" \
     --step "WAIT:Thoát \(Bash CLI\):5" \
@@ -1188,6 +1228,7 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "wptt-status2 fuzzing"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
+  wptt_assert_output_contains "__FUZZ_RC__=0"
   [[ ! -e "$PWN_MARKER" ]]
 }
 
@@ -1196,22 +1237,14 @@ teardown() {
 # ==============================================================================
 @test "E2E 9 [Deep Anti-Infinite-Loop & Raw-TTY Stress]: Chống Ping-Pong exec loop, spam escape/Enter, màn hình 40x15/60x20 và EOF giữa prompt wptt_xac_nhan/tenmien" {
   # 1. Chống Ping-Pong exec Loop (wptt-status2, wptangtoc, wptt-wordpress-main khi 0 website) dưới --stdin-eof & PTY EOF
-  /bin/mkdir -p -- "${STATE_DIR}/stashed-vhosts"
-  /bin/chmod 700 -- "${STATE_DIR}/stashed-vhosts"
-  : > "${STATE_DIR}/vhosts_stashed"
-  shopt -s nullglob dotglob
-  local f=""
-  for f in /etc/wptt/vhost/.*.conf; do
-    [[ -f "$f" ]] || continue
-    /bin/mv -f -- "$f" "${STATE_DIR}/stashed-vhosts/"
-  done
-  shopt -u nullglob dotglob
+  _stash_vhosts
 
   local pp=""
   for pp in /etc/wptt/wptt-status2 /usr/bin/wptangtoc /etc/wptt/wptt-wordpress-main; do
     [[ -f "$pp" ]] || continue
     run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- bash "$pp"
     _assert_not_timeout_or_loop "$status" "Ping-Pong --stdin-eof $pp"
+    wptt_assert_status 0
     _assert_no_bash_errors "$output"
   done
 
@@ -1302,9 +1335,9 @@ teardown() {
   done
 
   # 4. Đứt SSH (EOF) giữa prompt con dùng chung: wptt_xac_nhan và /etc/wptt/tenmien
-  # 4a. wptt_xac_nhan dưới --stdin-eof và PTY EOF -> trả về 1 (từ chối an toàn) trong < 3s
+  # 4a. wptt_xac_nhan dưới --stdin-eof và PTY EOF -> trả về 1 (từ chối an toàn) trong < 3s (không nuốt stderr lúc source)
   run _pty --stdin-eof --unset-ci --timeout 3 --max-bytes 16384 -- \
-    bash -c '. /etc/wptt/echo-color 2>/dev/null; . /etc/wptt/core-functions 2>/dev/null; wptt_xac_nhan "Test EOF" "Info 1" "Info 2"'
+    bash -c '. /etc/wptt/echo-color; . /etc/wptt/core-functions; wptt_xac_nhan "Test EOF" "Info 1" "Info 2"'
   _assert_not_timeout_or_loop "$status" "wptt_xac_nhan (--stdin-eof)"
   wptt_assert_status 1
   _assert_no_bash_errors "$output"
@@ -1312,7 +1345,7 @@ teardown() {
   run _pty --unset-ci --timeout 4 --max-bytes 16384 \
     --step "WAIT:Nhập lựa chọn của bạn \(1-2\):3" \
     --step "EOF" \
-    -- bash -c '. /etc/wptt/echo-color 2>/dev/null; . /etc/wptt/core-functions 2>/dev/null; wptt_xac_nhan "Test PTY EOF" "Info 1" "Info 2"'
+    -- bash -c '. /etc/wptt/echo-color; . /etc/wptt/core-functions; wptt_xac_nhan "Test PTY EOF" "Info 1" "Info 2"'
   _assert_not_timeout_or_loop "$status" "wptt_xac_nhan (PTY EOF)"
   wptt_assert_status 1
   _assert_no_bash_errors "$output"

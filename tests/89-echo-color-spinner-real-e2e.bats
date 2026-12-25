@@ -39,13 +39,15 @@ _run_close_extra_fds() {
   )
 }
 
-# Chạy pty_driver.py trong môi trường sạch (gỡ BATS_TEST_FILENAME để kích hoạt Live Spinner thật)
+# Chạy pty_driver.py trong môi trường sạch (gỡ BATS_TEST_FILENAME để kích hoạt Live Spinner thật;
+# đặt mặc định TERM=xterm-256color để không bị thừa kế TERM=dumb từ lxc exec / CI, test dumb sẽ ghi đè bằng --term dumb)
 _pty() {
   _run_close_extra_fds env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR \
-    python3 "$PTY_DRIVER" "$@"
+    TERM=xterm-256color python3 "$PTY_DRIVER" "$@"
 }
 
-# Đếm số tiến trình đang sống (không phải zombie) mang đúng WPTT_EC_MARKER trong /proc/*/environ
+# Đếm toàn bộ tiến trình mang đúng WPTT_EC_MARKER trong /proc/*/environ
+# (bao gồm cả tiến trình đang sống lẫn zombie để phát hiện triệt để mọi rò rỉ)
 _count_marked_procs() {
   local marker="$1"
   python3 - "$marker" <<'PY'
@@ -85,7 +87,7 @@ _assert_no_leaked_procs() {
   local marker="$1"
   local max_wait="${2:-2.0}"
   local tries=0 max_tries=20 cnt=1
-  max_tries="$(python3 -c "print(max(1, int(float('$max_wait') * 10)))")"
+  max_tries="$(python3 -c 'import sys; print(max(1, int(float(sys.argv[1]) * 10)))' "$max_wait")"
 
   while ((tries < max_tries)); do
     cnt="$(_count_marked_procs "$marker" 2>/dev/null || echo 1)"
@@ -102,7 +104,7 @@ _assert_no_leaked_procs() {
 }
 
 _assert_no_bash_errors() {
-  local txt="${1-${output:-}}"
+  local txt="${output:-}"
   local err_re='syntax error|command not found|unbound variable|integer expression expected|bad substitution|unary operator expected|too many arguments|line [0-9]+:|\[E2E-ERROR\]'
   if printf '%s\n' "$txt" | grep -qE "$err_re"; then
     printf '\n[LỖI BASH RUNTIME TRONG OUTPUT echo-color]:\n' >&3
@@ -261,9 +263,9 @@ teardown() {
   wptt_assert_status 0
   _assert_no_bash_errors
   wptt_assert_output_contains "╰─▸ cho website demo89.wptangtoc.test"
-  # Thời lượng >= 2s hiển thị trong nhãn [Hoàn tất (2s)] hoặc (3s)
-  if ! printf '%s\n' "$output" | grep -qE '\[Hoàn tất \([2-5]s\)\]'; then
-    printf '\n[LỖI] Không thấy nhãn thời lượng [Hoàn tất (2s..5s)]:\n%s\n' "$output" >&3
+  # Thời lượng >= 2s hiển thị trong nhãn [Hoàn tất (<N>s)] (không khóa cứng trần 5s tránh flaky trên 1-vCPU)
+  if ! printf '%s\n' "$output" | grep -qE '\[Hoàn tất \(([2-9]|[1-9][0-9]+)s\)\]'; then
+    printf '\n[LỖI] Không thấy nhãn thời lượng [Hoàn tất (>=2s)]:\n%s\n' "$output" >&3
     return 1
   fi
   wptt_assert_output_contains "╰─▸ cho website beta89.test"
@@ -336,6 +338,7 @@ teardown() {
 
   # Chạy cha trong PTY thực bằng script Python nhỏ giữ PTY mở, gửi SIGKILL trực tiếp vào cha rồi kiểm tra spinner tự chết
   run _run_close_extra_fds env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR \
+    -u CI -u GITHUB_ACTIONS -u NO_COLOR \
     python3 - "$marker" "$pid_file" "$spid_file" <<'PY'
 import fcntl, os, pty, select, signal, struct, sys, termios, time
 
@@ -344,14 +347,16 @@ master_fd, slave_fd = pty.openpty()
 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
 
 env = os.environ.copy()
+for k in ("CI", "GITHUB_ACTIONS", "NO_COLOR"):
+    env.pop(k, None)
 env["WPTT_EC_MARKER"] = marker
 env["TERM"] = "xterm-256color"
 
-script = f'''
+script = '''
 . /etc/wptt/echo-color
-printf '%s\\n' "$$" >"{pid_file}"
+printf '%s\\n' "$$" >"$1"
 _runing "Tác vụ bị OOM kill -9 cho website oom89.test"
-printf '%s\\n' "$WPTT_SPINNER_PID" >"{spid_file}"
+printf '%s\\n' "$WPTT_SPINNER_PID" >"$2"
 sleep 30
 '''
 
@@ -364,54 +369,81 @@ if pid == 0:
     os.dup2(slave_fd, 2)
     os.close(master_fd)
     os.close(slave_fd)
-    os.execvpe("bash", ["bash", "-c", script], env)
+    os.execvpe("bash", ["bash", "-c", script, "_", pid_file, spid_file], env)
 
 os.close(slave_fd)
-t0 = time.monotonic()
-while time.monotonic() - t0 < 5.0:
-    if os.path.exists(spid_file) and os.path.getsize(spid_file) > 0:
-        break
-    r, _, _ = select.select([master_fd], [], [], 0.05)
-    if r:
+reaped = False
+spid = 0
+dead_while_zombie = False
+try:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5.0:
+        if os.path.exists(spid_file) and os.path.getsize(spid_file) > 0:
+            break
+        r, _, _ = select.select([master_fd], [], [], 0.05)
+        if r:
+            try:
+                os.read(master_fd, 4096)
+            except OSError:
+                break
+
+    if not os.path.exists(spid_file):
+        sys.stderr.write(f"FAIL: không thấy file spinner PID tại {spid_file} sau 5s\n")
+        sys.exit(1)
+
+    with open(spid_file, "r", encoding="utf-8") as f:
+        raw_spid = f.read().strip()
+
+    if not raw_spid.isdigit() or int(raw_spid) <= 1:
+        sys.stderr.write(f"FAIL: spinner không khởi chạy hoặc PID không hợp lệ: {raw_spid!r}\n")
+        sys.exit(1)
+    spid = int(raw_spid)
+
+    # Đảm bảo spinner thực sự đang chạy trước khi kill -9 cha
+    os.kill(spid, 0)
+
+    # Giết cha bằng SIGKILL (nhưng CHƯA waitpid ngay -> cha rơi vào trạng thái ZOMBIE!)
+    os.kill(pid, signal.SIGKILL)
+
+    # Kiểm tra spinner PHẢI tự hủy ngay cả khi cha đang là ZOMBIE (chưa được reap)!
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.05)
+        if r:
+            try:
+                os.read(master_fd, 4096)
+            except OSError:
+                pass
         try:
-            os.read(master_fd, 4096)
+            os.kill(spid, 0)
+            # Kiểm tra xem spid có đang là zombie không
+            with open(f"/proc/{spid}/stat", "r", encoding="utf-8") as sf:
+                sdata = sf.read()
+            st = sdata[sdata.rfind(")") + 2:].split()[0]
+            if st in ("Z", "X"):
+                dead_while_zombie = True
+                break
         except OSError:
+            dead_while_zombie = True
             break
 
-with open(spid_file, "r", encoding="utf-8") as f:
-    spid = int(f.read().strip())
-
-# Đảm bảo spinner thực sự đang chạy trước khi kill -9 cha
-os.kill(spid, 0)
-
-# Giết cha bằng SIGKILL (nhưng CHƯA waitpid ngay -> cha rơi vào trạng thái ZOMBIE!)
-os.kill(pid, signal.SIGKILL)
-
-# Kiểm tra spinner PHẢI tự hủy ngay cả khi cha đang là ZOMBIE (chưa được reap)!
-dead_while_zombie = False
-deadline = time.monotonic() + 2.0
-while time.monotonic() < deadline:
-    r, _, _ = select.select([master_fd], [], [], 0.05)
-    if r:
+    os.waitpid(pid, 0)
+    reaped = True
+finally:
+    if not reaped:
         try:
-            os.read(master_fd, 4096)
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
         except OSError:
             pass
     try:
-        os.kill(spid, 0)
-        # Kiểm tra xem spid có đang là zombie không
-        with open(f"/proc/{spid}/stat", "r", encoding="utf-8") as sf:
-            sdata = sf.read()
-        st = sdata[sdata.rfind(")") + 2:].split()[0]
-        if st in ("Z", "X"):
-            dead_while_zombie = True
-            break
+        os.close(master_fd)
     except OSError:
-        dead_while_zombie = True
-        break
+        pass
 
-os.waitpid(pid, 0)
-os.close(master_fd)
 if not dead_while_zombie:
     sys.stderr.write(f"FAIL: spinner pid={spid} vẫn sống khi cha bị SIGKILL/Zombie!\n")
     sys.exit(1)
@@ -444,27 +476,33 @@ PY
   local marker="ec89_t08_${BATS_TEST_NUMBER}_$$"
   local spid_file="${TEST_TMP}/exec_spinner.pid"
 
-  # Case A: Plain `exec` (giống menu WPTangToc OLS) -> spinner phải tự hủy trong < 1s khi bash mới chạy sleep 2
+  # Case A: Plain `exec` (giống menu WPTangToc OLS) -> spinner phải tự hủy (chết hoặc Z/X) trong < 1.2s
   run _pty --timeout 12 --unset-ci --cols 100 \
     -- env "WPTT_EC_MARKER=${marker}" bash -c '
       . /etc/wptt/echo-color
       _runing "Đang chuyển menu bằng plain exec"
-      printf "%s\n" "$WPTT_SPINNER_PID" >"'"$spid_file"'"
+      printf "%s\n" "$WPTT_SPINNER_PID" >"$1"
       sleep 0.2
       exec bash -c '\''
-        spid="$(cat "'"$spid_file"'")"
+        spid="$(<"$1")"
         # Chờ tối đa 1.2s để spinner tự phát hiện cha đã exec sang cmdline/startstack khác
+        # Đồng thời lọc trạng thái Zombie (Z/X) giống E2E-09 & E2E-10 vì exec giữ nguyên PID cha
         dead=0
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
           if ! kill -0 "$spid" 2>/dev/null; then
             dead=1
             break
           fi
+          st="$(awk -F") " "{print \$2}" "/proc/$spid/stat" 2>/dev/null | awk "{print \$1}")"
+          if [[ -z "$st" || "$st" == "Z" || "$st" == "X" ]]; then
+            dead=1
+            break
+          fi
           sleep 0.1
         done
         printf "EXEC_SPINNER_DEAD=%d\n" "$dead"
-      '\''
-    '
+      '\'' _ "$1"
+    ' _ "$spid_file"
 
   _assert_not_timeout_or_loop "$status" "E2E-08A plain exec"
   wptt_assert_status 0
@@ -548,12 +586,12 @@ EOF
   run _pty --timeout 10 --max-bytes 65536 --unset-ci --cols 100 \
     -- env "WPTT_EC_MARKER=${marker}" bash -c '
       . /etc/wptt/echo-color
-      export PATH="'"$fake_bin_a"':$PATH"
+      export PATH="${1}:${PATH}"
       _runing "Kiểm thử sleep số nguyên"
       sleep 1
       _rundone "Kiểm thử sleep số nguyên"
 
-      export PATH="'"$fake_bin_b"':$PATH"
+      export PATH="${2}:${PATH}"
       _runing "Kiểm thử sleep lỗi toàn tập"
       /bin/sleep 0.4
       # Spinner phải đã tự thoát ngay thay vì vòng lặp 100% CPU
@@ -567,7 +605,7 @@ EOF
       fi
       printf "BROKEN_SLEEP_SPINNER_ALIVE=%d\n" "$alive"
       _rundone "Kiểm thử sleep lỗi toàn tập"
-    '
+    ' _ "$fake_bin_a" "$fake_bin_b"
 
   _assert_not_timeout_or_loop "$status" "E2E-10 Anti-CPU-Spin"
   wptt_assert_status 0
@@ -585,7 +623,11 @@ EOF
   local marker="ec89_t11_${BATS_TEST_NUMBER}_$$"
 
   # 1. Command substitution $(...) không bao giờ treo chờ pipe đóng
-  run timeout 8 env -u BATS_TEST_FILENAME "WPTT_EC_MARKER=${marker}" bash -c '
+  # Gỡ cả CI/GITHUB_ACTIONS để kiểm chứng thật nhánh phát hiện non-TTY và bọc _run_close_extra_fds chống treo BATS
+  run _run_close_extra_fds timeout 8 env \
+    -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR \
+    -u CI -u GITHUB_ACTIONS \
+    "WPTT_EC_MARKER=${marker}" bash -c '
     out="$(
       . /etc/wptt/echo-color
       _runing "Tác vụ trong command substitution"
@@ -621,7 +663,7 @@ EOF
       . /etc/wptt/echo-color
 
       # 1. Mở khóa flock trên FD 9 trước khi gọi _runing
-      exec 9>"'"$lock_file"'"
+      exec 9>"$1"
       flock -n 9 || { printf "LOCK_INIT_FAIL\n"; exit 1; }
 
       _runing "Đang giữ khóa flock và chạy subshell"
@@ -637,7 +679,7 @@ EOF
 
       # Cha nhả khóa FD 9 trong khi spinner vẫn đang quay -> tiến trình khác phải lấy được flock ngay!
       exec 9>&-
-      if flock -n "'"$lock_file"'" -c "true"; then
+      if flock -n "$1" -c "true"; then
         printf "FLOCK_RELEASED_IMMEDIATELY=1\n"
       else
         printf "FLOCK_RELEASED_IMMEDIATELY=0\n"
@@ -655,7 +697,7 @@ EOF
       printf "PARENT_SPINNER_ALIVE_AFTER_SUBSHELL=%d\n" "$parent_spinner_alive"
 
       _rundone "Đang giữ khóa flock và chạy subshell"
-    '
+    ' _ "$lock_file"
 
   _assert_not_timeout_or_loop "$status" "E2E-12 FD/Flock/Subshell"
   wptt_assert_status 0
@@ -679,9 +721,10 @@ EOF
   run _pty --timeout 15 --unset-ci --cols 100 \
     -- env "WPTT_EC_MARKER=${marker}" bash -c '
       . /etc/wptt/echo-color
+      tmp_dir="$1"
 
-      ln -sf "$(command -v python3)" "'"$TEST_TMP"'/wget"
-      "'"$TEST_TMP"'/wget" -c "import time; time.sleep(2.5)" --show-progress &
+      ln -sf "$(command -v python3)" "${tmp_dir}/wget"
+      "${tmp_dir}/wget" -c "import time; time.sleep(2.5)" --show-progress &
       wpid=$!
       wget_ok=0
       for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -698,8 +741,8 @@ EOF
       # Kiểm tra thêm cháu (grandchild) dạng `bash -c "pv ...; true"` (tránh bash exec-optimize).
       # Dùng python3 thay vì symlink /bin/sleep vì Rust uutils-coreutils (Ubuntu 25.10+)
       # từ chối chạy khi argv[0] (`pv`) không khớp tên nhị phân (`sleep`).
-      ln -sf "$(command -v python3)" "'"$TEST_TMP"'/pv"
-      bash -c "'"$TEST_TMP"'/pv -c \"import time; time.sleep(2.5)\"; true" &
+      ln -sf "$(command -v python3)" "${tmp_dir}/pv"
+      bash -c '\''"$1" -c "import time; time.sleep(2.5)"; true'\'' _ "${tmp_dir}/pv" &
       pv_parent=$!
       pv_ok=0
       for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -728,7 +771,7 @@ EOF
       _rundone "Sao lưu dữ liệu cho website pause89.test"
 
       printf "PAUSE_STATE=%s:%s:%s:%s\n" "${spid_paused:-EMPTY}" "$t_start" "$t_resumed" "$WPTT_ELAPSED"
-    '
+    ' _ "$TEST_TMP"
 
   _assert_not_timeout_or_loop "$status" "E2E-13 Progress/Pause/Resume"
   wptt_assert_status 0
@@ -738,7 +781,7 @@ EOF
   wptt_assert_output_contains "MID_PROGRESS_OUTPUT"
   wptt_assert_output_contains "╰─▸ cho website pause89.test"
   # Thời gian bắt đầu phải giữ nguyên (t_start == t_resumed) và tổng elapsed >= 2s
-  if ! printf '%s\n' "$output" | grep -qE 'PAUSE_STATE=EMPTY:([0-9]+):\1:[2-9]'; then
+  if ! printf '%s\n' "$output" | grep -qE 'PAUSE_STATE=EMPTY:([0-9]+):\1:([2-9]|[1-9][0-9]+)$'; then
     printf '\n[LỖI] Pause/Resume không giữ nguyên timestamp hoặc elapsed < 2s:\n%s\n' "$output" >&3
     return 1
   fi
@@ -748,19 +791,21 @@ EOF
 @test "E2E-14 [Narrow Terminal, Unicode, Modes & Anti-Injection]: Terminal hẹp 50 cột, CJK/Emoji, NO_COLOR/dumb/bounce/truecolor & chống injection" {
   local marker="ec89_t14_${BATS_TEST_NUMBER}_$$"
 
-  # 1. Terminal hẹp 50 cột + chuỗi rất dài + ký tự độc hại (injection payload)
+  # 1. Terminal hẹp 50 cột + chuỗi rất dài + ký tự độc hại (injection payload truyền qua đối số vị trí)
   run _pty --timeout 12 --max-bytes 65536 --unset-ci --cols 50 --term xterm-256color \
     -- env "WPTT_EC_MARKER=${marker}" COLORTERM=truecolor WPTT_SHIMMER_MODE=bounce bash -c '
       . /etc/wptt/echo-color
+      pwn_file="$1"
       _runing "Tải gói Core WordPress sạch về kho lưu trữ tạm (Staging) với mô tả siêu dài vượt quá 50 cột terminal"
       sleep 0.5
       _rundone "Tải gói Core WordPress sạch về kho lưu trữ tạm (Staging) với mô tả siêu dài vượt quá 50 cột terminal"
 
       # Ký tự đặc biệt, CJK, Emoji và payload chống injection
-      _runing "-rf / %s%n \$(touch '"$PWN_MARKER"') \`touch '"$PWN_MARKER"'\` 中文测试 🚀"
+      payload="-rf / %s%n \$(touch ${pwn_file}) \`touch ${pwn_file}\` 中文测试 🚀"
+      _runing "$payload"
       sleep 0.25
-      _rundone "-rf / %s%n \$(touch '"$PWN_MARKER"') \`touch '"$PWN_MARKER"'\` 中文测试 🚀"
-    '
+      _rundone "$payload"
+    ' _ "$PWN_MARKER"
 
   _assert_not_timeout_or_loop "$status" "E2E-14A Narrow/Injection"
   wptt_assert_status 0
@@ -769,28 +814,55 @@ EOF
   wptt_assert_rundone "Tải gói Core WordPress sạch"
   wptt_assert_rundone "中文测试 🚀"
 
-  # 2. Chế độ NO_COLOR=1 và TERM=dumb
-  run _pty --timeout 10 --unset-ci --cols 80 --term dumb \
+  # 2a. Chế độ NO_COLOR=1 + TERM=dumb (--raw: tuyệt đối không phát chuỗi thoát ANSI \033[ nào)
+  run _pty --timeout 10 --unset-ci --raw --cols 80 --term dumb \
     -- env "WPTT_EC_MARKER=${marker}" NO_COLOR=1 bash -c '
       . /etc/wptt/echo-color
-      _runing "Chạy ở chế độ dumb terminal không màu"
-      sleep 0.3
-      _rundone "Chạy ở chế độ dumb terminal không màu"
+      _runing "Chạy ở chế độ dumb terminal không màu cho website dumb89.test"
+      sleep 0.2
+      _rundone "Chạy ở chế độ dumb terminal không màu cho website dumb89.test"
     '
   _assert_not_timeout_or_loop "$status" "E2E-14B dumb/NO_COLOR"
   wptt_assert_status 0
   _assert_no_bash_errors
+  if [[ "$output" == *$'\033['* ]]; then
+    printf '\n[LỖI NO_COLOR/dumb] Output thô dưới NO_COLOR=1 + TERM=dumb vẫn chứa chuỗi ANSI \\033[!\n' >&3
+    return 1
+  fi
   wptt_assert_rundone "Chạy ở chế độ dumb terminal không màu"
+
+  # 2b. Chế độ NO_COLOR=1 trên xterm-256color (--raw: live spinner vẫn chạy nhưng không rò mã màu SGR \033[...m)
+  run _pty --timeout 10 --unset-ci --raw --cols 80 --term xterm-256color \
+    -- env "WPTT_EC_MARKER=${marker}" NO_COLOR=1 bash -c '
+      . /etc/wptt/echo-color
+      _runing "Chạy live spinner không màu cho website nocolor89.test"
+      sleep 0.3
+      _rundone "Chạy live spinner không màu cho website nocolor89.test"
+    '
+  _assert_not_timeout_or_loop "$status" "E2E-14B xterm/NO_COLOR"
+  wptt_assert_status 0
+  _assert_no_bash_errors
+  if printf '%s' "$output" | grep -qE $'\033\\[[0-9;]*m'; then
+    printf '\n[LỖI NO_COLOR] Output thô dưới NO_COLOR=1 (xterm-256color) vẫn rò mã màu SGR \\033[...m!\n' >&3
+    return 1
+  fi
+  wptt_assert_rundone "Chạy live spinner không màu"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
 @test "E2E-15 [Stress Test & Live VPS Integration]: 25 tác vụ liên hoàn (kể cả _runing chồng chéo) + kiểm chứng ghi log thật qua core-functions" {
   local marker="ec89_t15_${BATS_TEST_NUMBER}_$$"
   local tag="EC89_STRESS_${$}"
+  local log_file="/var/log/wptangtoc-ols.log"
+  local log_lines_before=0
+  if [[ -f "$log_file" ]]; then
+    log_lines_before="$(wc -l < "$log_file")"
+  fi
 
   run _pty --timeout 25 --unset-ci --cols 100 \
     -- env "WPTT_EC_MARKER=${marker}" bash -c '
       set -Eeuo pipefail
+      tag="$1"
       . /etc/wptt/echo-color
 
       i=1
@@ -812,11 +884,11 @@ EOF
       sleep 0.08
       _runing "Chồng chéo 3 cho website overlap3.test"
       sleep 0.08
-      _runing "Chồng chéo 4 '"$tag"'"
+      _runing "Chồng chéo 4 ${tag}"
       sleep 0.08
-      _rundone "Chồng chéo 4 '"$tag"'"
+      _rundone "Chồng chéo 4 ${tag}"
       printf "STRESS_25_COMPLETE\n"
-    '
+    ' _ "$tag"
 
   _assert_not_timeout_or_loop "$status" "E2E-15 Stress"
   wptt_assert_status 0
@@ -829,10 +901,23 @@ EOF
   wptt_assert_rundone "Chồng chéo 4 $tag"
   _assert_no_leaked_procs "$marker" 2.0
 
-  # Xác minh tích hợp thật với wptt_logs trong /etc/wptt/core-functions (nếu file log tồn tại)
-  if [[ -f /var/log/wptt-activity.log ]]; then
-    if ! grep -qF "$tag" /var/log/wptt-activity.log; then
-      printf '\n[CẢNH BÁO] Không tìm thấy tag %s trong /var/log/wptt-activity.log\n' "$tag" >&3
-    fi
+  # Xác minh tích hợp ghi log thật với wptt_logs trong /etc/wptt/core-functions bằng Log Slicing
+  [[ -f "$log_file" ]]
+  local new_logs=""
+  new_logs="$(tail -n +"$((log_lines_before + 1))" "$log_file" 2>/dev/null || true)"
+  if ! printf '%s\n' "$new_logs" | grep -qF "[START] Chồng chéo 4 ${tag}"; then
+    printf '\n[LỖI LOG] Không thấy dòng [START] cho tag %s trong log mới của %s:\n%s\n' \
+      "$tag" "$log_file" "$new_logs" >&3
+    return 1
+  fi
+  if ! printf '%s\n' "$new_logs" | grep -qF "[SUCCESS] Chồng chéo 4 ${tag}"; then
+    printf '\n[LỖI LOG] Không thấy dòng [SUCCESS] cho tag %s trong log mới của %s:\n%s\n' \
+      "$tag" "$log_file" "$new_logs" >&3
+    return 1
+  fi
+  if ! printf '%s\n' "$new_logs" | grep -qF "[ERROR] Stress tác vụ #4"; then
+    printf '\n[LỖI LOG] Không thấy dòng [ERROR] cho Stress tác vụ #4 trong log mới của %s:\n%s\n' \
+      "$log_file" "$new_logs" >&3
+    return 1
   fi
 }
