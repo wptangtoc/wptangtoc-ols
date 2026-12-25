@@ -84,11 +84,13 @@ if (function_exists('apcu_clear_cache')) {
 }
 echo $ok ? "WPTT_OPCACHE_OK" : "WPTT_OPCACHE_FAIL";
 EOF
-        # Chown chuẩn quyền User của vhost (dùng -h để chống symlink attack)
+        # Chown chuẩn quyền User:Group thực tế của vhost (dùng -h để chống symlink attack)
         if [[ -n "${User_name_vhost:-}" ]]; then
-            chown -h "${User_name_vhost}:${User_name_vhost}" "$file_path" 2>/dev/null || true
+            local vhost_grp=""
+            vhost_grp="$(id -gn -- "$User_name_vhost" 2>/dev/null || printf '%s' "$User_name_vhost")"
+            chown -h "${User_name_vhost}:${vhost_grp}" -- "$file_path" 2>/dev/null || true
         fi
-        chmod 644 "$file_path" 2>/dev/null || true
+        chmod 644 -- "$file_path" 2>/dev/null || true
 
         # Kích hoạt File bằng cURL nội bộ
         local resp=""
@@ -113,17 +115,41 @@ EOF
 
     # ==========================================================================
     # PHƯƠNG ÁN 2 dự phòng & đồng bộ đa worker: GRACEFUL STOP LSAPI WORKERS
-    # Chạy khi Phương án 1 thất bại HOẶC đồng bộ toàn bộ các worker LSPHP trên
-    # máy chủ đa nhân (httpdWorkers > 1). Dùng SIGTERM chuẩn LiteSpeed LSAPI:
-    # hoàn tất nốt request đang xử lý, đóng socket sạch và OLS tự respawn tức thì
-    # (~50ms, Zero-Downtime, tránh lỗi treo kết nối 8s+ của SIGUSR1 trên LSAPI).
+    # - Khi Phương án 1 (cURL opcache_reset) thành công:
+    #     * httpdWorkers == 1: hoàn tất ngay bằng Method 1 (không cần kill lsphp).
+    #     * httpdWorkers > 1 : OLS tách pool lsphp riêng theo từng httpdWorker nên gửi
+    #       thêm SIGTERM để đồng bộ toàn bộ các pool SHM còn lại.
+    # - Khi Phương án 1 thất bại: chuyển sang Phương án 2 gửi SIGTERM chuẩn LiteSpeed
+    #   LSAPI (hoàn tất nốt request đang xử lý, đóng socket sạch và OLS tự respawn ~50ms,
+    #   Zero-Downtime, tránh lỗi treo kết nối 8s+ của SIGUSR1 trên LSAPI).
     # ==========================================================================
-    if (( curl_ok == 0 )) || [[ -n "${User_name_vhost:-}" ]]; then
-        if [[ -n "${User_name_vhost:-}" ]]; then
+    local ols_workers=1
+    if declare -F wptt_get_ols_httpd_workers >/dev/null 2>&1; then
+        ols_workers="$(wptt_get_ols_httpd_workers 2>/dev/null || printf '1')"
+    fi
+    [[ "$ols_workers" =~ ^[0-9]+$ ]] || ols_workers=1
+
+    if (( curl_ok == 1 )); then
+        # shellcheck disable=SC2034 # Biến truy vết cho caller/test kiểm chứng phương án thực thi
+        WPTT_OPCACHE_LAST_METHOD="method1_curl"
+        declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Xóa OPcache ${domain}: Method 1 (cURL opcache_reset) thành công (path=${relative_path:-/}, workers=${ols_workers})" 2>/dev/null || true
+        if (( ols_workers > 1 )) && [[ -n "${User_name_vhost:-}" ]]; then
             pkill -TERM -U "$User_name_vhost" -x lsphp 2>/dev/null \
                 || pkill -TERM -U "$User_name_vhost" -f "lsphp" 2>/dev/null || true
         fi
+        return 0
     fi
+
+    # shellcheck disable=SC2034 # Biến truy vết cho caller/test kiểm chứng phương án thực thi
+    WPTT_OPCACHE_LAST_METHOD="method2_sigterm"
+    if [[ -z "${User_name_vhost:-}" ]]; then
+        declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Xóa OPcache ${domain}: Method 1 (cURL) thất bại và thiếu User_name_vhost cho Method 2" 2>/dev/null || true
+        return 1
+    fi
+
+    declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Xóa OPcache ${domain}: Method 1 (cURL) thất bại -> Method 2 Fallback (SIGTERM lsphp, user=${User_name_vhost})" 2>/dev/null || true
+    pkill -TERM -U "$User_name_vhost" -x lsphp 2>/dev/null \
+        || pkill -TERM -U "$User_name_vhost" -f "lsphp" 2>/dev/null || true
 
     return 0
 }

@@ -138,6 +138,10 @@ assert_vhost_integrity() {
   [[ -d "$cache_dir" ]]
   [[ -d "$backup_dir" ]]
   wptt_assert_file_mode "$backup_dir" "700"
+  local ols_grp="nobody"
+  getent group nogroup >/dev/null 2>&1 && ols_grp="nogroup"
+  [[ "$(stat -c '%U:%G' -- "$cache_dir" 2>/dev/null)" == "nobody:${ols_grp}" ]]
+  wptt_assert_file_mode "$cache_dir" "2770"
 
   # File metadata vhost phải tồn tại, quyền 600 và có đủ thông tin user/DB
   [[ -f "$wptt_conf" ]]

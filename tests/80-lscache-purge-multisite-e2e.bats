@@ -9,7 +9,7 @@
 # Phạm vi kiểm chứng:
 #   1. Guard đầu vào: domain không tồn tại -> exit 1, vhost không WP -> exit 1, hủy 0 -> exit 0.
 #   2. Xóa cache đơn lẻ (DOM_B) & cô lập đa site:
-#      - Atomic swap xóa sạch /usr/local/lsws/DOM_B/luucache (và tái tạo đúng quyền 755 user_b),
+#      - Atomic swap xóa sạch /usr/local/lsws/DOM_B/luucache (tái tạo đúng chuẩn OLS 1.9.6+: nobody:<ols_grp> mode 2770),
 #        xóa OPcache & WP Object Cache.
 #      - /usr/local/lsws/DOM_A/luucache còn nguyên vẹn 100%.
 #      - Cả DOM_A và DOM_B trả HTTP 200 thật.
@@ -287,11 +287,13 @@ setup() {
   run _run_close_extra_fds env CI=true bash "$XOACACHE_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
-  # KIỂM CHỨNG: luucache của DOM_B bị dọn sạch bằng Atomic Swap và tái tạo thư mục rỗng đúng quyền
+  # KIỂM CHỨNG: luucache của DOM_B bị dọn sạch bằng Atomic Swap và tái tạo thư mục rỗng đúng chuẩn OLS 1.9.6+ (nobody:<ols_grp> 2770)
+  local ols_grp="nobody"
+  getent group nogroup >/dev/null 2>&1 && ols_grp="nogroup"
   [[ -d "/usr/local/lsws/${DOM_B}/luucache" ]]
   [[ ! -f "/usr/local/lsws/${DOM_B}/luucache/b1/page.cache" ]]
-  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}/luucache")" == "${user_b}:${user_b}" ]]
-  wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/luucache" "755"
+  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}/luucache")" == "nobody:${ols_grp}" ]]
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/luucache" "2770"
 
   # CÔ LẬP ĐA SITE: luucache của DOM_A còn nguyên vẹn 100%
   [[ -f "/usr/local/lsws/${DOM_A}/luucache/a1/page.cache" ]]

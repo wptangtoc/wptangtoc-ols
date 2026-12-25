@@ -11,19 +11,20 @@
 #   2. Chặn đầu vào sai, domain không tồn tại, Path Traversal/Injection và site tĩnh.
 #   3. Real E2E Method 1 (cURL nội bộ + opcache_reset): ép PHP cache bytecode cũ
 #      trong RAM -> sửa file trên đĩa -> xác nhận OLS vẫn trả bytecode cũ (STALE) ->
-#      chạy clear-opcache -> xác nhận OLS trả ngay bytecode mới (FRESH), OLS MainPID
-#      không đổi (Zero-Downtime).
+#      chạy clear-opcache -> xác nhận log chứng minh Method 1 thành công (không rơi
+#      ngầm xuống Method 2), OLS trả ngay bytecode mới (FRESH), OLS MainPID không đổi.
 #   4. Multi-Site Isolation: xóa OPcache site A không làm ảnh hưởng OPcache site B.
-#   5. Lockdown Mode: chặn an toàn khi thiếu thư mục ghi đệm, và xóa thành công khi
-#      có thư mục động hợp lệ (wp-content/litespeed) dù html/ khóa chỉ đọc (555).
+#   5. Lockdown Mode: chặn an toàn khi thiếu thư mục ghi đệm, và xóa thành công qua
+#      Method 1 (wp-content/litespeed) dù html/ khóa chỉ đọc (555).
 #   6. Method 2 Fallback (SIGTERM Graceful LSPHP Worker Respawn): chặn PHP trong
-#      wp-content/uploads bằng .htaccess (HTTP 403) -> kiểm chứng SIGTERM vẫn xả
-#      sạch bytecode cũ thành công không treo kết nối.
-#   7. HTTPS-Only Redirect (HTTP 301 -> HTTPS): cURL tự bám redirect/HTTPS fallback.
+#      wp-content/uploads bằng .htaccess (HTTP 403) -> xác nhận Method 1 thất bại,
+#      Method 2 gửi SIGTERM thật làm đổi/respawn PID lsphp và xả sạch bytecode cũ.
+#   7. HTTPS-Only Redirect (HTTP 301 -> HTTPS): cURL tự bám redirect/HTTPS fallback
+#      và hoàn tất bằng Method 1 (không rơi xuống Method 2).
 #   8. Batch Mode ("Tất cả website"): xả đồng loạt cả site A & B, bỏ qua site tĩnh.
 #   9. Idempotency: chạy lặp liên tiếp 2 lần đều xanh và giữ web ổn định.
 #  10. Hygiene & Health: 0 file mồi wptt_opcache_clear_*.php, 0 lock watcher sót lại,
-#      openlitespeed -t OK, lsws & mariadb đều active.
+#      quyền 600 cho .wptt.conf và vhost .conf, openlitespeed -t OK, lsws & DB active.
 # ==============================================================================
 
 load 'helpers/wptt_test_helper'
@@ -32,12 +33,34 @@ CLEAR_SCRIPT="/etc/wptt/cache/clear-opcache"
 LIB_SCRIPT="/etc/wptt/cache/lib-opcache-clear"
 THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
 XOA_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
+WPTT_LOG_FILE="/var/log/wptangtoc-ols.log"
 
 DOM_A="opcache-e2e-a.test"
 DOM_B="opcache-e2e-b.test"
 DOM_STATIC="opcache-e2e-static.test"
 
-# Đọc an toàn khóa từ /etc/wptt/vhost/.<domain>.conf (không source trực tiếp)
+# Đóng toàn bộ FD > 2 trước khi chạy daemon/script để chống treo BATS 1.10+ TAP pipe
+_run_close_extra_fds() {
+  (
+    local _fd_path="" _fd=""
+    local -a _extra_fds=()
+    for _fd_path in /proc/self/fd/*; do
+      _fd="${_fd_path##*/}"
+      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
+      if ((_fd > 2)); then
+        _extra_fds+=("$_fd")
+      fi
+    done
+    for _fd in ${_extra_fds[@]+"${_extra_fds[@]}"}; do
+      if [[ -e "/proc/self/fd/${_fd}" ]]; then
+        exec {_fd}>&-
+      fi
+    done
+    exec "$@"
+  )
+}
+
+# Đọc an toàn khóa từ /etc/wptt/vhost/.<domain>.conf (không source trực tiếp, trả exit 1 nếu thiếu khóa)
 _read_vhost_kv() {
   local dom="$1" key="$2"
   local f="/etc/wptt/vhost/.${dom}.conf"
@@ -57,10 +80,36 @@ _read_vhost_kv() {
           val = substr(val, 2, length(val) - 2)
         }
         print val
+        found = 1
         exit
       }
     }
+    END { if (!found) exit 1 }
   ' "$f" 2>/dev/null
+}
+
+# Đánh dấu mốc dòng hiện tại của /var/log/wptangtoc-ols.log (Log Slicing chính xác)
+_wptt_log_mark() {
+  if [[ -f "$WPTT_LOG_FILE" ]]; then
+    wc -l <"$WPTT_LOG_FILE" 2>/dev/null | tr -d '[:space:]'
+  else
+    printf '0'
+  fi
+}
+
+# Đọc riêng phần log mới phát sinh sau mốc _wptt_log_mark
+_wptt_log_since() {
+  local mark="${1:-0}"
+  [[ "$mark" =~ ^[0-9]+$ ]] || mark=0
+  [[ -f "$WPTT_LOG_FILE" ]] || return 0
+  tail -n "+$((mark + 1))" -- "$WPTT_LOG_FILE" 2>/dev/null || true
+}
+
+# Lấy danh sách PID lsphp đang chạy của 1 user vhost (đã sort để so sánh chính xác)
+_get_user_lsphp_pids() {
+  local vuser="$1"
+  [[ -n "$vuser" ]] || return 0
+  pgrep -U "$vuser" -x lsphp 2>/dev/null | sort -n | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true
 }
 
 # Gửi HTTP/HTTPS request trực tiếp tới OLS (có timeout chặt, đóng kết nối để phân tải đều các worker)
@@ -90,18 +139,40 @@ _wait_http_contains() {
   return 1
 }
 
-# Ghi file PHP với quyền đúng của user vhost
+# Polling chủ động chờ HTTP status code khớp kỳ vọng (KHÔNG follow redirect để bắt chính xác 301/403)
+_wait_http_code() {
+  local scheme="$1" dom="$2" uri="$3" expected_code="$4" max_wait="${5:-15}"
+  local i=0 code="000"
+  while ((i < max_wait)); do
+    code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
+      -H "Connection: close" \
+      --resolve "${dom}:80:127.0.0.1" \
+      --resolve "${dom}:443:127.0.0.1" \
+      "${scheme}://${dom}${uri}" 2>/dev/null || printf '000')"
+    if [[ "$code" == "$expected_code" ]]; then
+      printf '%s' "$code"
+      return 0
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  printf '%s' "$code"
+  return 1
+}
+
+# Ghi file PHP với đúng User:Group thực tế của vhost
 _write_site_php() {
   local dom="$1" rel_path="$2" content="$3"
   local full="/usr/local/lsws/${dom}/html/${rel_path}"
-  local vuser=""
+  local vuser="" vgrp=""
   vuser="$(_read_vhost_kv "$dom" "User_name_vhost" || true)"
   mkdir -p -- "$(dirname -- "$full")"
   printf '%s\n' "$content" >"$full"
   if [[ -n "$vuser" ]]; then
-    chown -h "${vuser}:${vuser}" "$full" 2>/dev/null || true
+    vgrp="$(id -gn -- "$vuser" 2>/dev/null || printf '%s' "$vuser")"
+    chown -h "${vuser}:${vgrp}" -- "$full" 2>/dev/null || true
   fi
-  chmod 644 "$full"
+  chmod 644 -- "$full"
 }
 
 # Đọc số lượng httpdWorkers của OpenLiteSpeed để bảo đảm test phủ đủ mọi worker (1-vCPU lẫn 12/32-core)
@@ -180,7 +251,7 @@ _assert_all_workers_fresh() {
   ((check_n < 6)) && check_n=6
   ((check_n > 14)) && check_n=14
 
-  # Cho LSPHP ~250ms hoàn tất nhịp SIGUSR1 graceful respawn trước khi quét hàng loạt
+  # Cho LSPHP ~250ms hoàn tất nhịp SIGTERM graceful respawn (nếu có đồng bộ đa worker / Method 2)
   sleep 0.3
 
   for ((attempt = 1; attempt <= 6; attempt++)); do
@@ -209,12 +280,12 @@ _cleanup_test_domains() {
   for d in "$DOM_A" "$DOM_B" "$DOM_STATIC"; do
     # Đảm bảo html/ có quyền ghi (755) phòng trường hợp test Lockdown fail giữa chừng
     if [[ -d "/usr/local/lsws/${d}/html" ]]; then
-      chmod 755 "/usr/local/lsws/${d}/html" 2>/dev/null || true
+      chmod 755 -- "/usr/local/lsws/${d}/html" 2>/dev/null || true
     fi
     if [[ -x "$XOA_SCRIPT" && ( -f "/etc/wptt/vhost/.${d}.conf" || -d "/usr/local/lsws/${d}" ) ]]; then
-      printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$d" >/dev/null 2>&1 3>&- || true
+      _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$d" >/dev/null 2>&1 || true
     fi
-    rm -f -- "/etc/wptt/tmp/lock_chmod_watcher_${d}.active" 2>/dev/null || true
+    /bin/rm -f -- "/etc/wptt/tmp/lock_chmod_watcher_${d}.active" 2>/dev/null || true
   done
 }
 
@@ -226,20 +297,36 @@ setup_file() {
   # Dọn sạch fixture cũ (đảm bảo lũy đẳng nếu lần chạy trước bị ngắt)
   _cleanup_test_domains
 
+  local setup_log=""
+  setup_log="$(mktemp -p /tmp wptt_opcache63_setup_XXXXXX.log)"
+
   # Tạo 3 website thật cô lập: DOM_A (PHP), DOM_B (PHP), DOM_STATIC (chỉ HTML, không có index.php)
   local d
   for d in "$DOM_A" "$DOM_B" "$DOM_STATIC"; do
-    CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$d" </dev/null >/dev/null 2>&1 3>&-
+    if ! _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$d" </dev/null >"$setup_log" 2>&1; then
+      printf '[SETUP_FILE ERROR] wptt-themwebsite thất bại cho %s:\n' "$d" >&2
+      cat -- "$setup_log" >&2
+      /bin/rm -f -- "$setup_log"
+      return 1
+    fi
   done
+  /bin/rm -f -- "$setup_log"
 
-  # Khởi tạo index.php tối thiểu cho DOM_A & DOM_B, còn DOM_STATIC chỉ có index.html (xóa index.php nếu có)
+  # Khởi tạo index.php tối thiểu cho DOM_A & DOM_B, còn DOM_STATIC chỉ có index.html đúng owner:group 644
   _write_site_php "$DOM_A" "index.php" "<?php echo 'INDEX_A_OK';"
   _write_site_php "$DOM_B" "index.php" "<?php echo 'INDEX_B_OK';"
-  rm -f -- "/usr/local/lsws/${DOM_STATIC:?}/html/index.php" 2>/dev/null || true
+  /bin/rm -f -- "/usr/local/lsws/${DOM_STATIC:?}/html/index.php" 2>/dev/null || true
   printf 'STATIC_ONLY_OK\n' >"/usr/local/lsws/${DOM_STATIC}/html/index.html"
+  local static_u="" static_g=""
+  static_u="$(_read_vhost_kv "$DOM_STATIC" "User_name_vhost" || true)"
+  if [[ -n "$static_u" ]]; then
+    static_g="$(id -gn -- "$static_u" 2>/dev/null || printf '%s' "$static_u")"
+    chown -h "${static_u}:${static_g}" -- "/usr/local/lsws/${DOM_STATIC}/html/index.html" 2>/dev/null || true
+  fi
+  chmod 644 -- "/usr/local/lsws/${DOM_STATIC}/html/index.html"
 
   # Nạp lại OLS 1 lần và chờ DOM_A, DOM_B phản hồi PHP 200 thật
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
+  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
   _wait_http_contains "http" "$DOM_A" "/index.php" "INDEX_A_OK" 20 >/dev/null
   _wait_http_contains "http" "$DOM_B" "/index.php" "INDEX_B_OK" 20 >/dev/null
 }
@@ -249,7 +336,7 @@ teardown_file() {
     return 0
   fi
   _cleanup_test_domains
-  /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 3>&- || true
+  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
 }
 
 setup() {
@@ -262,21 +349,21 @@ setup() {
 }
 
 teardown() {
-  # Đảm bảo DOM_A luôn được mở khóa Lockdown & dọn .htaccess/uploads phụ sau mỗi test
+  # Đảm bảo DOM_A luôn được mở khóa Lockdown & dọn .htaccess/uploads phụ sau mỗi test (atomic edit giữ mode 600)
   local need_reload=0
   if [[ -d "/usr/local/lsws/${DOM_A}/html" ]]; then
-    chmod 755 "/usr/local/lsws/${DOM_A}/html" 2>/dev/null || true
+    chmod 755 -- "/usr/local/lsws/${DOM_A}/html" 2>/dev/null || true
     if [[ -f "/usr/local/lsws/${DOM_A}/html/.htaccess" || -f "/usr/local/lsws/${DOM_A}/html/wp-content/uploads/.htaccess" ]]; then
       need_reload=1
     fi
-    rm -rf -- "/usr/local/lsws/${DOM_A:?}/html/wp-content" 2>/dev/null || true
-    rm -f -- "/usr/local/lsws/${DOM_A:?}/html/.htaccess" 2>/dev/null || true
+    /bin/rm -rf -- "/usr/local/lsws/${DOM_A:?}/html/wp-content" 2>/dev/null || true
+    /bin/rm -f -- "/usr/local/lsws/${DOM_A:?}/html/.htaccess" 2>/dev/null || true
   fi
   if [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]]; then
-    sed -i "s/^lock_down=.*/lock_down='0'/" "/etc/wptt/vhost/.${DOM_A}.conf" 2>/dev/null || true
+    bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "$1" "lock_down" "delete"' _ "/etc/wptt/vhost/.${DOM_A}.conf" >/dev/null 2>&1 || true
   fi
   if ((need_reload == 1)); then
-    /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 3>&- || true
+    _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
   fi
   wptt_test_cleanup
 }
@@ -300,7 +387,7 @@ teardown() {
   '
   local body=""
   body="$(_http_get "http" "$DOM_A" "/opcache-check.php")"
-  rm -f -- "/usr/local/lsws/${DOM_A:?}/html/opcache-check.php"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A:?}/html/opcache-check.php"
 
   if [[ "$body" != *"OPCACHE_RUNTIME_ON"* ]]; then
     printf '\n[LỖI PREFLIGHT] OPcache không bật trong LSPHP runtime (body=%s)\n' "$body" >&3
@@ -315,18 +402,18 @@ teardown() {
 @test "2. [Security — Validation] Chặn domain không tồn tại, Path Traversal/Injection và site không có index.php" {
   local bad
   for bad in "khong-ton-tai-opcache.test" "../../etc" "opcache.test;id" "bad domain.com"; do
-    run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$bad"
+    run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$bad" </dev/null
     [[ "$status" -ne 0 ]]
     wptt_assert_runloi "Xoá Cache OpCache cho website $bad"
     wptt_assert_not_rundone "Xoá Cache OpCache cho website $bad"
   done
 
   # Tham số "0" (hủy chọn) -> thoát mã lỗi 1
-  run bash -c 'CI=true bash "$1" "0" </dev/null 3>&-' _ "$CLEAR_SCRIPT"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "0" </dev/null
   [[ "$status" -ne 0 ]]
 
   # Website tĩnh không có index.php -> từ chối an toàn
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_STATIC"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_STATIC" </dev/null
   [[ "$status" -ne 0 ]]
   wptt_assert_runloi "Xoá Cache OpCache cho website $DOM_STATIC"
 }
@@ -335,28 +422,40 @@ teardown() {
 # 3. REAL E2E: LIVE BYTECODE CACHE INVALIDATION (METHOD 1 + ZERO-DOWNTIME)
 # ==============================================================================
 
-@test "3. [Real E2E — Method 1] Xả sạch bytecode cũ trong RAM LSPHP ngay lập tức và giữ nguyên OLS MainPID (Zero-Downtime)" {
-  local ols_pid_before="" ols_pid_after=""
+@test "3. [Real E2E — Method 1] Xả sạch bytecode cũ qua cURL opcache_reset (không rơi xuống Method 2) và giữ nguyên OLS MainPID" {
+  local ols_pid_before="" ols_pid_after="" user_a="" pids_before="" pids_after="" log_mark="" log_delta=""
   ols_pid_before="$(systemctl show -p MainPID --value lsws 2>/dev/null || pgrep -o -x openlitespeed || true)"
   [[ -n "$ols_pid_before" && "$ols_pid_before" -gt 1 ]]
+  user_a="$(_read_vhost_kv "$DOM_A" "User_name_vhost")"
 
   # 1. Ép probe-m1.php vào OPcache với V1, ghi đè trên đĩa thành V2, xác nhận OLS vẫn trả bản cũ V1
   _stage_stale_opcache "$DOM_A" "probe-m1.php" "OPCACHE_M1_V1" "OPCACHE_M1_V2" "http"
+  pids_before="$(_get_user_lsphp_pids "$user_a")"
+  log_mark="$(_wptt_log_mark)"
 
   # 2. Chạy THẬT /etc/wptt/cache/clear-opcache cho DOM_A
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
   wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
   wptt_assert_no_runloi
 
-  # 3. Xác nhận NGAY LẬP TỨC 100% các worker LSPHP đều trả về bytecode mới V2 (không còn worker nào dính bản cũ V1!)
+  # 3. Chống xanh giả: log phải chứng minh Method 1 (cURL opcache_reset) thực sự thành công, KHÔNG rơi xuống Method 2 Fallback
+  log_delta="$(_wptt_log_since "$log_mark")"
+  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL opcache_reset) thành công"* ]]
+  [[ "$log_delta" != *"Method 2 Fallback"* ]]
+  if (( $(_get_ols_workers) == 1 )); then
+    pids_after="$(_get_user_lsphp_pids "$user_a")"
+    [[ -n "$pids_before" && "$pids_before" == "$pids_after" ]]
+  fi
+
+  # 4. Xác nhận NGAY LẬP TỨC 100% các worker LSPHP đều trả về bytecode mới V2 (không còn worker nào dính bản cũ V1!)
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-m1.php" "OPCACHE_M1_V2" "OPCACHE_M1_V1"
 
-  # 4. Xác nhận Zero-Downtime: OLS MainPID hoàn toàn không bị restart
+  # 5. Xác nhận Zero-Downtime: OLS MainPID hoàn toàn không bị restart
   ols_pid_after="$(systemctl show -p MainPID --value lsws 2>/dev/null || pgrep -o -x openlitespeed || true)"
   [[ "$ols_pid_before" == "$ols_pid_after" ]]
 
-  rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-m1.php"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-m1.php"
 }
 
 # ==============================================================================
@@ -370,10 +469,10 @@ teardown() {
   # Ghi nhận danh sách PID lsphp của DOM_B trước khi xóa DOM_A
   local user_b="" pids_b_before="" pids_b_after=""
   user_b="$(_read_vhost_kv "$DOM_B" "User_name_vhost")"
-  pids_b_before="$(pgrep -U "$user_b" -f lsphp 2>/dev/null | sort | tr '\n' ' ' || true)"
+  pids_b_before="$(_get_user_lsphp_pids "$user_b")"
 
   # Chỉ xóa OPcache cho DOM_A
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
   wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
 
@@ -381,7 +480,7 @@ teardown() {
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-iso.php" "ISO_A_V2" "ISO_A_V1"
 
   # DOM_B vẫn phải giữ nguyên các worker lsphp & cache cũ ISO_B_V1 (không bị xả oan bởi site A)
-  pids_b_after="$(pgrep -U "$user_b" -f lsphp 2>/dev/null | sort | tr '\n' ' ' || true)"
+  pids_b_after="$(_get_user_lsphp_pids "$user_b")"
   [[ -n "$pids_b_before" && "$pids_b_before" == "$pids_b_after" ]]
 
   local body_b="" found_stale_b=0 workers_cnt i
@@ -398,29 +497,27 @@ teardown() {
     return 1
   fi
 
-  rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-iso.php" "/usr/local/lsws/${DOM_B:?}/html/probe-iso.php"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-iso.php" "/usr/local/lsws/${DOM_B:?}/html/probe-iso.php"
 }
 
 # ==============================================================================
 # 5. REAL E2E: LOCKDOWN MODE (READ-ONLY WEBROOT + WRITABLE DYNAMIC DIR)
 # ==============================================================================
 
-@test "5. [Real E2E — Lockdown Mode] Chặn an toàn khi Lockdown thiếu thư mục động, và xóa thành công qua wp-content/litespeed khi html/ khóa 555" {
+@test "5. [Real E2E — Lockdown Mode] Chặn an toàn khi Lockdown thiếu thư mục động, và xóa thành công bằng Method 1 qua wp-content/litespeed khi html/ khóa 555" {
   local conf_a="/etc/wptt/vhost/.${DOM_A}.conf"
   local html_a="/usr/local/lsws/${DOM_A}/html"
-  local user_a=""
+  local user_a="" grp_a="" log_mark="" log_delta=""
   user_a="$(_read_vhost_kv "$DOM_A" "User_name_vhost")"
+  grp_a="$(id -gn -- "$user_a" 2>/dev/null || printf '%s' "$user_a")"
 
-  # Bật cờ lock_down='1' trong metadata vhost
-  if grep -q '^lock_down=' "$conf_a"; then
-    sed -i "s/^lock_down=.*/lock_down='1'/" "$conf_a"
-  else
-    printf "lock_down='1'\n" >>"$conf_a"
-  fi
+  # Bật cờ lock_down='1' bằng wptt_atomic_edit_config (bảo toàn mode 600, owner & SELinux context)
+  bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "$1" "lock_down=1" "secure"' _ "$conf_a"
+  wptt_assert_file_mode "$conf_a" "600"
 
   # Case 5A: Lockdown BẬT nhưng không có wp-content/{litespeed,cache,uploads} -> phải từ chối an toàn
-  rm -rf -- "${html_a:?}/wp-content"
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
+  /bin/rm -rf -- "${html_a:?}/wp-content"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   [[ "$status" -ne 0 ]]
   wptt_assert_output_contains "Lockdown"
   wptt_assert_runloi "Xoá Cache OpCache cho website $DOM_A"
@@ -428,16 +525,22 @@ teardown() {
   # Case 5B: Tạo thư mục động wp-content/litespeed + khóa html/ 555 (chỉ đọc)
   _stage_stale_opcache "$DOM_A" "probe-lock.php" "LOCK_V1" "LOCK_V2" "http"
   mkdir -p -- "${html_a}/wp-content/litespeed"
-  chown -R "${user_a}:${user_a}" "${html_a}/wp-content"
-  chmod 755 "${html_a}/wp-content" "${html_a}/wp-content/litespeed"
-  chmod 555 "$html_a"
+  chown -R "${user_a}:${grp_a}" -- "${html_a}/wp-content"
+  chmod 755 -- "${html_a}/wp-content" "${html_a}/wp-content/litespeed"
+  chmod 555 -- "$html_a"
 
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
-  chmod 755 "$html_a"
+  log_mark="$(_wptt_log_mark)"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
+  chmod 755 -- "$html_a"
 
   wptt_assert_status 0
   wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
   wptt_assert_no_runloi
+
+  # Chống xanh giả: xác nhận Method 1 thật sự chạy qua wp-content/litespeed/ và thành công
+  log_delta="$(_wptt_log_since "$log_mark")"
+  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL opcache_reset) thành công (path=wp-content/litespeed/"* ]]
+  [[ "$log_delta" != *"Method 2 Fallback"* ]]
 
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-lock.php" "LOCK_V2" "LOCK_V1"
 
@@ -447,91 +550,108 @@ teardown() {
   shopt -u nullglob
   ((${#leaked[@]} == 0))
 
-  rm -f -- "${html_a:?}/probe-lock.php"
+  /bin/rm -f -- "${html_a:?}/probe-lock.php"
 }
 
 # ==============================================================================
-# 6. REAL E2E: METHOD 2 FALLBACK (SIGUSR1 GRACEFUL WORKER RESPAWN)
+# 6. REAL E2E: METHOD 2 FALLBACK (SIGTERM GRACEFUL LSPHP WORKER RESPAWN)
 # ==============================================================================
 
-@test "6. [Real E2E — Method 2 Fallback] Khi .htaccess chặn chạy PHP trong wp-content/uploads (HTTP 403), SIGTERM vẫn xả sạch OPcache" {
+@test "6. [Real E2E — Method 2 Fallback (SIGTERM)] Khi .htaccess chặn PHP trong wp-content/uploads (HTTP 403), Method 1 thất bại và SIGTERM respawn lsphp xả sạch OPcache" {
   local html_a="/usr/local/lsws/${DOM_A}/html"
-  local user_a=""
+  local user_a="" grp_a="" pids_before="" pids_after="" log_mark="" log_delta=""
   user_a="$(_read_vhost_kv "$DOM_A" "User_name_vhost")"
+  grp_a="$(id -gn -- "$user_a" 2>/dev/null || printf '%s' "$user_a")"
 
-  # Tạo wp-content/uploads có .htaccess chặn mọi file .php (mô phỏng hardening WordPress chuẩn)
+  # Đảm bảo không có wp-content/litespeed hay wp-content/cache để lib-opcache-clear bắt buộc chọn wp-content/uploads/
+  /bin/rm -rf -- "${html_a:?}/wp-content"
   mkdir -p -- "${html_a}/wp-content/uploads"
   cat <<'EOF' >"${html_a}/wp-content/uploads/.htaccess"
 RewriteEngine On
 RewriteRule \.php$ - [F,L]
 EOF
-  chown -R "${user_a}:${user_a}" "${html_a}/wp-content"
-  chmod 755 "${html_a}/wp-content" "${html_a}/wp-content/uploads"
-  chmod 644 "${html_a}/wp-content/uploads/.htaccess"
+  chown -R "${user_a}:${grp_a}" -- "${html_a}/wp-content"
+  chmod 755 -- "${html_a}/wp-content" "${html_a}/wp-content/uploads"
+  chmod 644 -- "${html_a}/wp-content/uploads/.htaccess"
 
-  # Nạp lại OLS để chắc chắn rule .htaccess trong uploads có hiệu lực (chặn 403)
-  /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 3>&- || true
-  sleep 1
-
-  # Xác minh thực sự .php trong uploads bị chặn 403 (ép Phương án 1 cURL thất bại!)
+  # Nạp lại OLS và polling chủ động xác minh rule .htaccess thực sự trả HTTP 403 (không sleep mù)
+  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
   _write_site_php "$DOM_A" "wp-content/uploads/deny-check.php" "<?php echo 'SHOULD_BE_BLOCKED';"
   local deny_code=""
-  deny_code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
-    --resolve "${DOM_A}:80:127.0.0.1" "http://${DOM_A}/wp-content/uploads/deny-check.php" 2>/dev/null || echo "000")"
-  rm -f -- "${html_a:?}/wp-content/uploads/deny-check.php"
+  deny_code="$(_wait_http_code "http" "$DOM_A" "/wp-content/uploads/deny-check.php" "403" 15)"
+  /bin/rm -f -- "${html_a:?}/wp-content/uploads/deny-check.php"
   [[ "$deny_code" == "403" ]]
 
   # Đưa probe-fb.php vào OPcache RAM với V1 rồi đổi file trên đĩa thành V2
   _stage_stale_opcache "$DOM_A" "probe-fb.php" "FALLBACK_V1" "FALLBACK_V2" "http"
 
-  # Chạy clear-opcache -> Phương án 1 bị 403, Phương án 2 gửi SIGUSR1 tới lsphp của user_a
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
+  # Ghi nhận danh sách PID lsphp thật của DOM_A và mốc log TRƯỚC khi chạy clear-opcache
+  pids_before="$(_get_user_lsphp_pids "$user_a")"
+  [[ -n "$pids_before" ]]
+  log_mark="$(_wptt_log_mark)"
+
+  # Chạy clear-opcache -> Phương án 1 bị 403 tại wp-content/uploads/, Phương án 2 gửi SIGTERM tới lsphp của user_a
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
   wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
 
-  # Xác nhận sau SIGUSR1 graceful respawn, 100% worker LSPHP nạp bản mới FALLBACK_V2
+  # Chống xanh giả: log phải ghi nhận rơi sang Method 2 Fallback (SIGTERM) và KHÔNG có Method 1 thành công
+  log_delta="$(_wptt_log_since "$log_mark")"
+  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL) thất bại -> Method 2 Fallback (SIGTERM lsphp"* ]]
+  [[ "$log_delta" != *"Method 1 (cURL opcache_reset) thành công"* ]]
+
+  # Xác nhận sau SIGTERM graceful respawn, 100% worker LSPHP nạp bản mới FALLBACK_V2
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-fb.php" "FALLBACK_V2" "FALLBACK_V1"
 
-  rm -f -- "${html_a:?}/probe-fb.php"
+  # Bắt buộc PID lsphp của DOM_A đã thực sự thay đổi/respawn sau SIGTERM (không còn nguyên bộ PID cũ)
+  pids_after="$(_get_user_lsphp_pids "$user_a")"
+  [[ -n "$pids_after" && "$pids_before" != "$pids_after" ]]
+
+  /bin/rm -f -- "${html_a:?}/probe-fb.php"
 }
 
 # ==============================================================================
 # 7. REAL E2E: HTTPS-ONLY REDIRECT (HTTP 301 -> HTTPS)
 # ==============================================================================
 
-@test "7. [Real E2E — HTTPS-Only] Website ép chuyển hướng 301 sang HTTPS vẫn xóa OPcache thành công qua cURL -L / HTTPS fallback" {
+@test "7. [Real E2E — HTTPS-Only] Website ép chuyển hướng 301 sang HTTPS vẫn xóa OPcache thành công bằng Method 1 qua cURL -L / HTTPS" {
   local html_a="/usr/local/lsws/${DOM_A}/html"
-  local user_a=""
+  local user_a="" grp_a="" log_mark="" log_delta=""
   user_a="$(_read_vhost_kv "$DOM_A" "User_name_vhost")"
+  grp_a="$(id -gn -- "$user_a" 2>/dev/null || printf '%s' "$user_a")"
 
   cat <<'EOF' >"${html_a}/.htaccess"
 RewriteEngine On
 RewriteCond %{HTTPS} !=on
 RewriteRule ^(.*)$ https://%{HTTP_HOST}/$1 [R=301,L]
 EOF
-  chown -h "${user_a}:${user_a}" "${html_a}/.htaccess" 2>/dev/null || true
-  chmod 644 "${html_a}/.htaccess"
+  chown -h "${user_a}:${grp_a}" -- "${html_a}/.htaccess" 2>/dev/null || true
+  chmod 644 -- "${html_a}/.htaccess"
 
-  /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 3>&- || true
-  sleep 1
+  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
 
-  # Xác nhận HTTP thực sự trả về 301 sang HTTPS
+  # Polling chủ động xác nhận HTTP thực sự trả về 301 sang HTTPS (không sleep mù)
   local redir_code=""
-  redir_code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
-    --resolve "${DOM_A}:80:127.0.0.1" "http://${DOM_A}/index.php" 2>/dev/null || echo "000")"
+  redir_code="$(_wait_http_code "http" "$DOM_A" "/index.php" "301" 15)"
   [[ "$redir_code" == "301" ]]
 
   _stage_stale_opcache "$DOM_A" "probe-https.php" "HTTPS_V1" "HTTPS_V2" "https"
+  log_mark="$(_wptt_log_mark)"
 
-  run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
   wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
   wptt_assert_no_runloi
 
+  # Chống xanh giả: xác nhận Method 1 (cURL opcache_reset) thành công qua HTTPS/redirect, không rơi xuống Method 2
+  log_delta="$(_wptt_log_since "$log_mark")"
+  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL opcache_reset) thành công"* ]]
+  [[ "$log_delta" != *"Method 2 Fallback"* ]]
+
   _assert_all_workers_fresh "https" "$DOM_A" "/probe-https.php" "HTTPS_V2" "HTTPS_V1"
 
-  rm -f -- "${html_a:?}/probe-https.php" "${html_a:?}/.htaccess"
-  /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 3>&- || true
+  /bin/rm -f -- "${html_a:?}/probe-https.php" "${html_a:?}/.htaccess"
+  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
 }
 
 # ==============================================================================
@@ -542,7 +662,7 @@ EOF
   _stage_stale_opcache "$DOM_A" "probe-batch.php" "BATCH_A_V1" "BATCH_A_V2" "http"
   _stage_stale_opcache "$DOM_B" "probe-batch.php" "BATCH_B_V1" "BATCH_B_V2" "http"
 
-  run bash -c 'CI=true bash "$1" "Tất cả website" </dev/null 3>&-' _ "$CLEAR_SCRIPT"
+  run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "Tất cả website" </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "DASHBOARD THAO TÁC HÀNG LOẠT"
   wptt_assert_rundone "Xoá toàn bộ Cache website $DOM_A"
@@ -553,7 +673,7 @@ EOF
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-batch.php" "BATCH_A_V2" "BATCH_A_V1"
   _assert_all_workers_fresh "http" "$DOM_B" "/probe-batch.php" "BATCH_B_V2" "BATCH_B_V1"
 
-  rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-batch.php" "/usr/local/lsws/${DOM_B:?}/html/probe-batch.php"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-batch.php" "/usr/local/lsws/${DOM_B:?}/html/probe-batch.php"
 }
 
 # ==============================================================================
@@ -563,7 +683,7 @@ EOF
 @test "9. [Real E2E — Idempotency] Chạy clear-opcache 2 lần liên tiếp trên cùng website đều PASS sạch và không gây lỗi HTTP" {
   local i
   for i in 1 2; do
-    run bash -c 'CI=true bash "$1" "$2" </dev/null 3>&-' _ "$CLEAR_SCRIPT" "$DOM_A"
+    run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
     wptt_assert_status 0
     wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
     wptt_assert_no_runloi
@@ -580,7 +700,7 @@ EOF
 # 10. REAL E2E: HYGIENE & HEALTH
 # ==============================================================================
 
-@test "10. [Real E2E — Hygiene & Health] Không sót file mồi PHP, không sót lock watcher và OLS/MariaDB hoạt động khỏe mạnh" {
+@test "10. [Real E2E — Hygiene & Health] Không sót file mồi PHP, không sót lock watcher, giữ quyền 600 và OLS/MariaDB khỏe mạnh" {
   local leaked_php=""
   leaked_php="$(find "/usr/local/lsws/${DOM_A}/html" "/usr/local/lsws/${DOM_B}/html" \
     -type f -name 'wptt_opcache_clear_*.php' 2>/dev/null || true)"
@@ -597,7 +717,12 @@ EOF
     return 1
   fi
 
-  run /usr/local/lsws/bin/openlitespeed -t
+  # Bảo đảm quyền bảo mật 600 cho file cấu hình chính và cấu hình vhost
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+
+  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
   systemctl is-active --quiet lsws
   systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql

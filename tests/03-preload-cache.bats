@@ -67,12 +67,13 @@ _ensure_luucache_owner() {
   local cache_dir="/usr/local/lsws/${dom}/luucache"
   [[ -d "$cache_dir" && ! -L "$cache_dir" ]] || return 0
   local ols_grp="nobody"
-  if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+  if getent group nogroup >/dev/null 2>&1; then
     ols_grp="nogroup"
   fi
-  # OLS yêu cầu storagePath luucache thuộc server user (nobody) hoặc root, không dùng workerUser lswrkr
+  # OLS 1.9.6+ (workerUser lswrkr + group nobody/nogroup) bắt buộc luucache là nobody:<group> mode 2770 (drwxrws---)
+  # Nếu đặt 750 (2750) thì lswrkr không có quyền ghi nhóm để tạo w<uid>/.cacheman.shm
   chown "nobody:${ols_grp}" -- "$cache_dir" 2>/dev/null || true
-  chmod 750 -- "$cache_dir" 2>/dev/null || true
+  chmod 2770 -- "$cache_dir" 2>/dev/null || true
 }
 
 _vhost_user() {
@@ -144,6 +145,9 @@ _purge_site_cache() {
     /bin/rm -rf -- "/usr/local/lsws/${dom:?}/luucache/"* 2>/dev/null || true
   fi
   _ensure_luucache_owner "$dom"
+  # Sau khi xóa sạch luucache/* (bao gồm w<uid>/.cacheman.shm), bắt buộc reload đồng bộ OLS
+  # để master tái tạo lại cấu trúc w<uid>/.cacheman.shm trước khi chạy preload
+  _sync_reload_ols
 }
 
 _assert_cache_hit_hello_world() {

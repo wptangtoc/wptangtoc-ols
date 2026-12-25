@@ -1,71 +1,100 @@
 #!/bin/bash
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
-# @description: Auto-purge Cache khi vượt quá dung lượng cho phép (Zero-Downtime)
+# @description: Auto-purge Cache khi vượt quá dung lượng cho phép (Zero-Downtime, tương thích OLS 1.9.6+ 2770)
 
-NAME=$1
-MAX_SIZE=$2
+NAME="${1:-}"
+MAX_SIZE="${2:-}"
 
 # 1. RÀO CHẮN BẢO MẬT (Input Validation)
 if [[ -z "$NAME" || -z "$MAX_SIZE" ]]; then
-    exit 1
+  exit 1
 fi
 
 if declare -F wptt_kha_dung_de_xoa_xac_thuc >/dev/null 2>&1; then
-    if ! wptt_kha_dung_de_xoa_xac_thuc "$NAME"; then
-        exit 1
-    fi
+  if ! wptt_kha_dung_de_xoa_xac_thuc "$NAME"; then
+    exit 1
+  fi
 fi
 
 # Đảm bảo MAX_SIZE là số nguyên dương
 if [[ ! "$MAX_SIZE" =~ ^[0-9]+$ ]]; then
-    exit 1
+  exit 1
 fi
 
 wptt_load_vhost_conf "$NAME" 2>/dev/null || true
 
 TARGET_DIRS=(
-    "/usr/local/lsws/$NAME/luucache"
-    "/usr/local/lsws/$NAME/html/wp-content/cache"
+  "/usr/local/lsws/$NAME/luucache"
+  "/usr/local/lsws/$NAME/html/wp-content/cache"
 )
 
 deleted_trigger=0
+luucache_purged=0
 
-# 2. VÒNG LẶP XỬ LÝ (Tối giản Dependency)
+# 2. VÒNG LẶP XỬ LÝ (Tối giản Dependency, chuẩn quyền OLS 1.9.6+ 2770 cho luucache)
 for TARGET_DIR in "${TARGET_DIRS[@]}"; do
-    if [[ -d "$TARGET_DIR" ]]; then
-        # Lấy kích thước (MB) - du -sm trả về giá trị an toàn
-        current_size=$(du -sm "$TARGET_DIR" 2>/dev/null | awk '{print $1}')
+  if [[ -d "$TARGET_DIR" && ! -L "$TARGET_DIR" ]]; then
+    # Lấy kích thước (MB) - du -sm trả về giá trị an toàn
+    current_size="$(du -sm -- "$TARGET_DIR" 2>/dev/null | awk '{print $1}')"
 
-        # So sánh toán học thuần túy của Bash (Không dùng bc)
-        if [[ "$current_size" =~ ^[0-9]+$ ]] && (( current_size > MAX_SIZE )); then
-            
-            # Khởi tạo thư mục rác với định danh ngẫu nhiên chống Symlink
-            TRASH_DIR="${TARGET_DIR}_trash_$(date +%s)_${RANDOM}"
-
-            # 3. ATOMIC SWAP (Tráo đổi tức thời bằng cờ -T --)
-            if mv -T -- "$TARGET_DIR" "$TRASH_DIR" 2>/dev/null; then
-                # Tái tạo ngay thư mục rỗng đúng quyền để Webserver/Plugin ghi cache không bị lỗi
-                mkdir -p "$TARGET_DIR" 2>/dev/null || true
-                if ! chown --reference="$TRASH_DIR" "$TARGET_DIR" 2>/dev/null; then
-                    [[ -n "${User_name_vhost:-}" ]] && chown "${User_name_vhost}:${User_name_vhost}" "$TARGET_DIR" 2>/dev/null || true
-                fi
-                chmod --reference="$TRASH_DIR" "$TARGET_DIR" 2>/dev/null || chmod 0755 "$TARGET_DIR" 2>/dev/null || true
-
-                # 4. TIÊU DIỆT RÁC NGẦM (Non-blocking I/O)
-                (
-                    ionice -c 3 nice -n 19 rm -rf -- "${TRASH_DIR:?}"
-                ) &
-                
-                deleted_trigger=1
-            fi
+    # So sánh toán học thuần túy của Bash (Không dùng bc)
+    if [[ "$current_size" =~ ^[0-9]+$ ]] && ((current_size > MAX_SIZE)); then
+      if [[ "$TARGET_DIR" == "/usr/local/lsws/$NAME/luucache" ]]; then
+        # Tương thích OLS 1.9.6+ (workerUser lswrkr): Atomic Swap + tái tạo nobody:<ols_grp> mode 2770
+        if declare -F wptt_purge_ols_cache_dir >/dev/null 2>&1; then
+          if wptt_purge_ols_cache_dir "$TARGET_DIR" --no-reload; then
+            deleted_trigger=1
+            luucache_purged=1
+          fi
+        else
+          TRASH_DIR="${TARGET_DIR}_trash_$(date +%s)_${RANDOM}"
+          if /bin/mv -T -- "$TARGET_DIR" "$TRASH_DIR" 2>/dev/null; then
+            /bin/mkdir -p -- "$TARGET_DIR" 2>/dev/null || true
+            ols_grp="nobody"
+            getent group nogroup >/dev/null 2>&1 && ols_grp="nogroup"
+            chown "nobody:${ols_grp}" -- "$TARGET_DIR" 2>/dev/null || true
+            chmod 2770 -- "$TARGET_DIR" 2>/dev/null || true
+            (
+              exec </dev/null >/dev/null 2>&1
+              ionice -c 3 nice -n 19 /bin/rm -rf -- "${TRASH_DIR:?}"
+            ) &
+            disown $! 2>/dev/null || true
+            deleted_trigger=1
+            luucache_purged=1
+          fi
         fi
+      else
+        # Thư mục cache plugin bên trong html/ -> Atomic Swap & tái tạo đúng chủ vhost
+        TRASH_DIR="${TARGET_DIR}_trash_$(date +%s)_${RANDOM}"
+        if /bin/mv -T -- "$TARGET_DIR" "$TRASH_DIR" 2>/dev/null; then
+          /bin/mkdir -p -- "$TARGET_DIR" 2>/dev/null || true
+          if [[ -n "${User_name_vhost:-}" ]]; then
+            vhost_grp="$(id -gn -- "$User_name_vhost" 2>/dev/null || printf '%s' "$User_name_vhost")"
+            chown "${User_name_vhost}:${vhost_grp}" -- "$TARGET_DIR" 2>/dev/null || true
+          else
+            chown --reference="$TRASH_DIR" -- "$TARGET_DIR" 2>/dev/null || true
+          fi
+          chmod 0755 -- "$TARGET_DIR" 2>/dev/null || true
+          (
+            exec </dev/null >/dev/null 2>&1
+            ionice -c 3 nice -n 19 /bin/rm -rf -- "${TRASH_DIR:?}"
+          ) &
+          disown $! 2>/dev/null || true
+          deleted_trigger=1
+        fi
+      fi
     fi
+  fi
 done
 
-# 5. ĐỒNG BỘ TRẠNG THÁI CACHE MỨC HỆ THỐNG
-# Chỉ gọi lệnh clear cache (RAM/Memcached/Redis) nếu thực sự có hành động xóa file diễn ra
-if [[ $deleted_trigger -eq 1 ]]; then
-    # Ghi log nhẹ để Sysadmin dễ truy vết khi thấy cache tự nhiên bị mất
-    wptt_logs "INFO" "[$(date '+%d-%m-%Y %H:%M:%S')] Auto-Purge Cache (Vượt mức ${MAX_SIZE}MB) -> Domain: $NAME"
-    /bin/bash /etc/wptt/cache/wptt-xoacache "$NAME" >/dev/null 2>&1
+# 3. ĐỒNG BỘ TRẠNG THÁI CACHE MỨC HỆ THỐNG
+# Chỉ gọi lệnh clear cache (RAM/Memcached/Redis) và reload OLS nếu thực sự có hành động xóa file diễn ra
+if ((deleted_trigger == 1)); then
+  wptt_logs "INFO" "Auto-Purge Cache (Vượt mức ${MAX_SIZE}MB) -> Domain: $NAME" 2>/dev/null || true
+  /bin/bash /etc/wptt/cache/wptt-xoacache "$NAME" >/dev/null 2>&1 || true
+  # Sau khi thay inode luucache (xóa w<uid>/.cacheman.shm), nạp lại OLS để master tái tạo SHM sạch
+  if ((luucache_purged == 1)) && declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
+  fi
 fi

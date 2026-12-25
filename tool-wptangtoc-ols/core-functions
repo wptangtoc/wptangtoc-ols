@@ -170,11 +170,11 @@ function wptt_check_is_root() {
 }
 
 wptt_die() {
-  local ERROR_MSG="$1"
+  local ERROR_MSG="${1:-}"
   echo -e "\e[31m[LỖI CHÍ MẠNG] $ERROR_MSG\e[0m"
 
   # Kích hoạt tính năng quay đầu nếu đang ở trong Menu
-  if [[ "$WPTT_IN_MENU" == "yes" && -n "$WPTT_MENU_BACK" ]]; then
+  if [[ "${WPTT_IN_MENU:-}" == "yes" && -n "${WPTT_MENU_BACK:-}" ]]; then
     echo ""
     read -n 1 -s -r -p "Nhấn phím bất kỳ để quay lại Menu..."
     echo ""
@@ -208,8 +208,8 @@ function wptt_xac_nhan() {
   fi
 
   local msg_title="${1:-Bạn có chắc chắn muốn thực hiện thao tác này?}"
-  local info_1="$2"
-  local info_2="$3"
+  local info_1="${2:-}"
+  local info_2="${3:-}"
   local opt_1="${4:-Đồng ý}"
   local opt_2="${5:-Không đồng ý}"
 
@@ -761,7 +761,7 @@ wptt_ma_hoa() {
   fi
   # thời gian nữa xoá tuơng thích nguợc
 
-  local plaintext="$1"
+  local plaintext="${1:-}"
 
   # Bơm cờ -A để ép OpenSSL xuất Base64 trên 1 dòng duy nhất, không rớt dòng
   printf '%s' "$plaintext" | openssl enc -aes-256-cbc -pbkdf2 -a -A -salt -pass file:"$WPTT_KEY_FILE" 2>/dev/null
@@ -771,7 +771,7 @@ wptt_ma_hoa() {
 wptt_giai_ma() {
   local WPTT_AES_DIR="/etc/wptt-aes"
   local WPTT_KEY_FILE="$WPTT_AES_DIR/.wptt_salt.bin"
-  local ciphertext="$1"
+  local ciphertext="${1:-}"
 
   # Kiểm tra xem có phải chuỗi đã mã hóa không (Chữ ký U2FsdGVkX1)
   if [[ "$ciphertext" == U2FsdGVkX1* ]]; then
@@ -790,20 +790,62 @@ WPTT_LOG_FILE="/var/log/wptangtoc-ols.log"
 mkdir -p "$(dirname "$WPTT_LOG_FILE")" 2>/dev/null
 
 wptt_logs() {
-  local level="$1"
-  local message="$2"
-  local timestamp=$(date '+%d-%m-%Y %H:%M:%S')
+  local level="${1:-INFO}"
+  local message="${2:-}"
+  local timestamp
+  timestamp=$(date '+%d-%m-%Y %H:%M:%S')
 
   # Chỉ lấy tên file cho gọn (Ví dụ: wptt-them-domain thay vì /etc/wptt/domain/wptt-them-domain)
   # Việc này giúp file log nằm ở cuối không bị quá dài
-  local script_name=$(basename "$0")
+  local script_name
+  script_name=$(basename -- "$0")
 
   # Dùng printf '%b' thay cho echo -e để xử lý chuỗi an toàn tuyệt đối trước khi tẩy màu
-  local clean_msg=$(printf '%b' "$message" | sed -E 's/\x1B\[[0-9;]*[a-zA-Z]//g')
+  local clean_msg
+  clean_msg=$(printf '%b' "$message" | sed -E 's/\x1B\[[0-9;]*[a-zA-Z]//g')
 
   # Ghi log bằng printf. Đưa file ra phía sau cùng.
   # %s đại diện cho chuỗi, \n là xuống dòng
   printf "[%s] [%s] %s [File: %s]\n" "$timestamp" "$level" "$clean_msg" "$script_name" >>"$WPTT_LOG_FILE"
+}
+
+# Helper nội bộ: hoán đổi nguyên tử cùng filesystem (tránh mv xuyên mount gây cắt cụt khi ENOSPC/crash)
+_wptt_atomic_mv_same_fs() {
+  local src_tmp="${1:-}"
+  local target_file="${2:-}"
+  [[ -n "$src_tmp" && -n "$target_file" && -f "$src_tmp" ]] || return 1
+
+  local target_dir="" src_dev="" dst_dev=""
+  target_dir="$(dirname -- "$target_file")"
+  src_dev="$(/usr/bin/stat -c '%d' -- "$src_tmp" 2>/dev/null || printf '')"
+  dst_dev="$(/usr/bin/stat -c '%d' -- "$target_dir" 2>/dev/null || printf '')"
+
+  # Giữ nguyên SELinux context của file gốc trước khi hoán đổi (nếu hệ thống bật SELinux)
+  if [[ -f "$target_file" ]] && command -v chcon >/dev/null 2>&1; then
+    chcon --reference="$target_file" "$src_tmp" 2>/dev/null || true
+  fi
+
+  if [[ -n "$src_dev" && -n "$dst_dev" && "$src_dev" == "$dst_dev" ]]; then
+    /bin/mv -fT -- "$src_tmp" "$target_file"
+    return $?
+  fi
+
+  # Khác filesystem (VD: /etc/wptt/tmp là tmpfs/mount riêng): stage về đúng thư mục đích trước khi rename(2)
+  local stage_tmp=""
+  stage_tmp="$(mktemp -p "$target_dir" ".wptt_stage.XXXXXX" 2>/dev/null)" || return 1
+  if ! /bin/cp -fp -- "$src_tmp" "$stage_tmp" 2>/dev/null; then
+    /bin/rm -f -- "$stage_tmp" 2>/dev/null || true
+    return 1
+  fi
+  if [[ -f "$target_file" ]] && command -v chcon >/dev/null 2>&1; then
+    chcon --reference="$target_file" "$stage_tmp" 2>/dev/null || true
+  fi
+  if ! /bin/mv -fT -- "$stage_tmp" "$target_file" 2>/dev/null; then
+    /bin/rm -f -- "$stage_tmp" 2>/dev/null || true
+    return 1
+  fi
+  /bin/rm -f -- "$src_tmp" 2>/dev/null || true
+  return 0
 }
 
 #vị dụ chỉ muốn xóa thì hàm callback: wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "beta_wptangtoc_ols" "delete"
@@ -811,8 +853,8 @@ wptt_logs() {
 #ví dụ để tránh bị biến giá trị gán linh tinh ký tự đặc biệt: wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "version_wptangtoc_ols=$wptangtocols_version" "secure"
 
 wptt_atomic_edit_config() {
-  local target_file="$1"
-  local input_string="$2"
+  local target_file="${1:-}"
+  local input_string="${2:-}"
   local mode="${3:-normal}" # normal, secure, hoặc delete
 
   # Bẫy lỗi: Đảm bảo file tồn tại và input không rỗng
@@ -838,36 +880,45 @@ wptt_atomic_edit_config() {
   tmp_file=$(mktemp -p "/etc/wptt/tmp" atomic_edit.XXXXXX) || return 1
 
   # Dùng đường dẫn tuyệt đối /bin/cp để VÔ HIỆU HÓA HOÀN TOÀN mọi bí danh (Alias)
-  if ! /bin/cp -fp "$target_file" "$tmp_file"; then
-    /bin/rm -f -- "$tmp_file" 2>/dev/null
+  if ! /bin/cp -fp -- "$target_file" "$tmp_file"; then
+    /bin/rm -f -- "$tmp_file" 2>/dev/null || true
     return 1
   fi
 
   # Xóa dòng cấu hình cũ (nếu có)
   if ! sed -i "/^${key}=/d" "$tmp_file"; then
-    /bin/rm -f -- "$tmp_file" 2>/dev/null
+    /bin/rm -f -- "$tmp_file" 2>/dev/null || true
     return 1
   fi
 
-  # Xử lý chèn dữ liệu mới nếu không phải là lệnh delete
+  # Xử lý chèn dữ liệu mới nếu không phải là lệnh delete (bắt chặt lỗi ENOSPC khi ghi)
   if [[ "$mode" != "delete" ]]; then
     if [[ "$mode" == "secure" ]]; then
       # Chế độ bảo mật: chuỗi 1 dòng không chứa nháy đơn thì bọc '...' (tương thích 100% wptt_load_*_conf lẫn source);
       # nếu có nháy đơn hoặc ký tự xuống dòng (\n/\r) thì dùng %q để giữ nguyên vẹn 100% giá trị khi source
       if [[ "$value" != *"'"* && "$value" != *$'\n'* && "$value" != *$'\r'* ]]; then
-        printf "%s='%s'\n" "$key" "$value" >>"$tmp_file"
+        if ! printf "%s='%s'\n" "$key" "$value" >>"$tmp_file"; then
+          /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+          return 1
+        fi
       else
-        printf "%s=%q\n" "$key" "$value" >>"$tmp_file"
+        if ! printf "%s=%q\n" "$key" "$value" >>"$tmp_file"; then
+          /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+          return 1
+        fi
       fi
     else
       # Chế độ bình thường: Ráp lại nguyên bản
-      printf "%s=%s\n" "$key" "$value" >>"$tmp_file"
+      if ! printf "%s=%s\n" "$key" "$value" >>"$tmp_file"; then
+        /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+        return 1
+      fi
     fi
   fi
 
-  # Dùng đường dẫn tuyệt đối /bin/mv để ghi đè atomic trong im lặng
-  if ! /bin/mv -fT "$tmp_file" "$target_file"; then
-    /bin/rm -f -- "$tmp_file" 2>/dev/null
+  # Hoán đổi nguyên tử cùng filesystem & giữ nguyên owner/mode/SELinux context
+  if ! _wptt_atomic_mv_same_fs "$tmp_file" "$target_file"; then
+    /bin/rm -f -- "$tmp_file" 2>/dev/null || true
     return 1
   fi
 }
@@ -877,18 +928,23 @@ wptt_atomic_begin() {
   local target_file="${1:?Chưa truyền file}"
   local wptt_tmp_dir="/etc/wptt/tmp"
 
-  [[ ! -d "$wptt_tmp_dir" ]] && mkdir -p "$wptt_tmp_dir" 2>/dev/null
+  if [[ ! -d "$wptt_tmp_dir" ]]; then
+    mkdir -p -- "$wptt_tmp_dir" 2>/dev/null && chmod 700 -- "$wptt_tmp_dir" 2>/dev/null || return 1
+  fi
 
   local tmp_file
-  tmp_file=$(mktemp -p "$wptt_tmp_dir" ".$(basename "$target_file").tmp.XXXXXX") || return 1
+  tmp_file=$(mktemp -p "$wptt_tmp_dir" ".$(basename -- "$target_file").tmp.XXXXXX") || return 1
 
   if [[ -f "$target_file" ]]; then
-    /bin/cp -fp "$target_file" "$tmp_file" || {
-      /bin/rm -f "$tmp_file" 2>/dev/null
+    /bin/cp -fp -- "$target_file" "$tmp_file" || {
+      /bin/rm -f -- "$tmp_file" 2>/dev/null || true
       return 1
     }
+    if command -v chcon >/dev/null 2>&1; then
+      chcon --reference="$target_file" "$tmp_file" 2>/dev/null || true
+    fi
   else
-    chmod 644 "$tmp_file" 2>/dev/null || true
+    chmod 644 -- "$tmp_file" 2>/dev/null || true
   fi
 
   echo "$tmp_file" #echo để print ra hàm gán vào biến ngoài nếu callback nào muốn dùng
@@ -900,7 +956,7 @@ wptt_atomic_commit() {
   local target_file="${2:?Chưa truyền file gốc}"
 
   if [[ -s "$tmp_file" ]]; then
-    if /bin/mv -fT -- "$tmp_file" "$target_file"; then
+    if _wptt_atomic_mv_same_fs "$tmp_file" "$target_file"; then
       return 0
     fi
   fi
@@ -951,8 +1007,8 @@ wptt_atomic_commit_with_rollback() {
     fi
   fi
 
-  # Hoán đổi nguyên tử file nháp -> file đích
-  if ! /bin/mv -fT -- "$tmp_file" "$target_file"; then
+  # Hoán đổi nguyên tử file nháp -> file đích (cùng filesystem, giữ SELinux context)
+  if ! _wptt_atomic_mv_same_fs "$tmp_file" "$target_file"; then
     /bin/rm -f -- "$tmp_file" "$backup_file" 2>/dev/null || true
     return 1
   fi
@@ -969,7 +1025,7 @@ wptt_atomic_commit_with_rollback() {
     return 0
   else
     if ((had_original == 1)) && [[ -n "$backup_file" && -f "$backup_file" ]]; then
-      /bin/mv -fT -- "$backup_file" "$target_file" 2>/dev/null || {
+      _wptt_atomic_mv_same_fs "$backup_file" "$target_file" 2>/dev/null || {
         /bin/cp -fp -- "$backup_file" "$target_file" 2>/dev/null || true
         /bin/rm -f -- "$backup_file" 2>/dev/null || true
       }
@@ -2720,4 +2776,75 @@ wptt_reload_cron() {
     systemctl reset-failed "$cron_svc" >/dev/null 2>&1 || true
     systemctl start "$cron_svc" >/dev/null 2>&1 || true
   fi
+}
+
+# ==============================================================================
+# CHUẨN HÓA QUYỀN & DỌN SẠCH THƯ MỤC LSCACHE (luucache) TƯƠNG THÍCH OLS 1.9.6+
+# OLS 1.9.6+ (workerUser lswrkr, group nobody/nogroup) yêu cầu storagePath
+# thuộc nobody:<ols_grp> với mode 2770 (drwxrws---) để worker lswrkr có quyền ghi
+# và kế thừa group tạo thư mục con w<uid>/.cacheman.shm.
+# ==============================================================================
+wptt_ensure_ols_cache_dir() {
+  local cache_dir="${1:-}"
+  [[ -n "$cache_dir" && ! -L "$cache_dir" ]] || return 1
+
+  case "$cache_dir" in
+    /usr/local/lsws/*/luucache | /usr/local/lsws/*/lscache | /usr/local/lsws/cachedata/*) ;;
+    *) return 1 ;;
+  esac
+
+  /bin/mkdir -p -- "$cache_dir" 2>/dev/null || return 1
+
+  local ols_grp="nobody"
+  if getent group nogroup >/dev/null 2>&1; then
+    ols_grp="nogroup"
+  fi
+
+  chown "nobody:${ols_grp}" -- "$cache_dir" 2>/dev/null || true
+  chmod 2770 -- "$cache_dir" 2>/dev/null || true
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -- "$cache_dir" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Xóa nguyên tử (Zero-Downtime Atomic Swap) thư mục cache vật lý của OLS,
+# tái tạo ngay đúng quyền nobody:<ols_grp> 2770, dọn rác nền đóng FD > 2,
+# và nạp lại OLS (trừ khi truyền --no-reload) để master tái tạo w<uid>/.cacheman.shm.
+wptt_purge_ols_cache_dir() {
+  local cache_dir="${1:-}"
+  local opt="${2:-}"
+  [[ -n "$cache_dir" && -d "$cache_dir" && ! -L "$cache_dir" ]] || return 1
+
+  case "$cache_dir" in
+    /usr/local/lsws/*/luucache | /usr/local/lsws/*/lscache | /usr/local/lsws/cachedata/*) ;;
+    *) return 1 ;;
+  esac
+
+  local ts=""
+  printf -v ts '%(%s)T' -1 2>/dev/null || ts="$(date +%s)"
+  local trash_dir="${cache_dir}_trash_${ts}_${RANDOM}"
+
+  if /bin/mv -T -- "$cache_dir" "$trash_dir" 2>/dev/null; then
+    wptt_ensure_ols_cache_dir "$cache_dir" || true
+    (
+      local _fd_path="" _fd=""
+      for _fd_path in /proc/self/fd/*; do
+        _fd="${_fd_path##*/}"
+        if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
+          exec {_fd}>&- 2>/dev/null || true
+        fi
+      done
+      exec </dev/null >/dev/null 2>&1
+      ionice -c 3 nice -n 19 /bin/rm -rf -- "${trash_dir:?}"
+    ) &
+    disown $! 2>/dev/null || true
+
+    if [[ "$opt" != "--no-reload" ]] && declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      wptt_smart_reload_lsws >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+
+  return 1
 }

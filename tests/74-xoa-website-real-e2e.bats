@@ -24,7 +24,6 @@ load 'helpers/wptt_test_helper'
 THEM_WEB_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
 XOA_WEB_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
 KHOI_TAO_USER_SCRIPT="/etc/wptt/domain/wptt-khoi-tao-user"
-LOCKDOWN_SCRIPT="/etc/wptt/bao-mat/wptt-lock-down"
 TRASH_TOGGLE_SCRIPT="/etc/wptt/trash/wptt-bat-tat-trash"
 
 DEL_CANARY="xoa-canary-74.test"
@@ -80,7 +79,7 @@ _vhost_conf_val() {
       gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
       out = v
     }
-    END { if (out != "") print out }
+    END { if (out != "") { print out } else { exit 1 } }
   ' "$conf"
 }
 
@@ -94,8 +93,96 @@ _main_conf_val() {
       gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
       out = v
     }
-    END { if (out != "") print out }
+    END { if (out != "") { print out } else { exit 1 } }
   ' "$conf"
+}
+
+_skip_if_partial_virt_no_mount() {
+  local ns_lib=""
+  if [[ -r /etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan ]]; then
+    ns_lib="/etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan"
+  elif [[ -n "${REPO_ROOT:-}" && -r "${REPO_ROOT}/tool-wptangtoc-ols/wptt-namespace-tuong-thich-ao-hoa-1-phan" ]]; then
+    ns_lib="${REPO_ROOT}/tool-wptangtoc-ols/wptt-namespace-tuong-thich-ao-hoa-1-phan"
+  fi
+
+  if [[ -n "$ns_lib" ]]; then
+    # Gỡ CI/GITHUB_ACTIONS trong subshell để kiểm tra ảo hóa kernel thật (không skip oan trên LXD/Incus KVM VM khi BATS bật CI=true)
+    if (
+      unset CI GITHUB_ACTIONS
+      export WPTT_LIB_ONLY=1
+      # shellcheck source=/dev/null
+      . "$ns_lib"
+      wptt_is_partial_virt
+    ); then
+      skip "Môi trường container / ảo hóa một phần không hỗ trợ mount Chroot Jail / bind mount"
+    fi
+    return 0
+  fi
+
+  # Fallback khi thiếu thư viện: phát hiện container nhưng KHÔNG chặn LXD/Incus KVM VM
+  local virt_t=""
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    if systemd-detect-virt --container --quiet 2>/dev/null; then
+      skip "Môi trường container không hỗ trợ mount Chroot Jail / bind mount"
+    fi
+    virt_t="$(systemd-detect-virt 2>/dev/null || printf 'unknown')"
+    case "$virt_t" in
+      lxc | lxc-libvirt | lxd | incus | openvz | docker | podman | systemd-nspawn | wsl)
+        skip "Môi trường container ($virt_t) không hỗ trợ mount Chroot Jail / bind mount"
+        ;;
+    esac
+  fi
+  if [[ -f /proc/user_beancounters || -f /.dockerenv || -f /run/.containerenv ]]; then
+    skip "Môi trường container không hỗ trợ mount Chroot Jail / bind mount"
+  fi
+}
+
+_extract_listener_https_ssl_lines() {
+  local conf="$1"
+  [[ -f "$conf" ]] || return 1
+  awk '
+    /^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/ { in_https = 1; next }
+    in_https && /^[[:space:]]*\}/ { in_https = 0; exit }
+    in_https && /^[[:space:]]*(keyFile|certFile|CACertFile)[[:space:]]+/ { print }
+  ' "$conf"
+}
+
+_restore_listener_https_ssl_atomic() {
+  local ssl_lines_file="${STATE_DIR}/orig_https_ssl_lines"
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  [[ -s "$ssl_lines_file" && -f "$httpd_conf" ]] || return 1
+
+  local tmp_restore=""
+  tmp_restore="$(bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_begin "$1"' _ "$httpd_conf")" || return 1
+  if ! awk -v ssl_file="$ssl_lines_file" '
+    BEGIN {
+      while ((getline line < ssl_file) > 0) {
+        ssl_block = ssl_block line "\n"
+      }
+      close(ssl_file)
+    }
+    /^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/ {
+      in_https = 1
+      print
+      if (ssl_block != "") {
+        printf "%s", ssl_block
+      }
+      next
+    }
+    in_https && /^[[:space:]]*(keyFile|certFile|CACertFile)[[:space:]]+/ {
+      next
+    }
+    in_https && /^[[:space:]]*\}/ {
+      in_https = 0
+      print
+      next
+    }
+    { print }
+  ' "$tmp_restore" > "${tmp_restore}.new" || ! /bin/mv -fT -- "${tmp_restore}.new" "$tmp_restore"; then
+    /bin/rm -f -- "$tmp_restore" "${tmp_restore}.new" 2>/dev/null || true
+    return 1
+  fi
+  bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_commit_with_rollback "$1" "$2" /usr/local/lsws/bin/openlitespeed -t' _ "$tmp_restore" "$httpd_conf"
 }
 
 _sync_reload_ols() {
@@ -110,10 +197,22 @@ _sync_reload_ols() {
 }
 
 _wait_ols_ready() {
-  local tries=0
-  while (( tries < 25 )) && { [[ -f /etc/wptt/tmp/run/lsws-reload.processing ]] || [[ -f /etc/wptt/tmp/run/lsws-reload.pending ]]; }; do
-    sleep 1
-    ((++tries))
+  local tries=0 wpid=""
+  while (( tries < 25 )); do
+    if [[ -f /etc/wptt/tmp/run/lsws-reload.pending ]]; then
+      sleep 1
+      ((++tries))
+      continue
+    fi
+    if [[ -f /etc/wptt/tmp/run/lsws-reload.processing && -r /etc/wptt/tmp/run/lsws-reload.worker.pid ]]; then
+      wpid="$(</etc/wptt/tmp/run/lsws-reload.worker.pid)" 2>/dev/null || wpid=""
+      if [[ "$wpid" =~ ^[0-9]+$ ]] && kill -0 "$wpid" 2>/dev/null; then
+        sleep 1
+        ((++tries))
+        continue
+      fi
+    fi
+    break
   done
   tries=0
   while (( tries < 15 )); do
@@ -124,7 +223,7 @@ _wait_ols_ready() {
     sleep 1
     ((++tries))
   done
-  return 0
+  return 1
 }
 
 _wait_http_body_contains() {
@@ -155,6 +254,8 @@ _db_exec_root() {
     wptt_load_main_conf 2>/dev/null || exit 1
     pw="$(wptt_giai_ma "$database_admin_password" 2>/dev/null)"
     [[ -z "$pw" ]] && pw="$database_admin_password"
+    pw="${pw//\\/\\\\}"
+    pw="${pw//\"/\\\"}"
     printf "[client]\nuser=\"%s\"\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$pw" > "$1"
   ' _ "$cnf"
   local out="" rc=0
@@ -182,13 +283,14 @@ _provision_site_with_marker() {
   WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
 
-  local user_v db_name
+  local user_v grp_v db_name
   user_v="$(_vhost_conf_val "$dom" "User_name_vhost")"
+  grp_v="$(id -gn -- "$user_v" 2>/dev/null || printf '%s' "$user_v")"
   db_name="$(_vhost_conf_val "$dom" "DB_Name_web")"
 
   # Tạo trang PHP tĩnh chứa dấu hiệu định danh riêng (chứng minh HTTP + LSPHP thật)
   printf '<?php echo "%s"; ?>\n' "$marker" > "/usr/local/lsws/${dom}/html/index.php"
-  /bin/chown "${user_v}:${user_v}" -- "/usr/local/lsws/${dom}/html/index.php"
+  /bin/chown "${user_v}:${grp_v}" -- "/usr/local/lsws/${dom}/html/index.php"
   /bin/chmod 644 -- "/usr/local/lsws/${dom}/html/index.php"
 
   # Tạo bảng dữ liệu thật trong MariaDB để kiểm chứng DB bị xóa / được cô lập
@@ -198,7 +300,8 @@ _provision_site_with_marker() {
 _enable_chroot_jail_real() {
   local dom="$1"
   local pty_driver="${BATS_TEST_DIRNAME}/helpers/pty_driver.py"
-  local jail_pass="WpttJ!$(openssl rand -hex 5)Aa9"
+  local jail_pass=""
+  jail_pass="WpttJ!$(openssl rand -hex 5)Aa9"
 
   # Chạy domain/wptt-khoi-tao-user thật trong PTY thật (env -u CI để lua_chon_NAME & wptt_xac_nhan chạy đúng luồng tương tác)
   # Đợi đúng prompt "[0=Thoát]:" (sau khi wptt_flush_stdin chạy xong) để không bị nuốt input
@@ -286,11 +389,12 @@ setup_file() {
   /bin/mkdir -p -- "$STATE_DIR"
   /bin/chmod 700 -- "$STATE_DIR"
 
-  # Lưu trạng thái gốc của Website_chinh, httpd_config.conf và Trash để khôi phục 100%
+  # Lưu trạng thái gốc của Website_chinh, httpd_config.conf, listener https SSL và Trash để khôi phục 100%
   _main_conf_val "Website_chinh" > "${STATE_DIR}/orig_website_chinh" 2>/dev/null || true
   _main_conf_val "WPTT_TRASH_ENABLE" > "${STATE_DIR}/orig_trash_enable" 2>/dev/null || true
   [[ -f /etc/cron.d/wptt-trash-cleaner ]] && : > "${STATE_DIR}/had_trash_cron"
   /bin/cp -a -- /usr/local/lsws/conf/httpd_config.conf "${STATE_DIR}/httpd_config.conf.orig"
+  _extract_listener_https_ssl_lines "${STATE_DIR}/httpd_config.conf.orig" > "${STATE_DIR}/orig_https_ssl_lines" 2>/dev/null || true
 
   local d
   for d in "${ALL_TEST_DOMAINS[@]}"; do
@@ -319,12 +423,15 @@ teardown_file() {
   done
   _cleanup_test_trash_dbs
 
-  # Khôi phục listener https gốc nếu E2E 6 dừng giữa chừng
-  if [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
-    local orig_main=""
-    orig_main="$(<"${STATE_DIR}/orig_website_chinh")"
-    if [[ -n "$orig_main" ]] && ! grep -q "/etc/wptt-ssl-tu-ky/${orig_main}/" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
-      /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
+  # Khôi phục listener https SSL gốc nếu E2E 6 dừng giữa chừng (hỗ trợ cả Let's Encrypt, SSL trả phí và SSL tự ký)
+  if [[ -s "${STATE_DIR}/orig_https_ssl_lines" ]]; then
+    local cur_https_ssl="" orig_https_ssl=""
+    cur_https_ssl="$(_extract_listener_https_ssl_lines /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
+    orig_https_ssl="$(<"${STATE_DIR}/orig_https_ssl_lines")"
+    if [[ "$cur_https_ssl" != "$orig_https_ssl" ]]; then
+      _restore_listener_https_ssl_atomic >/dev/null 2>&1 || {
+        [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]] && /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
+      }
     fi
   fi
 
@@ -379,12 +486,16 @@ setup() {
 @test "E2E 2 [CRITICAL: wptt-khoi-tao-user -> wptt-xoa-website]: Xóa website có Chroot Jail KHÔNG BAO GIỜ xóa nhầm /etc/wptt, /etc/wptt-user hay MariaDB socket" {
   [[ -f "/etc/wptt/vhost/.${DEL_CANARY}.conf" ]] || skip "Cần chạy E2E 1 trước"
   [[ -x "$KHOI_TAO_USER_SCRIPT" ]] || skip "Không tìm thấy $KHOI_TAO_USER_SCRIPT"
+  _skip_if_partial_virt_no_mount
 
-  local virt_t=""
-  virt_t="$(systemd-detect-virt 2>/dev/null || echo "unknown")"
-  if [[ "$virt_t" =~ ^(lxc|lxd|openvz|docker)$ || -f /proc/user_beancounters || -f /.dockerenv ]]; then
-    skip "Môi trường container ($virt_t) không hỗ trợ mount Chroot Jail"
-  fi
+  # Ghi nhận Chroot User Panel Jail sẵn có trên VPS trước khi test (theo đúng cơ chế của wptt-xoa-website:
+  # thành viên nhóm wptangtoc-ols và các file .cron_spool, tránh nhầm với block SFTP mặc định của wptt-themwebsite)
+  local pre_jail_members=""
+  pre_jail_members="$(awk -F':' '/^wptangtoc-ols:/ {print $4}' /etc/group 2>/dev/null || true)"
+  shopt -s nullglob
+  local -a pre_spools=(/usr/local/lsws/*/.cron_spool)
+  shopt -u nullglob
+  local pre_spool_count="${#pre_spools[@]}"
 
   # Tạo 2 website sẽ khởi tạo Chroot Jail thật
   _provision_site_with_marker "$DEL_JAIL_1" "JAIL_ONE_74"
@@ -410,18 +521,18 @@ setup() {
   _enable_chroot_jail_real "$DEL_JAIL_1"
   _enable_chroot_jail_real "$DEL_JAIL_2"
 
-  # Xác nhận bind mounts thật đang active trong /proc/mounts cho cả 2 Jail
-  grep -q "/usr/local/lsws/${DEL_JAIL_1}/etc/wptt-user" /proc/mounts
-  grep -q "/usr/local/lsws/${DEL_JAIL_1}/etc/.${DEL_JAIL_1}.conf" /proc/mounts
-  grep -q "/usr/local/lsws/${DEL_JAIL_1}/usr/bin/wptangtoc-user" /proc/mounts
-  grep -q "/usr/local/lsws/${DEL_JAIL_2}/etc/wptt-user" /proc/mounts
-  grep -q "/usr/local/lsws/${DEL_JAIL_2}/etc/.${DEL_JAIL_2}.conf" /proc/mounts
+  # Xác nhận bind mounts thật đang active trong /proc/mounts cho cả 2 Jail (grep -qF chống regex wildcard)
+  grep -qF "/usr/local/lsws/${DEL_JAIL_1}/etc/wptt-user" /proc/mounts
+  grep -qF "/usr/local/lsws/${DEL_JAIL_1}/etc/.${DEL_JAIL_1}.conf" /proc/mounts
+  grep -qF "/usr/local/lsws/${DEL_JAIL_1}/usr/bin/wptangtoc-user" /proc/mounts
+  grep -qF "/usr/local/lsws/${DEL_JAIL_2}/etc/wptt-user" /proc/mounts
+  grep -qF "/usr/local/lsws/${DEL_JAIL_2}/etc/.${DEL_JAIL_2}.conf" /proc/mounts
   [[ -f "/usr/local/lsws/${DEL_JAIL_1}/.cron_spool" ]]
   [[ -f "/usr/local/lsws/${DEL_JAIL_2}/.cron_spool" ]]
   [[ -f /etc/cron.d/wptt-cron-jail-sync ]]
   [[ -x /etc/wptt/wptt-cron-jail-sync.sh ]]
-  grep -q "^#begin-WPTT_JAIL_${user_j1}$" /etc/ssh/sshd_config
-  grep -q "^#begin-WPTT_JAIL_${user_j2}$" /etc/ssh/sshd_config
+  grep -qxF "#begin-WPTT_JAIL_${user_j1}" /etc/ssh/sshd_config
+  grep -qxF "#begin-WPTT_JAIL_${user_j2}" /etc/ssh/sshd_config
 
   # Ghi cron thật vào .cron_spool của DEL_JAIL_1 và chạy sync để sinh /etc/cron.d/wpttjail_*
   printf '*/5 * * * * echo ok_jail1\n' > "/usr/local/lsws/${DEL_JAIL_1}/.cron_spool"
@@ -438,7 +549,7 @@ setup() {
   [[ "$(_snapshot_dir_manifest /etc/wptt-user)" == "$wptt_user_manifest_before" ]]
   [[ "$(sha256sum /usr/bin/wptangtoc-user | awk '{print $1}')" == "$bin_user_hash_before" ]]
   [[ "$(sha256sum "/etc/wptt/vhost/.${DEL_CANARY}.conf" | awk '{print $1}')" == "$canary_conf_hash_before" ]]
-  mariadb-admin --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1
+  [[ "$(_db_exec_root "SELECT 1;")" == "1" ]]
 
   # 2. DEL_JAIL_1 bị dọn sạch hoàn toàn: 0 mount sót, xóa dir, user, DB, cron jail, sshd_config block
   if awk -v p="/usr/local/lsws/${DEL_JAIL_1}/" 'index($2, p) == 1 {f=1; exit} END {exit !f}' /proc/mounts; then
@@ -450,17 +561,17 @@ setup() {
   [[ ! -f "$jail1_cron" ]]
   if id -u "$user_j1" >/dev/null 2>&1; then return 1; fi
   if _db_exists "$db_j1"; then return 1; fi
-  if grep -q "WPTT_JAIL_${user_j1}" /etc/ssh/sshd_config; then return 1; fi
+  if grep -qF "WPTT_JAIL_${user_j1}" /etc/ssh/sshd_config; then return 1; fi
 
   # 3. CÔ LẬP JAIL ANH EM: DEL_JAIL_2 vẫn còn đủ bind mount, group wptangtoc-ols, sshd block và HTTP 200
-  grep -q "/usr/local/lsws/${DEL_JAIL_2}/etc/wptt-user" /proc/mounts
-  grep -q "^#begin-WPTT_JAIL_${user_j2}$" /etc/ssh/sshd_config
+  grep -qF "/usr/local/lsws/${DEL_JAIL_2}/etc/wptt-user" /proc/mounts
+  grep -qxF "#begin-WPTT_JAIL_${user_j2}" /etc/ssh/sshd_config
   id -nG "$user_j2" | grep -qw 'wptangtoc-ols'
   [[ "$(stat -c '%U:%G' /etc/wptt-user)" == "root:wptangtoc-ols" ]]
   _wait_ols_ready
   _wait_http_body_contains "$DEL_JAIL_2" "JAIL_TWO_74"
 
-  # === SÁT HẠCH 2: Xóa nốt DEL_JAIL_2 (Jail cuối cùng trên VPS) ===
+  # === SÁT HẠCH 2: Xóa nốt DEL_JAIL_2 ===
   run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_JAIL_2"
   wptt_assert_status 0
 
@@ -468,22 +579,34 @@ setup() {
   [[ "$(_snapshot_dir_manifest /etc/wptt)" == "$wptt_manifest_before" ]]
   [[ "$(_snapshot_dir_manifest /etc/wptt-user)" == "$wptt_user_manifest_before" ]]
   [[ "$(sha256sum /usr/bin/wptangtoc-user | awk '{print $1}')" == "$bin_user_hash_before" ]]
-  mariadb-admin --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1
+  [[ "$(_db_exec_root "SELECT 1;")" == "1" ]]
 
-  # 2. Thu hồi sạch nhóm wptangtoc-ols, cron jail sync và khóa lại quyền /etc/wptt-user về root:root 700
+  # 2. Dọn sạch DEL_JAIL_2; chỉ kiểm tra thu hồi toàn cục nhóm/cron/quyền khi trước test không có Jail nào khác
   if awk -v p="/usr/local/lsws/${DEL_JAIL_2}/" 'index($2, p) == 1 {f=1; exit} END {exit !f}' /proc/mounts; then
     return 1
   fi
   [[ ! -d "/usr/local/lsws/${DEL_JAIL_2}" ]]
   if id -u "$user_j2" >/dev/null 2>&1; then return 1; fi
   if _db_exists "$db_j2"; then return 1; fi
-  if grep -q '^wptangtoc-ols:' /etc/group; then return 1; fi
-  [[ "$(stat -c '%U:%G' /etc/wptt-user)" == "root:root" ]]
-  wptt_assert_file_mode "/etc/wptt-user" "700"
-  [[ "$(stat -c '%U:%G' /usr/bin/wptangtoc-user)" == "root:root" ]]
-  wptt_assert_file_mode "/usr/bin/wptangtoc-user" "700"
-  [[ ! -f /etc/cron.d/wptt-cron-jail-sync ]]
-  [[ ! -f /etc/wptt/wptt-cron-jail-sync.sh ]]
+  if grep -qF "WPTT_JAIL_${user_j2}" /etc/ssh/sshd_config; then return 1; fi
+
+  if [[ -z "$pre_jail_members" ]]; then
+    if grep -q '^wptangtoc-ols:' /etc/group; then return 1; fi
+    [[ "$(stat -c '%U:%G' /etc/wptt-user)" == "root:root" ]]
+    wptt_assert_file_mode "/etc/wptt-user" "700"
+    [[ "$(stat -c '%U:%G' /usr/bin/wptangtoc-user)" == "root:root" ]]
+    wptt_assert_file_mode "/usr/bin/wptangtoc-user" "700"
+  else
+    # VPS đã có thành viên nhóm wptangtoc-ols từ trước -> nhóm phải còn nguyên cho các user kia
+    grep -q '^wptangtoc-ols:' /etc/group
+  fi
+
+  if (( pre_spool_count == 0 )); then
+    [[ ! -f /etc/cron.d/wptt-cron-jail-sync ]]
+    [[ ! -f /etc/wptt/wptt-cron-jail-sync.sh ]]
+  else
+    [[ -f /etc/cron.d/wptt-cron-jail-sync ]]
+  fi
 
   # 3. sshd_config hợp lệ & các website hàng xóm vẫn HTTP 200
   /usr/sbin/sshd -t
@@ -493,18 +616,19 @@ setup() {
 }
 
 @test "E2E 3 [Anti-Mount-Wipe Defense]: Gắn bind mount tùy biến vào trong thư mục website -> xóa website phải tự unmount và bảo toàn 100% file host" {
+  _skip_if_partial_virt_no_mount
   _provision_site_with_marker "$DEL_BIND_TEST" "BIND_TEST_74"
 
   /bin/mkdir -p -- "$BIND_CANARY_HOST_DIR" "/usr/local/lsws/${DEL_BIND_TEST}/custom_mount_point"
   printf 'DO_NOT_WIPE_HOST_SECRET_74\n' > "${BIND_CANARY_HOST_DIR}/host_secret.txt"
   mount --bind "$BIND_CANARY_HOST_DIR" "/usr/local/lsws/${DEL_BIND_TEST}/custom_mount_point"
-  grep -q "/usr/local/lsws/${DEL_BIND_TEST}/custom_mount_point" /proc/mounts
+  grep -qF "/usr/local/lsws/${DEL_BIND_TEST}/custom_mount_point" /proc/mounts
 
   run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_BIND_TEST"
   wptt_assert_status 0
 
   # Điểm mount bị gỡ sạch, thư mục web bị xóa, NHƯNG dữ liệu thật phía sau trên host còn nguyên 100%!
-  if grep -q "/usr/local/lsws/${DEL_BIND_TEST}/" /proc/mounts; then return 1; fi
+  if grep -qF "/usr/local/lsws/${DEL_BIND_TEST}/" /proc/mounts; then return 1; fi
   [[ ! -d "/usr/local/lsws/${DEL_BIND_TEST}" ]]
   [[ -f "${BIND_CANARY_HOST_DIR}/host_secret.txt" ]]
   [[ "$(<"${BIND_CANARY_HOST_DIR}/host_secret.txt")" == "DO_NOT_WIPE_HOST_SECRET_74" ]]
@@ -518,8 +642,9 @@ setup() {
   # Bật Thùng rác ảo để xác minh cả cơ chế Soft Delete ở E2E 5
   WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$TRASH_TOGGLE_SCRIPT" on >/dev/null 2>&1 || true
 
-  local user_t db_t dbu_t user_c db_c user_s db_s
+  local user_t grp_t db_t dbu_t user_c db_c user_s db_s
   user_t="$(_vhost_conf_val "$DEL_TARGET" "User_name_vhost")"
+  grp_t="$(id -gn -- "$user_t" 2>/dev/null || printf '%s' "$user_t")"
   db_t="$(_vhost_conf_val "$DEL_TARGET" "DB_Name_web")"
   dbu_t="$(_vhost_conf_val "$DEL_TARGET" "DB_User_web")"
   user_c="$(_vhost_conf_val "$DEL_CANARY" "User_name_vhost")"
@@ -528,10 +653,17 @@ setup() {
   db_s="$(_vhost_conf_val "$DEL_PREFIX_SIBLING" "DB_Name_web")"
 
   # Gieo các thành phần thực tế trên DEL_TARGET: wp-config.php khóa chattr +i, backup .zip, cronjob
-  printf '<?php // wp-config locked 74\n' > "/usr/local/lsws/${DEL_TARGET}/html/wp-config.php"
-  /bin/chown "${user_t}:${user_t}" -- "/usr/local/lsws/${DEL_TARGET}/html/wp-config.php"
-  /bin/chmod 600 -- "/usr/local/lsws/${DEL_TARGET}/html/wp-config.php"
-  chattr +i "/usr/local/lsws/${DEL_TARGET}/html/wp-config.php" 2>/dev/null || true
+  local wp_cfg="/usr/local/lsws/${DEL_TARGET}/html/wp-config.php"
+  printf '<?php // wp-config locked 74\n' > "$wp_cfg"
+  /bin/chown "${user_t}:${grp_t}" -- "$wp_cfg"
+  /bin/chmod 600 -- "$wp_cfg"
+  if chattr +i -- "$wp_cfg" 2>/dev/null; then
+    local attr_flags=""
+    attr_flags="$(lsattr -d -- "$wp_cfg" 2>/dev/null | awk '{print $1}')"
+    [[ "$attr_flags" == *i* ]]
+  else
+    printf '# [LƯU Ý E2E 4] Filesystem không hỗ trợ chattr +i trên %s; tiếp tục kiểm chứng phần còn lại.\n' "$wp_cfg" >&3
+  fi
 
   /bin/mkdir -p -- "/usr/local/backup-website/${DEL_TARGET}"
   printf 'FAKE_BACKUP_PAYLOAD_74' > "/usr/local/backup-website/${DEL_TARGET}/backup-test.zip"
@@ -559,7 +691,7 @@ setup() {
   if _db_user_exists "$dbu_t"; then return 1; fi
   if grep -qE "^[[:space:]]*virtualhost[[:space:]]+${DEL_TARGET//./\\.}[[:space:]]*\{" /usr/local/lsws/conf/httpd_config.conf; then return 1; fi
   if grep -qE "^[[:space:]]*map[[:space:]]+${DEL_TARGET//./\\.}[[:space:]]+" /usr/local/lsws/conf/httpd_config.conf; then return 1; fi
-  if grep -q "WPTT_JAIL_${user_t}" /etc/ssh/sshd_config; then return 1; fi
+  if grep -qF "WPTT_JAIL_${user_t}" /etc/ssh/sshd_config; then return 1; fi
 
   # 2. Xác nhận bản xóa mềm đã nằm an toàn trong Thùng rác ảo (quyền 700 + DB _trash_)
   shopt -s nullglob
@@ -628,7 +760,7 @@ setup() {
   [[ -f "/etc/wptt/vhost/.${DEL_CANARY}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
   local orig_main=""
-  orig_main="$(<"${STATE_DIR}/orig_website_chinh")"
+  [[ -s "${STATE_DIR}/orig_website_chinh" ]] && orig_main="$(<"${STATE_DIR}/orig_website_chinh")"
   [[ -n "$orig_main" ]] || skip "Không xác định được Website_chinh gốc"
 
   _provision_site_with_marker "$DEL_MAIN_TMP" "TEMP_MAIN_74"
@@ -662,8 +794,8 @@ setup() {
 
   # Website_chinh đã chuyển sang DEL_CANARY và listener https đã trỏ SSL fallback sang DEL_CANARY
   [[ "$(_main_conf_val "Website_chinh")" == "$DEL_CANARY" ]]
-  grep -q "/etc/wptt-ssl-tu-ky/${DEL_CANARY}/${DEL_CANARY}.key" /usr/local/lsws/conf/httpd_config.conf
-  grep -q "/etc/wptt-ssl-tu-ky/${DEL_CANARY}/cert.crt" /usr/local/lsws/conf/httpd_config.conf
+  grep -qF "/etc/wptt-ssl-tu-ky/${DEL_CANARY}/${DEL_CANARY}.key" /usr/local/lsws/conf/httpd_config.conf
+  grep -qF "/etc/wptt-ssl-tu-ky/${DEL_CANARY}/cert.crt" /usr/local/lsws/conf/httpd_config.conf
   [[ ! -d "/usr/local/lsws/${DEL_MAIN_TMP}" ]]
 
   run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
@@ -675,15 +807,9 @@ setup() {
   https_code="$(curl -sk --max-time 10 --resolve "${DEL_CANARY}:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://${DEL_CANARY}/" 2>/dev/null || printf '000')"
   [[ "$https_code" == "200" ]]
 
-  # Khôi phục Website_chinh & listener https về đúng trạng thái gốc trước test
+  # Khôi phục Website_chinh & đúng các dòng SSL gốc (Let's Encrypt / trả phí / tự ký) trong listener https
   bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "Website_chinh=$1"' _ "$orig_main"
-  local tmp_restore=""
-  tmp_restore="$(bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_begin /usr/local/lsws/conf/httpd_config.conf')"
-  sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*[{]/,/^[[:space:]]*[}]/ {
-    /^[[:space:]]*(keyFile|certFile|CACertFile)[[:space:]]+/d
-  }' "$tmp_restore"
-  sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/a \  keyFile                 /etc/wptt-ssl-tu-ky/'"${orig_main}"'/'"${orig_main}"'.key\n  certFile                /etc/wptt-ssl-tu-ky/'"${orig_main}"'/cert.crt' "$tmp_restore"
-  bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_commit "$1" /usr/local/lsws/conf/httpd_config.conf' _ "$tmp_restore"
+  _restore_listener_https_ssl_atomic
   _sync_reload_ols
   _wait_ols_ready
 }
@@ -703,8 +829,8 @@ setup() {
   [[ -f "/etc/wptt/vhost/.${DEL_PREFIX_SIBLING}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DEL_PREFIX_SIBLING}.conf" "600"
 
   # Không còn bất kỳ mount rác nào của các domain xoa-* trong /proc/mounts
-  if grep -q '/usr/local/lsws/xoa-' /proc/mounts 2>/dev/null; then
-    printf '\n[LỖI MOUNT RÁC]\n%s\n' "$(grep '/usr/local/lsws/xoa-' /proc/mounts)" >&3
+  if grep -qF '/usr/local/lsws/xoa-' /proc/mounts 2>/dev/null; then
+    printf '\n[LỖI MOUNT RÁC]\n%s\n' "$(grep -F '/usr/local/lsws/xoa-' /proc/mounts)" >&3
     return 1
   fi
 

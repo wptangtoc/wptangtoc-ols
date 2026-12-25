@@ -29,21 +29,179 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions
-wptt_load_main_conf
-if [[ -z "$ngon_ngu" ]]; then
+wptt_load_main_conf || true
+if [[ -z "${ngon_ngu:-}" ]]; then
   ngon_ngu='vi'
 fi
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_BOLD_WHITE}Sao lưu & Khôi phục ➜ Sao lưu website${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 
-NAME=$1
-ggdriver=$2
-ggdriver2=$3
+NAME="${1:-}"
+ggdriver="${2:-}"
+ggdriver2="${3:-}"
 
-if [[ $NAME = "98" ]]; then
+# Trạng thái tài nguyên dùng chung cho trap dọn dẹp idempotent (EXIT/INT/TERM/HUP)
+LOCK_FILE=""
+WPTT_SAOLUU_LOCK_HELD=0
+WPTT_SAOLUU_SIGNALED=0
+WPTT_SAOLUU_ACTIVE_PID=""
+TEMP_CNF=""
+FILE_TEMP_CLOUD_SIZE=""
+START_TIMESTAMP_FILE=""
+END_TIMESTAMP_FILE=""
+DB_OUTPUT=""
+SRC_OUTPUT=""
+times=""
+uploads=""
+clearfile=""
+drive_name=""
+PID_CLOUD_SIZE=""
+dieu_kien_disk=""
+tuanxacnhandb="0"
+tuanxacnhan="0"
+
+_wptt_saoluu_rm_safe_tmp() {
+  local f="${1:-}"
+  [[ -n "$f" && -f "$f" ]] || return 0
+  case "$f" in
+    /etc/wptt/tmp/* | /tmp/*)
+      /bin/rm -f -- "$f" 2>/dev/null || true
+      ;;
+  esac
+}
+
+_wptt_saoluu_collect_descendants() {
+  local parent="${1:-}"
+  local child="" kids="" f="" chunk=""
+  [[ "$parent" =~ ^[0-9]+$ ]] || return 0
+
+  if [[ -d "/proc/${parent}/task" ]]; then
+    for f in "/proc/${parent}/task"/*/children; do
+      [[ -r "$f" ]] || continue
+      chunk="$(<"$f")" 2>/dev/null || chunk=""
+      [[ -n "$chunk" ]] && kids+="${kids:+ }${chunk}"
+    done
+  fi
+  if [[ -z "$kids" ]] && command -v pgrep >/dev/null 2>&1; then
+    kids="$(pgrep -P "$parent" 2>/dev/null | tr '\n' ' ' || true)"
+  fi
+
+  for child in $kids; do
+    [[ "$child" =~ ^[0-9]+$ ]] || continue
+    _wptt_saoluu_collect_descendants "$child"
+    printf '%s\n' "$child"
+  done
+}
+
+_wptt_saoluu_kill_tree() {
+  local root_pid="${1:-$$}"
+  local -a pids=()
+  local p="" alive=0 wait_iter=0
+
+  mapfile -t pids < <(_wptt_saoluu_collect_descendants "$root_pid")
+  if [[ -n "${WPTT_SAOLUU_ACTIVE_PID:-}" && "$WPTT_SAOLUU_ACTIVE_PID" =~ ^[0-9]+$ ]]; then
+    pids+=("$WPTT_SAOLUU_ACTIVE_PID")
+  fi
+  if [[ -n "${PID_CLOUD_SIZE:-}" && "$PID_CLOUD_SIZE" =~ ^[0-9]+$ ]]; then
+    pids+=("$PID_CLOUD_SIZE")
+  fi
+
+  (( ${#pids[@]} == 0 )) && return 0
+
+  for p in "${pids[@]}"; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+
+  while ((wait_iter < 20)); do
+    alive=0
+    for p in "${pids[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    ((alive == 0)) && break
+    sleep 0.1
+    wait_iter=$((wait_iter + 1))
+  done
+
+  if ((alive == 1)); then
+    for p in "${pids[@]}"; do
+      kill -KILL "$p" 2>/dev/null || true
+    done
+  fi
+
+  for p in "${pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+  WPTT_SAOLUU_ACTIVE_PID=""
+  PID_CLOUD_SIZE=""
+}
+
+_wptt_saoluu_release_resources() {
+  if ((WPTT_SAOLUU_SIGNALED == 1)); then
+    _wptt_saoluu_kill_tree "$$"
+    [[ -n "${DB_OUTPUT:-}" && -f "$DB_OUTPUT" ]] && /bin/rm -f -- "$DB_OUTPUT" 2>/dev/null || true
+    [[ -n "${SRC_OUTPUT:-}" && -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT" 2>/dev/null || true
+    if [[ -n "${NAME:-}" && -n "${times:-}" && -d "/usr/local/backup-website/${NAME}" ]]; then
+      local _f=""
+      shopt -s nullglob
+      for _f in "/usr/local/backup-website/${NAME}/${NAME}${times}".*; do
+        /bin/rm -f -- "$_f" 2>/dev/null || true
+      done
+      shopt -u nullglob
+    fi
+  fi
+
+  _wptt_saoluu_rm_safe_tmp "${TEMP_CNF:-}"
+  _wptt_saoluu_rm_safe_tmp "${FILE_TEMP_CLOUD_SIZE:-}"
+  _wptt_saoluu_rm_safe_tmp "${START_TIMESTAMP_FILE:-}"
+  _wptt_saoluu_rm_safe_tmp "${END_TIMESTAMP_FILE:-}"
+  TEMP_CNF=""
+  FILE_TEMP_CLOUD_SIZE=""
+  START_TIMESTAMP_FILE=""
+  END_TIMESTAMP_FILE=""
+
+  if ((WPTT_SAOLUU_LOCK_HELD == 1)); then
+    flock -u 200 2>/dev/null || true
+    exec 200>&- 2>/dev/null || true
+    if [[ -n "${LOCK_FILE:-}" ]]; then
+      /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
+    fi
+    WPTT_SAOLUU_LOCK_HELD=0
+  fi
+}
+
+_wptt_saoluu_on_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_saoluu_release_resources
+  exit "$rc"
+}
+
+_wptt_saoluu_on_signal() {
+  local sig_rc="${1:-143}"
+  trap - EXIT INT TERM HUP
+  WPTT_SAOLUU_SIGNALED=1
+  if ((sig_rc == 130)); then
+    printf '\n\n%bTiến trình sao lưu bị hủy đột ngột bởi người dùng (Ctrl+C)!%b\n' "${C_RED:-}" "${C_RESET:-}"
+  else
+    printf '\n\n%bTiến trình sao lưu nhận tín hiệu dừng (%s), đang dọn dẹp tài nguyên an toàn...%b\n' "${C_RED:-}" "$sig_rc" "${C_RESET:-}" >&2
+  fi
+  _wptt_saoluu_release_resources
+  exit "$sig_rc"
+}
+
+trap '_wptt_saoluu_on_exit' EXIT
+trap '_wptt_saoluu_on_signal 130' INT
+trap '_wptt_saoluu_on_signal 143' TERM HUP
+
+if [[ "$NAME" = "98" ]]; then
   NAME=""
 fi
 
@@ -94,11 +252,13 @@ if [[ -z "$NAME" ]]; then
   fi
 fi
 
-if [[ $NAME = 'Tất cả website' ]]; then
-  if [[ -z $3 ]]; then #doi số 3 không có giá trị auto mới hỏi
+if [[ "$NAME" = 'Tất cả website' ]]; then
+  if [[ -z "${3:-}" ]]; then #doi số 3 không có giá trị auto mới hỏi
     unset ggdriver ggdriver2 checkdathietlap
-    checkdathietlap=$(grep -rnw '/root/.config/rclone/rclone.conf' -e "wptangtoc" >>/dev/null 2>&1 && echo 1)
-    if [[ $checkdathietlap ]]; then
+    ggdriver=""
+    ggdriver2=""
+    checkdathietlap="$(grep -rnw '/root/.config/rclone/rclone.conf' -e "wptangtoc" >/dev/null 2>&1 && printf '1' || true)"
+    if [[ -n "${checkdathietlap:-}" ]]; then
       drive_name="$(get_cloud_name)"
 
       echo "bạn có muốn file backup uploads $drive_name?"
@@ -106,7 +266,7 @@ if [[ $NAME = 'Tất cả website' ]]; then
       ggdriver="n"
       options=("Đồng ý" "Không đồng ý")
       PS3="$prompt"
-      select opt in "${options[@]}"; do
+      select _ in "${options[@]}"; do
         case "$REPLY" in
         1)
           ggdriver="1998"
@@ -133,7 +293,7 @@ if [[ $NAME = 'Tất cả website' ]]; then
         ggdriver2="12345"
         options=("Đồng ý" "Không đồng ý")
         PS3="$prompt"
-        select opt in "${options[@]}"; do
+        select _ in "${options[@]}"; do
           case "$REPLY" in
           1)
             ggdriver2="1998"
@@ -157,34 +317,33 @@ if [[ $NAME = 'Tất cả website' ]]; then
     fi
   fi
 
-  START_TIMESTAMP_FILE=$(mktemp) #khởi tạo file temp để xác định bắt đầu thực thi all
+  START_TIMESTAMP_FILE="$(mktemp -p /etc/wptt/tmp wptt_bk_start_XXXXXX)" #khởi tạo file temp để xác định bắt đầu thực thi all
 
   before_optimize_full_all="$(get_backup_dir_size "/usr/local/backup-website")"
-  if [ "$(ls -A /etc/wptt/vhost | grep -v '^\.\.conf$' | sort -uV)" ]; then
-    for filepath in /etc/wptt/vhost/.*.conf; do
-      [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+  shopt -s nullglob
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
 
-      domain="${filepath##*/}"
-      domain="${domain%.conf}"
-      domain="${domain#.}"
+    domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
 
-      if [[ "$domain" != ?*.?* ]]; then
-        continue
+    if [[ "$domain" != ?*.?* ]]; then
+      continue
+    fi
+    path_html="/usr/local/lsws/$domain/html"
+    if [ "$domain" != "${domain/./}" ] && [ "$domain" != '.' ]; then
+      if [[ -d "$path_html" ]]; then
+        /bin/bash /etc/wptt/backup-restore/wptt-saoluu "$domain" "${ggdriver:-}" "${ggdriver2:-}"
       fi
-      path_html="/usr/local/lsws/$domain/html"
-      i=1
-      if [ "$domain" != "${domain/./}" ] && [ "$domain" != '.' ]; then
-        if [[ -d "$path_html" ]]; then
-          /bin/bash /etc/wptt/backup-restore/wptt-saoluu "$domain" "$ggdriver" "$ggdriver2"
-        fi
-      fi
-    done
-  fi
+    fi
+  done
+  shopt -u nullglob
 
-  check_menu_wptangtoc_active=$1
-  if [[ $check_menu_wptangtoc_active = "98" ]]; then
-    END_TIMESTAMP_FILE=$(mktemp) #kết thúc file temp để xác định những website nào đã được thực thi backup thành công
-    clear
+  check_menu_wptangtoc_active="${1:-}"
+  if [[ "$check_menu_wptangtoc_active" = "98" ]]; then
+    END_TIMESTAMP_FILE="$(mktemp -p /etc/wptt/tmp wptt_bk_end_XXXXXX)" #kết thúc file temp để xác định những website nào đã được thực thi backup thành công
+    [[ -t 1 ]] && clear
     print_border_top
     left_text "Hoàn tất backup Sao lưu tất cả website"
     print_border_mid
@@ -199,7 +358,6 @@ if [[ $NAME = 'Tất cả website' ]]; then
         continue
       fi
       path="/usr/local/lsws/$domain/html"
-      i=1
 
       if [[ -d "$path" ]]; then
         if [[ $ggdriver2 != '1998' ]]; then #xac nhan da xoa tai local thì không phải check điều kiện file đã được khhởi tạo chưa
@@ -271,10 +429,10 @@ if [[ $NAME = 'Tất cả website' ]]; then
     fi
 
     print_border_bot
-    rm -f "${END_TIMESTAMP_FILE:?}"
+    _wptt_saoluu_release_resources
     wptt_quay_ve_menu "${1:-}" 0
   fi
-  rm -f "${START_TIMESTAMP_FILE:?}"
+  _wptt_saoluu_release_resources
   wptt_quay_ve_menu "${1:-}" 0
 fi
 
@@ -282,6 +440,9 @@ fi
 # BẮT ĐẦU CƠ CHẾ LOCKING (CHỐNG ĐỤNG ĐỘ TIẾN TRÌNH BACKUP)
 # ==============================================================================
 if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
+  if [[ ! -d /etc/wptt/tmp ]]; then
+    /bin/mkdir -p -- /etc/wptt/tmp && /bin/chmod 700 -- /etc/wptt/tmp
+  fi
   # 1. Định nghĩa file khóa riêng biệt cho từng domain
   LOCK_FILE="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME}.lock" #ổ khoá riêng biệt của tiến trình
 
@@ -290,6 +451,7 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
 
   # 3. Thử lấy khóa (Non-blocking với -n). Nếu thất bại sẽ chui vào vòng if
   if ! flock -n 200; then
+    exec 200>&- 2>/dev/null || true
     echo ""
     echo "========================================================================="
     _runloi "Lỗi Đụng Độ Tiến Trình"
@@ -300,54 +462,61 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
 
     wptt_quay_ve_menu "${1:-}" 1
   fi
+  WPTT_SAOLUU_LOCK_HELD=1
 fi
 
 # ==============================================================================
 # KẾT THÚC CƠ CHẾ LOCKING
 # ==============================================================================
-# LỚP KHIÊN BẢO VỆ: Bắt sự kiện Ctrl+C để dọn rác và thoát ngay lập tức
-times=$(date +%Hgio\_%d\_%m\_%Y)
-trap 'echo -e "\n\n${C_RED}Tiến trình sao lưu bị hủy đột ngột bởi người dùng (Ctrl+C)!${C_RESET}"; \
-      rm -f /usr/local/backup-website/${NAME:?}/${NAME:?}${times:?}.* 2>/dev/null; \
-      exec 200>&-; \
-      rm -f /etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock 2>/dev/null; \
-      exit 130' SIGINT
+times="$(date +%Hgio_%d_%m_%Y)"
 
-if [[ $2 = '12345' ]] || [[ $2 = '1998' ]]; then
-  ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup="ionice -c 3 nice -n 19"
-else #đây là không auto backup mà chạy trực tiếp trên terminal, không cần hạ thấp ưu tiên
-  ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup=""
+LOW_PRIO_PREFIX=()
+if [[ "${2:-}" = '12345' ]] || [[ "${2:-}" = '1998' ]]; then
+  LOW_PRIO_PREFIX=(ionice -c 3 nice -n 19)
 fi
 
 wptt_logs "INFO" "Sao lưu website $NAME"
 pathcheck="/usr/local/backup-website/$NAME"
-mkdir -p "$pathcheck"
+if ! /bin/mkdir -p -- "$pathcheck" 2>/dev/null; then
+  _runloi "Sao lưu website $NAME"
+  echoDo "Không thể tạo thư mục lưu trữ backup: $pathcheck"
+  _wptt_saoluu_release_resources
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 before_optimize="$(get_backup_dir_size "$pathcheck")"
 
 unset DB_User_web DB_Password_web DB_Name_web dinh_dang_nen_ma_nguon sql_gz
-wptt_load_main_conf
-wptt_load_vhost_conf "$NAME"
-cd /usr/local/lsws/"$NAME"/html || wptt_quay_ve_menu "${1:-}" 1
+wptt_load_main_conf || true
+if ! wptt_load_vhost_conf "$NAME"; then
+  _runloi "Sao lưu website $NAME"
+  echoDo "Không tìm thấy cấu hình website $NAME (/etc/wptt/vhost/.${NAME}.conf)"
+  _wptt_saoluu_release_resources
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+if ! cd "/usr/local/lsws/$NAME/html" 2>/dev/null; then
+  _runloi "Sao lưu website $NAME"
+  echoDo "Không tìm thấy thư mục mã nguồn website /usr/local/lsws/$NAME/html"
+  _wptt_saoluu_release_resources
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 
 #check disk điều kiện xem có đủ năng sao lưu không
-
-if [[ "$dinh_dang_nen_ma_nguon" = '1' ]]; then #nén mã nguồn zstd
+if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
+  # shellcheck source=/dev/null
   . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "/usr/local/backup-website/$NAME/$NAME$times.tar.zst"
-elif [[ "$dinh_dang_nen_ma_nguon" = '2' ]]; then
+elif [[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]]; then
+  # shellcheck source=/dev/null
   . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "/usr/local/backup-website/$NAME/$NAME$times.tar.gz"
 else
+  # shellcheck source=/dev/null
   . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "/usr/local/backup-website/$NAME/$NAME$times.zip"
 fi
 
-if [[ "$dieu_kien_disk" = '0' ]]; then #không đủ điều kiện để sao lưu
-
-  #delete locking, khi nguời dùng không đủ ổ cứng thì cũng delete locking để tránh bị kẹt locking
-  # 1. Báo cho Kernel mở khóa đồng bộ và chờ xác nhận (Synchronous)
-  flock -u 200
-  # 2. Đóng File Descriptor
-  exec 200>&-
-  rm -f "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null
+if [[ "${dieu_kien_disk:-0}" = '0' ]]; then #không đủ điều kiện để sao lưu
+  _runloi "Sao lưu website $NAME"
   echo "Không đủ disk để thực thi backup"
+  wptt_logs "ERROR" "Sao lưu website $NAME thất bại: không đủ dung lượng đĩa/inodes tại $pathcheck"
+  _wptt_saoluu_release_resources
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
@@ -355,26 +524,32 @@ _runing "Sao lưu database website $NAME"
 
 #Nguy cơ Local SQL Injection
 # BỘ KHIÊN CHỐNG LOCAL SQL INJECTION
-
-# 1. Khai báo hàm xử lý lỗi dùng chung ngay tại chỗ
-
-# 2. Thực thi kiểm tra 3 lớp bằng toán tử ngắn mạch (&&)
-[[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
-[[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
-
+[[ ! "${DB_Name_web:-}" =~ ^[a-zA-Z0-9_]+$ ]] && {
+  _wptt_saoluu_release_resources
+  wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "${1:-}"
+}
+[[ ! "${DB_User_web:-}" =~ ^[a-zA-Z0-9_]+$ ]] && {
+  _wptt_saoluu_release_resources
+  wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "${1:-}"
+}
 #end nguy cơ local sql Injection
 
-# 2. Ép mktemp đẻ file tạm trong Boong-ke này (Tên file có đuôi .cnf cho chuẩn)
-password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
-[[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="$DB_Password_web" #không mã hoá trả tuơng thích nguợc
+# 2. Ép mktemp đẻ file tạm trong Boong-ke này (umask 077 -> quyền 600 ngay khi tạo)
+password_database_website_giai_ma="$(wptt_giai_ma "${DB_Password_web:-}" 2>/dev/null || true)"
+[[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="${DB_Password_web:-}" #không mã hoá trả tuơng thích nguợc
 
-TEMP_CNF=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-chmod 600 "$TEMP_CNF" # Chỉ root mới đọc được
+if ! TEMP_CNF="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf 2>/dev/null)"; then
+  _runloi "Sao lưu database website $NAME"
+  wptt_logs "ERROR" "Sao lưu website $NAME thất bại: không thể tạo file tạm cấu hình DB trong /etc/wptt/tmp"
+  _wptt_saoluu_release_resources
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+/bin/chmod 600 -- "$TEMP_CNF" 2>/dev/null || true # Chỉ root mới đọc được
 
 password_cnf_escaped="${password_database_website_giai_ma//\\/\\\\}"
 password_cnf_escaped="${password_cnf_escaped//\"/\\\"}"
 
-cat >"$TEMP_CNF" <<EOF
+if ! cat >"$TEMP_CNF" <<EOF
 [client]
 user=${DB_User_web}
 password="${password_cnf_escaped}"
@@ -388,12 +563,17 @@ quote-names
 max_allowed_packet=1G
 single-transaction
 EOF
-trap "rm -f ${TEMP_CNF}" EXIT
+then
+  _runloi "Sao lưu database website $NAME"
+  wptt_logs "ERROR" "Sao lưu website $NAME thất bại: không thể ghi file tạm $TEMP_CNF (có thể hết đĩa)"
+  _wptt_saoluu_release_resources
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 
 unset password_database_website_giai_ma password_cnf_escaped DB_Password_web #giải biến
 
-RAW_SIZE=$(mariadb --defaults-extra-file="$TEMP_CNF" -N -e "SELECT SUM(data_length) FROM information_schema.TABLES WHERE table_schema='$DB_Name_web'")
-if [[ -z "$RAW_SIZE" || "$RAW_SIZE" == "NULL" ]]; then RAW_SIZE=1024; fi
+RAW_SIZE="$(mariadb --defaults-extra-file="$TEMP_CNF" -N -e "SELECT SUM(data_length) FROM information_schema.TABLES WHERE table_schema='$DB_Name_web'" 200>&- 2>/dev/null || true)"
+if [[ -z "$RAW_SIZE" || "$RAW_SIZE" == "NULL" || ! "$RAW_SIZE" =~ ^[0-9]+$ ]]; then RAW_SIZE=1024; fi
 ADJUSTED_SIZE=$((RAW_SIZE * 95 / 100))
 
 if command -v pv &>/dev/null; then
@@ -404,12 +584,12 @@ fi
 
 echo ""
 # ==================================================================
-# THỰC THI backup dump db
+# THỰC THI backup dump db (chạy trong subshell đóng FD 200 + wait ngắt ngay khi SIGTERM)
 # ==================================================================
 # 1. Gán trước đường dẫn file Output để code gọn gàng, không lặp lại
-if [[ "$sql_gz" = '1' ]]; then
+if [[ "${sql_gz:-}" = '1' ]]; then
   FILE_DB="$NAME$times.sql.gz"
-elif [[ "$sql_gz" = '2' ]]; then
+elif [[ "${sql_gz:-}" = '2' ]]; then
   FILE_DB="$NAME$times.sql.zst"
 else
   FILE_DB="$NAME$times.sql"
@@ -417,27 +597,32 @@ fi
 DB_OUTPUT="/usr/local/backup-website/$NAME/$FILE_DB"
 
 # 2. Thực thi lệnh Dump qua đường ống (Pipeline)
-if [[ "$sql_gz" = '1' ]]; then
-  $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup gzip >"$DB_OUTPUT"
-elif [[ "$sql_gz" = '2' ]]; then
-  $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup zstd >"$DB_OUTPUT"
-else
-  $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup bash -c "$PV_CMD" >"$DB_OUTPUT"
-fi
-
-# 3. BẮT NGAY MÃ LỖI PIPELINE (Nhờ set -o pipefail)
+(
+  set -o pipefail
+  if [[ "${sql_gz:-}" = '1' ]]; then
+    ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} gzip >"$DB_OUTPUT"
+  elif [[ "${sql_gz:-}" = '2' ]]; then
+    ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | bash -c "$PV_CMD" | ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} zstd >"$DB_OUTPUT"
+  else
+    ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false | ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} bash -c "$PV_CMD" >"$DB_OUTPUT"
+  fi
+) 200>&- &
+WPTT_SAOLUU_ACTIVE_PID=$!
+wait "$WPTT_SAOLUU_ACTIVE_PID"
 db_backup_status=$?
+WPTT_SAOLUU_ACTIVE_PID=""
 
 echo -ne "\033[1A\r\033[K"
 echo -ne "\033[1A\r\033[K"
 
-rm -f "$TEMP_CNF" 2>/dev/null
+_wptt_saoluu_rm_safe_tmp "$TEMP_CNF"
+TEMP_CNF=""
 
-# 4. Kiểm tra thành bại bằng Native Bash Exit Code
-if [ $db_backup_status -eq 0 ] && [ -f "$DB_OUTPUT" ]; then
+# 4. Kiểm tra thành bại bằng Native Bash Exit Code + bắt buộc file > 0 byte
+if [ "$db_backup_status" -eq 0 ] && [ -s "$DB_OUTPUT" ]; then
   tuanxacnhandb="1"
   _rundone "Sao lưu database website $NAME"
-  $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup chmod 600 "$DB_OUTPUT" 2>/dev/null
+  ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} /bin/chmod 600 -- "$DB_OUTPUT" 2>/dev/null || true
   sync "$DB_OUTPUT" 2>/dev/null || true
 else
   tuanxacnhandb="0"
@@ -445,7 +630,7 @@ else
   print_border_top
   left_text "${C_RED}Sao lưu database không thành công (Mã lỗi: $db_backup_status).${C_RESET}"
   print_border_bot
-  rm -f "$DB_OUTPUT" 2>/dev/null
+  /bin/rm -f -- "$DB_OUTPUT" 2>/dev/null || true
 fi
 
 _runing "sao lưu mã nguồn website $NAME"
@@ -453,60 +638,80 @@ echo ''
 
 src_backup_status=1 # Đặt mặc định là lỗi
 
-if [[ $dinh_dang_nen_ma_nguon = '1' ]]; then #nén mã nguồn zstd
+if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
   FILE_SRC="$NAME$times.tar.zst"
-  [[ -f /usr/local/backup-website/$NAME/$FILE_SRC ]] && rm -f "/usr/local/backup-website/${NAME:?}/$FILE_SRC"
+  SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
+  [[ -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT"
 
-  cd /usr/local/lsws/"$NAME"/html && ($ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup tar -c \
-    --exclude="./wp-content/ai1wm-backups" \
-    --exclude="./wp-content/cache" \
-    --exclude="./wp-content/updraft" \
-    --exclude="./error_log" \
-    --exclude="./wp-content/debug.log" \
-    --exclude="./wp-content/uploads/backupbuddy_backups" \
-    --exclude="./wp-content/backups-dup-pro" \
-    --exclude="./wp-content/backups-dup-lite" \
-    . || {
-    rc=$?
-    [[ $rc -eq 1 ]] && exit 0
-    exit $rc
-  }) | $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup zstd -3 -o "/usr/local/backup-website/$NAME/$FILE_SRC"
+  (
+    set -o pipefail
+    cd "/usr/local/lsws/$NAME/html" && (${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} tar -c \
+      --exclude="./wp-content/ai1wm-backups" \
+      --exclude="./wp-content/cache" \
+      --exclude="./wp-content/updraft" \
+      --exclude="./error_log" \
+      --exclude="./wp-content/debug.log" \
+      --exclude="./wp-content/uploads/backupbuddy_backups" \
+      --exclude="./wp-content/backups-dup-pro" \
+      --exclude="./wp-content/backups-dup-lite" \
+      . || {
+      rc=$?
+      [[ $rc -eq 1 ]] && exit 0
+      exit $rc
+    }) | ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} zstd -3 -o "$SRC_OUTPUT"
+  ) 200>&- &
+  WPTT_SAOLUU_ACTIVE_PID=$!
+  wait "$WPTT_SAOLUU_ACTIVE_PID"
   src_backup_status=$?
+  WPTT_SAOLUU_ACTIVE_PID=""
 
-elif [[ $dinh_dang_nen_ma_nguon = '2' ]]; then #nén mã nguồn gzip
+elif [[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]]; then #nén mã nguồn gzip
   FILE_SRC="$NAME$times.tar.gz"
-  [[ -f /usr/local/backup-website/$NAME/$FILE_SRC ]] && rm -f "/usr/local/backup-website/${NAME:?}/$FILE_SRC"
+  SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
+  [[ -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT"
 
-  cd /usr/local/lsws/"$NAME"/html && ($ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup tar -c \
-    --exclude="./wp-content/ai1wm-backups" \
-    --exclude="./wp-content/cache" \
-    --exclude="./wp-content/updraft" \
-    --exclude="./error_log" \
-    --exclude="./wp-content/debug.log" \
-    --exclude="./wp-content/uploads/backupbuddy_backups" \
-    --exclude="./wp-content/backups-dup-pro" \
-    --exclude="./wp-content/backups-dup-lite" \
-    . || {
-    rc=$?
-    [[ $rc -eq 1 ]] && exit 0
-    exit $rc
-  }) | $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup gzip >"/usr/local/backup-website/$NAME/$FILE_SRC"
+  (
+    set -o pipefail
+    cd "/usr/local/lsws/$NAME/html" && (${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} tar -c \
+      --exclude="./wp-content/ai1wm-backups" \
+      --exclude="./wp-content/cache" \
+      --exclude="./wp-content/updraft" \
+      --exclude="./error_log" \
+      --exclude="./wp-content/debug.log" \
+      --exclude="./wp-content/uploads/backupbuddy_backups" \
+      --exclude="./wp-content/backups-dup-pro" \
+      --exclude="./wp-content/backups-dup-lite" \
+      . || {
+      rc=$?
+      [[ $rc -eq 1 ]] && exit 0
+      exit $rc
+    }) | ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} gzip >"$SRC_OUTPUT"
+  ) 200>&- &
+  WPTT_SAOLUU_ACTIVE_PID=$!
+  wait "$WPTT_SAOLUU_ACTIVE_PID"
   src_backup_status=$?
+  WPTT_SAOLUU_ACTIVE_PID=""
 
 else #nén mã nguồn zip
   FILE_SRC="$NAME$times.zip"
-  [[ -f /usr/local/backup-website/$NAME/$FILE_SRC ]] && rm -f "/usr/local/backup-website/${NAME:?}/$FILE_SRC"
+  SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
+  [[ -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT"
 
-  cd /usr/local/lsws/"$NAME"/html && $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup zip -r "/usr/local/backup-website/$NAME/$FILE_SRC" \
-    -x "wp-content/ai1wm-backups/*" \
-    -x "wp-content/cache/*" \
-    -x "wp-content/updraft/*" \
-    -x "error_log" \
-    -x "wp-content/debug.log" \
-    -x "wp-content/uploads/backupbuddy_backups/*" \
-    -x "wp-content/backups-dup-pro/*" \
-    -x "wp-content/backups-dup-lite/*" -- .
+  (
+    cd "/usr/local/lsws/$NAME/html" && ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} zip -r "$SRC_OUTPUT" \
+      -x "wp-content/ai1wm-backups/*" \
+      -x "wp-content/cache/*" \
+      -x "wp-content/updraft/*" \
+      -x "error_log" \
+      -x "wp-content/debug.log" \
+      -x "wp-content/uploads/backupbuddy_backups/*" \
+      -x "wp-content/backups-dup-pro/*" \
+      -x "wp-content/backups-dup-lite/*" -- .
+  ) 200>&- &
+  WPTT_SAOLUU_ACTIVE_PID=$!
+  wait "$WPTT_SAOLUU_ACTIVE_PID"
   src_backup_status=$?
+  WPTT_SAOLUU_ACTIVE_PID=""
   # Nếu ZIP trả về 18 (Cảnh báo file bị thay đổi/xóa lúc nén), bản nén có thể
   # bị thiếu dữ liệu. Hệ thống bắt buộc phải ghi nhận đây là trạng thái lỗi
   # để người dùng nắm được tình hình và xử lý thay vì báo thành công giả tạo.
@@ -515,18 +720,18 @@ fi
 echo -ne "\033[1A\r\033[K"
 echo -ne "\033[1A\r\033[K"
 
-if [[ $src_backup_status -eq 0 && -f /usr/local/backup-website/$NAME/$FILE_SRC ]]; then
+if [[ "$src_backup_status" -eq 0 && -s "$SRC_OUTPUT" ]]; then
   _rundone "sao lưu mã nguồn website $NAME"
-  $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup chmod 600 "/usr/local/backup-website/$NAME/$FILE_SRC" 2>/dev/null
-  sync "/usr/local/backup-website/$NAME/$FILE_SRC" 2>/dev/null || true
+  ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} /bin/chmod 600 -- "$SRC_OUTPUT" 2>/dev/null || true
+  sync "$SRC_OUTPUT" 2>/dev/null || true
   tuanxacnhan="1"
 else
   _runloi "sao lưu mã nguồn website $NAME"
   tuanxacnhan="0"
-  rm -f "/usr/local/backup-website/${NAME:?}/$FILE_SRC" 2>/dev/null
+  /bin/rm -f -- "$SRC_OUTPUT" 2>/dev/null || true
 fi
 
-checkdathietlap=$(grep -rnw '/root/.config/rclone/rclone.conf' -e "wptangtoc" >>/dev/null 2>&1 && echo 1)
+checkdathietlap="$(grep -rnw '/root/.config/rclone/rclone.conf' -e "wptangtoc" >/dev/null 2>&1 && printf '1' || true)"
 if [[ "$checkdathietlap" == "1" ]]; then
   if [[ "$tuanxacnhan" == "1" && "$tuanxacnhandb" == "1" ]]; then
     if [[ "$ggdriver" != "1998" ]]; then
@@ -538,7 +743,7 @@ if [[ "$checkdathietlap" == "1" ]]; then
       uploads="n"
       options=("Đồng ý" "Không đồng ý")
       PS3="$prompt"
-      select opt in "${options[@]}"; do
+      select _ in "${options[@]}"; do
         case "$REPLY" in
         1)
           uploads="y"
@@ -643,12 +848,12 @@ if [[ "$checkdathietlap" == "1" ]]; then
 
           if [[ "$ggdriver" == "1998" ]]; then
             # 1. CHẾ ĐỘ AUTO BACKUP (Chạy ngầm, không UI nhưng VẪN CÓ RETRY)
-            $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup rclone copyto "$src_file" "$dest_dir/$fname" "${RCLONE_OPTS[@]}" >/dev/null 2>&1
+            ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} rclone copyto "$src_file" "$dest_dir/$fname" "${RCLONE_OPTS[@]}" >/dev/null 2>&1 200>&-
             local rclone_exit=$?
           else
             # 2. CHẾ ĐỘ THỦ CÔNG (Đồng bộ UI Thanh tiến trình với Download + Bắt lỗi Pipeline)
-            $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup rclone copyto "$src_file" "$dest_dir/$fname" "${RCLONE_OPTS[@]}" \
-              --stats-one-line --stats=1s --log-level INFO 2>&1 | while IFS= read -r line; do
+            ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} rclone copyto "$src_file" "$dest_dir/$fname" "${RCLONE_OPTS[@]}" \
+              --stats-one-line --stats=1s --log-level INFO 2>&1 200>&- | while IFS= read -r line; do
 
               # Bắt và hiển thị lỗi rclone nếu có sự cố API
               if [[ "$line" =~ "ERROR" || "$line" =~ "Fatal error" ]]; then
@@ -713,8 +918,8 @@ if [[ "$checkdathietlap" == "1" ]]; then
         kiem_tra_xem_file_da_uploads="OK"
         _rundone "File backup uploads $drive_name"
 
-        FILE_TEMP_CLOUD_SIZE=$(mktemp -p "/etc/wptt/tmp" wptt_rclone_XXXXXX.cnf)
-        (rclone about wptangtoc: 2>/dev/null >"$FILE_TEMP_CLOUD_SIZE") &
+        FILE_TEMP_CLOUD_SIZE="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_rclone_XXXXXX.cnf)"
+        (rclone about wptangtoc: 2>/dev/null >"$FILE_TEMP_CLOUD_SIZE") 200>&- &
         PID_CLOUD_SIZE=$!
 
       else
@@ -729,7 +934,7 @@ if [[ "$checkdathietlap" == "1" ]]; then
           clearfile="n"
           options=("Đồng ý" "Không đồng ý")
           PS3="$prompt"
-          select opt in "${options[@]}"; do
+          select _ in "${options[@]}"; do
             case "$REPLY" in
             1)
               clearfile="y"
@@ -752,10 +957,10 @@ if [[ "$checkdathietlap" == "1" ]]; then
         fi
       fi
 
-      if [[ -n "${kiem_tra_xem_file_da_uploads:-}" ]] && [[ "$clearfile" = "y" || "$ggdriver2" = "1998" ]]; then
+      if [[ -n "${kiem_tra_xem_file_da_uploads:-}" ]] && [[ "${clearfile:-}" = "y" || "${ggdriver2:-}" = "1998" ]]; then
         _runing "Xoá file backup tại local"
         # TINH GỌN XÓA LOCAL XUỐNG 1 DÒNG DỄ NHÌN
-        $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup rm -f "/usr/local/backup-website/${NAME:?}/$FILE_SRC" "/usr/local/backup-website/${NAME:?}/$FILE_DB"
+        ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} /bin/rm -f -- "/usr/local/backup-website/${NAME:?}/${FILE_SRC:?}" "/usr/local/backup-website/${NAME:?}/${FILE_DB:?}"
         _rundone "Xoá file backup tại local"
       fi
 
@@ -765,12 +970,13 @@ if [[ "$checkdathietlap" == "1" ]]; then
   fi
 fi
 
-clear
+[[ -t 1 ]] && clear
+final_exit_code=0
 if [[ "$tuanxacnhandb" = "1" && "$tuanxacnhan" = "1" ]]; then
 
   echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   center_text "Sao lưu website $NAME thành công"
-  if ! [[ "$clearfile" = "y" || "$ggdriver2" = "1998" ]]; then
+  if ! [[ "${clearfile:-}" = "y" || "${ggdriver2:-}" = "1998" ]]; then
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
     left_text "Thư mục backup  : /usr/local/backup-website/$NAME"
     left_text "Thư mục website : /usr/local/lsws/$NAME/html"
@@ -785,23 +991,29 @@ if [[ "$tuanxacnhandb" = "1" && "$tuanxacnhan" = "1" ]]; then
     echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
   fi
 else
+  final_exit_code=1
+  # Dọn bỏ bản ghép thiếu (nếu 1 trong 2 bước DB/mã nguồn thất bại) để tránh giữ archive/sql dở dang
+  [[ -n "${DB_OUTPUT:-}" && -f "$DB_OUTPUT" ]] && /bin/rm -f -- "$DB_OUTPUT" 2>/dev/null || true
+  [[ -n "${SRC_OUTPUT:-}" && -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT" 2>/dev/null || true
   RED='\033[0;33m'
-  NC='\033[0m'
   echo -e "${RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   left_text "Sao lưu website $NAME không thành công"
   echo -e "${RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 fi
 
-disk=$(df -BG | awk '$NF=="/"{printf "%d/%d\n", $3,$2,$5}')
-disk_dang_dung=$(echo "$disk" | cut -f1 -d '/')
-disk_tong=$(echo "$disk" | cut -f2 -d '/' | cut -f1 -d ' ')
-disk_kha_dung=$(expr "$disk_tong" - "$disk_dang_dung")
+disk="$(df -BG | awk '$NF=="/"{printf "%d/%d\n", $3,$2,$5}')"
+disk_dang_dung="${disk%%/*}"
+disk_tong="${disk#*/}"
+disk_tong="${disk_tong%% *}"
+disk_kha_dung=""
+if [[ "$disk_tong" =~ ^[0-9]+$ && "$disk_dang_dung" =~ ^[0-9]+$ ]]; then
+  disk_kha_dung=$((disk_tong - disk_dang_dung))
+fi
 
 het_disk="2"
-if [[ $disk_kha_dung =~ ^-?[0-9]+$ ]]; then
-  if (("$disk_kha_dung" < "$het_disk")); then
+if [[ "$disk_kha_dung" =~ ^-?[0-9]+$ ]]; then
+  if ((disk_kha_dung < het_disk)); then
     RED='\033[0;33m'
-    NC='\033[0m'
     echo -e "${RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
     left_text "Cảnh báo FULLDISK khi disk ổ cứng còn dưới: 2GB"
     left_text "Disk: $(df -BG | awk '$NF=="/"{printf "%d/%dGB (%s)\n", $3,$2,$5}')"
@@ -810,13 +1022,14 @@ if [[ $disk_kha_dung =~ ^-?[0-9]+$ ]]; then
   fi
 fi
 
-if [[ "$uploads" = "y" ]]; then
+if [[ "${uploads:-}" = "y" ]]; then
   print_border_top
 
   # [UX ĐỈNH CAO] - TRUY VẤN O(1) VỚI QUOTA API BỎ QUA RPLONE SIZE CHẬM CHẠP
-  wait $PID_CLOUD_SIZE 2>/dev/null
-  rclone_about_info=$(cat "$FILE_TEMP_CLOUD_SIZE" 2>/dev/null)
-  rm -f "$FILE_TEMP_CLOUD_SIZE" 2>/dev/null
+  [[ -n "${PID_CLOUD_SIZE:-}" ]] && wait "$PID_CLOUD_SIZE" 2>/dev/null || true
+  rclone_about_info="$(cat "$FILE_TEMP_CLOUD_SIZE" 2>/dev/null || true)"
+  _wptt_saoluu_rm_safe_tmp "${FILE_TEMP_CLOUD_SIZE:-}"
+  FILE_TEMP_CLOUD_SIZE=""
 
   if echo "$rclone_about_info" | grep -q "Used:"; then
     # === XỬ LÝ CHO GOOGLE DRIVE / ONEDRIVE ===
@@ -825,7 +1038,7 @@ if [[ "$uploads" = "y" ]]; then
     drive_free=$(echo "$rclone_about_info" | awk '/^Free:/{print $2" "$3}')
   else
     # === XỬ LÝ CHO S3 STORAGE (Không có about, dùng rclone size) ===
-    rclone_size_info=$(rclone size "wptangtoc:$CLOUD_DIR" 2>/dev/null)
+    rclone_size_info=$(rclone size "wptangtoc:$CLOUD_DIR" 2>/dev/null || true)
 
     # Bóc tách "33.000 GiB" từ dòng "Total size: 33.000 GiB (35438709360 Byte)"
     s3_used_size=$(echo "$rclone_size_info" | awk '/Total size:/{print $3" "$4}')
@@ -844,9 +1057,9 @@ if [[ "$uploads" = "y" ]]; then
   fi
 
   # Fallback an toàn nếu cả 2 phương thức đều lỗi (VD: Rớt mạng, Token lỗi)
-  [[ -z "$drive_total" ]] && drive_total="Không xác định"
-  [[ -z "$drive_used" ]] && drive_used="Không xác định"
-  [[ -z "$drive_free" ]] && drive_free="Không xác định"
+  [[ -z "${drive_total:-}" ]] && drive_total="Không xác định"
+  [[ -z "${drive_used:-}" ]] && drive_used="Không xác định"
+  [[ -z "${drive_free:-}" ]] && drive_free="Không xác định"
 
   # In ra giao diện
   left_text "Thống kê không gian lưu trữ $drive_name sau sao lưu:"
@@ -857,15 +1070,6 @@ if [[ "$uploads" = "y" ]]; then
   print_border_bot
 fi
 
-#xóa temp không đồng bộ rclone kiểm tra dung lượng rclone của người dùng
-if [[ -n "$FILE_TEMP_CLOUD_SIZE" && -f "$FILE_TEMP_CLOUD_SIZE" ]]; then
-  rm -f "${FILE_TEMP_CLOUD_SIZE:?}" 2>/dev/null
-fi
+_wptt_saoluu_release_resources
 
-# 1. Báo cho Kernel mở khóa đồng bộ và chờ xác nhận (Synchronous)
-flock -u 200
-# 2. Đóng File Descriptor
-exec 200>&-
-rm -f -- "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null
-
-wptt_quay_ve_menu "${1:-}" 0
+wptt_quay_ve_menu "${1:-}" "$final_exit_code"

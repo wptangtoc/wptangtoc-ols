@@ -4,11 +4,11 @@
 # @website: https://wptangtoc.com
 # @since: 2026
 
-backup_dir="$1"
-zip_file="$2"
+backup_dir="${1:-}"
+zip_file="${2:-}"
 min_free_space_gb=1
-min_free_inodes=5000   # Yêu cầu trống tối thiểu 5000 Inodes để hệ thống thở
-compression_ratio=0.75 # Ước tính dựa trên nén mặc định của zip
+min_free_space_bytes=$((min_free_space_gb * 1024 * 1024 * 1024))
+min_free_inodes=5000 # Yêu cầu trống tối thiểu 5000 Inodes để hệ thống thở
 
 # Thư mục cần loại trừ (Xóa phần tử bị trùng lặp cho gọn)
 exclude_dirs=(
@@ -26,6 +26,7 @@ exclude_dirs=(
 # --- Hàm ---
 dir_size() {
   local dir="$1"
+  local i=0
   local find_args=() # Sử dụng mảng để chứa đối số thay vì dùng chuỗi
 
   # Xây dựng mảng đối số một cách an toàn và tường minh
@@ -47,7 +48,9 @@ dir_size() {
 }
 
 bytes_to_gb() {
-  echo "scale=2; $1 / 1024 / 1024 / 1024" | bc
+  local bytes="${1:-0}"
+  [[ "$bytes" =~ ^-?[0-9]+$ ]] || bytes=0
+  awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1073741824 }'
 }
 
 # --- Kiểm tra đầu vào ---
@@ -74,36 +77,41 @@ if [ "$output_dir" = "." ]; then
 fi
 
 # Quét Dung lượng (Disk Space) và Số lượng file (Inodes) bằng cờ -P (POSIX)
-free_space_bytes=$(df -P -B1 "$output_dir" | awk 'NR==2 {print $4}')
+free_space_bytes=$(df -P -B1 "$output_dir" 2>/dev/null | awk 'NR==2 {print $4}')
+[[ "$free_space_bytes" =~ ^[0-9]+$ ]] || free_space_bytes=0
 free_space_gb=$(bytes_to_gb "$free_space_bytes")
-free_inodes=$(df -iP "$output_dir" | awk 'NR==2 {print $4}')
+free_inodes=$(df -iP "$output_dir" 2>/dev/null | awk 'NR==2 {print $4}')
+required_space_bytes=$((estimated_zip_size_bytes + min_free_space_bytes))
 
 # --- So sánh và thông báo ---
 # LỚP KHIÊN 1: Kiểm tra cạn kiệt Inodes
 if [[ "$free_inodes" =~ ^[0-9]+$ ]] && (( free_inodes < min_free_inodes )); then
+  # shellcheck disable=SC2034 # Biến kết quả được script cha (wptt-saoluu) đọc sau khi source
   dieu_kien_disk='0'
-  . /etc/wptt/echo-color 2>/dev/null
-  echo -e "${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_BOLD_WHITE}CẢNH BÁO: HỆ THỐNG CẠN KIỆT INODES (SỐ LƯỢNG FILE)${C_RESET}"
-  echo -e "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  declare -F center_text >/dev/null 2>&1 || . /etc/wptt/echo-color 2>/dev/null || true
+  echo -e "${C_RED:-}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET:-}"
+  center_text "${C_BOLD_WHITE:-}CẢNH BÁO: HỆ THỐNG CẠN KIỆT INODES (SỐ LƯỢNG FILE)${C_RESET:-}"
+  echo -e "${C_RED:-}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET:-}"
   left_text "  - Inodes trống hiện tại: $free_inodes"
   left_text "  - Tối thiểu giữ lại an toàn: $min_free_inodes"
   left_text "  - Gợi ý: Hãy xóa bớt các file rác nhỏ (cache/session/log) để trống hệ thống!"
-  echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+  echo -e "${C_RED:-}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET:-}"
 
-# LỚP KHIÊN 2: Kiểm tra dung lượng lưu trữ Disk Space
-elif (($(echo "$free_space_gb >= ($estimated_zip_size_gb + $min_free_space_gb)" | bc -l))); then
+# LỚP KHIÊN 2: Kiểm tra dung lượng lưu trữ Disk Space (chính xác từng byte, không lệ thuộc bc)
+elif (( free_space_bytes >= required_space_bytes )); then
+  # shellcheck disable=SC2034 # Biến kết quả được script cha (wptt-saoluu) đọc sau khi source
   dieu_kien_disk='1'
 else
+  # shellcheck disable=SC2034 # Biến kết quả được script cha (wptt-saoluu) đọc sau khi source
   dieu_kien_disk='0'
-  . /etc/wptt/echo-color 2>/dev/null
-  echo -e "${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  center_text "${C_BOLD_WHITE}KHÔNG ĐỦ DUNG LƯỢNG Ổ CỨNG DISK ĐỂ BACKUP${C_RESET}"
-  echo -e "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  declare -F center_text >/dev/null 2>&1 || . /etc/wptt/echo-color 2>/dev/null || true
+  echo -e "${C_RED:-}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET:-}"
+  center_text "${C_BOLD_WHITE:-}KHÔNG ĐỦ DUNG LƯỢNG Ổ CỨNG DISK ĐỂ BACKUP${C_RESET:-}"
+  echo -e "${C_RED:-}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET:-}"
   left_text "  - Thư mục (đã loại trừ cache): $(bytes_to_gb "$dir_size_bytes") GB"
   left_text "  - Ước tính dung lượng nén: $estimated_zip_size_gb GB"
   left_text "  - Ổ cứng trống hiện tại: $free_space_gb GB"
   left_text "  - Tối thiểu giữ lại an toàn: $min_free_space_gb GB"
-  left_text "  - Cần giải phóng thêm: $(bytes_to_gb "$((estimated_zip_size_bytes + (min_free_space_gb * 1024 * 1024 * 1024) - free_space_bytes))") GB"
-  echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+  left_text "  - Cần giải phóng thêm: $(bytes_to_gb "$((required_space_bytes - free_space_bytes))") GB"
+  echo -e "${C_RED:-}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET:-}"
 fi
