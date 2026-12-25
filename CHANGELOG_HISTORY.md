@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.5.1.9
+
+## WPTangToc OLS 8.5.1.9
+
+### 🛠️ Tối ưu hệ thống
+- **Tương thích LSCache trên OpenLiteSpeed 1.9.6+:** Chuẩn hóa quyền truy cập và cơ chế quản lý thư mục lưu trữ cache, giúp LSCache hoạt động ổn định, tránh lỗi ghi và làm sạch bộ nhớ đệm khi chạy trên OpenLiteSpeed 1.9.6 trở lên.
+- **Nâng cao độ ổn định hệ thống:** Tăng cường các tinh chỉnh vận hành giúp máy chủ hoạt động mượt mà, tin cậy hơn và hạn chế lỗi phát sinh trong quá trình quản trị.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.8
 
 ## WPTangToc OLS 8.5.1.8
