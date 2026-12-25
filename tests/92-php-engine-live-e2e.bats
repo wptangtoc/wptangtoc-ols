@@ -13,6 +13,7 @@
 #   4. Real OPcache Auto-Tune + HTTP Runtime (0-write idempotent & xác minh OPcache HTTP)
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 setup() {
@@ -260,12 +261,12 @@ _live_assert_lsws_active() {
   local dom_b="e2e-php-b.test"
   local d
   for d in "$dom_a" "$dom_b"; do
-    [[ -f "/etc/wptt/vhost/.${d}.conf" ]] && WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null >/dev/null 2>&1 3>&- || true
+    [[ -f "/etc/wptt/vhost/.${d}.conf" ]] && wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
   done
 
   # 1. Tạo 2 website thật & đặt probe.php trả về PHP_VERSION|opcache.enable
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_a" </dev/null >/dev/null 2>&1 3>&-
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_b" </dev/null >/dev/null 2>&1 3>&-
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_a" </dev/null
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_b" </dev/null
 
   local probe_code='<?php echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION . "|" . (int)ini_get("opcache.enable");'
   _live_write_php_probe "$dom_a" "probe.php" "$probe_code"
@@ -282,7 +283,7 @@ _live_assert_lsws_active() {
   php_idx_def="$(_live_find_repo_php_menu_index "PHP ${def_dot}")"
 
   if [[ -n "$idx_a" && -n "$php_idx_alt" && -n "$php_idx_def" ]]; then
-    run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-domain-php 3>&-" <<<"$(printf '%s\n%s\n' "$idx_a" "$php_idx_alt")"
+    run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-domain-php <<<"$(printf '%s\n%s\n' "$idx_a" "$php_idx_alt")"
     sw_rc="$status"
     if [[ "$sw_rc" -eq 0 ]]; then
       _live_http_get_expect "$dom_a" "/probe.php" "${alt_dot}|1" 15 && ok_sw_a=1
@@ -292,7 +293,7 @@ _live_assert_lsws_active() {
     fi
 
     # 3. Đổi dom_a ngược về PHP mặc định (def_dot)
-    run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-domain-php 3>&-" <<<"$(printf '%s\n%s\n' "$idx_a" "$php_idx_def")"
+    run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-domain-php <<<"$(printf '%s\n%s\n' "$idx_a" "$php_idx_def")"
     back_rc="$status"
     if [[ "$back_rc" -eq 0 ]]; then
       _live_http_get_expect "$dom_a" "/probe.php" "${def_dot}|1" 15 && ok_back_a=1
@@ -300,8 +301,8 @@ _live_assert_lsws_active() {
   fi
 
   # Dọn sạch 2 website test trước khi assert
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_a" </dev/null >/dev/null 2>&1 3>&- || true
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_b" </dev/null >/dev/null 2>&1 3>&- || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_a" </dev/null || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_b" </dev/null || true
 
   [ "$ok_init_a" -eq 1 ]
   [ "$ok_init_b" -eq 1 ]
@@ -329,11 +330,11 @@ _live_assert_lsws_active() {
   local dom_b="e2e-all-b.test"
   local d
   for d in "$dom_a" "$dom_b"; do
-    [[ -f "/etc/wptt/vhost/.${d}.conf" ]] && WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null >/dev/null 2>&1 3>&- || true
+    [[ -f "/etc/wptt/vhost/.${d}.conf" ]] && wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
   done
 
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_a" </dev/null >/dev/null 2>&1 3>&-
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_b" </dev/null >/dev/null 2>&1 3>&-
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_a" </dev/null
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$dom_b" </dev/null
 
   local probe_code='<?php echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION . "|" . (int)ini_get("opcache.enable");'
   _live_write_php_probe "$dom_a" "probe.php" "$probe_code"
@@ -347,7 +348,7 @@ _live_assert_lsws_active() {
 
   # 1. Đổi TOÀN SERVER sang alt_dot (VD: PHP 8.3)
   local sw_all_rc=1 cli_alt="" conf_alt="" ok_alt_a=0 ok_alt_b=0
-  run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-php-version-all-server 3>&-" <<<"${php_idx_alt}"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-php-version-all-server <<<"${php_idx_alt}"
   sw_all_rc="$status"
   if [[ "$sw_all_rc" -eq 0 ]]; then
     cli_alt="$(/usr/bin/php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)"
@@ -358,7 +359,7 @@ _live_assert_lsws_active() {
 
   # 2. Luôn hoàn nguyên TOÀN SERVER về bản gốc (def_dot)
   local back_all_rc=1 cli_back="" conf_back="" ok_back_a=0 ok_back_b=0
-  run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-php-version-all-server 3>&-" <<<"${php_idx_def}"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/wptt-php-version-all-server <<<"${php_idx_def}"
   back_all_rc="$status"
   if [[ "$back_all_rc" -eq 0 ]]; then
     cli_back="$(/usr/bin/php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)"
@@ -367,8 +368,8 @@ _live_assert_lsws_active() {
     _live_http_get_expect "$dom_b" "/probe.php" "${def_dot}|1" 15 && ok_back_b=1
   fi
 
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_a" </dev/null >/dev/null 2>&1 3>&- || true
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_b" </dev/null >/dev/null 2>&1 3>&- || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_a" </dev/null || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$dom_b" </dev/null || true
 
   [ "$sw_all_rc" -eq 0 ]
   [ "$cli_alt" = "$alt_dot" ]
@@ -460,7 +461,7 @@ _live_assert_lsws_active() {
   [ -n "$ext_name" ]
 
   # 1. Cài đặt THẬT extension qua /etc/wptt/php/php-extension-them
-  run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-them 3>&-" <<<"$(printf '%s\n%s\n' "$php_idx" "$ext_add_idx")"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-them <<<"$(printf '%s\n%s\n' "$php_idx" "$ext_add_idx")"
   wptt_assert_status 0
   _live_pkg_is_installed "${target_lsphp}-${ext_name}"
   "$target_php" -m | grep -iq "^${ext_name}$"
@@ -489,17 +490,17 @@ _live_assert_lsws_active() {
   [ "$ext_del_idx" -gt 0 ]
 
   if (( opcache_idx > 0 )); then
-    run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-xoa 3>&-" <<<"$(printf '%s\n%s\n' "$php_idx" "$opcache_idx")"
+    run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-xoa <<<"$(printf '%s\n%s\n' "$php_idx" "$opcache_idx")"
     [ "$status" -ne 0 ]
     wptt_assert_output_contains "không thể xóa opcache"
     _live_pkg_is_installed "${target_lsphp}-opcache"
   fi
 
   # 3. Gỡ bỏ THẬT extension vừa cài qua /etc/wptt/php/php-extension-xoa
-  run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-xoa 3>&-" <<<"$(printf '%s\n%s\n' "$php_idx" "$ext_del_idx")"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-xoa <<<"$(printf '%s\n%s\n' "$php_idx" "$ext_del_idx")"
   wptt_assert_status 0
-  ! _live_pkg_is_installed "${target_lsphp}-${ext_name}"
-  ! "$target_php" -m | grep -iq "^${ext_name}$"
+  run ! _live_pkg_is_installed "${target_lsphp}-${ext_name}"
+  run ! bash -c '"$1" -m | grep -iq "^${2}$"' _ "$target_php" "$ext_name"
 
   # 4. Xác minh PHP sạch 0 Warning và OpenLiteSpeed vẫn active
   run "$target_php" -i
@@ -515,11 +516,11 @@ _live_assert_lsws_active() {
 # ==============================================================================
 @test "4. [Live E2E — Real OPcache Auto-Tune + HTTP Runtime] Chạy thật opcache-optimize-tune (0-write idempotent) và xác minh thông số OPcache trên HTTP" {
   local test_domain="e2e-opcache.test"
-  [[ -f "/etc/wptt/vhost/.${test_domain}.conf" ]] && WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null >/dev/null 2>&1 3>&- || true
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$test_domain" </dev/null >/dev/null 2>&1 3>&-
+  [[ -f "/etc/wptt/vhost/.${test_domain}.conf" ]] && wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$test_domain" </dev/null
 
   # 1. Chạy thật opcache-optimize-tune (có reload OLS)
-  run bash -c "WPTT_RELOAD_SYNC=1 bash /etc/wptt/cache/opcache-optimize-tune 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash /etc/wptt/cache/opcache-optimize-tune </dev/null
   local tune_rc="$status"
 
   # 2. Xác minh tính lũy đẳng 0-write khi chạy lại lần 2 (--no-reload)
@@ -531,7 +532,7 @@ _live_assert_lsws_active() {
     ini_f="${real_inis[0]}"
     m_before="$(stat -c '%Y' "$ini_f")"
     i_before="$(stat -c '%i' "$ini_f")"
-    bash /etc/wptt/cache/opcache-optimize-tune --no-reload 3>&-
+    wptt_run_detached bash /etc/wptt/cache/opcache-optimize-tune --no-reload </dev/null
     m_after="$(stat -c '%Y' "$ini_f")"
     i_after="$(stat -c '%i' "$ini_f")"
     [[ "$m_before" == "$m_after" && "$i_before" == "$i_after" ]] || idempotent_ok=0
@@ -564,7 +565,7 @@ _live_assert_lsws_active() {
   shopt -u nullglob
 
   # Dọn sạch website probe trước khi assert
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null >/dev/null 2>&1 3>&- || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null || true
 
   [ "$tune_rc" -eq 0 ]
   [ "$ini_checked" -eq 1 ]

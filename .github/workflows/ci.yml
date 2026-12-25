@@ -16,6 +16,15 @@ on:
           - full
           - standard
           - fast-only
+      bats_jobs:
+        description: "Số luồng BATS song song nội bộ mỗi VM (Pha 1 opt-in)"
+        required: false
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
   schedule:
     - cron: "17 18 * * 0"  # 01:17 sáng Thứ Hai hàng tuần giờ VN (UTC+7)
 
@@ -557,7 +566,7 @@ jobs:
           retention-days: 14
 
   # ============================================================
-  # JOB 3: INTEGRATION TESTS UBUNTU (PR/PUSH: x86 | FULL: x86 + ARM)
+  # JOB 3: INTEGRATION TESTS UBUNTU (1 VM/OS • PARALLEL BATS NỘI BỘ)
   # ============================================================
   integration-tests-ubuntu:
     name: Test Install Ubuntu (${{ matrix.os }})
@@ -573,7 +582,7 @@ jobs:
             && '["ubuntu-24.04", "ubuntu-26.04", "ubuntu-24.04-arm", "ubuntu-26.04-arm"]'
             || '["ubuntu-24.04", "ubuntu-26.04"]'
           ) }}
-    timeout-minutes: 150
+    timeout-minutes: 75
     steps:
       - name: 📥 Tải mã nguồn test
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
@@ -719,7 +728,7 @@ jobs:
           chmod +x /tmp/wptangtoc-ols-ubuntu
           (
             cd /tmp
-            run_detached_pipe sudo timeout --preserve-status -k 60s 85m \
+            run_detached_pipe sudo timeout --preserve-status -k 60s 30m \
               env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
               eatmydata bash /tmp/wptangtoc-ols-ubuntu --auto
           )
@@ -750,7 +759,7 @@ jobs:
             printf '8.5.0\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
           fi
 
-          run_detached_pipe sudo timeout --preserve-status -k 30s 15m \
+          run_detached_pipe sudo timeout --preserve-status -k 30s 10m \
             env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
             eatmydata bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com
 
@@ -814,22 +823,26 @@ jobs:
           EOF
           sudo chmod +x /usr/local/bin/ionice /usr/local/bin/nice
 
-      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)
+      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ubuntu ${{ matrix.os }})
         shell: bash
         run: |
           chmod +x ./tests/ci-run-tier2-bats.sh
+          TAG="${{ matrix.os }}"
+          BATS_JOBS="${{ inputs.bats_jobs || '2' }}"
           bash ./tests/ci-run-tier2-bats.sh \
             --sudo \
-            --log "bats-test-${{ matrix.os }}.log" \
-            --summary "bats-test-${{ matrix.os }}.summary.md" \
+            --jobs "$BATS_JOBS" \
+            --log "bats-test-${TAG}.log" \
+            --summary "bats-test-${TAG}.summary.md" \
             --label "Ubuntu (${{ matrix.os }})"
 
       - name: 🩺 Thu thập Chẩn đoán Dịch vụ & Sao lưu Log
         if: always()
         shell: bash
         run: |
-          sudo cp /var/log/wptangtoc-install.log "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || true
-          DIAG_FILE="./diagnostics-${{ matrix.os }}.log"
+          TAG="${{ matrix.os }}"
+          sudo cp /var/log/wptangtoc-install.log "./wptangtoc-install-${TAG}.log" 2>/dev/null || true
+          DIAG_FILE="./diagnostics-${TAG}.log"
           {
             echo "=== TÀI NGUYÊN HỆ THỐNG (DISK / INODE / RAM) ==="
             df -h 2>/dev/null || true
@@ -845,19 +858,20 @@ jobs:
             echo "=== 80 DÒNG CUỐI /var/log/wptangtoc-ols.log ==="
             sudo tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
           } > "$DIAG_FILE"
-          sudo chown "$USER:$USER" "./wptangtoc-install-${{ matrix.os }}.log" "$DIAG_FILE" 2>/dev/null || true
+          sudo chown "$USER:$USER" "./wptangtoc-install-${TAG}.log" "$DIAG_FILE" 2>/dev/null || true
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
         if: always()
         shell: bash
         run: |
           set -Eeuo pipefail
+          TAG="${{ matrix.os }}"
           shopt -s nullglob
           for LOG in \
-            "./wptangtoc-install-${{ matrix.os }}.log" \
-            "./bats-test-${{ matrix.os }}.log" \
-            "./bats-test-${{ matrix.os }}.summary.md" \
-            "./diagnostics-${{ matrix.os }}.log"; do
+            "./wptangtoc-install-${TAG}.log" \
+            "./bats-test-${TAG}.log" \
+            "./bats-test-${TAG}.summary.md" \
+            "./diagnostics-${TAG}.log"; do
             [[ -f "$LOG" ]] || continue
             sudo sed -i -E \
               -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
@@ -874,7 +888,8 @@ jobs:
         if: always()
         shell: bash
         run: |
-          sfile="./bats-test-${{ matrix.os }}.summary.md"
+          TAG="${{ matrix.os }}"
+          sfile="./bats-test-${TAG}.summary.md"
           if [[ -s "$sfile" ]]; then
             cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -883,15 +898,16 @@ jobs:
         if: ${{ failure() }}
         shell: bash
         run: |
-          if [[ -s "./bats-test-${{ matrix.os }}.log" ]]; then
+          TAG="${{ matrix.os }}"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
             echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
-            grep -n -C 3 '^not ok' "./bats-test-${{ matrix.os }}.log" || true
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
           fi
-          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${{ matrix.os }}.log)"
-          cat "./diagnostics-${{ matrix.os }}.log" 2>/dev/null || true
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
           echo "::endgroup::"
-          echo "::group::📜 150 dòng cuối wptangtoc-install-${{ matrix.os }}.log"
-          tail -n 150 "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || echo "Không có log cài đặt"
+          echo "::group::📜 150 dòng cuối wptangtoc-install-${TAG}.log"
+          tail -n 150 "./wptangtoc-install-${TAG}.log" 2>/dev/null || echo "Không có log cài đặt"
           echo "::endgroup::"
 
       - name: 📤 Upload Artifacts (Logs Ubuntu)
@@ -907,23 +923,23 @@ jobs:
           retention-days: 7
 
   # ============================================================
-  # JOB 4: INSTALLATION TESTS ALMALINUX (HỢP NHẤT x86_64 & ARM64)
+  # JOB 4: INSTALLATION TESTS ALMALINUX (1 VM/OS • PARALLEL BATS)
   # ============================================================
   install-tests-almalinux:
-    name: Test Install AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})
+    name: Test Install AlmaLinux ${{ matrix.target.release }} (${{ matrix.target.arch }})
     needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
     if: needs.code-quality.outputs.run_heavy_tests == 'true'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include: >-
+        target: >-
           ${{ fromJSON(
             (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope != 'standard'))
             && '[{"release":"9","arch":"x86_64","runner":"ubuntu-24.04"},{"release":"9","arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
             || '[{"release":"9","arch":"x86_64","runner":"ubuntu-24.04"}]'
           ) }}
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - name: 📥 Tải mã nguồn
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
@@ -933,18 +949,19 @@ jobs:
       - name: 🚀 Khởi chạy Máy ảo KVM AlmaLinux & Test
         uses: vmactions/almalinux-vm@70b3961b55cb7b3147caec27ef60600a898c0094
         with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
+          release: ${{ matrix.target.release }}
+          arch: ${{ matrix.target.arch }}
           cpu: 4
           mem: 8192
           usesh: true
           run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (AlmaLinux ${{ matrix.release }} ${{ matrix.arch }})"
+            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (AlmaLinux ${{ matrix.target.release }} ${{ matrix.target.arch }})"
             export TERM=xterm
             export CI=true
             export GITHUB_ACTIONS=true
 
-            TAG="alma${{ matrix.release }}-${{ matrix.arch }}"
+            TAG="alma${{ matrix.target.release }}-${{ matrix.target.arch }}"
+            BATS_JOBS="${{ inputs.bats_jobs || '2' }}"
             LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
             LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
             LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
@@ -1048,17 +1065,17 @@ jobs:
             fi
 
             CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
             if [ ! -f "$INSTALLER_SRC" ]; then
               echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
               exit 1
             fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
             (
               cd /tmp
-              timeout --preserve-status -k 60s 100m \
-                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+              timeout --preserve-status -k 60s 35m \
+                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}" --auto </dev/null
             )
 
             CURRENT_STEP="sync-commit-code"
@@ -1091,7 +1108,7 @@ jobs:
 
             CURRENT_STEP="change-main-domain"
             echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            timeout --preserve-status -k 30s 15m \
+            timeout --preserve-status -k 30s 10m \
               bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
 
             CURRENT_STEP="stub-menus-post"
@@ -1099,12 +1116,13 @@ jobs:
             echo "::endgroup::"
 
             CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (AlmaLinux ${{ matrix.target.release }} ${{ matrix.target.arch }})"
             chmod +x ./tests/ci-run-tier2-bats.sh
             bash ./tests/ci-run-tier2-bats.sh \
+              --jobs "$BATS_JOBS" \
               --log "$LOG_BATS" \
               --summary "${LOG_BATS%.log}.summary.md" \
-              --label "AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})"
+              --label "AlmaLinux ${{ matrix.target.release }} (${{ matrix.target.arch }})"
             echo "::endgroup::"
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
@@ -1141,7 +1159,7 @@ jobs:
         if: ${{ failure() }}
         shell: bash
         run: |
-          TAG="alma${{ matrix.release }}-${{ matrix.arch }}"
+          TAG="alma${{ matrix.target.release }}-${{ matrix.target.arch }}"
           if [[ -s "./bats-test-${TAG}.log" ]]; then
             echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
             grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
@@ -1157,7 +1175,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: logs-almalinux-${{ matrix.release }}-${{ matrix.arch }}
+          name: logs-almalinux-${{ matrix.target.release }}-${{ matrix.target.arch }}
           path: |
             wptangtoc-install-alma*.log
             bats-test-alma*.log
@@ -1166,19 +1184,19 @@ jobs:
           retention-days: 7
 
   # ============================================================
-  # JOB 5: INSTALLATION TESTS ROCKY LINUX (TUẦN / CHẾ ĐỘ FULL)
+  # JOB 5: INSTALLATION TESTS ROCKY LINUX (1 VM/OS • PARALLEL BATS)
   # ============================================================
   install-tests-rockylinux:
-    name: Test Install Rocky Linux (${{ matrix.label }})
+    name: Test Install Rocky Linux (${{ matrix.target.label }})
     needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
     if: >-
       needs.code-quality.outputs.run_heavy_tests == 'true' &&
       (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope == 'full'))
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        target:
           - release: '9'
             arch: x86_64
             runner: ubuntu-24.04
@@ -1191,7 +1209,7 @@ jobs:
             arch: aarch64
             runner: ubuntu-24.04-arm
             label: '9-aarch64'
-    timeout-minutes: 160
+    timeout-minutes: 90
     steps:
       - name: 📥 Tải mã nguồn
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
@@ -1201,18 +1219,19 @@ jobs:
       - name: 🚀 Khởi chạy Máy ảo Rocky Linux & Test
         uses: vmactions/rockylinux-vm@6d7fc4bb22b1e201a913e36480c2905b2bb4e171
         with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
+          release: ${{ matrix.target.release }}
+          arch: ${{ matrix.target.arch }}
           cpu: 4
           mem: 8192
           usesh: true
           run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Rocky Linux ${{ matrix.release }} ${{ matrix.arch }})"
+            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Rocky Linux ${{ matrix.target.release }} ${{ matrix.target.arch }})"
             export TERM=xterm
             export CI=true
             export GITHUB_ACTIONS=true
 
-            TAG="rocky${{ matrix.release }}-${{ matrix.arch }}"
+            TAG="rocky${{ matrix.target.release }}-${{ matrix.target.arch }}"
+            BATS_JOBS="${{ inputs.bats_jobs || '2' }}"
             LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
             LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
             LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
@@ -1316,17 +1335,17 @@ jobs:
             fi
 
             CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
             if [ ! -f "$INSTALLER_SRC" ]; then
               echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
               exit 1
             fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
             (
               cd /tmp
-              timeout --preserve-status -k 60s 95m \
-                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+              timeout --preserve-status -k 60s 35m \
+                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}" --auto </dev/null
             )
 
             CURRENT_STEP="sync-commit-code"
@@ -1359,7 +1378,7 @@ jobs:
 
             CURRENT_STEP="change-main-domain"
             echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            timeout --preserve-status -k 30s 15m \
+            timeout --preserve-status -k 30s 10m \
               bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
 
             CURRENT_STEP="stub-menus-post"
@@ -1367,12 +1386,13 @@ jobs:
             echo "::endgroup::"
 
             CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Rocky Linux ${{ matrix.target.release }} ${{ matrix.target.arch }})"
             chmod +x ./tests/ci-run-tier2-bats.sh
             bash ./tests/ci-run-tier2-bats.sh \
+              --jobs "$BATS_JOBS" \
               --log "$LOG_BATS" \
               --summary "${LOG_BATS%.log}.summary.md" \
-              --label "Rocky Linux ${{ matrix.release }} (${{ matrix.arch }})"
+              --label "Rocky Linux ${{ matrix.target.release }} (${{ matrix.target.arch }})"
             echo "::endgroup::"
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
@@ -1409,7 +1429,7 @@ jobs:
         if: ${{ failure() }}
         shell: bash
         run: |
-          TAG="rocky${{ matrix.release }}-${{ matrix.arch }}"
+          TAG="rocky${{ matrix.target.release }}-${{ matrix.target.arch }}"
           if [[ -s "./bats-test-${TAG}.log" ]]; then
             echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
             grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
@@ -1425,7 +1445,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: logs-rockylinux-${{ matrix.release }}-${{ matrix.arch }}
+          name: logs-rockylinux-${{ matrix.target.release }}-${{ matrix.target.arch }}
           path: |
             wptangtoc-install-rocky*.log
             bats-test-rocky*.log
@@ -1483,9 +1503,9 @@ jobs:
             printf '| 3. Quét Secret (Gitleaks) & Vệ sinh Repo | **%s** |\n' "$(badge "$R_SEC")"
             printf '| 4. Quét Lỗ hổng CVE (Trivy) | **%s** |\n' "$(badge "$R_CVE")"
             printf '| 5. Quét Bảo mật SAST (Semgrep Bash) | **%s** |\n' "$(badge "$R_SEMGREP")"
-            printf '| 6. Tier 2 Integration Ubuntu | **%s** |\n' "$(badge "$R_UBUNTU")"
-            printf '| 7. Tier 2 KVM AlmaLinux | **%s** |\n' "$(badge "$R_ALMA")"
-            printf '| 8. Tier 2 KVM Rocky Linux | **%s** |\n' "$(badge "$R_ROCKY")"
+            printf '| 6. Tier 2 Integration Ubuntu (1 VM/OS • Parallel BATS) | **%s** |\n' "$(badge "$R_UBUNTU")"
+            printf '| 7. Tier 2 KVM AlmaLinux (1 VM/OS • Parallel BATS) | **%s** |\n' "$(badge "$R_ALMA")"
+            printf '| 8. Tier 2 KVM Rocky Linux (1 VM/OS • Parallel BATS) | **%s** |\n' "$(badge "$R_ROCKY")"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # 5 cổng kiểm tra nhanh bắt buộc phải là success
@@ -1505,3 +1525,4 @@ jobs:
           done
 
           echo "✅ Toàn bộ cổng kiểm định WPTangToc OLS CI đã vượt qua!"
+

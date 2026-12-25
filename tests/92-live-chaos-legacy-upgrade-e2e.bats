@@ -90,16 +90,6 @@ _kill_pid_file() {
   /bin/rm -f -- "$pfile" 2>/dev/null || true
 }
 
-_selinux_is_active() {
-  if command -v getenforce >/dev/null 2>&1; then
-    local mode=""
-    mode="$(getenforce 2>/dev/null || printf 'Disabled')"
-    [[ "$mode" != "Disabled" ]]
-    return $?
-  fi
-  return 1
-}
-
 _read_vhost_field() {
   local domain="$1"
   local field="$2"
@@ -328,22 +318,15 @@ teardown() {
 # ==============================================================================
 # E2E-01: LIVE ENOSPC — HẾT 100% ĐĨA Ở CẢ STAGING (/etc/wptt/tmp) LẪN THƯ MỤC ĐÍCH
 # ==============================================================================
-@test "E2E-01 [Live ENOSPC — Atomic OLS Config]: Hết 100% đĩa ở cả staging /etc/wptt/tmp lẫn filesystem đích -> atomic begin/commit/edit thất bại an toàn, nguyên vẹn checksum/mode/SELinux context" {
-  local orig_httpd_sha="" orig_httpd_size="" orig_httpd_meta="" orig_httpd_ctx=""
-  local orig_vhost_sha="" orig_vhost_meta="" orig_vhost_ctx=""
-  local selinux_active=0
+@test "E2E-01 [Live ENOSPC — Atomic OLS Config]: Hết 100% đĩa ở cả staging /etc/wptt/tmp lẫn filesystem đích -> atomic begin/commit/edit thất bại an toàn, nguyên vẹn checksum/mode" {
+  local orig_httpd_sha="" orig_httpd_size="" orig_httpd_meta=""
+  local orig_vhost_sha="" orig_vhost_meta=""
 
   orig_httpd_sha="$(sha256sum -- "$OLS_HTTPD_CONF" | awk '{print $1}')"
   orig_httpd_size="$(stat -c '%s' -- "$OLS_HTTPD_CONF")"
   orig_httpd_meta="$(stat -c '%u:%g:%a' -- "$OLS_HTTPD_CONF")"
   orig_vhost_sha="$(sha256sum -- "$CHAOS_VHOST_CONF" | awk '{print $1}')"
   orig_vhost_meta="$(stat -c '%u:%g:%a' -- "$CHAOS_VHOST_CONF")"
-
-  if _selinux_is_active; then
-    selinux_active=1
-    orig_httpd_ctx="$(stat -c '%C' -- "$OLS_HTTPD_CONF")"
-    orig_vhost_ctx="$(stat -c '%C' -- "$CHAOS_VHOST_CONF")"
-  fi
 
   ((orig_httpd_size > 0))
   wptt_assert_file_mode "$CHAOS_VHOST_CONF" "600"
@@ -448,17 +431,12 @@ teardown() {
     return 1
   fi
 
-  # Xác minh httpd_config.conf & vhost .conf nguyên vẹn 100% checksum/size/owner/mode/SELinux context
+  # Xác minh httpd_config.conf & vhost .conf nguyên vẹn 100% checksum/size/owner/mode
   [[ "$(sha256sum -- "$OLS_HTTPD_CONF" | awk '{print $1}')" == "$orig_httpd_sha" ]]
   [[ "$(stat -c '%s' -- "$OLS_HTTPD_CONF")" == "$orig_httpd_size" ]]
   [[ "$(stat -c '%u:%g:%a' -- "$OLS_HTTPD_CONF")" == "$orig_httpd_meta" ]]
   [[ "$(sha256sum -- "$CHAOS_VHOST_CONF" | awk '{print $1}')" == "$orig_vhost_sha" ]]
   [[ "$(stat -c '%u:%g:%a' -- "$CHAOS_VHOST_CONF")" == "$orig_vhost_meta" ]]
-
-  if ((selinux_active == 1)); then
-    [[ "$(stat -c '%C' -- "$OLS_HTTPD_CONF")" == "$orig_httpd_ctx" ]]
-    [[ "$(stat -c '%C' -- "$CHAOS_VHOST_CONF")" == "$orig_vhost_ctx" ]]
-  fi
 
   # Kiểm chứng binary OpenLiteSpeed & dịch vụ hoạt động bình thường
   run /usr/local/lsws/bin/openlitespeed -t

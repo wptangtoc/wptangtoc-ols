@@ -609,6 +609,7 @@ setup() {
   fi
 
   # 3. sshd_config hợp lệ & các website hàng xóm vẫn HTTP 200
+  [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
   /usr/sbin/sshd -t
   _wait_ols_ready
   _wait_http_body_contains "$DEL_CANARY" "CANARY_ALIVE_74"
@@ -818,6 +819,7 @@ setup() {
   run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
+  [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
   run /usr/sbin/sshd -t
   wptt_assert_status 0
 

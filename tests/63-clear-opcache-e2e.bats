@@ -511,7 +511,7 @@ teardown() {
   user_a="$(_read_vhost_kv "$DOM_A" "User_name_vhost")"
   grp_a="$(id -gn -- "$user_a" 2>/dev/null || printf '%s' "$user_a")"
 
-  # Bật cờ lock_down='1' bằng wptt_atomic_edit_config (bảo toàn mode 600, owner & SELinux context)
+  # Bật cờ lock_down='1' bằng wptt_atomic_edit_config (bảo toàn mode 600 & owner)
   bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "$1" "lock_down=1" "secure"' _ "$conf_a"
   wptt_assert_file_mode "$conf_a" "600"
 

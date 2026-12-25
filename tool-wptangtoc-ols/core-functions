@@ -2848,3 +2848,62 @@ wptt_purge_ols_cache_dir() {
 
   return 1
 }
+
+# ==============================================================================
+# KIỂM TRA IPv6 GLOBAL & FALLBACK LISTENER OLS SANG IPv4 (*:80 / *:443) NGUYÊN TỬ
+# ==============================================================================
+# Kiểm tra máy chủ có địa chỉ IPv6 Global hợp lệ để bind [ANY]:80/[ANY]:443 hay không.
+# Loại trừ: kernel tắt IPv6 (thiếu /proc/net/if_inet6), địa chỉ ULA nội bộ (fc00::/7),
+# và các địa chỉ đang tentative/deprecated/dadfailed.
+wptt_has_global_ipv6() {
+  [[ -r "${WPTT_PROC_IF_INET6:-/proc/net/if_inet6}" ]] || return 1
+  command -v ip >/dev/null 2>&1 || return 1
+  local out=""
+  out="$(ip -6 -o addr show scope global 2>/dev/null \
+    | grep -Ev 'tentative|deprecated|dadfailed|inet6 f[cd][0-9a-f]{2}:' || true)"
+  [[ -n "$out" ]]
+}
+
+# Chuyển nguyên tử listener http/https từ [ANY]: sang *: trong httpd_config.conf,
+# giữ nguyên mọi chỉ thị map/SSL và tự động rollback nếu openlitespeed -t báo lỗi.
+wptt_fallback_listeners_ipv4() {
+  local conf="${1:-${WPTT_OLS_CONF:-/usr/local/lsws/conf/httpd_config.conf}}"
+  local ols_bin="${2:-${WPTT_OLS_BIN:-/usr/local/lsws/bin/openlitespeed}}"
+  [[ -f "$conf" && -x "$ols_bin" ]] || return 1
+
+  local conf_dir="" backup_file="" tmp_file=""
+  conf_dir="$(dirname -- "$conf")"
+  backup_file="${conf}.bak"
+
+  /bin/cp -a -- "$conf" "$backup_file" || return 1
+  tmp_file="$(mktemp -p "$conf_dir" "httpd_config.ipv4.XXXXXX")" || {
+    /bin/rm -f -- "$backup_file" 2>/dev/null || true
+    return 1
+  }
+
+  if ! awk '
+    /^[[:space:]]*listener[[:space:]]+(http|https)[[:space:]]*\{/ { in_block = 1 }
+    in_block && /^[[:space:]]*address[[:space:]]+\[ANY\]:/ { sub(/\[ANY\]:/, "*:") }
+    in_block && /^[[:space:]]*\}[[:space:]]*$/ { in_block = 0 }
+    { print }
+  ' "$conf" > "$tmp_file"; then
+    /bin/rm -f -- "$tmp_file" "$backup_file" 2>/dev/null || true
+    return 1
+  fi
+
+  /bin/chmod --reference="$conf" -- "$tmp_file" 2>/dev/null || true
+  /bin/chown --reference="$conf" -- "$tmp_file" 2>/dev/null || true
+
+  if ! /bin/mv -fT -- "$tmp_file" "$conf"; then
+    /bin/rm -f -- "$tmp_file" "$backup_file" 2>/dev/null || true
+    return 1
+  fi
+
+  if ! "$ols_bin" -t >/dev/null 2>&1; then
+    /bin/mv -fT -- "$backup_file" "$conf" 2>/dev/null || true
+    return 1
+  fi
+
+  /bin/rm -f -- "$backup_file" 2>/dev/null || true
+  return 0
+}

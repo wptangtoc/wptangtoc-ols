@@ -83,20 +83,30 @@ wptt_require_live_vps() {
   fi
 }
 
+# Chạy lệnh sau khi đóng toàn bộ FD > 2 nhưng GIỮ NGUYÊN stdout/stderr (dùng với `run`).
+# Thu thập danh sách FD vào mảng trước khi đóng để không đóng nhầm FD đang duyệt /proc/self/fd.
+wptt_run_close_fds() {
+  (
+    local _fd_path="" _fd=""
+    local -a _fds_to_close=()
+    for _fd_path in /proc/self/fd/*; do
+      _fd="${_fd_path##*/}"
+      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
+        _fds_to_close+=("$_fd")
+      fi
+    done
+    for _fd in "${_fds_to_close[@]}"; do
+      exec {_fd}>&- || true
+    done
+    exec "$@"
+  )
+}
+
 # Chạy lệnh (daemon/lswsctrl/script gọi reload ngầm) sau khi đóng toàn bộ FD > 2.
 # BATS 1.10.0 (Ubuntu 24.04) giữ mở TAP pipe không chỉ ở FD 3 mà cả FD 4/10/11;
 # nếu daemon kế thừa các FD này, bats_test_count_validator sẽ treo tới timeout 600s.
 wptt_run_detached() {
-  (
-    local _fd_path="" _fd=""
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-        exec {_fd}>&- 2>/dev/null || true
-      fi
-    done
-    exec "$@"
-  ) >/dev/null 2>&1
+  wptt_run_close_fds "$@" >/dev/null 2>&1
 }
 
 # In thông tin gỡ lỗi trực quan ra FD 3 khi exit code khác kỳ vọng
