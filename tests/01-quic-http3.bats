@@ -1,10 +1,58 @@
 #!/usr/bin/env bats
-#
-# Kiểm thử tích hợp: Giao thức HTTP/3 (QUIC) trên OpenLiteSpeed
-# Áp dụng chiến thuật kiểm tra Cổng UDP và Header Alt-Svc
-#
+# ==============================================================================
+# WPTangToc OLS - Tier 2 Real E2E Tests: QUIC / HTTP/3 Protocol (Zero-Mock Live VPS)
+# ==============================================================================
+# Phân tầng : Tier 2 (Live VPS E2E - AlmaLinux / Rocky / RHEL / Ubuntu / Debian)
+# Đối tượng : OpenLiteSpeed QUIC / HTTP/3 (httpd_config.conf, UDP 443, Alt-Svc)
+# Trọng tâm :
+#   1. Cấu hình `quicEnable 1` & `enableQuic 1` trong httpd_config.conf và cổng
+#      UDP 443 đang lắng nghe bởi chính tiến trình litespeed/openlitespeed.
+#   2. HTTPS 200 qua --resolve SNI thật, trả đúng nội dung `QUIC E2E TEST`,
+#      header `Alt-Svc` chứa `h3=` và đúng `ma=2592000`.
+#   3. Live HTTP/3 handshake qua `curl --http3-only` nếu bản curl hỗ trợ HTTP3.
+# ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
+
+TEST_DOMAIN="quic-test-protocol.com"
+SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
+SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
+HTTPD_CONF="/usr/local/lsws/conf/httpd_config.conf"
+STATE_DIR="/etc/wptt/tmp/wptt-e2e01-quic-state"
+
+_run_close_extra_fds() {
+  (
+    local _fd_path="" _fd=""
+    local -a _extra_fds=()
+    for _fd_path in /proc/self/fd/*; do
+      _fd="${_fd_path##*/}"
+      if [[ "$_fd" =~ ^[0-9]+$ ]] && (( _fd > 2 )); then
+        _extra_fds+=("$_fd")
+      fi
+    done
+    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
+      if [[ -e "/proc/self/fd/${_fd}" ]]; then
+        exec {_fd}>&-
+      fi
+    done
+    exec "$@"
+  )
+}
+
+_vhost_conf_val() {
+  local dom="$1" field="$2"
+  local conf="/etc/wptt/vhost/.${dom}.conf"
+  [[ -f "$conf" ]] || return 1
+  awk -F'=' -v k="$field" '
+    $0 ~ "^[[:space:]]*" k "=" {
+      v = substr($0, index($0, "=") + 1)
+      gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
+      out = v
+    }
+    END { if (out != "") { print out } else { exit 1 } }
+  ' "$conf"
+}
 
 _wait_quic_ready() {
   local max_wait="${1:-15}"
@@ -12,55 +60,67 @@ _wait_quic_ready() {
   while (( i < max_wait )); do
     if ss -uln 2>/dev/null | grep -qE ':(443)[[:space:]]'; then
       code="$(curl -sk --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' \
-        -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null || echo "000")"
+        --resolve "${TEST_DOMAIN}:443:127.0.0.1" "https://${TEST_DOMAIN}/" 2>/dev/null || printf '000')"
       [[ "$code" == "200" ]] && return 0
     fi
     sleep 1
-    i=$((i + 1))
+    ((++i))
   done
   return 1
 }
 
 _dump_quic_diagnostics() {
-  echo "--- [CHẨN ĐOÁN OLS / QUIC] ---" >&3
-  echo "openlitespeed -t:" >&3
+  printf '\n--- [CHẨN ĐOÁN OLS / QUIC] ---\n' >&3
   /usr/local/lsws/bin/openlitespeed -t 2>&1 | head -n 15 >&3 || true
-  echo "TCP listeners (80/443/7080):" >&3
   ss -tlnp 2>/dev/null | grep -E ':(80|443|7080)[[:space:]]' >&3 || true
-  echo "UDP listeners:" >&3
   ss -ulnp 2>/dev/null >&3 || true
-  echo "listener https trong httpd_config.conf:" >&3
-  sed -n -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/p' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null >&3 || true
-  echo "20 dòng cuối /usr/local/lsws/logs/error.log:" >&3
+  sed -n -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/p' "$HTTPD_CONF" 2>/dev/null >&3 || true
   tail -n 20 /usr/local/lsws/logs/error.log 2>/dev/null >&3 || true
-  echo "------------------------------" >&3
+  printf -- '------------------------------\n' >&3
 }
 
 setup_file() {
-  export CI="true"
-  export TEST_DOMAIN="quic-test-protocol.com"
-  export SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
-  export SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
-
-  # 0. Dọn domain cũ nếu tồn đọng từ lần chạy trước (đảm bảo lũy đẳng khi CI retry)
-  if [[ -x "$SCRIPT_XOA" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
-    printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_XOA" "$TEST_DOMAIN" || true
+  if [[ "$EUID" -ne 0 || ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
+    return 0
   fi
 
-  # 1. Tạo Website mồi (WPTT_RELOAD_SYNC=1 đã tự gọi 1 lần reload đồng bộ có khóa flock — KHÔNG bắn thêm lswsctrl restart chồng SIGUSR1)
-  CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_THEM" "$TEST_DOMAIN" </dev/null || true
+  /bin/rm -rf -- "${STATE_DIR:?}"
+  /bin/mkdir -p -- "$STATE_DIR"
+  /bin/chmod 700 -- "$STATE_DIR"
 
-  # 2. Bơm file index.html tĩnh để ép OLS nhả mã HTTP 200 OK
-  mkdir -p "/usr/local/lsws/$TEST_DOMAIN/html"
-  printf 'QUIC E2E TEST\n' > "/usr/local/lsws/$TEST_DOMAIN/html/index.html"
-  chmod 644 "/usr/local/lsws/$TEST_DOMAIN/html/index.html" 2>/dev/null || true
+  # 0. Dọn domain cũ nếu tồn đọng từ lượt chạy gián đoạn trước đó
+  if [[ -f "$SCRIPT_XOA" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
+    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  fi
 
-  # 3. Chờ thông minh sau lần reload đồng bộ của wptt-themwebsite; nếu UDP 443 / HTTPS chưa sẵn sàng (ví dụ OLS vừa trải qua graceful reload cũ bị kẹt socket QUIC), thực hiện 1 lần hard restart sạch (stop -> start) thay vì SIGUSR1 chồng chéo
+  # 1. Tạo website mồi thật (KHÔNG nuốt lỗi bằng || true; xuất log nếu thất bại)
+  local setup_log="${STATE_DIR}/setup.log"
+  if ! _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_THEM" "$TEST_DOMAIN" </dev/null >"$setup_log" 2>&1; then
+    printf '[E2E 01-quic SETUP ERROR] wptt-themwebsite thất bại cho %s:\n' "$TEST_DOMAIN" >&2
+    cat "$setup_log" >&2
+    return 1
+  fi
+
+  if [[ ! -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" ]]; then
+    printf '[E2E 01-quic SETUP ERROR] Không thấy /etc/wptt/vhost/.%s.conf sau khi tạo website!\n' "$TEST_DOMAIN" >&2
+    cat "$setup_log" >&2
+    return 1
+  fi
+
+  # 2. Tạo file tĩnh probe riêng (tránh trùng index.php mặc định của wptt-themwebsite) đúng owner:group & mode 644
+  local vuser="" vgrp=""
+  vuser="$(_vhost_conf_val "$TEST_DOMAIN" "User_name_vhost")"
+  vgrp="$(id -gn -- "$vuser" 2>/dev/null || printf '%s' "$vuser")"
+  /bin/mkdir -p -- "/usr/local/lsws/${TEST_DOMAIN}/html"
+  printf 'QUIC E2E TEST\n' > "/usr/local/lsws/${TEST_DOMAIN}/html/quic-probe.html"
+  /bin/chown "${vuser}:${vgrp}" -- "/usr/local/lsws/${TEST_DOMAIN}/html/quic-probe.html"
+  /bin/chmod 644 -- "/usr/local/lsws/${TEST_DOMAIN}/html/quic-probe.html"
+
+  # 3. Chờ UDP 443 / HTTPS sẵn sàng; fallback 1 lần restart sạch nếu socket QUIC chưa kịp lên
   if ! _wait_quic_ready 15; then
-    echo "[WARN 01-quic-http3] UDP 443 / HTTPS chưa sẵn sàng sau graceful reload — thực hiện hard restart OLS sạch (stop -> start)..." >&3
-    wptt_run_detached bash -c '
-      if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -qE "^(lsws|lshttpd)\.service"; then
-        systemctl restart lsws 2>/dev/null || systemctl restart lshttpd 2>/dev/null || true
+    _run_close_extra_fds bash -c '
+      if command -v systemctl >/dev/null 2>&1 && systemctl cat lsws.service >/dev/null 2>&1; then
+        systemctl restart lsws 2>/dev/null || true
       else
         /usr/local/lsws/bin/lswsctrl stop 2>/dev/null || true
         sleep 1
@@ -71,65 +131,91 @@ setup_file() {
   fi
 }
 
+setup() {
+  wptt_require_live_vps
+  export CI="true"
+  export LC_ALL="C.UTF-8"
+  export LANG="C.UTF-8"
+}
+
 teardown_file() {
-  # Dọn dẹp trả lại môi trường sạch sẽ
-  if [ -x "$SCRIPT_XOA" ]; then
-      printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$SCRIPT_XOA" "$TEST_DOMAIN" || true
+  if [[ "$EUID" -ne 0 || ! -d /etc/wptt ]]; then
+    return 0
+  fi
+  if [[ -f "$SCRIPT_XOA" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
+    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  fi
+  /bin/rm -rf -- "${STATE_DIR:?}"
+}
+
+@test "QUIC E2E 1 [Config & UDP 443 Owner]: Cấu hình enableQuic=1/quicEnable=1 chuẩn và UDP 443 thuộc OpenLiteSpeed" {
+  [[ -f "$HTTPD_CONF" ]]
+  grep -qE '^[[:space:]]*quicEnable[[:space:]]+1([[:space:]]|$)' "$HTTPD_CONF"
+
+  local https_block=""
+  https_block="$(sed -n -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/p' "$HTTPD_CONF")"
+  printf '%s\n' "$https_block" | grep -qE '^[[:space:]]*enableQuic[[:space:]]+1([[:space:]]|$)'
+
+  local udp_lines=""
+  udp_lines="$(ss -ulnp 2>/dev/null | grep -E ':(443)[[:space:]]' || true)"
+  if [[ -z "$udp_lines" ]]; then
+    printf '\n[LỖI CRITICAL] Cổng 443 UDP đang đóng! OpenLiteSpeed chưa bind được QUIC.\n' >&3
+    _dump_quic_diagnostics
+    return 1
+  fi
+
+  # Dưới quyền root, ss -ulnp hiển thị users:(("litespeed",...)) -> xác nhận đúng tiến trình OLS giữ cổng
+  if printf '%s\n' "$udp_lines" | grep -qF 'users:(('; then
+    if ! printf '%s\n' "$udp_lines" | grep -qiE 'litespeed|openlitespeed|lshttpd'; then
+      printf '\n[LỖI] Cổng 443/UDP không thuộc OpenLiteSpeed:\n%s\n' "$udp_lines" >&3
+      return 1
+    fi
   fi
 }
 
-# --- HÀM GỠ LỖI ---
-in_log_neu_loi() {
-  local ma_ky_vong="$1"
-  if [ "$status" -ne "$ma_ky_vong" ]; then
-      echo -e "\n[LỖI TEST QUIC] Kịch bản không trả về mã $ma_ky_vong như kỳ vọng!" >&3
-      echo "Mã trạng thái thực tế : $status" >&3
-      echo -e "Nội dung output:\n$output" >&3
+@test "QUIC E2E 2 [HTTPS 200 & Alt-Svc Strict]: --resolve SNI thật trả HTTP 200, đúng body & Alt-Svc h3= kèm ma=2592000" {
+  local hdr_file="${STATE_DIR}/resp.headers"
+  local body_file="${STATE_DIR}/resp.body"
+  local code=""
+
+  code="$(curl -sk --connect-timeout 5 --max-time 10 \
+    -D "$hdr_file" -o "$body_file" -w '%{http_code}' \
+    --resolve "${TEST_DOMAIN}:443:127.0.0.1" \
+    "https://${TEST_DOMAIN}/quic-probe.html" 2>/dev/null || printf '000')"
+
+  if [[ "$code" != "200" ]]; then
+    printf '\n[LỖI TIỀN ĐIỀU KIỆN] HTTPS %s trả mã %s (kỳ vọng 200).\n' "$TEST_DOMAIN" "$code" >&3
+    cat "$hdr_file" >&3 2>/dev/null || true
+    _dump_quic_diagnostics
+    return 1
+  fi
+
+  grep -qF "QUIC E2E TEST" "$body_file"
+
+  local clean_headers=""
+  clean_headers="$(tr -d '\r' < "$hdr_file")"
+  if ! printf '%s\n' "$clean_headers" | grep -iqE '^alt-svc:.*h3='; then
+    printf '\n[LỖI GIAO THỨC] OpenLiteSpeed KHÔNG phát header Alt-Svc chứa h3=!\n--- HEADERS ---\n%s\n' "$clean_headers" >&3
+    return 1
+  fi
+  if ! printf '%s\n' "$clean_headers" | grep -iqE '^alt-svc:.*ma=2592000'; then
+    printf '\n[LỖI CẤU HÌNH QUIC] Header Alt-Svc thiếu ma=2592000 chuẩn:\n%s\n' "$clean_headers" >&3
+    return 1
   fi
 }
 
-# =================================================================
-# NHÓM 1: KIỂM THỬ INFRASTRUCTURE (GIAO THỨC UDP)
-# =================================================================
-
-@test "QUIC: Cổng 443 UDP đang mở và lắng nghe (HTTP/3 Core)" {
-  run bash -c "ss -uln | grep -qE ':(443)\s'"
-  
-  if [ "$status" -ne 0 ]; then
-      echo -e "\n[LỖI CRITICAL] Cổng 443 UDP đang đóng! OpenLiteSpeed chưa bind được QUIC." >&3
-      _dump_quic_diagnostics
-      false
-  fi
-  [ "$status" -eq 0 ]
-}
-
-# =================================================================
-# NHÓM 2: KIỂM THỬ TÍN HIỆU HEADER (ALT-SVC)
-# =================================================================
-
-@test "QUIC: Web Server phản hồi Header Alt-Svc báo hiệu hỗ trợ HTTP/3" {
-  # CÚ ĐẤM THÉP: Bắn curl -k để bỏ qua lỗi SSL tự cấp phát, xin Header của file index.html
-  local REQ_HEADERS
-  REQ_HEADERS="$(curl -s -I -k --connect-timeout 5 --max-time 10 -H "Host: $TEST_DOMAIN" https://127.0.0.1/ 2>/dev/null | tr -d '\r' || true)"
-  
-  # Chốt chặn 1: Đảm bảo không bị lỗi 404 như bản cũ
-  if ! echo "$REQ_HEADERS" | grep -iq "HTTP/.* 200"; then
-      echo -e "\n[LỖI TIỀN ĐIỀU KIỆN] Không thể lấy được mã 200 OK. Web mồi bị lỗi.\n--- HEADERS THỰC TẾ ---\n$REQ_HEADERS" >&3
-      _dump_quic_diagnostics
-      false
+@test "QUIC E2E 3 [Live HTTP/3 Handshake]: Gửi request --http3-only thực tế nếu bản curl hệ thống hỗ trợ HTTP3" {
+  if ! curl --version 2>/dev/null | grep -qiE 'Features:.*HTTP3'; then
+    skip "Bản curl của hệ điều hành ($(curl --version 2>/dev/null | head -n 1)) chưa biên dịch hỗ trợ HTTP3"
   fi
 
-  # Chốt chặn 2: Tìm kiếm cờ h3 (HTTP/3) trong Header
-  if ! echo "$REQ_HEADERS" | grep -iq "alt-svc:.*h3="; then
-      echo -e "\n[LỖI GIAO THỨC] OpenLiteSpeed KHÔNG phát tín hiệu Alt-Svc cho HTTP/3!" >&3
-      echo -e "--- FULL HEADERS THỰC TẾ ---\n$REQ_HEADERS" >&3
-      false
-  fi
+  local h3_body="${STATE_DIR}/h3.body"
+  local code=""
+  code="$(curl -sk --http3-only --connect-timeout 5 --max-time 10 \
+    -o "$h3_body" -w '%{http_code}' \
+    --resolve "${TEST_DOMAIN}:443:127.0.0.1" \
+    "https://${TEST_DOMAIN}/quic-probe.html" 2>/dev/null || printf '000')"
 
-  # Chốt chặn nâng cao: Kiểm tra thời gian max-age của QUIC
-  if ! echo "$REQ_HEADERS" | grep -iq "ma=2592000"; then
-      echo -e "\n[CẢNH BÁO] Header Alt-Svc có h3 nhưng thiếu max-age chuẩn (ma=2592000). Cấu hình QUIC có thể chưa tối ưu." >&3
-  fi
-
-  echo "[HTTP/3 PASSED] Mã 200 OK! OpenLiteSpeed đã nhả Header QUIC thành công!" >&3
+  [[ "$code" == "200" ]]
+  grep -qF "QUIC E2E TEST" "$h3_body"
 }

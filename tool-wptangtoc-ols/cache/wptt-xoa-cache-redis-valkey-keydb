@@ -142,29 +142,46 @@ fi
 task_flush_site="Xoá Object Cache cho $NAME"
 _runing "$task_flush_site"
 
-if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == *".."* || "$NAME" == -* ]]; then
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == *".."* || "$NAME" == -* || ! -f "/etc/wptt/vhost/.${NAME}.conf" ]]; then
   _runloi "$task_flush_site"
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
+unset redis_db_id User_name_vhost
 wptt_load_vhost_conf "$NAME" 2>/dev/null || true
-# shellcheck source=/dev/null
-. /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null || true
-WP_PATH="/usr/local/lsws/$NAME/html"
-PHP_BIN="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi:-}/bin/php"
 
-if [[ -z "${User_name_vhost:-}" || ! -x "$PHP_BIN" || ! -f "$WP_PATH/wp-config.php" ]]; then
-  _runloi "$task_flush_site"
-  wptt_quay_ve_menu "${1:-}" 1
-fi
-
-# Bắn tỉa độc lập qua WP-CLI (WP tự lấy thông tin kết nối từ wp-config.php)
-WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- "$PHP_BIN" /usr/local/bin/wp )
-if "${WP_EXEC[@]}" cache flush --path="$WP_PATH" >/dev/null 2>&1; then
-  _rundone "$task_flush_site"
+# Ưu tiên FLUSHDB trực tiếp trên Database ID cô lập của website:
+# - Tức thì (<1ms), không tốn RAM boot PHP/WordPress
+# - Tránh hook shutdown->wp_cron của WP-CLI ghi ngược alloptions/doing_cron ngay sau khi flush
+# - Hoạt động đồng bộ cho cả redis-cache, wp-redis lẫn LiteSpeed Cache Object Cache
+if [[ "${redis_db_id:-}" =~ ^[0-9]+$ ]] && ((10#$redis_db_id >= 1 && 10#$redis_db_id <= 999)); then
+  target_db_id=$((10#$redis_db_id))
+  if [[ "$(cache_exec -n "$target_db_id" flushdb 2>/dev/null | tr -d '\r\n')" == "OK" ]]; then
+    _rundone "$task_flush_site"
+  else
+    _runloi "$task_flush_site"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 else
-  _runloi "$task_flush_site"
-  wptt_quay_ve_menu "${1:-}" 1
+  # Fallback cho website cấu hình đời cũ chưa có redis_db_id riêng
+  # shellcheck source=/dev/null
+  . /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null || true
+  WP_PATH="/usr/local/lsws/$NAME/html"
+  PHP_BIN="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi:-}/bin/php"
+  RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+
+  if [[ -z "${User_name_vhost:-}" || ! -x "$PHP_BIN" || ! -x "$RUNUSER_BIN" || ! -f "$WP_PATH/wp-config.php" ]]; then
+    _runloi "$task_flush_site"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+
+  WP_EXEC=("$RUNUSER_BIN" -u "$User_name_vhost" -- "$PHP_BIN" /usr/local/bin/wp)
+  if "${WP_EXEC[@]}" cache flush --path="$WP_PATH" >/dev/null 2>&1; then
+    _rundone "$task_flush_site"
+  else
+    _runloi "$task_flush_site"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 fi
 
 check_menu_wptangtoc_active="${1:-}"

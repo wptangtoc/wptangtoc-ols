@@ -13,6 +13,7 @@
 #   4. Environment & Tuning: xác minh hàm nhận diện MariaDB, datadir & RAM tuning trên VPS thật
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 setup() {
@@ -104,17 +105,17 @@ _live_find_tenmien_index() {
 # ==============================================================================
 @test "1. [Live E2E — Preflight & Dry-Run] Chạy thật --dry-run trên Rescue InnoDB, Rebuild MariaDB & Update MariaDB" {
   # 1. Rescue InnoDB --dry-run (chẩn đoán pháp y không sửa hệ thống)
-  run bash -c "CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --dry-run </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --dry-run </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "dry-run"
 
   # 2. Rebuild MariaDB --dry-run
-  run bash -c "CI=true bash /etc/wptt/db/wptt-rebuild-mariadb --dry-run </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-rebuild-mariadb --dry-run </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "dry-run"
 
   # 3. Update MariaDB --dry-run
-  run bash -c "CI=true bash /etc/wptt/update/update-mariadb --dry-run </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/update/update-mariadb --dry-run </dev/null
   wptt_assert_status 0
 
   # 4. Tuyệt đối không để sót file mật khẩu tạm /etc/wptt/tmp/wptt_db_*.cnf sau khi thoát
@@ -134,7 +135,8 @@ _live_find_tenmien_index() {
   _live_make_admin_cnf "$admin_cnf"
 
   local probe_db="wptt_e2e_rescue_probe"
-  local sentinel="WPTT_RESCUE_OK_$(date +%s)"
+  local sentinel=""
+  sentinel="WPTT_RESCUE_OK_$(date +%s)"
   local cnf_backup="${TEST_TMP}/server_cnf_backup"
   mkdir -p "$cnf_backup"
   [[ -d /etc/my.cnf.d ]] && cp -a /etc/my.cnf.d/. "$cnf_backup/" 2>/dev/null || true
@@ -150,22 +152,22 @@ SQL
   local svc="mariadb"
   if ! systemctl is-active --quiet mariadb 2>/dev/null && systemctl is-active --quiet mysql 2>/dev/null; then
     svc="mysql"
-  elif ! systemctl list-unit-files mariadb.service >/dev/null 2>&1; then
+  elif ! systemctl list-unit-files mariadb.service 2>/dev/null | grep -q '^mariadb\.service'; then
     svc="mysql"
   fi
-  systemctl stop "$svc" 3>&-
-  ! systemctl is-active --quiet "$svc"
+  wptt_run_detached systemctl stop "$svc"
+  run ! systemctl is-active --quiet "$svc"
 
   : >/var/lib/mysql/tc.log
   chown mysql:mysql /var/lib/mysql/tc.log 2>/dev/null || true
 
   # 3. Chạy thật wptt-cap-cuu-mariadb-innodb --auto để hồi sinh MariaDB
-  run bash -c "CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --auto </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --auto </dev/null
   local rescue_rc="$status"
 
   # Đảm bảo nếu có sự cố vẫn khôi phục được cấu hình & dọn probe DB trước khi assert
   if [[ "$rescue_rc" -ne 0 ]]; then
-    systemctl start "$svc" 3>&- 2>/dev/null || true
+    wptt_run_detached systemctl start "$svc" || true
   fi
 
   # 4. Xác minh MariaDB thực sự hồi sinh, đọc lại đúng dữ liệu gốc và không sót file tạm rescue
@@ -197,7 +199,7 @@ SQL
 
   # Dọn sạch nếu lần trước chạy bị ngắt
   if [[ -f "/etc/wptt/vhost/.${test_domain}.conf" ]]; then
-    WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null || true
   fi
 
   # Sao lưu file server.cnf gốc để bảo vệ hệ thống nếu test lỗi giữa chừng
@@ -213,14 +215,14 @@ SQL
   cp -a "$real_cnf" "$orig_cnf_bak"
 
   # 1. Tạo website thật + Database thật qua script chính thức của WPTangToc OLS
-  run bash -c "WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite '${test_domain}' </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$test_domain" </dev/null
   wptt_assert_status 0
 
   local dom_idx
   dom_idx="$(_live_find_tenmien_index "$test_domain")"
   [ -n "$dom_idx" ]
 
-  run bash -c "CI=true bash /etc/wptt/db/wptt-them-database 3>&-" <<<"${dom_idx}"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-them-database <<<"${dom_idx}"
   wptt_assert_status 0
 
   # Đọc DB user/name/password vừa tạo từ file vhost thật
@@ -236,7 +238,7 @@ SQL
   [ -n "$db_pass_plain" ]
 
   # 2. BẬT Remote Database thật trên cổng 13307
-  run bash -c "CI=true bash /etc/wptt/db/wptt-remote-database 3>&-" <<<"$(printf '%s\n%s\n' "$dom_idx" "$test_port")"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-remote-database <<<"$(printf '%s\n%s\n' "$dom_idx" "$test_port")"
   local on_rc="$status"
   local on_out="$output"
 
@@ -260,7 +262,7 @@ SQL
   fi
 
   # 3. TẮT Remote Database thật -> thu hồi user@'%' và niêm phong lại skip-networking
-  run bash -c "CI=true bash /etc/wptt/db/wptt-remote-database 3>&-" <<<"${dom_idx}"
+  run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-remote-database <<<"${dom_idx}"
   local off_rc="$status"
   local off_out="$output"
 
@@ -272,10 +274,10 @@ SQL
   local_ping="$(mariadb --defaults-extra-file="$admin_cnf" -NBe "SELECT 1;" 2>/dev/null || true)"
 
   # 4. Dọn sạch website test & hoàn nguyên nếu có lỗi
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null >/dev/null 2>&1 3>&- || true
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$test_domain" </dev/null || true
   if [[ "$off_rc" -ne 0 || "$net_state_off" != "1||" ]]; then
     cp -a "$orig_cnf_bak" "$real_cnf"
-    systemctl restart mariadb 3>&- 2>/dev/null || systemctl restart mysql 3>&- 2>/dev/null || true
+    wptt_run_detached systemctl restart mariadb || wptt_run_detached systemctl restart mysql || true
   fi
 
   # Assertions sau khi đã dọn dẹp sạch môi trường

@@ -4,6 +4,8 @@
 # WPTangToc OLS - Kiểm thử wptt-ssh-port (Hỗ trợ Nftables Set & Hoàn nguyên toàn diện)
 # ==============================================================================
 
+load 'helpers/wptt_test_helper'
+
 ORIG_PATH="$PATH"
 export CI="true"
 SSHD_CONFIG="/etc/ssh/sshd_config"
@@ -103,7 +105,7 @@ _snapshot_state() {
 
 # Đưa sshd đang chạy về đúng tập port / trạng thái socket ban đầu
 _restore_sshd_service() {
-  local dir="$1" want now unit i pid
+  local dir="$1" want now unit pid
 
   # Đảm bảo thư mục phân tách đặc quyền tồn tại trước khi chạy sshd -t (Ubuntu/Debian)
   mkdir -p /run/sshd 2>/dev/null || true
@@ -117,17 +119,17 @@ _restore_sshd_service() {
     fi
 
     unit="$(_sshd_unit)" || unit="ssh"
-    PATH="$ORIG_PATH" systemctl stop "$unit" >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env PATH="$ORIG_PATH" systemctl stop "$unit" || true
     if [ ! -f "$dir/ssh.service.enabled" ]; then
-      PATH="$ORIG_PATH" systemctl disable "$unit" >/dev/null 2>&1 3>&- || true
+      wptt_run_detached env PATH="$ORIG_PATH" systemctl disable "$unit" || true
     fi
     if [ -f "$dir/ssh.socket.enabled" ]; then
-      PATH="$ORIG_PATH" systemctl enable ssh.socket >/dev/null 2>&1 3>&- || true
+      wptt_run_detached env PATH="$ORIG_PATH" systemctl enable ssh.socket || true
     fi
-    PATH="$ORIG_PATH" systemctl daemon-reload >/dev/null 2>&1 3>&- || true
-    PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env PATH="$ORIG_PATH" systemctl daemon-reload || true
+    wptt_run_detached env PATH="$ORIG_PATH" systemctl restart ssh.socket || true
 
-    for i in 1 2 3 4 5 6 7 8 9 10; do
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
       now="$(_sshd_listen_ports | tr '\n' ' ')"
       [ -z "$now" ] && return 0
       sleep 1
@@ -149,9 +151,9 @@ _restore_sshd_service() {
 
   unit="$(_sshd_unit)" || unit=""
   if [ -n "$unit" ]; then
-    PATH="$ORIG_PATH" systemctl restart "$unit" >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env PATH="$ORIG_PATH" systemctl restart "$unit" || true
     if PATH="$ORIG_PATH" systemctl is-active --quiet ssh.socket 2>/dev/null; then
-      PATH="$ORIG_PATH" systemctl restart ssh.socket >/dev/null 2>&1 3>&- || true
+      wptt_run_detached env PATH="$ORIG_PATH" systemctl restart ssh.socket || true
     fi
   else
     pid="$(pgrep -o -x sshd 2>/dev/null || true)"
@@ -160,7 +162,7 @@ _restore_sshd_service() {
     fi
   fi
 
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     now="$(_sshd_listen_ports | tr '\n' ' ')"
     [ "$want" = "$now" ] && return 0
     sleep 1
@@ -355,7 +357,7 @@ teardown_file() {
     rm -f /etc/ssh/ssh_host_* 2>/dev/null || true
   fi
 
-  rm -rf /etc/wptt/tmp/ssh_port.* 2>/dev/null || true
+  rm -rf -- /etc/wptt/tmp/ssh_port.* 2>/dev/null || true
   echo "# [teardown_file] sshd đang lắng nghe: $(_sshd_listen_ports | tr '\n' ' ')" >&3
 }
 
@@ -363,6 +365,7 @@ teardown_file() {
 # KHỞI TẠO MÔI TRƯỜNG CÔ LẬP (SETUP / TEARDOWN) CHO TỪNG TEST
 # ==============================================================================
 setup() {
+  wptt_require_live_vps
   [ "$(id -u)" -eq 0 ] || skip "Cần quyền root để chạy bộ test này"
   [ -f "$SSHD_CONFIG" ] || skip "Không tìm thấy $SSHD_CONFIG"
   [ -f "$WPTT_SSH_SCRIPT" ] || skip "Không tìm thấy $WPTT_SSH_SCRIPT"
@@ -398,7 +401,7 @@ setup() {
   fi
 
   # 4. Đảm bảo thư mục tmp sạch sẽ trước khi test
-  rm -rf /etc/wptt/tmp/ssh_port.* 2>/dev/null || true
+  rm -rf -- /etc/wptt/tmp/ssh_port.* 2>/dev/null || true
 }
 
 teardown() {
@@ -407,7 +410,7 @@ teardown() {
   _cleanup_mock_sshd
   _restore_state "$TEST_BASELINE"
   _restore_sshd_service "$TEST_BASELINE" || true
-  rm -rf /etc/wptt/tmp/ssh_port.* 2>/dev/null || true
+  rm -rf -- /etc/wptt/tmp/ssh_port.* 2>/dev/null || true
 
   local rc=0
   _assert_clean "$TEST_BASELINE" || rc=1

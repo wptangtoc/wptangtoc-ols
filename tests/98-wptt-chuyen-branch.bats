@@ -1,247 +1,296 @@
 #!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Tier 2 Real E2E Tests: Switch Branch & Self-Healing (wptt-update2)
+# ==============================================================================
+# Phân tầng : Tier 2 (Live VPS E2E - AlmaLinux / Rocky / RHEL / Ubuntu / Debian)
+# Đối tượng : /etc/wptt/wptt-update2
+# Trọng tâm :
+#   1. Chặn GPG spoofing dù gpg trả exit 0 nhưng thiếu GOODSIG/VALIDSIG.
+#   2. Chuyển nhánh Beta / Chính thức / Reinstall: kiểm chứng Self-Healing
+#      (/etc/wptt/backup-restore, /usr/bin/wptangtoc, /usr/bin/wptangtoc-user),
+#      cập nhật nguyên tử cờ beta_wptangtoc_ols giữ quyền 600 & bảo toàn khóa gốc.
+#   3. Hoàn nguyên 100% mã nguồn PR (/etc/wptt, /etc/wptt-user, /usr/bin/wptangtoc*,
+#      /usr/bin/wptt, /usr/bin/wtop) và đúng phân quyền tối thiểu sau suite.
+# ==============================================================================
 
-# =================================================================
-# WPTangToc OLS - Switch Branch & Self-Healing Integration Tests
-# =================================================================
-
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
-export SCRIPT_GOC="/etc/wptt/wptt-update2"
-export CI="true"
-export WPTT_ALLOW_REAL_UPDATE="${WPTT_ALLOW_REAL_UPDATE:-1}"
+SCRIPT_GOC="/etc/wptt/wptt-update2"
+WPTT_ALLOW_REAL_UPDATE="${WPTT_ALLOW_REAL_UPDATE:-1}"
+STATE_DIR="/etc/wptt/tmp/wptt-e2e98-branch-state"
 
-# =================================================================
-# KHỞI TẠO & DỌN DẸP MÔI TRƯỜNG BẢO ĐẢM AN TOÀN DATA
-# =================================================================
-dong_bo_ma_nguon_repo() {
+_run_close_extra_fds() {
+  (
+    local _fd_path="" _fd=""
+    local -a _extra_fds=()
+    for _fd_path in /proc/self/fd/*; do
+      _fd="${_fd_path##*/}"
+      if [[ "$_fd" =~ ^[0-9]+$ ]] && (( _fd > 2 )); then
+        _extra_fds+=("$_fd")
+      fi
+    done
+    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
+      if [[ -e "/proc/self/fd/${_fd}" ]]; then
+        exec {_fd}>&-
+      fi
+    done
+    exec "$@"
+  )
+}
+
+_edit_main_conf_atomic() {
+  local kv="$1" mode="${2:-secure}"
+  bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || exit 1
+    wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "$1" "$2"
+  ' _ "$kv" "$mode"
+  /bin/chown root:root -- /etc/wptt/.wptt.conf
+  /bin/chmod 600 -- /etc/wptt/.wptt.conf
+}
+
+_sync_pr_core_for_test() {
   local repo_dir="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
   if [[ -d "$repo_dir" ]]; then
-    # Đảm bảo mỗi bài test chạy đúng mã nguồn của commit đang kiểm thử
-    # (tránh bị file zip của nhánh beta/main từ lượt test trước ghi đè).
-    # Dùng cp -f không -p để giữ nguyên quyền thực thi của file đích.
-    cp -f -- "$repo_dir/wptt-update2" /etc/wptt/wptt-update2 2>/dev/null || true
-    cp -f -- "$repo_dir/echo-color" /etc/wptt/echo-color 2>/dev/null || true
-    cp -f -- "$repo_dir/core-functions" /etc/wptt/core-functions 2>/dev/null || true
+    /bin/cp -f -- "$repo_dir/wptt-update2" /etc/wptt/wptt-update2
+    /bin/cp -f -- "$repo_dir/echo-color" /etc/wptt/echo-color
+    /bin/cp -f -- "$repo_dir/core-functions" /etc/wptt/core-functions
+    /bin/chmod 700 -- /etc/wptt/wptt-update2 /etc/wptt/echo-color /etc/wptt/core-functions
+  fi
+}
+
+_restore_full_pr_tree() {
+  local repo_admin="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
+  local repo_user="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols-user"
+
+  if [[ -d "$repo_admin" ]]; then
+    /bin/cp -rf --remove-destination -- "${repo_admin}/." /etc/wptt/ 2>/dev/null || true
+    /bin/chmod -R 700 -- /etc/wptt 2>/dev/null || true
+    /bin/chown -hR root:root -- /etc/wptt 2>/dev/null || true
+
+    if [[ -f /etc/wptt/wptangtoc ]]; then
+      /bin/cp -f --remove-destination -- /etc/wptt/wptangtoc /usr/bin/wptangtoc
+      /bin/rm -f -- /etc/wptt/wptangtoc
+      /bin/chown root:root -- /usr/bin/wptangtoc
+      /bin/chmod 700 -- /usr/bin/wptangtoc
+    fi
+    if [[ -f /etc/wptt/wptt ]]; then
+      /bin/cp -f --remove-destination -- /etc/wptt/wptt /usr/bin/wptt
+      /bin/rm -f -- /etc/wptt/wptt
+      /bin/chown root:root -- /usr/bin/wptt
+      /bin/chmod 700 -- /usr/bin/wptt
+    fi
+    if [[ -f /etc/wptt/tai-nguyen-server/wtop ]]; then
+      /bin/cp -f --remove-destination -- /etc/wptt/tai-nguyen-server/wtop /usr/bin/wtop
+      /bin/chown root:root -- /usr/bin/wtop
+      /bin/chmod 700 -- /usr/bin/wtop
+    fi
+
+    if getent group wptangtoc-ols >/dev/null 2>&1; then
+      /bin/chown root:wptangtoc-ols -- /etc/wptt /etc/wptt/vhost 2>/dev/null || true
+      /bin/chmod 750 -- /etc/wptt /etc/wptt/vhost 2>/dev/null || true
+    fi
+
+    /bin/chmod 700 -- /etc/wptt/tmp 2>/dev/null || true
+    if [[ -f /etc/wptt/.wptt.conf ]]; then
+      /bin/chown root:root -- /etc/wptt/.wptt.conf
+      /bin/chmod 600 -- /etc/wptt/.wptt.conf
+    fi
+    shopt -s nullglob dotglob
+    local vf=""
+    for vf in /etc/wptt/vhost/.*.conf; do
+      [[ -f "$vf" && "$vf" != *"/..conf" ]] || continue
+      /bin/chown root:root -- "$vf" 2>/dev/null || true
+      /bin/chmod 600 -- "$vf" 2>/dev/null || true
+    done
+    shopt -u nullglob dotglob
+  fi
+
+  if [[ -d "$repo_user" && -d /etc/wptt-user ]]; then
+    /bin/cp -rf --remove-destination -- "${repo_user}/." /etc/wptt-user/ 2>/dev/null || true
+    local udir_owner="root:root" udir_mode="700" ubin_owner="root:root" ubin_mode="700"
+    [[ -s "${STATE_DIR}/orig_user_dir_owner" ]] && IFS= read -r udir_owner < "${STATE_DIR}/orig_user_dir_owner" || true
+    [[ -s "${STATE_DIR}/orig_user_dir_mode" ]] && IFS= read -r udir_mode < "${STATE_DIR}/orig_user_dir_mode" || true
+    [[ -s "${STATE_DIR}/orig_user_bin_owner" ]] && IFS= read -r ubin_owner < "${STATE_DIR}/orig_user_bin_owner" || true
+    [[ -s "${STATE_DIR}/orig_user_bin_mode" ]] && IFS= read -r ubin_mode < "${STATE_DIR}/orig_user_bin_mode" || true
+
+    /bin/chown -hR -- "$udir_owner" /etc/wptt-user 2>/dev/null || true
+    /bin/chmod -R -- "$udir_mode" /etc/wptt-user 2>/dev/null || true
+
+    if [[ -f /etc/wptt-user/wptangtoc-user ]]; then
+      /bin/cp -f --remove-destination -- /etc/wptt-user/wptangtoc-user /usr/bin/wptangtoc-user
+      /bin/chown -- "$ubin_owner" /usr/bin/wptangtoc-user 2>/dev/null || true
+      /bin/chmod -- "$ubin_mode" /usr/bin/wptangtoc-user 2>/dev/null || true
+    fi
+  fi
+}
+
+setup_file() {
+  if [[ "$EUID" -ne 0 || ! -d /etc/wptt ]]; then
+    return 0
+  fi
+
+  /bin/rm -rf -- "${STATE_DIR:?}"
+  /bin/mkdir -p -- "$STATE_DIR"
+  /bin/chmod 700 -- "$STATE_DIR"
+
+  if [[ -d /etc/wptt-user ]]; then
+    stat -c '%U:%G' -- /etc/wptt-user > "${STATE_DIR}/orig_user_dir_owner"
+    stat -c '%a' -- /etc/wptt-user > "${STATE_DIR}/orig_user_dir_mode"
+  fi
+  if [[ -f /usr/bin/wptangtoc-user ]]; then
+    stat -c '%U:%G' -- /usr/bin/wptangtoc-user > "${STATE_DIR}/orig_user_bin_owner"
+    stat -c '%a' -- /usr/bin/wptangtoc-user > "${STATE_DIR}/orig_user_bin_mode"
   fi
 }
 
 setup() {
   wptt_require_live_vps
+  export CI="true"
+  export LC_ALL="C.UTF-8"
+  export LANG="C.UTF-8"
 
-  # 0. ĐỒNG BỘ MÃ NGUỒN COMMIT HIỆN TẠI TRƯỚC KHI BACKUP/MOCK
-  dong_bo_ma_nguon_repo
+  _sync_pr_core_for_test
 
   export BAK_DIR="${BATS_TEST_TMPDIR:-/tmp}/wptt-branch-bak"
-  mkdir -p -- "$BAK_DIR"
+  /bin/mkdir -p -- "$BAK_DIR"
+  /bin/chmod 700 -- "$BAK_DIR"
   export WPTT_CONF_BAK="${BAK_DIR}/wptt.conf.bak"
   export CORE_BAK="${BAK_DIR}/core-functions.bak"
   export STATUS2_BAK="${BAK_DIR}/wptt-status2.bak"
   export UPDATE_MAIN_BAK="${BAK_DIR}/wptt-update-main.bak"
 
-  # 1. SAO LƯU CẤU HÌNH GỐC (Bảo vệ biến môi trường hiện tại)
-  [[ -f /etc/wptt/.wptt.conf ]] && (umask 077 && cp -a -- /etc/wptt/.wptt.conf "$WPTT_CONF_BAK") 2>/dev/null || true
-  [[ -f /etc/wptt/core-functions ]] && cp -a -- /etc/wptt/core-functions "$CORE_BAK" 2>/dev/null || true
-  
-  # 2. VÔ HIỆU HÓA LỆNH EXEC CUỐI FILE (Chống treo tiến trình BATS)
-  [[ -f /etc/wptt/wptt-status2 ]] && mv -f -- /etc/wptt/wptt-status2 "$STATUS2_BAK" 2>/dev/null || true
-  [[ -f /etc/wptt/wptt-update-main ]] && mv -f -- /etc/wptt/wptt-update-main "$UPDATE_MAIN_BAK" 2>/dev/null || true
-  
-  echo '#!/bin/bash' > /etc/wptt/wptt-status2
-  echo 'exit 0' >> /etc/wptt/wptt-status2
-  chmod +x /etc/wptt/wptt-status2
+  [[ -f /etc/wptt/.wptt.conf ]] && (umask 077 && /bin/cp -a -- /etc/wptt/.wptt.conf "$WPTT_CONF_BAK")
+  [[ -f /etc/wptt/core-functions ]] && /bin/cp -a -- /etc/wptt/core-functions "$CORE_BAK"
 
-  echo '#!/bin/bash' > /etc/wptt/wptt-update-main
-  echo 'exit 0' >> /etc/wptt/wptt-update-main
-  chmod +x /etc/wptt/wptt-update-main
+  # Vô hiệu hóa exec chuyển menu cuối file bằng stub quyền 700 (chống treo BATS)
+  [[ -f /etc/wptt/wptt-status2 ]] && /bin/mv -f -- /etc/wptt/wptt-status2 "$STATUS2_BAK"
+  [[ -f /etc/wptt/wptt-update-main ]] && /bin/mv -f -- /etc/wptt/wptt-update-main "$UPDATE_MAIN_BAK"
+
+  printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
+  /bin/chmod 700 -- /etc/wptt/wptt-status2
+
+  printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-update-main
+  /bin/chmod 700 -- /etc/wptt/wptt-update-main
 }
 
 teardown() {
-  # 3. KHÔI PHỤC NGUYÊN TRẠNG AN TOÀN (tuyệt đối không dùng 'cat >' gây truncate về 0 byte nếu backup thiếu)
   if [[ -n "${WPTT_CONF_BAK:-}" && -s "$WPTT_CONF_BAK" ]]; then
-    cp -f -- "$WPTT_CONF_BAK" /etc/wptt/.wptt.conf 2>/dev/null || true
-    chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+    /bin/cp -f -- "$WPTT_CONF_BAK" /etc/wptt/.wptt.conf 2>/dev/null || true
+    /bin/chown root:root -- /etc/wptt/.wptt.conf 2>/dev/null || true
+    /bin/chmod 600 -- /etc/wptt/.wptt.conf 2>/dev/null || true
   fi
   if [[ -n "${CORE_BAK:-}" && -s "$CORE_BAK" ]]; then
-    cp -f -- "$CORE_BAK" /etc/wptt/core-functions 2>/dev/null || true
+    /bin/cp -f -- "$CORE_BAK" /etc/wptt/core-functions 2>/dev/null || true
+    /bin/chmod 700 -- /etc/wptt/core-functions 2>/dev/null || true
   fi
   if [[ -n "${STATUS2_BAK:-}" && -f "$STATUS2_BAK" ]]; then
-    mv -f -- "$STATUS2_BAK" /etc/wptt/wptt-status2 2>/dev/null || true
+    /bin/mv -f -- "$STATUS2_BAK" /etc/wptt/wptt-status2 2>/dev/null || true
   fi
   if [[ -n "${UPDATE_MAIN_BAK:-}" && -f "$UPDATE_MAIN_BAK" ]]; then
-    mv -f -- "$UPDATE_MAIN_BAK" /etc/wptt/wptt-update-main 2>/dev/null || true
+    /bin/mv -f -- "$UPDATE_MAIN_BAK" /etc/wptt/wptt-update-main 2>/dev/null || true
   fi
 }
 
 teardown_file() {
-  # Khôi phục toàn bộ mã nguồn PR vào /etc/wptt/ để không làm lệch phiên bản cho các bài test sau (vd: 99-wptt-update.bats)
-  local repo_dir="${BATS_TEST_DIRNAME}/../tool-wptangtoc-ols"
-  if [[ -d "$repo_dir" ]]; then
-    cp -rf -- "$repo_dir/." /etc/wptt/ 2>/dev/null || true
-    chmod 700 /etc/wptt/tmp 2>/dev/null || true
-    if [[ -f /etc/wptt/.wptt.conf ]]; then
-      chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
-    fi
+  if [[ "$EUID" -ne 0 || ! -d /etc/wptt ]]; then
+    return 0
   fi
+  _restore_full_pr_tree
+  /bin/rm -rf -- "${STATE_DIR:?}"
 }
-
-# --- HÀM GỠ LỖI TRỰC QUAN ---
-in_log_neu_loi() {
-  local ma_ky_vong="$1"
-  if [ "$status" -ne "$ma_ky_vong" ]; then
-    echo -e "\n[LỖI TEST] Kịch bản không trả về mã $ma_ky_vong như kỳ vọng!" >&3
-    echo "Mã trạng thái thực tế : $status" >&3
-    echo -e "Nội dung in ra màn hình:\n$output" >&3
-  fi
-}
-
-# =================================================================
-# CÁC BÀI TEST TÍCH HỢP
-# =================================================================
-
 
 @test "Security: Chặn đứng cài đặt nhánh nếu sai chữ ký số GPG (Spoofing Attack)" {
-  # MOCKING: Tiêm hàm gpg ảo để giả lập tấn công (Không nhả ra cờ GOODSIG)
   {
     printf 'source %q\n' "$CORE_BAK"
-    cat << 'EOF'
+    cat <<'EOF'
 gpg() {
   if [[ "$*" == *"--verify"* ]]; then
-    echo "[GNUPG:] BADSIG (Lỗi được tiêm từ BATS)!" >&1
-    return 0 # Cố tình trả Exit Code 0 để test cơ chế ống nối --status-fd 1
+    printf '[GNUPG:] BADSIG (Lỗi được tiêm từ BATS)!\n'
+    return 0
   fi
   command gpg "$@"
 }
 EOF
   } > /etc/wptt/core-functions
 
-  # THỰC THI CHUYỂN NHÁNH BẤT KỲ
-  run bash "$SCRIPT_GOC" "beta"
-
-  # KIỂM ĐỊNH LỖI (Kỳ vọng trả về 1 vì status-fd 1 tóm được lỗi)
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
+  run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "beta"
+  wptt_assert_status 1
   wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
   wptt_assert_not_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
 }
 
-@test "Branch Switch: Đổi sang nhánh BETA (Kiểm chứng Self-Healing & Zero-Downtime)" {
+@test "Branch Switch: Đổi sang nhánh BETA (Self-Healing, quyền 600 .wptt.conf & giữ khóa gốc)" {
   if [[ "$WPTT_ALLOW_REAL_UPDATE" != "1" ]]; then
     skip "Bỏ qua test Update thật."
   fi
 
-  # Đảm bảo môi trường đang ở trạng thái KHÔNG PHẢI BETA
-  sed -i "/beta_wptangtoc_ols/d" /etc/wptt/.wptt.conf
+  _edit_main_conf_atomic "beta_wptangtoc_ols" "delete"
 
-  # 1. KIỂM THỬ SELF-HEALING: Cố tình xóa file lõi Core và file User
   local TEST_CORE_DIR="/etc/wptt/backup-restore"
   local TEST_CORE_BIN="/usr/bin/wptangtoc"
   local TEST_USER_BIN="/usr/bin/wptangtoc-user"
-  
-  rm -rf -- "${TEST_CORE_DIR:?}"
-  rm -f -- "${TEST_CORE_BIN:?}"
-  rm -f -- "${TEST_USER_BIN:?}"
 
-  # 2. THỰC THI LỆNH CHUYỂN SANG BETA
-  run bash "$SCRIPT_GOC" "beta"
-  
-  local STATUS_UPDATE=$status
-  local OUT_UPDATE="$output"
+  /bin/rm -rf -- "${TEST_CORE_DIR:?}"
+  /bin/rm -f -- "${TEST_CORE_BIN:?}" "${TEST_USER_BIN:?}"
 
-  # 3. [CHÉN THÁNH] KIỂM TRA TÍNH CHÍNH XÁC (SELF-HEALING)
-  if [ ! -d "$TEST_CORE_DIR" ]; then
-     echo -e "\n[LỖI CẬP NHẬT] Thư mục Core '$TEST_CORE_DIR' KHÔNG được phục hồi!" >&3
-     false
-  fi
+  run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "beta"
+  wptt_assert_status 0
 
-  if [ ! -f "$TEST_CORE_BIN" ]; then
-     echo -e "\n[LỖI CẬP NHẬT] File Binary Core '$TEST_CORE_BIN' KHÔNG được phục hồi!" >&3
-     false
-  fi
+  [[ -d "$TEST_CORE_DIR" ]]
+  [[ -f "$TEST_CORE_BIN" ]]
+  [[ -f "$TEST_USER_BIN" ]]
 
-  if [ ! -f "$TEST_USER_BIN" ]; then
-     echo -e "\n[LỖI CẬP NHẬT] File Binary User '$TEST_USER_BIN' KHÔNG được phục hồi!" >&3
-     false
-  fi
+  grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  grep -qE '^database_admin_username=' /etc/wptt/.wptt.conf
+  grep -qE '^Website_chinh=' /etc/wptt/.wptt.conf
 
-  # 4. KIỂM TRA XEM BIẾN CẤU HÌNH ĐÃ ĐƯỢC GHI CHUẨN CHƯA
-  if ! grep -q "beta_wptangtoc_ols=1" /etc/wptt/.wptt.conf; then
-     echo -e "\n[LỖI NHÁNH] Không tìm thấy biến beta_wptangtoc_ols=1 trong cấu hình!" >&3
-     false
-  fi
-
-  # Đánh giá kết quả Update tổng quát
-  status=$STATUS_UPDATE
-  output="$OUT_UPDATE"
-  in_log_neu_loi 0
-  [ "$STATUS_UPDATE" -eq 0 ]
-  [[ "$OUT_UPDATE" =~ "THỬ NGHIỆM (Beta)" ]]
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)" "$OUT_UPDATE"
-  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS" "$OUT_UPDATE"
-  wptt_assert_no_runloi "" "$OUT_UPDATE"
+  wptt_assert_output_contains "THỬ NGHIỆM (Beta)"
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
+  wptt_assert_no_runloi
 }
 
-@test "Branch Switch: Đổi sang nhánh CHÍNH THỨC (Kiểm chứng Self-Healing & Gỡ cờ Beta)" {
+@test "Branch Switch: Đổi sang nhánh CHÍNH THỨC (Self-Healing, gỡ cờ Beta & quyền 600 .wptt.conf)" {
   if [[ "$WPTT_ALLOW_REAL_UPDATE" != "1" ]]; then
     skip "Bỏ qua test Update thật."
   fi
 
-  # Đảm bảo môi trường đang BỊ GẮN CỜ BETA
-  echo "beta_wptangtoc_ols=1" >> /etc/wptt/.wptt.conf
+  _edit_main_conf_atomic "beta_wptangtoc_ols=1" "secure"
 
-  # 1. KIỂM THỬ SELF-HEALING: Cố tình xóa file
   local TEST_CORE_DIR="/etc/wptt/backup-restore"
-  local TEST_USER_BIN="/usr/bin/wptangtoc"
-  
-  rm -rf -- "${TEST_CORE_DIR:?}"
-  rm -f -- "${TEST_USER_BIN:?}"
+  local TEST_CORE_BIN="/usr/bin/wptangtoc"
 
-  # 2. THỰC THI LỆNH CHUYỂN SANG CHÍNH THỨC
-  run bash "$SCRIPT_GOC" "chinhthuc"
-  
-  local STATUS_UPDATE=$status
-  local OUT_UPDATE="$output"
+  /bin/rm -rf -- "${TEST_CORE_DIR:?}"
+  /bin/rm -f -- "${TEST_CORE_BIN:?}"
 
-  # 3. [CHÉN THÁNH] KIỂM TRA TÍNH CHÍNH XÁC (SELF-HEALING)
-  if [ ! -d "$TEST_CORE_DIR" ]; then
-     echo -e "\n[LỖI CẬP NHẬT] Thư mục Core '$TEST_CORE_DIR' KHÔNG được phục hồi!" >&3
-     false
-  fi
+  run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "chinhthuc"
+  wptt_assert_status 0
+  wptt_assert_output_contains "ỔN ĐỊNH (Stable/Main)"
+  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
+  wptt_assert_no_runloi
 
-  if [ ! -f "$TEST_USER_BIN" ]; then
-     echo -e "\n[LỖI CẬP NHẬT] File Binary User '$TEST_USER_BIN' KHÔNG được phục hồi!" >&3
-     false
-  fi
-
-  # 4. KIỂM TRA XEM CỜ BETA ĐÃ BỊ XÓA HAY CHƯA
-  if grep -q "beta_wptangtoc_ols=1" /etc/wptt/.wptt.conf; then
-     echo -e "\n[LỖI NHÁNH] Đã về nhánh Chính thức nhưng cờ Beta vẫn chưa bị xóa khỏi cấu hình!" >&3
-     false
-  fi
-
-  # Đánh giá kết quả Update tổng quát
-  status=$STATUS_UPDATE
-  output="$OUT_UPDATE"
-  in_log_neu_loi 0
-  [ "$STATUS_UPDATE" -eq 0 ]
-  [[ "$OUT_UPDATE" =~ "ỔN ĐỊNH (Stable/Main)" ]]
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)" "$OUT_UPDATE"
-  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS" "$OUT_UPDATE"
-  wptt_assert_no_runloi "" "$OUT_UPDATE"
+  [[ -d "$TEST_CORE_DIR" ]]
+  [[ -f "$TEST_CORE_BIN" ]]
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  grep -qE '^database_admin_username=' /etc/wptt/.wptt.conf
+  grep -qE '^Website_chinh=' /etc/wptt/.wptt.conf
+  run ! grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf
 }
 
-@test "Reinstall: Cài lại nhánh hiện tại mà không đổi cấu hình" {
+@test "Reinstall: Cài lại nhánh hiện tại mà không đổi cấu hình và giữ quyền 600 .wptt.conf" {
   if [[ "$WPTT_ALLOW_REAL_UPDATE" != "1" ]]; then
     skip "Bỏ qua test Update thật."
   fi
 
-  # Giả sử đang ở nhánh Ổn định
-  sed -i "/beta_wptangtoc_ols/d" /etc/wptt/.wptt.conf
+  _edit_main_conf_atomic "beta_wptangtoc_ols" "delete"
 
-  run bash "$SCRIPT_GOC" "999"
-
-  in_log_neu_loi 0
-  [ "$status" -eq 0 ]
-  [[ "$output" =~ "Cài đặt lại" ]]
+  run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "999"
+  wptt_assert_status 0
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_output_contains "Cài đặt lại"
   wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
   wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
   wptt_assert_no_runloi

@@ -24,6 +24,7 @@
 #            trong setup_file() và khôi phục nguyên trạng 100% trong teardown_file().
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 IP_BLOCK_SCRIPT="/etc/wptt/ip-scan-block"
@@ -109,14 +110,14 @@ setup_file() {
   rm -f -- "$ORIG_STATE_FLAG"
   if [[ -f "$STATE_FILE" ]]; then
     printf '1\n' >"$ORIG_STATE_FLAG"
-    WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null || true
   fi
 
   if [[ -f "/etc/wptt/vhost/.${TEST_DOM}.conf" ]]; then
-    WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$TEST_DOM" </dev/null >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$TEST_DOM" </dev/null || true
   fi
 
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$TEST_DOM" </dev/null >/dev/null 2>&1 3>&-
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$TEST_DOM" </dev/null
 
   local html_dir="/usr/local/lsws/${TEST_DOM}/html"
   printf '<?php echo "REAL_DOMAIN_OK";' >"${html_dir}/probe.php"
@@ -138,14 +139,14 @@ teardown_file() {
     "/etc/wptt-ssl-tu-ky/${STALE_TEST_IP}" 2>/dev/null || true
 
   if [[ -f "$ORIG_STATE_FLAG" ]]; then
-    WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null || true
     rm -f -- "$ORIG_STATE_FLAG"
   else
-    WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null || true
   fi
 
   if [[ -f "/etc/wptt/vhost/.${TEST_DOM}.conf" ]]; then
-    WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$TEST_DOM" </dev/null >/dev/null 2>&1 3>&- || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$TEST_DOM" </dev/null || true
   fi
 }
 
@@ -188,7 +189,7 @@ teardown() {
 @test "2. [Real E2E — Status & Dry-Run] --status báo ĐANG TẮT và --dry-run mô phỏng không chạm httpd_config.conf hay state" {
   wptt_require_live_vps
 
-  run bash -c "bash '${IP_BLOCK_SCRIPT}' --status </dev/null 3>&-"
+  run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --status </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "ĐANG TẮT"
 
@@ -196,7 +197,7 @@ teardown() {
   m_before="$(stat -c '%Y' "$HTTPD_CONF")"
   i_before="$(stat -c '%i' "$HTTPD_CONF")"
 
-  run bash -c "bash '${IP_BLOCK_SCRIPT}' --dry-run on </dev/null 3>&-"
+  run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --dry-run on </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "[DRY-RUN]"
   [ "$(stat -c '%Y' "$HTTPD_CONF")" = "$m_before" ]
@@ -210,7 +211,7 @@ teardown() {
 @test "3. [Real E2E — Enable & Live 403] Bật Anti IP-Scan -> HTTP/HTTPS 403 thật trên IP (cả Public & NAT), domain thật vẫn HTTP/HTTPS 200" {
   wptt_require_live_vps
 
-  run bash -c "WPTT_RELOAD_SYNC=1 bash '${IP_BLOCK_SCRIPT}' on </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   wptt_assert_status 0
   wptt_assert_rundone "Định vị địa chỉ IP của máy chủ"
   wptt_assert_output_contains "HOÀN TẤT KÍCH HOẠT ANTI IP-SCAN"
@@ -224,7 +225,7 @@ teardown() {
   [ -n "$blocked_ip" ]
 
   # --status phải chuyển sang ĐANG BẬT
-  run bash -c "bash '${IP_BLOCK_SCRIPT}' --status </dev/null 3>&-"
+  run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --status </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "ĐANG BẬT"
   wptt_assert_output_contains "$blocked_ip"
@@ -321,7 +322,7 @@ teardown() {
   [ -n "$blocked_ip" ]
   ip_esc="${blocked_ip//./\\.}"
 
-  run bash -c "WPTT_RELOAD_SYNC=1 bash '${IP_BLOCK_SCRIPT}' on </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "đã được bật sẵn"
 
@@ -343,21 +344,24 @@ teardown() {
   [ -n "$cur_ip" ]
 
   # Tạo trạng thái giả lập máy chủ trước đó đang chặn IP cũ 198.51.100.77
-  mkdir -p -m 0755 "/usr/local/lsws/${STALE_TEST_IP}/html" \
+  mkdir -p "/usr/local/lsws/${STALE_TEST_IP}/html" \
+    "/usr/local/lsws/conf/vhosts/${STALE_TEST_IP}" \
+    "/etc/wptt-ssl-tu-ky/${STALE_TEST_IP}"
+  chmod 0755 "/usr/local/lsws/${STALE_TEST_IP}/html" \
     "/usr/local/lsws/conf/vhosts/${STALE_TEST_IP}" \
     "/etc/wptt-ssl-tu-ky/${STALE_TEST_IP}"
   printf 'BLOCKED_IPV4="%s"\nBLOCKED_ALIASES=""\n' "$STALE_TEST_IP" >"$STATE_FILE"
   chmod 600 "$STATE_FILE"
 
   # Chạy lại 'on' -> phải tự phát hiện stale_ip != primary_ip, dọn sạch 198.51.100.77 và bảo vệ cur_ip
-  run bash -c "WPTT_RELOAD_SYNC=1 bash '${IP_BLOCK_SCRIPT}' on </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   wptt_assert_status 0
 
   [ ! -e "/usr/local/lsws/${STALE_TEST_IP}" ]
   [ ! -e "/usr/local/lsws/conf/vhosts/${STALE_TEST_IP}" ]
   [ ! -e "/etc/wptt-ssl-tu-ky/${STALE_TEST_IP}" ]
   [ "$(_read_state_kv "BLOCKED_IPV4")" = "$cur_ip" ]
-  ! grep -qF "$STALE_TEST_IP" "$HTTPD_CONF"
+  run ! grep -qF "$STALE_TEST_IP" "$HTTPD_CONF"
 
   _http_status_expect "http" "$cur_ip" "127.0.0.1" "/" "403" 15
   /usr/local/lsws/bin/openlitespeed -t
@@ -374,7 +378,7 @@ teardown() {
   [ -n "$blocked_ip" ]
   ip_esc="${blocked_ip//./\\.}"
 
-  run bash -c "WPTT_RELOAD_SYNC=1 bash '${IP_BLOCK_SCRIPT}' off </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "GỠ BỎ ANTI IP-SCAN THÀNH CÔNG"
 
@@ -383,14 +387,14 @@ teardown() {
   [ ! -e "/usr/local/lsws/${blocked_ip}" ]
   [ ! -e "/usr/local/lsws/conf/vhosts/${blocked_ip}" ]
   [ ! -e "/etc/wptt-ssl-tu-ky/${blocked_ip}" ]
-  ! grep -qE "^[[:space:]]*(map|virtualhost)[[:space:]]+${ip_esc}([[:space:]\{]|$)" "$HTTPD_CONF"
+  run ! grep -qE "^[[:space:]]*(map|virtualhost)[[:space:]]+${ip_esc}([[:space:]\{]|$)" "$HTTPD_CONF"
 
-  run bash -c "bash '${IP_BLOCK_SCRIPT}' --status </dev/null 3>&-"
+  run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --status </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "ĐANG TẮT"
 
   # Gọi 'off' lần 2 -> lũy đẳng thoát 0
-  run bash -c "WPTT_RELOAD_SYNC=1 bash '${IP_BLOCK_SCRIPT}' off </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "đã tắt sẵn"
 
@@ -414,7 +418,7 @@ teardown() {
   printf 'NAME=%s\n' "$cur_ip" >"$fake_vhost"
   chmod 600 "$fake_vhost"
 
-  run bash -c "WPTT_RELOAD_SYNC=1 bash '${IP_BLOCK_SCRIPT}' on </dev/null 3>&-"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   local rc="$status"
   local out="$output"
 
@@ -431,7 +435,7 @@ teardown() {
 @test "9. [Real E2E — Interactive Cancel] Chạy tương tác và chọn Hủy (2) -> thoát 0, không kích hoạt Anti IP-Scan" {
   wptt_require_live_vps
 
-  run bash -c "CI='' GITHUB_ACTIONS='' bash '${IP_BLOCK_SCRIPT}' 3>&-" <<<'2'
+  run wptt_run_close_fds env CI='' GITHUB_ACTIONS='' bash "$IP_BLOCK_SCRIPT" <<<'2'
   wptt_assert_status 0
   wptt_assert_output_contains "Đã hủy thao tác cài đặt"
   [ ! -e "$STATE_FILE" ]

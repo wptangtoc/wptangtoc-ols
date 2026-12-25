@@ -277,7 +277,7 @@ sync_repo() {
     -cf - . \
     | lxc exec "$CONTAINER" -- tar -C "$DEST_DIR" --no-same-owner --no-same-permissions -xf -
 
-  # Khoi phuc quyen thuc thi 700, khoa 600 cho file bi mat va phuc hoi SELinux context neu dang bat
+  # Khoi phuc quyen thuc thi 700 va khoa 600 cho file bi mat
   lxc exec "$CONTAINER" -- bash -euo pipefail -s -- "$DEST_DIR" <<'EOF'
 dest="$1"
 [[ "$dest" == "/etc/wptt" && -d "$dest" ]] || exit 1
@@ -296,21 +296,13 @@ fi
 if [[ -d "$dest/tmp" ]]; then
   chmod 700 -- "$dest/tmp"
 fi
-sync_paths=("$dest")
 if [[ -f "$dest/wptt" ]]; then
   /bin/cp -f --remove-destination -- "$dest/wptt" /usr/bin/wptt
   /bin/chmod 700 -- /usr/bin/wptt
-  sync_paths+=(/usr/bin/wptt)
 fi
 if [[ -f "$dest/wptangtoc" ]]; then
   /bin/cp -f --remove-destination -- "$dest/wptangtoc" /usr/bin/wptangtoc
   /bin/chmod 700 -- /usr/bin/wptangtoc
-  sync_paths+=(/usr/bin/wptangtoc)
-fi
-if command -v restorecon >/dev/null 2>&1 && command -v getenforce >/dev/null 2>&1; then
-  if [[ "$(getenforce 2>/dev/null || printf 'Disabled')" != "Disabled" ]]; then
-    restorecon -RF -- "${sync_paths[@]}" 2>/dev/null || true
-  fi
 fi
 EOF
 
@@ -323,7 +315,6 @@ EOF
       | lxc exec "$CONTAINER" -- tar -C /etc/wptt-user --no-same-owner --no-same-permissions -xf -
 
     lxc exec "$CONTAINER" -- bash -euo pipefail <<'EOF'
-user_sync_paths=(/etc/wptt-user)
 if getent group wptangtoc-ols >/dev/null 2>&1; then
   chown -hR root:wptangtoc-ols /etc/wptt-user
   chmod -R 750 /etc/wptt-user
@@ -331,7 +322,6 @@ if getent group wptangtoc-ols >/dev/null 2>&1; then
     /bin/cp -f --remove-destination -- /etc/wptt-user/wptangtoc-user /usr/bin/wptangtoc-user
     chown root:wptangtoc-ols /usr/bin/wptangtoc-user
     chmod 750 /usr/bin/wptangtoc-user
-    user_sync_paths+=(/usr/bin/wptangtoc-user)
   fi
 else
   chown -hR root:root /etc/wptt-user
@@ -340,12 +330,6 @@ else
     /bin/cp -f --remove-destination -- /etc/wptt-user/wptangtoc-user /usr/bin/wptangtoc-user
     chown root:root /usr/bin/wptangtoc-user
     chmod 700 /usr/bin/wptangtoc-user
-    user_sync_paths+=(/usr/bin/wptangtoc-user)
-  fi
-fi
-if command -v restorecon >/dev/null 2>&1 && command -v getenforce >/dev/null 2>&1; then
-  if [[ "$(getenforce 2>/dev/null || printf 'Disabled')" != "Disabled" ]]; then
-    restorecon -RF -- "${user_sync_paths[@]}" 2>/dev/null || true
   fi
 fi
 EOF

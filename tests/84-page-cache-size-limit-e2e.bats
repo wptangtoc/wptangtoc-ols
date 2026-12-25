@@ -17,7 +17,8 @@
 #      ngưỡng (Under-Limit Preservation) và cô lập đa site (DOM_B nguyên vẹn).
 #   3. Real Over-Limit Immediate Auto-Purge (Atomic Swap): khi luucache và
 #      wp-content/cache của DOM_A vượt ngưỡng MB, lệnh thiết lập tự kích hoạt
-#      xóa ngay bằng Atomic Swap, tái tạo thư mục rỗng đúng owner/mode 755,
+#      xóa ngay bằng Atomic Swap, tái tạo luucache chuẩn OLS 1.9.6+
+#      (nobody:<ols_grp> mode 2770) và wp-content/cache (user:group mode 755),
 #      dọn rác nền không rò thư mục *_trash_*, ghi log Auto-Purge, giữ DOM_B
 #      nguyên vẹn 100% và cả 2 site vẫn trả HTTP 200 (Zero-Downtime).
 #   4. Thực thi trực tiếp đúng dòng lệnh trong file cron (Selective Purge &
@@ -67,6 +68,14 @@ _run_close_extra_fds() {
 
 _is_ubuntu() {
   grep -qi 'ubuntu' /etc/*release 2>/dev/null
+}
+
+_ols_cache_group() {
+  if getent group nogroup >/dev/null 2>&1; then
+    printf 'nogroup'
+  else
+    printf 'nobody'
+  fi
 }
 
 _cron_file_for() {
@@ -514,11 +523,15 @@ setup() {
   [[ "$(wc -l < "$cron_a")" -eq 1 ]]
   grep -Eq "pclimit-a-84\.test 2 " "$cron_a"
 
-  # Cả 2 thư mục cache của DOM_A đã bị dọn sạch và tái tạo rỗng đúng owner/mode 755
+  # Cả 2 thư mục cache của DOM_A đã bị dọn sạch và tái tạo rỗng đúng chuẩn quyền:
+  # - luucache: chuẩn OLS 1.9.6+ (workerUser lswrkr) -> nobody:<ols_grp> mode 2770
+  # - wp-content/cache: thuộc user vhost -> ${user_a}:${grp_a} mode 755
+  local ols_grp=""
+  ols_grp="$(_ols_cache_group)"
   [[ -d "/usr/local/lsws/${DOM_A}/luucache" ]]
   [[ ! -f "/usr/local/lsws/${DOM_A}/luucache/heavy_lscache_a.cache" ]]
-  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_A}/luucache")" == "${user_a}:${grp_a}" ]]
-  wptt_assert_file_mode "/usr/local/lsws/${DOM_A}/luucache" "755"
+  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_A}/luucache")" == "nobody:${ols_grp}" ]]
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_A}/luucache" "2770"
 
   [[ -d "/usr/local/lsws/${DOM_A}/html/wp-content/cache" ]]
   [[ ! -f "/usr/local/lsws/${DOM_A}/html/wp-content/cache/heavy_wpcache_a.cache" ]]
@@ -562,10 +575,13 @@ setup() {
   run _run_close_extra_fds bash -c "$cron_cmd"
   wptt_assert_status 0
 
-  # luucache bị xóa & tái tạo đúng chủ sở hữu; wp-content/cache/tiny_keep.cache vẫn còn nguyên
+  # luucache bị xóa & tái tạo đúng chuẩn OLS 1.9.6+ (nobody:<ols_grp> 2770); wp-content/cache/tiny_keep.cache vẫn còn nguyên
+  local ols_grp=""
+  ols_grp="$(_ols_cache_group)"
   [[ -d "/usr/local/lsws/${DOM_A}/luucache" ]]
   [[ ! -f "/usr/local/lsws/${DOM_A}/luucache/over_only.cache" ]]
-  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_A}/luucache")" == "${user_a}:${grp_a}" ]]
+  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_A}/luucache")" == "nobody:${ols_grp}" ]]
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_A}/luucache" "2770"
   [[ -f "/usr/local/lsws/${DOM_A}/html/wp-content/cache/tiny_keep.cache" ]]
   grep -Fq "TINY_CACHE_KEEP_${DOM_A}" "/usr/local/lsws/${DOM_A}/html/wp-content/cache/tiny_keep.cache"
 

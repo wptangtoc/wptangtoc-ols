@@ -76,11 +76,69 @@ _assert_ols_http_healthy() {
     ((++tries))
   done
   # Dự phòng nếu vhost mặc định drop connection theo IP (code 000): xác nhận cổng 80/443 mở TCP và không 503
-  if [[ "$code" != "503" ]] && { (exec 3<>/dev/tcp/127.0.0.1/80) 2>/dev/null || (exec 3<>/dev/tcp/127.0.0.1/443) 2>/dev/null; }; then
-    exec 3>&- 2>/dev/null || true
+  # Dùng FD 9 trong subshell riêng để tuyệt đối không chạm FD 3 chẩn đoán của BATS ở shell cha
+  if [[ "$code" != "503" ]] && { (exec 9<>/dev/tcp/127.0.0.1/80) 2>/dev/null || (exec 9<>/dev/tcp/127.0.0.1/443) 2>/dev/null; }; then
     return 0
   fi
   printf '\n[LỖI HTTP] OpenLiteSpeed không phản hồi khỏe mạnh trên 127.0.0.1 (code=%s)\n' "$code" >&3
+  return 1
+}
+
+_ols_processes_alive() {
+  pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x litespeed >/dev/null 2>&1
+}
+
+_verify_db_connection() {
+  local cnf="" db_bin="" admin_bin="" out="" rc=0
+  cnf="$(umask 077 && mktemp -p /etc/wptt/tmp wptt-e2e91-db-XXXXXX.cnf)" || return 1
+  printf '%s\n' "$cnf" >> "$TEMP_MINI_BATS_LIST"
+
+  if ! bash -c '
+    . "$1" 2>/dev/null || exit 1
+    wptt_load_main_conf 2>/dev/null || exit 1
+    user="${database_admin_username:-root}"
+    pw=""
+    if [[ -n "${database_admin_password:-}" ]]; then
+      pw="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+      [[ -z "$pw" ]] && pw="$database_admin_password"
+    fi
+    user="${user//\\/\\\\}"
+    user="${user//\"/\\\"}"
+    pw="${pw//\\/\\\\}"
+    pw="${pw//\"/\\\"}"
+    {
+      printf "[client]\n"
+      printf "user=\"%s\"\n" "$user"
+      [[ -n "$pw" ]] && printf "password=\"%s\"\n" "$pw"
+      printf "host=localhost\n"
+      printf "connect-timeout=2\n"
+    } > "$2"
+  ' _ "$CORE_LIB" "$cnf"; then
+    /bin/rm -f -- "$cnf" 2>/dev/null || true
+    return 1
+  fi
+
+  if command -v mariadb >/dev/null 2>&1; then
+    db_bin="mariadb"
+  elif command -v mysql >/dev/null 2>&1; then
+    db_bin="mysql"
+  fi
+
+  if [[ -n "$db_bin" ]]; then
+    out="$("$db_bin" --defaults-extra-file="$cnf" -N -s -e "SELECT 1;" 2>/dev/null)" || rc=$?
+    /bin/rm -f -- "$cnf" 2>/dev/null || true
+    [[ "$rc" -eq 0 && "$(printf '%s' "$out" | tr -d '[:space:]')" == "1" ]]
+    return $?
+  fi
+
+  admin_bin="$(command -v mariadb-admin 2>/dev/null || command -v mysqladmin 2>/dev/null || true)"
+  if [[ -n "$admin_bin" ]]; then
+    "$admin_bin" --defaults-extra-file="$cnf" ping >/dev/null 2>&1 || rc=$?
+    /bin/rm -f -- "$cnf" 2>/dev/null || true
+    return "$rc"
+  fi
+
+  /bin/rm -f -- "$cnf" 2>/dev/null || true
   return 1
 }
 
@@ -195,11 +253,11 @@ setup() {
     new_logs="$(tail -n +"$((log_lines_before + 1))" "$WPTT_LOG" 2>/dev/null || true)"
   fi
 
-  if ! printf '%s\n' "$new_logs" | grep -q 'Graceful reload hoàn tất'; then
+  if ! printf '%s\n' "$new_logs" | grep -qF 'Graceful reload hoàn tất'; then
     printf '\n[LỖI LOG] Không thấy dòng "Graceful reload hoàn tất" trong log mới:\n%s\n' "$new_logs" >&3
     return 1
   fi
-  if printf '%s\n' "$new_logs" | grep -q 'Timeout 25s'; then
+  if printf '%s\n' "$new_logs" | grep -qF 'Timeout 25s'; then
     printf '\n[LỖI TIMEOUT] Phát hiện "Timeout 25s" trong log reload mới:\n%s\n' "$new_logs" >&3
     return 1
   fi
@@ -262,13 +320,21 @@ setup() {
   [[ ! -f "${RUN_DIR}/lsws-reload.processing" ]]
   [[ ! -f "${RUN_DIR}/lsws-reload.worker.pid" ]]
 
-  # Đảm bảo không phát sinh Timeout 25s trong đợt bão reload
-  local new_logs=""
+  # Đảm bảo không phát sinh Timeout 25s và khẳng định cơ chế gom hàng đợi thực sự reload 1..2 lần
+  local new_logs="" reload_count=0
   if [[ -f "$WPTT_LOG" ]]; then
     new_logs="$(tail -n +"$((log_lines_before + 1))" "$WPTT_LOG" 2>/dev/null || true)"
   fi
-  if printf '%s\n' "$new_logs" | grep -q 'Timeout 25s'; then
+  if printf '%s\n' "$new_logs" | grep -qF 'Timeout 25s'; then
     printf '\n[LỖI STORM] Phát hiện Timeout 25s trong đợt bão reload:\n%s\n' "$new_logs" >&3
+    return 1
+  fi
+  reload_count="$(printf '%s\n' "$new_logs" | grep -cF 'Graceful reload hoàn tất' || true)"
+  [[ "$reload_count" =~ ^[0-9]+$ ]] || reload_count=0
+  printf '# [E2E-03] Graceful reload hoàn tất thực tế: %s (gom từ 6 lệnh async)\n' "$reload_count" >&3
+  if ((reload_count < 1 || reload_count > 2)); then
+    printf '\n[LỖI STORM] Kỳ vọng số lần "Graceful reload hoàn tất" trong khoảng 1..2, thực tế=%s:\n%s\n' \
+      "$reload_count" "$new_logs" >&3
     return 1
   fi
 
@@ -302,7 +368,9 @@ ${at_kw} "fd leak real ols daemon check" {
 }
 EOF
 
-  run bash -c 'timeout 15 bats "$1" 2>&1 | cat; exit "${PIPESTATUS[0]}"' _ "$mini_bats"
+  # Bọc timeout -k 2 15 ngoài toàn bộ pipeline `bats | cat` (không dùng --foreground)
+  # để diệt sạch cả process group gồm `cat` và trả exit 124 nếu thực sự xảy ra FD leak
+  run timeout -k 2 15 bash -c 'bats "$1" 2>&1 | cat; exit "${PIPESTATUS[0]}"' _ "$mini_bats"
   wptt_assert_status 0
   wptt_assert_output_contains "ok 1 fd leak real ols daemon check"
 
@@ -311,9 +379,6 @@ EOF
 }
 
 @test "E2E-05 [MariaDB Fast-Path & Auto-Healing thật]: Fast-Path nhanh và tự phục hồi khi dừng thật mariadb" {
-  local admin_bin="mariadb-admin"
-  command -v mariadb-admin >/dev/null 2>&1 || admin_bin="mysqladmin"
-
   # Đảm bảo trạng thái đầu vào khỏe mạnh cho Fast-Path
   _ensure_core_services_active
   systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
@@ -339,7 +404,7 @@ EOF
   wptt_assert_status 0
 
   systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
-  "$admin_bin" --skip-ssl --connect-timeout=2 ping >/dev/null 2>&1
+  _verify_db_connection
 }
 
 @test "E2E-06 [OpenLiteSpeed Fast-Path & Auto-Healing thật]: Fast-Path nhanh và tự phục hồi khi dừng thật lsws" {
@@ -357,15 +422,26 @@ EOF
     return 1
   fi
 
-  # 2. Auto-Healing: chủ động dừng thật dịch vụ lsws
-  systemctl stop lsws
+  # 2. Auto-Healing: chủ động dừng thật cả dịch vụ systemd lẫn tiến trình openlitespeed/litespeed
+  systemctl stop lsws >/dev/null 2>&1 || true
   local stop_wait=0
-  while ((stop_wait < 10)) && systemctl is-active --quiet lsws 2>/dev/null; do
+  while ((stop_wait < 10)) && { systemctl is-active --quiet lsws 2>/dev/null || _ols_processes_alive; }; do
+    if ((stop_wait == 2)) && _ols_processes_alive; then
+      /usr/local/lsws/bin/lswsctrl stop >/dev/null 2>&1 || true
+    fi
     sleep 1
     ((++stop_wait))
   done
-  if systemctl is-active --quiet lsws 2>/dev/null; then
-    printf '\n[LỖI SETUP] Không thể dừng dịch vụ lsws để test Auto-Healing!\n' >&3
+  if _ols_processes_alive; then
+    /usr/local/lsws/bin/lswsctrl stop >/dev/null 2>&1 || true
+    stop_wait=0
+    while ((stop_wait < 10)) && _ols_processes_alive; do
+      sleep 1
+      ((++stop_wait))
+    done
+  fi
+  if systemctl is-active --quiet lsws 2>/dev/null || _ols_processes_alive; then
+    printf '\n[LỖI SETUP] Không thể dừng hoàn toàn dịch vụ/tiến trình OpenLiteSpeed để test Auto-Healing!\n' >&3
     return 1
   fi
 

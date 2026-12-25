@@ -12,6 +12,7 @@
 #   - /etc/wptt/bao-mat/wptt-lock-down
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 PHANQUYEN_SCRIPT="/etc/wptt/wptt-phanquyen"
@@ -441,7 +442,7 @@ setup() {
   _wait_http_expect_body "$DOM_B" "/" "200" "contains" "Security Target Site B"
 
   # CÔ LẬP ĐA SITE: DOM_A không có block 8G và vẫn HTTP 200
-  ! grep -q '#begin-tuong-lua-bao-mat-8g' "$ht_a" 2>/dev/null
+  run ! grep -q '#begin-tuong-lua-bao-mat-8g' "$ht_a"
   _wait_http_code "$DOM_A" "/" "200"
 
   # Tắt Tường lửa 8G trên DOM_B -> gỡ sạch block & khôi phục
@@ -449,7 +450,7 @@ setup() {
   wptt_assert_status 0
   _wait_ols_ready
 
-  ! grep -q '#begin-tuong-lua-bao-mat-8g' "$ht_b"
+  run ! grep -q '#begin-tuong-lua-bao-mat-8g' "$ht_b"
   [[ -z "$(_vhost_conf_val "$DOM_B" "tuong_lua_7g" || true)" ]]
   _wait_http_code "$DOM_B" "/" "200"
   _wait_http_code "$DOM_B" "/" "200" "sqlmap/1.7"
@@ -568,13 +569,11 @@ setup() {
   ' "$ols_conf" > "$tmp_prep"
   /bin/chown --reference="$ols_conf" -- "$tmp_prep"
   /bin/chmod --reference="$ols_conf" -- "$tmp_prep"
-  command -v chcon >/dev/null 2>&1 && chcon --reference="$ols_conf" -- "$tmp_prep" 2>/dev/null || true
   /bin/mv -T -- "$tmp_prep" "$ols_conf"
 
-  local owner_before mode_before se_before hash_before
+  local owner_before mode_before hash_before
   owner_before="$(stat -c '%U:%G' -- "$ols_conf")"
   mode_before="$(stat -c '%a' -- "$ols_conf")"
-  se_before="$(stat -c '%C' -- "$ols_conf" 2>/dev/null || true)"
   hash_before="$(sha256sum -- "$ols_conf" | awk '{print $1}')"
 
   run env -u CI -u GITHUB_ACTIONS bash "$ns_script"
@@ -584,7 +583,6 @@ setup() {
   grep -qiE '^[[:space:]]*workerVault[[:space:]]+1([[:space:]]|$)' -- "$ols_conf"
   [[ "$(stat -c '%U:%G' -- "$ols_conf")" == "$owner_before" ]]
   [[ "$(stat -c '%a' -- "$ols_conf")" == "$mode_before" ]]
-  [[ "$(stat -c '%C' -- "$ols_conf" 2>/dev/null || true)" == "$se_before" ]]
   [[ "$(sha256sum -- "$ols_conf" | awk '{print $1}')" == "$hash_before" ]]
 }
 

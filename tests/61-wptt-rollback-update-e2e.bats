@@ -85,7 +85,7 @@ teardown_file() {
   if [[ -d "$SNAPSHOT_ROOT" ]]; then
     # Khôi phục lại thư mục backup gốc
     rm -rf -- "${BACKUP_DIR:?}"
-    mkdir -p -m 700 -- "$BACKUP_DIR"
+    mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
     /bin/cp -a -- "${SNAPSHOT_ROOT}/wptt-backup-system/." "${BACKUP_DIR}/" 2>/dev/null || true
 
     # Khôi phục .wptt.conf & binaries gốc
@@ -137,7 +137,7 @@ teardown() {
 @test "2. [Real E2E — No Backup Guard] Khi /etc/wptt/wptt-backup-system trống -> báo lỗi rõ ràng, thoát 1 & không chạm .wptt.conf" {
   wptt_require_live_vps
 
-  mkdir -p -m 700 -- "$BACKUP_DIR"
+  mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
   local stash="${TEST_TMP}/stash_empty"
   mkdir -p "$stash"
   shopt -s nullglob
@@ -150,7 +150,7 @@ teardown() {
   local m_before
   m_before="$(stat -c '%Y' /etc/wptt/.wptt.conf)"
 
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" </dev/null
   local rc="$status"
   local out="$output"
 
@@ -172,7 +172,7 @@ teardown() {
 @test "3. [Real E2E — Cancel Safety] Nhập 0 hoặc Hủy xác nhận (2) -> thoát 0, không giải nén và không sửa .wptt.conf" {
   wptt_require_live_vps
 
-  mkdir -p -m 700 -- "$BACKUP_DIR"
+  mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
   local dummy_zip="${BACKUP_DIR}/wptt_backup_19gio_21_12_2026_version:8.4.0.0.zip"
   _build_valid_backup_zip "$dummy_zip" "CANCEL_SHOULD_NOT_APPLY"
   printf '#!/bin/bash\n# SENTINEL=ORIGINAL\n' >"$SENTINEL_FILE"
@@ -181,12 +181,12 @@ teardown() {
   ver_before="$(awk -F= '/^version_wptangtoc_ols=/{print $2}' /etc/wptt/.wptt.conf)"
 
   # Case A: Nhập 0 để thoát ở danh sách chọn
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'0'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'0'
   wptt_assert_status 0
   grep -qF '# SENTINEL=ORIGINAL' "$SENTINEL_FILE"
 
   # Case B: Chọn mục 1 nhưng bấm 2 (Hủy thao tác) ở hộp thoại xác nhận
-  run bash -c "CI='' GITHUB_ACTIONS='' bash '${ROLLBACK_SCRIPT}' 3>&-" <<<$'1\n2\n'
+  run wptt_run_close_fds env CI='' GITHUB_ACTIONS='' bash "$ROLLBACK_SCRIPT" <<<$'1\n2\n'
   local cancel_rc="$status"
   local cancel_out="$output"
 
@@ -203,7 +203,7 @@ teardown() {
 @test "4. [Real E2E — Security Defense] Chặn tệp backup hỏng (corrupt zip) và chặn tấn công Zip-Slip (../../tmp/wptt_zipslip_pwned)" {
   wptt_require_live_vps
 
-  mkdir -p -m 700 -- "$BACKUP_DIR"
+  mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
   local stash="${TEST_TMP}/stash_sec"
   mkdir -p "$stash"
   shopt -s nullglob
@@ -217,7 +217,7 @@ teardown() {
   # Case A: Corrupt zip -> phải bị từ chối ở bước kiểm định trước khi giải nén
   local bad_zip="${BACKUP_DIR}/wptt_backup_20gio_21_12_2026_version:8.4.1.1.zip"
   printf 'THIS_IS_CORRUPTED_NOT_A_VALID_ZIP_ARCHIVE\n' >"$bad_zip"
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'1'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   local bad_rc="$status"
   local bad_out="$output"
   rm -f -- "$bad_zip"
@@ -230,7 +230,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
     zf.writestr('wptt-e2e-rollback-sentinel', '#!/bin/bash\n# SENTINEL=PWNED\n')
     zf.writestr('../../tmp/wptt_zipslip_pwned', 'PWNED\n')
 PY
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'1'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   local slip_rc="$status"
   local slip_out="$output"
   rm -f -- "$slip_zip"
@@ -256,7 +256,7 @@ PY
 @test "5. [Real E2E — Full Rollback] Khôi phục thật script + binaries (wptangtoc/wptt/wtop), giữ nguyên bí mật .wptt.conf, khóa quyền 600 & Zero-Downtime" {
   wptt_require_live_vps
 
-  mkdir -p -m 700 -- "$BACKUP_DIR"
+  mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
   local stash="${TEST_TMP}/stash_happy"
   mkdir -p "$stash"
   shopt -s nullglob
@@ -273,7 +273,7 @@ PY
   local target_zip="${BACKUP_DIR}/wptt_backup_20gio_21_12_2026_version:8.4.9.9.zip"
   _build_valid_backup_zip "$target_zip" "ROLLBACK_8499"
 
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'1'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   wptt_assert_status 0
 
   # 1. Đủ 4 bước _rundone và định dạng giờ sạch (20h, không bị 20gioh)
@@ -331,7 +331,7 @@ PY
 @test "6. [Real E2E — Multi-Version Selection] Khi có 2 bản backup (mới/cũ) -> chọn mục 2 phải rollback chính xác bản cũ hơn" {
   wptt_require_live_vps
 
-  mkdir -p -m 700 -- "$BACKUP_DIR"
+  mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
   local stash="${TEST_TMP}/stash_multi"
   mkdir -p "$stash"
   shopt -s nullglob
@@ -347,7 +347,7 @@ PY
   touch -d '2026-12-21 22:00:00' "$newer_zip"
 
   # Mục 1 là newer (8.4.0.2), mục 2 là older (8.4.0.1) -> chọn 2!
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'2'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'2'
   wptt_assert_status 0
   grep -qF '# SENTINEL=OLDER_8401' "$SENTINEL_FILE"
   [ "$(awk -F= '/^version_wptangtoc_ols=/{gsub(/["'\'']/, "", $2); print $2}' /etc/wptt/.wptt.conf)" = "8.4.0.1" ]
@@ -364,7 +364,7 @@ PY
 @test "7. [Real E2E — Idempotency] Chạy rollback 2 lần liên tiếp cùng một bản sao lưu -> nhất quán 100%, quyền 600 & dịch vụ khỏe" {
   wptt_require_live_vps
 
-  mkdir -p -m 700 -- "$BACKUP_DIR"
+  mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
   local stash="${TEST_TMP}/stash_idem"
   mkdir -p "$stash"
   shopt -s nullglob
@@ -375,9 +375,9 @@ PY
   local idem_zip="${BACKUP_DIR}/wptt_backup_18gio_21_12_2026_version:8.4.8.8.zip"
   _build_valid_backup_zip "$idem_zip" "IDEM_8488"
 
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'1'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   wptt_assert_status 0
-  run bash -c "CI=true bash '${ROLLBACK_SCRIPT}' 3>&-" <<<'1'
+  run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   wptt_assert_status 0
 
   grep -qF '# SENTINEL=IDEM_8488' "$SENTINEL_FILE"

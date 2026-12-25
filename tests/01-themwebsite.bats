@@ -5,6 +5,16 @@
 
 load 'helpers/wptt_test_helper'
 
+setup_file() {
+  local script_xoa="/etc/wptt/domain/wptt-xoa-website"
+  local dom=""
+  for dom in "test-sach-khoang-trang.com" "khachhang-demo.com"; do
+    if [[ -x "$script_xoa" && ( -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ) ]]; then
+      wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$script_xoa" "$dom" || true
+    fi
+  done
+}
+
 setup() {
   wptt_require_live_vps
   export CI="true"
@@ -15,10 +25,10 @@ setup() {
 
 teardown_file() {
   local script_xoa="/etc/wptt/domain/wptt-xoa-website"
-  local dom
+  local dom=""
   for dom in "test-sach-khoang-trang.com" "khachhang-demo.com"; do
     if [[ -x "$script_xoa" && ( -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ) ]]; then
-      printf 'y\ny\n' | CI=true bash "$script_xoa" "$dom" >/dev/null 2>&1 3>&- || true
+      wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$script_xoa" "$dom" || true
     fi
   done
 }
@@ -219,7 +229,7 @@ wait_for_ols_vhost() {
 
 @test "Integration: Tự động làm sạch khoảng trắng (CRLF, Space) và tạo SSL tự ký hợp lệ" {
   local DOMAIN="test-sach-khoang-trang.com"
-  run bash "$SCRIPT_GOC" "   $DOMAIN  "
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "   $DOMAIN  "
 
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
@@ -261,7 +271,7 @@ wait_for_ols_vhost() {
 
 @test "Integration: THÊM MỚI THÀNH CÔNG Website thật (Vhost, User, SSL tự ký ECDSA P-384, HTTP & HTTPS)" {
   local DOMAIN="khachhang-demo.com"
-  run bash "$SCRIPT_GOC" "$DOMAIN"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "$DOMAIN"
 
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
@@ -282,9 +292,7 @@ wait_for_ols_vhost() {
   [ "$status" -eq 0 ]
   [[ "$output" =~ "Syntax OK" || "$output" =~ "ok" || -z "$output" ]]
 
-  # 4. NẠP LẠI OLS & CHỜ THÔNG MINH PHẢN HỒI HTTP (PORT 80) + HTTPS (PORT 443)
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 3>&- || true
-
+  # 4. CHỜ THÔNG MINH PHẢN HỒI HTTP (PORT 80) + HTTPS (PORT 443) SAU RELOAD ĐỒNG BỘ (WPTT_RELOAD_SYNC=1)
   local HTTP_CODE=""
   HTTP_CODE="$(wait_for_ols_vhost "$DOMAIN" "http" "80" 20)" || {
     printf '\n[LỖI HTTP] Web Server không nhận diện được website mới trên cổng 80. Mã HTTP: %s\n' "$HTTP_CODE" >&3
@@ -302,8 +310,8 @@ wait_for_ols_vhost() {
     local tls_subj=""
     tls_subj="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null \
       | openssl x509 -noout -subject 2>/dev/null || true)"
-    if [[ -n "$tls_subj" ]] && ! grep -Fq "$DOMAIN" <<<"$tls_subj"; then
-      printf '\n[LỖI TLS SNI] OLS trên cổng 443 trả sai chứng chỉ (subject=%s, kỳ vọng chứa %s)\n' "$tls_subj" "$DOMAIN" >&3
+    if [[ -z "$tls_subj" ]] || ! grep -Fq "$DOMAIN" <<<"$tls_subj"; then
+      printf '\n[LỖI TLS SNI] OLS trên cổng 443 trả sai hoặc không trả chứng chỉ (subject=%s, kỳ vọng chứa %s)\n' "$tls_subj" "$DOMAIN" >&3
       false
     fi
   fi

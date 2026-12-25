@@ -22,6 +22,7 @@
 #            (vhost test, fake Let's Encrypt dir, khôi phục sshd_config) trong teardown_file().
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 RESET_SCRIPT="/etc/wptt/wptt-reset"
@@ -164,7 +165,7 @@ setup_file() {
   # rồi chạy wptt-htaccess-sync --all + async reload ngay giữa lúc Test #2 phá hỏng httpd_config.conf.
   if systemctl is-active --quiet wptt-htaccess 2>/dev/null; then
     : >"$HTACCESS_WATCHER_FLAG"
-    systemctl stop wptt-htaccess >/dev/null 2>&1 3>&- || true
+    wptt_run_detached systemctl stop wptt-htaccess || true
   fi
   _wait_lsws_reload_idle
 
@@ -178,13 +179,13 @@ setup_file() {
   for d in "$DOM_A" "$DOM_B"; do
     rm -rf -- "${LE_BASE:?}/${d}" 2>/dev/null || true
     if [[ -f "/etc/wptt/vhost/.${d}.conf" ]]; then
-      WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null >/dev/null 2>&1 3>&- || true
+      wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
     fi
   done
 
   # Tạo 2 website thật với dữ liệu & cấu hình PHP khác nhau
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$DOM_A" </dev/null >/dev/null 2>&1 3>&-
-  WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$DOM_B" </dev/null >/dev/null 2>&1 3>&-
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$DOM_A" </dev/null
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-themwebsite "$DOM_B" </dev/null
 
   # Tạo thư mục logs cho DOM_A để kiểm chứng nhánh tự gắn errorlog/accesslog của wptt-reset
   mkdir -p "/usr/local/lsws/${DOM_A}/logs"
@@ -230,25 +231,26 @@ teardown_file() {
   for d in "$DOM_A" "$DOM_B"; do
     rm -rf -- "${LE_BASE:?}/${d}" 2>/dev/null || true
     if [[ -f "/etc/wptt/vhost/.${d}.conf" ]]; then
-      WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null >/dev/null 2>&1 3>&- || true
+      wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
     fi
   done
 
   if [[ -f "$SSHD_BAK" ]]; then
+    [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
     if sshd -t -f "$SSHD_BAK" >/dev/null 2>&1; then
       /bin/cp -a -- "$SSHD_BAK" /etc/ssh/sshd_config 2>/dev/null || true
       chmod 600 /etc/ssh/sshd_config 2>/dev/null || true
-      systemctl reload sshd 3>&- 2>/dev/null || systemctl reload ssh 3>&- 2>/dev/null || true
+      wptt_run_detached systemctl reload sshd || wptt_run_detached systemctl reload ssh || true
     fi
     rm -f -- "$SSHD_BAK"
   fi
 
   # Chạy wptt-reset cuối cùng để bảo đảm cấu hình OLS & SSL tự ký sạch sẽ 100%
-  CI=true bash "$RESET_SCRIPT" </dev/null >/dev/null 2>&1 3>&- || true
+  wptt_run_detached env CI=true bash "$RESET_SCRIPT" </dev/null || true
 
   if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
     rm -f -- "$HTACCESS_WATCHER_FLAG"
-    systemctl start wptt-htaccess >/dev/null 2>&1 3>&- || true
+    wptt_run_detached systemctl start wptt-htaccess || true
   fi
 }
 
@@ -296,10 +298,10 @@ teardown() {
   printf 'CORRUPTED_DIRECTIVE_BROKEN_SYNTAX {{{{\n' >/usr/local/lsws/conf/httpd_config.conf
   rm -rf -- "/usr/local/lsws/conf/vhosts/${DOM_A:?}"
   # Xác nhận OLS config thực sự đang hỏng trước khi chạy wptt-reset
-  ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
+  run ! /usr/local/lsws/bin/openlitespeed -t
 
   # 2. Chạy THẬT wptt-reset để khôi phục toàn bộ Webserver
-  run bash -c "CI=true bash '${RESET_SCRIPT}' </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash "$RESET_SCRIPT" </dev/null
   wptt_assert_status 0
   wptt_assert_output_contains "TÁI TẠO CẤU HÌNH (FACTORY RESET) HOÀN TẤT THÀNH CÔNG"
 
@@ -382,7 +384,7 @@ teardown() {
   # 2. Tạo cert rác/hỏng tại /etc/letsencrypt/live/DOM_B -> wptt-reset phải bỏ qua, giữ SSL tự ký
   printf 'NOT_A_VALID_CERTIFICATE\n' >"${LE_BASE}/${DOM_B}/cert.pem"
 
-  run bash -c "CI=true bash '${RESET_SCRIPT}' </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash "$RESET_SCRIPT" </dev/null
   local rc="$status"
 
   local vhost_a="/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf"
@@ -400,7 +402,7 @@ teardown() {
 
   # Dọn sạch thư mục LE giả và chạy lại wptt-reset để DOM_A quay về SSL tự ký hợp lệ cho các test sau
   rm -rf -- "${LE_BASE:?}/${DOM_A}" "${LE_BASE:?}/${DOM_B}"
-  CI=true bash "$RESET_SCRIPT" </dev/null >/dev/null 2>&1 3>&- || true
+  wptt_run_detached env CI=true bash "$RESET_SCRIPT" </dev/null || true
 
   [ "$rc" -eq 0 ]
   [ "$ols_t_ok" -eq 1 ]
@@ -471,6 +473,8 @@ teardown() {
     skip "Không tìm thấy /etc/ssh/sshd_config"
   fi
 
+  # Bảo đảm /run/sshd tồn tại trên Ubuntu 24.04 (ssh.socket/RuntimeDirectory=sshd)
+  [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
   run sshd -t
   wptt_assert_status 0
   wptt_assert_file_mode "/etc/ssh/sshd_config" "600"
@@ -499,12 +503,12 @@ teardown() {
 @test "7. [Real E2E — Idempotency] Chạy wptt-reset 2 lần liên tiếp -> 0 nhân bản map/vhost/jail, 0 file rác /etc/wptt/tmp, HTTP/HTTPS 200" {
   wptt_require_live_vps
 
-  run bash -c "CI=true bash '${RESET_SCRIPT}' </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash "$RESET_SCRIPT" </dev/null
   wptt_assert_status 0
   local jail_before
   jail_before="$(grep -c '^#begin-WPTT_JAIL_' /etc/ssh/sshd_config 2>/dev/null || printf '0')"
 
-  run bash -c "CI=true bash '${RESET_SCRIPT}' </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash "$RESET_SCRIPT" </dev/null
   wptt_assert_status 0
   local jail_after
   jail_after="$(grep -c '^#begin-WPTT_JAIL_' /etc/ssh/sshd_config 2>/dev/null || printf '0')"
@@ -554,9 +558,9 @@ teardown() {
   # Tạo bản sao wptt-reset chỉ giả lập bước kiểm định openlitespeed -t thất bại (không đụng binary thật)
   local fault_reset="${TEST_TMP}/wptt-reset-fault-inject"
   sed 's|if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then|if false; then|' "$RESET_SCRIPT" >"$fault_reset"
-  chmod 755 "$fault_reset"
+  chmod 700 -- "$fault_reset"
 
-  run bash -c "CI=true bash '${fault_reset}' </dev/null 3>&-"
+  run wptt_run_close_fds env CI=true bash "$fault_reset" </dev/null
   [ "$status" -ne 0 ]
   wptt_assert_output_contains "LỖI CÚ PHÁP OPENLITESPEED"
 
@@ -584,7 +588,7 @@ teardown() {
   m_before="$(stat -c '%Y' "$httpd_conf")"
   i_before="$(stat -c '%i' "$httpd_conf")"
 
-  run bash -c "CI='' GITHUB_ACTIONS='' WPTT_CURRENT_MENU='/bin/true' bash '${RESET_SCRIPT}' 98 3>&-" <<<'2'
+  run wptt_run_close_fds env CI='' GITHUB_ACTIONS='' WPTT_CURRENT_MENU='/bin/true' bash "$RESET_SCRIPT" 98 <<<'2'
   wptt_assert_status 0
 
   m_after="$(stat -c '%Y' "$httpd_conf")"

@@ -8,14 +8,31 @@ on:
   workflow_dispatch:
     inputs:
       test_scope:
-        description: "Phạm vi kiểm thử (full: x86+ARM+Rocky | standard: x86 | fast-only: Tĩnh & Tier 1)"
+        description: "Phạm vi kiểm thử (standard: Alma9 Snapshot Loop | full: Alma9+Ubuntu+Rocky | ubuntu-only | rocky-only | fast-only)"
         required: false
         default: "full"
         type: choice
         options:
-          - full
           - standard
+          - full
+          - ubuntu-only
+          - rocky-only
           - fast-only
+      alma_shards:
+        description: "Số shard KVM nhân bản từ Snapshot để chạy BATS AlmaLinux 9 song song"
+        required: false
+        default: "4"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+      force_rebuild_snapshot:
+        description: "Ép dựng xong Golden Snapshot mới trước rồi mới chạy BATS trên bản mới đó"
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: "17 18 * * 0"  # 01:17 sáng Thứ Hai hàng tuần giờ VN (UTC+7)
 
@@ -46,13 +63,15 @@ jobs:
       - name: 🧭 0. Phân tích phạm vi thay đổi (Smart Skip cho Docs-Only)
         id: changes
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCOPE_INPUT: ${{ inputs.test_scope }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
         run: |
           set -Eeuo pipefail
-          EVENT_NAME="${{ github.event_name }}"
-          SCOPE_INPUT="${{ inputs.test_scope }}"
-
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "$SCOPE_INPUT" == "fast-only" ]]; then
-            echo "⏭️ Chế độ fast-only: Bỏ qua các job cài đặt máy ảo Tier 2."
+            echo "⏭️ Chế độ fast-only: Bỏ qua các job máy ảo Tier 2."
             echo "run_heavy_tests=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -66,10 +85,9 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             CHANGED_FILES="$(git diff --name-only HEAD^1 HEAD 2>/dev/null || true)"
           elif [[ "$EVENT_NAME" == "push" ]]; then
-            BEFORE_SHA="${{ github.event.before }}"
             if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] \
               && git rev-parse --verify "${BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
-              CHANGED_FILES="$(git diff --name-only "$BEFORE_SHA" "${{ github.sha }}" 2>/dev/null || true)"
+              CHANGED_FILES="$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" 2>/dev/null || true)"
             fi
           fi
 
@@ -557,23 +575,664 @@ jobs:
           retention-days: 14
 
   # ============================================================
-  # JOB 3: INTEGRATION TESTS UBUNTU (PR/PUSH: x86 | FULL: x86 + ARM)
+  # JOB 3A: ĐIỀU PHỐI VÒNG KHÉP KÍN GOLDEN SNAPSHOT ALMALINUX 9
+  # ============================================================
+  alma9-snapshot-plan:
+    name: Kiểm tra Golden Snapshot AlmaLinux 9
+    needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
+    if: >-
+      needs.code-quality.outputs.run_heavy_tests == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && (inputs.test_scope == 'ubuntu-only' || inputs.test_scope == 'rocky-only'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image_ref: ${{ steps.plan.outputs.image_ref }}
+      has_snapshot: ${{ steps.plan.outputs.has_snapshot }}
+      shards_json: ${{ steps.plan.outputs.shards_json }}
+    steps:
+      - name: 🔍 Kiểm tra Golden Snapshot trên GHCR & Lập lịch Shards
+        id: plan
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHARD_INPUT: ${{ inputs.alma_shards }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild_snapshot }}
+        run: |
+          set -Eeuo pipefail
+          REPO_LOWER="$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REF="ghcr.io/${REPO_LOWER}/ci-golden:alma9-x86_64-latest"
+          printf 'image_ref=%s\n' "$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+          N="${SHARD_INPUT:-4}"
+          if [[ ! "$N" =~ ^[1-4]$ ]]; then
+            printf '::error::Giá trị alma_shards không hợp lệ: %s\n' "$N"
+            exit 1
+          fi
+          SHARDS_JSON="$(python3 -c "import json,sys; n=int(sys.argv[1]); print(json.dumps([{'idx':i,'total':n} for i in range(1,n+1)]))" "$N")"
+          printf 'shards_json=%s\n' "$SHARDS_JSON" >> "$GITHUB_OUTPUT"
+
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+
+          if [[ "$FORCE_REBUILD" == "true" ]]; then
+            echo "🔁 force_rebuild_snapshot=true -> Chờ VM Build dựng xong Snapshot mới rồi mới chạy BATS."
+            echo "has_snapshot=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if docker manifest inspect "$IMAGE_REF" >/dev/null 2>&1; then
+            echo "⚡ Đã có Golden Snapshot ($IMAGE_REF) -> Chạy SONG SONG: ${N} Shard BATS + 1 VM Fresh Build!"
+            echo "has_snapshot=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "🏗️ Chưa có Golden Snapshot trên GHCR -> Chạy chế độ Bootstrap (Build Snapshot trước -> chạy BATS)."
+            echo "has_snapshot=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ============================================================
+  # JOB 3B (LUỒNG 1): RESTORE SNAPSHOT & NHÂN BẢN ĐA LUỒNG CHẠY BATS
+  # Chạy song song NGAY LẬP TỨC với Job 3C khi đã có Snapshot trên GHCR
+  # ============================================================
+  alma9-bats-snapshot:
+    name: AlmaLinux 9 Snapshot BATS (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
+    needs: [alma9-snapshot-plan]
+    if: needs.alma9-snapshot-plan.outputs.has_snapshot == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.alma9-snapshot-plan.outputs.shards_json) }}
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Cài đặt QEMU/KVM & Zstd
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils zstd e2fsprogs
+
+      - name: ⚡ Kéo Golden Snapshot từ GHCR
+        shell: bash
+        env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ needs.alma9-snapshot-plan.outputs.image_ref }}
+        run: |
+          set -Eeuo pipefail
+          t0=$SECONDS
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          docker pull --quiet "$IMAGE_REF"
+          cid="$(docker create "$IMAGE_REF")"
+          docker cp "${cid}:/golden.qcow2.zst" ./golden-alma9-x86_64.qcow2.zst
+          docker rm -f "$cid" >/dev/null
+          docker rmi -f "$IMAGE_REF" >/dev/null 2>&1 || true
+          ls -lh ./golden-alma9-x86_64.qcow2.zst
+          printf '✅ Kéo & trích xuất Golden Snapshot xong trong %ds.\n' "$((SECONDS - t0))"
+
+      - name: 🧪 Restore KVM CoW & Chạy BATS Tier 2 (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+          SHARD_TOTAL: ${{ matrix.shard.total }}
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./tests/ci-kvm-snapshot.sh ./tests/ci-run-tier2-bats.sh
+          TAG="alma9-snap-s${SHARD_IDX}"
+          bash ./tests/ci-kvm-snapshot.sh run-tests \
+            --golden ./golden-alma9-x86_64.qcow2.zst \
+            --workspace "$GITHUB_WORKSPACE" \
+            --shard "${SHARD_IDX}/${SHARD_TOTAL}" \
+            --jobs 1 \
+            --tag "$TAG" \
+            --label "AlmaLinux 9 Snapshot (Shard ${SHARD_IDX}/${SHARD_TOTAL})"
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-snap-s${SHARD_IDX}"
+          shopt -s nullglob
+          for LOG in "./bats-test-${TAG}.log" "./bats-test-${TAG}.summary.md" "./diagnostics-${TAG}.log"; do
+            [[ -f "$LOG" ]] || continue
+            sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-snap-s${SHARD_IDX}"
+          sfile="./bats-test-${TAG}.summary.md"
+          if [[ -s "$sfile" ]]; then
+            cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
+        if: failure()
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-snap-s${SHARD_IDX}"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs AlmaLinux 9 Snapshot)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-alma9-snapshot-s${{ matrix.shard.idx }}
+          path: |
+            bats-test-alma9-snap-s*.log
+            diagnostics-alma9-snap-s*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ============================================================
+  # JOB 3C (LUỒNG 2): BUILD FRESH TỪ ĐẦU & CẬP NHẬT SNAPSHOT KHÉP KÍN
+  # - PR: Kiểm thử cài sạch từ đầu (KHÔNG ghi đè snapshot main để chống nhiễm độc)
+  # - Push main / Schedule / Dispatch: Cài sạch & cập nhật Golden Snapshot lên GHCR
+  # ============================================================
+  alma9-fresh-build-snapshot:
+    name: AlmaLinux 9 Fresh Build & Update Snapshot
+    needs: [alma9-snapshot-plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      snapshot_pushed: ${{ steps.push_snap.outputs.snapshot_pushed }}
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Cài đặt QEMU/KVM & Cloud-Init
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils zstd e2fsprogs
+
+      - name: 🏗️ Cài sạch WPTangToc OLS từ đầu trên VM KVM AlmaLinux 9
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./tests/ci-kvm-snapshot.sh
+          bash ./tests/ci-kvm-snapshot.sh build-golden \
+            --golden ./golden-alma9-x86_64.qcow2.zst \
+            --workspace "$GITHUB_WORKSPACE" \
+            --cpus 4 \
+            --mem 8192
+
+      - name: 📤 Lưu Golden Snapshot mới lên GHCR (Vòng khép kín cho nhánh main)
+        id: push_snap
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_REF: ${{ github.ref }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ needs.alma9-snapshot-plan.outputs.image_ref }}
+        run: |
+          set -Eeuo pipefail
+          CAN_PUSH="false"
+          if [[ "$EVENT_NAME" == "push" && "$GH_REF" == "refs/heads/main" ]]; then
+            CAN_PUSH="true"
+          elif [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            CAN_PUSH="true"
+          fi
+
+          if [[ "$CAN_PUSH" != "true" ]]; then
+            echo "🛡️ Chế độ Pull Request: Đã kiểm định cài sạch từ đầu thành công (bỏ qua push để bảo vệ Golden Snapshot của main)."
+            echo "snapshot_pushed=false" >> "$GITHUB_OUTPUT"
+            {
+              printf '### 🏗️ AlmaLinux 9 Fresh Install Verification (PR)\n\n'
+              printf -- '- Trạng thái cài sạch từ đầu: **✅ PASS**\n'
+              printf -- '- Cập nhật Golden Snapshot: **🛡️ Giữ nguyên bản tin cậy từ `main`**\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          STAGE_DIR="/tmp/golden-oci"
+          rm -rf "$STAGE_DIR" && mkdir -p "$STAGE_DIR"
+          mv ./golden-alma9-x86_64.qcow2.zst "${STAGE_DIR}/golden.qcow2.zst"
+          printf '%s\n' \
+            'FROM scratch' \
+            'COPY golden.qcow2.zst /golden.qcow2.zst' \
+            'CMD ["/bin/true"]' > "${STAGE_DIR}/Dockerfile"
+          docker build -t "$IMAGE_REF" "$STAGE_DIR"
+          docker push "$IMAGE_REF"
+          rm -rf "$STAGE_DIR"
+
+          echo "snapshot_pushed=true" >> "$GITHUB_OUTPUT"
+          {
+            printf '### 📸 Golden Snapshot AlmaLinux 9 — Đã làm mới (Closed Loop)\n\n'
+            printf -- '- Image: `%s`\n' "$IMAGE_REF"
+            printf -- '- Trạng thái: **✅ BUILT & PUSHED (Sẵn sàng cho PR/Push tiếp theo)**\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # JOB 3D (BOOTSTRAP FALLBACK): CHỈ CHẠY KHI CHƯA CÓ SNAPSHOT HOẶC FORCE REBUILD
+  # ============================================================
+  alma9-bats-bootstrap:
+    name: AlmaLinux 9 Bootstrap BATS (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
+    needs: [alma9-snapshot-plan, alma9-fresh-build-snapshot]
+    if: >-
+      needs.alma9-snapshot-plan.outputs.has_snapshot != 'true' &&
+      needs.alma9-fresh-build-snapshot.outputs.snapshot_pushed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.alma9-snapshot-plan.outputs.shards_json) }}
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Cài đặt QEMU/KVM & Zstd
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils zstd e2fsprogs
+
+      - name: ⚡ Kéo Golden Snapshot vừa dựng từ GHCR
+        shell: bash
+        env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ needs.alma9-snapshot-plan.outputs.image_ref }}
+        run: |
+          set -Eeuo pipefail
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          docker pull --quiet "$IMAGE_REF"
+          cid="$(docker create "$IMAGE_REF")"
+          docker cp "${cid}:/golden.qcow2.zst" ./golden-alma9-x86_64.qcow2.zst
+          docker rm -f "$cid" >/dev/null
+          docker rmi -f "$IMAGE_REF" >/dev/null 2>&1 || true
+
+      - name: 🧪 Restore KVM CoW & Chạy BATS Tier 2 (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+          SHARD_TOTAL: ${{ matrix.shard.total }}
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./tests/ci-kvm-snapshot.sh ./tests/ci-run-tier2-bats.sh
+          TAG="alma9-boot-s${SHARD_IDX}"
+          bash ./tests/ci-kvm-snapshot.sh run-tests \
+            --golden ./golden-alma9-x86_64.qcow2.zst \
+            --workspace "$GITHUB_WORKSPACE" \
+            --shard "${SHARD_IDX}/${SHARD_TOTAL}" \
+            --jobs 1 \
+            --tag "$TAG" \
+            --label "AlmaLinux 9 Bootstrap Snapshot (Shard ${SHARD_IDX}/${SHARD_TOTAL})"
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-boot-s${SHARD_IDX}"
+          shopt -s nullglob
+          for LOG in "./bats-test-${TAG}.log" "./bats-test-${TAG}.summary.md" "./diagnostics-${TAG}.log"; do
+            [[ -f "$LOG" ]] || continue
+            sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-boot-s${SHARD_IDX}"
+          sfile="./bats-test-${TAG}.summary.md"
+          if [[ -s "$sfile" ]]; then
+            cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
+        if: failure()
+        shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-boot-s${SHARD_IDX}"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs AlmaLinux 9 Bootstrap)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-alma9-bootstrap-s${{ matrix.shard.idx }}
+          path: |
+            bats-test-alma9-boot-s*.log
+            diagnostics-alma9-boot-s*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ============================================================
+  # JOB 3E: ALMALINUX 9 ARM64 (CHỈ CHẠY THỦ CÔNG FULL / LỊCH TUẦN)
+  # ============================================================
+  install-tests-almalinux-arm:
+    name: Test Install AlmaLinux 9 (aarch64)
+    needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
+    if: >-
+      needs.code-quality.outputs.run_heavy_tests == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope == 'full'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: 🚀 Khởi chạy Máy ảo KVM AlmaLinux 9 ARM64 & Test
+        uses: vmactions/almalinux-vm@70b3961b55cb7b3147caec27ef60600a898c0094
+        with:
+          release: '9'
+          arch: aarch64
+          cpu: 4
+          mem: 8192
+          usesh: true
+          run: |
+            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (AlmaLinux 9 aarch64)"
+            export TERM=xterm
+            export CI=true
+            export GITHUB_ACTIONS=true
+
+            TAG="alma9-aarch64"
+            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
+            LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
+            LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
+            CURRENT_STEP="init"
+
+            cleanup_vm() {
+              rc=$?
+              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
+              {
+                echo "=== BUOC DUNG CUOI: [$CURRENT_STEP] (exit=$rc) ==="
+                df -h 2>/dev/null || true
+                free -m 2>/dev/null || true
+                systemctl status lsws mariadb redis valkey memcached --no-pager -l 2>/dev/null || true
+                /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
+                tail -n 60 /usr/local/lsws/logs/error.log 2>/dev/null || true
+                tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
+              } > "$LOG_DIAG" 2>&1 || true
+
+              if [ "$rc" -ne 0 ]; then
+                echo "::endgroup::"
+                echo "::error::VM AlmaLinux ARM64 dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
+              fi
+              exit "$rc"
+            }
+            trap cleanup_vm EXIT
+
+            stub_wptt_menus() {
+              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
+              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
+              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
+              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*-main' | while IFS= read -r mfile; do
+                printf '#!/bin/bash\nexit 0\n' > "$mfile"
+                chmod +x "$mfile"
+              done
+              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
+            }
+
+            CURRENT_STEP="disable-dnf-timers"
+            cloud-init status --wait >/dev/null 2>&1 || true
+            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
+            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
+            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
+            pkill -9 -x dnf yum packagekitd 2>/dev/null || true
+            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
+
+            CURRENT_STEP="configure-dnf"
+            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' \
+              /etc/dnf/dnf.conf 2>/dev/null || true
+            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
+            ip_resolve=4
+            max_parallel_downloads=10
+            fastestmirror=True
+            install_weak_deps=False
+            timeout=15
+            minrate=100k
+            EOF_DNF_CONF
+
+            dnf install -y epel-release sudo curl e2fsprogs gnupg2
+            dnf install -y bats
+
+            CURRENT_STEP="mask-reboot"
+            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
+            for cmd in reboot shutdown halt poweroff; do
+              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
+              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
+              chmod +x "/usr/sbin/$cmd"
+              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
+              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
+              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
+              chattr +i "/sbin/$cmd" 2>/dev/null || true
+            done
+
+            CURRENT_STEP="wrap-dnf"
+            mv /usr/bin/dnf /usr/bin/dnf_real
+            cat << 'EOF' > /usr/bin/dnf
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                update|upgrade|distro-sync) exit 0 ;;
+              esac
+            done
+            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
+            EOF
+            chmod +x /usr/bin/dnf
+            ln -sf /usr/bin/dnf /usr/bin/yum
+
+            CURRENT_STEP="import-gpg-key"
+            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
+            if [ ! -s "$GPG_KEY_FILE" ]; then
+              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
+              exit 1
+            fi
+            gpg --batch --import "$GPG_KEY_FILE"
+            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null \
+              | grep -qi "giatuan@wptangtoc.com"; then
+              echo "::error::Import GPG public key WPTangToc thất bại!"
+              exit 1
+            fi
+
+            CURRENT_STEP="install-wptangtoc"
+            cp -f "$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-9" /tmp/wptangtoc-ols-almalinux-9
+            chmod +x /tmp/wptangtoc-ols-almalinux-9
+            (
+              cd /tmp
+              timeout --preserve-status -k 60s 35m \
+                bash /tmp/wptangtoc-ols-almalinux-9 --auto </dev/null
+            )
+
+            CURRENT_STEP="sync-commit-code"
+            cd "$GITHUB_WORKSPACE"
+            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
+            if [ -d ./tool-wptangtoc-ols-user ]; then
+              mkdir -p /etc/wptt-user
+              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
+              chmod -R 700 /etc/wptt-user
+            fi
+            chmod -R 755 /etc/wptt/
+            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
+            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
+            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
+            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
+            [ -f ./tool-wptangtoc-ols-user/wptangtoc-user ] && install -m 755 ./tool-wptangtoc-ols-user/wptangtoc-user /usr/bin/wptangtoc-user
+
+            CURRENT_STEP="stub-menus-pre"
+            stub_wptt_menus
+
+            CURRENT_STEP="fetch-version"
+            if [ -s ./version-wptangtoc-ols.txt ]; then
+              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
+            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
+              printf '8.5.0\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
+            fi
+
+            CURRENT_STEP="change-main-domain"
+            timeout --preserve-status -k 30s 10m \
+              bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
+
+            CURRENT_STEP="stub-menus-post"
+            stub_wptt_menus
+            echo "::endgroup::"
+
+            CURRENT_STEP="run-bats"
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (AlmaLinux 9 aarch64)"
+            chmod +x ./tests/ci-run-tier2-bats.sh
+            bash ./tests/ci-run-tier2-bats.sh \
+              --jobs 1 \
+              --log "$LOG_BATS" \
+              --summary "${LOG_BATS%.log}.summary.md" \
+              --label "AlmaLinux 9 (aarch64)"
+            echo "::endgroup::"
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          for LOG in ./wptangtoc-install-alma*.log ./bats-test-alma*.log ./bats-test-alma*.summary.md ./diagnostics-alma*.log; do
+            [[ -f "$LOG" ]] || continue
+            sudo sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for sfile in ./bats-test-alma*.summary.md; do
+            if [[ -s "$sfile" ]]; then
+              cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
+        if: failure()
+        shell: bash
+        run: |
+          TAG="alma9-aarch64"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs AlmaLinux ARM64)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-almalinux-9-aarch64
+          path: |
+            wptangtoc-install-alma*.log
+            bats-test-alma*.log
+            diagnostics-alma*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ============================================================
+  # JOB 4: INTEGRATION TESTS UBUNTU (CHẠY THỦ CÔNG & LỊCH TUẦN)
   # ============================================================
   integration-tests-ubuntu:
     name: Test Install Ubuntu (${{ matrix.os }})
     needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
-    if: needs.code-quality.outputs.run_heavy_tests == 'true'
+    if: >-
+      needs.code-quality.outputs.run_heavy_tests == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.test_scope == 'full' || inputs.test_scope == 'ubuntu-only')))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ fromJSON(
-            (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope != 'standard'))
-            && '["ubuntu-24.04", "ubuntu-26.04", "ubuntu-24.04-arm", "ubuntu-26.04-arm"]'
-            || '["ubuntu-24.04", "ubuntu-26.04"]'
-          ) }}
-    timeout-minutes: 150
+        os: ["ubuntu-24.04", "ubuntu-26.04", "ubuntu-24.04-arm", "ubuntu-26.04-arm"]
+    timeout-minutes: 90
     steps:
       - name: 📥 Tải mã nguồn test
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
@@ -719,7 +1378,7 @@ jobs:
           chmod +x /tmp/wptangtoc-ols-ubuntu
           (
             cd /tmp
-            run_detached_pipe sudo timeout --preserve-status -k 60s 85m \
+            run_detached_pipe sudo timeout --preserve-status -k 60s 30m \
               env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
               eatmydata bash /tmp/wptangtoc-ols-ubuntu --auto
           )
@@ -750,7 +1409,7 @@ jobs:
             printf '8.5.0\n' | sudo tee /etc/wptt/tmp/wptangtoc-ols-version-main >/dev/null
           fi
 
-          run_detached_pipe sudo timeout --preserve-status -k 30s 15m \
+          run_detached_pipe sudo timeout --preserve-status -k 30s 10m \
             env TERM=xterm CI=true GITHUB_ACTIONS=true DEBIAN_FRONTEND=noninteractive \
             eatmydata bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com
 
@@ -814,29 +1473,35 @@ jobs:
           EOF
           sudo chmod +x /usr/local/bin/ionice /usr/local/bin/nice
 
-      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)
+      - name: 🧪 Chạy Kiểm thử BATS Tier 2 (Ubuntu ${{ matrix.os }})
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
+          set -Eeuo pipefail
           chmod +x ./tests/ci-run-tier2-bats.sh
           bash ./tests/ci-run-tier2-bats.sh \
             --sudo \
-            --log "bats-test-${{ matrix.os }}.log" \
-            --summary "bats-test-${{ matrix.os }}.summary.md" \
-            --label "Ubuntu (${{ matrix.os }})"
+            --jobs 1 \
+            --log "bats-test-${MATRIX_OS}.log" \
+            --summary "bats-test-${MATRIX_OS}.summary.md" \
+            --label "Ubuntu (${MATRIX_OS})"
 
       - name: 🩺 Thu thập Chẩn đoán Dịch vụ & Sao lưu Log
         if: always()
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
-          sudo cp /var/log/wptangtoc-install.log "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || true
-          DIAG_FILE="./diagnostics-${{ matrix.os }}.log"
+          sudo cp /var/log/wptangtoc-install.log "./wptangtoc-install-${MATRIX_OS}.log" 2>/dev/null || true
+          DIAG_FILE="./diagnostics-${MATRIX_OS}.log"
           {
             echo "=== TÀI NGUYÊN HỆ THỐNG (DISK / INODE / RAM) ==="
             df -h 2>/dev/null || true
             free -m 2>/dev/null || true
             echo ""
             echo "=== TRẠNG THÁI DỊCH VỤ (LSWS / MARIADB / REDIS) ==="
-            sudo systemctl status lsws mariadb redis-server memcached --no-pager -l 2>/dev/null || true
+            sudo systemctl status lsws mariadb redis-server valkey-server memcached --no-pager -l 2>/dev/null || true
             echo ""
             echo "=== KIỂM TRA CÚ PHÁP & ERROR LOG OPENLITESPEED ==="
             sudo /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
@@ -845,19 +1510,21 @@ jobs:
             echo "=== 80 DÒNG CUỐI /var/log/wptangtoc-ols.log ==="
             sudo tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
           } > "$DIAG_FILE"
-          sudo chown "$USER:$USER" "./wptangtoc-install-${{ matrix.os }}.log" "$DIAG_FILE" 2>/dev/null || true
+          sudo chown "$USER:$USER" "./wptangtoc-install-${MATRIX_OS}.log" "$DIAG_FILE" 2>/dev/null || true
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
         if: always()
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -Eeuo pipefail
           shopt -s nullglob
           for LOG in \
-            "./wptangtoc-install-${{ matrix.os }}.log" \
-            "./bats-test-${{ matrix.os }}.log" \
-            "./bats-test-${{ matrix.os }}.summary.md" \
-            "./diagnostics-${{ matrix.os }}.log"; do
+            "./wptangtoc-install-${MATRIX_OS}.log" \
+            "./bats-test-${MATRIX_OS}.log" \
+            "./bats-test-${MATRIX_OS}.summary.md" \
+            "./diagnostics-${MATRIX_OS}.log"; do
             [[ -f "$LOG" ]] || continue
             sudo sed -i -E \
               -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
@@ -873,25 +1540,29 @@ jobs:
       - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
         if: always()
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
-          sfile="./bats-test-${{ matrix.os }}.summary.md"
+          sfile="./bats-test-${MATRIX_OS}.summary.md"
           if [[ -s "$sfile" ]]; then
             cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: 🖨 In Chẩn đoán Trọng tâm nếu thất bại
-        if: ${{ failure() }}
+        if: failure()
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
-          if [[ -s "./bats-test-${{ matrix.os }}.log" ]]; then
+          if [[ -s "./bats-test-${MATRIX_OS}.log" ]]; then
             echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
-            grep -n -C 3 '^not ok' "./bats-test-${{ matrix.os }}.log" || true
+            grep -n -C 3 '^not ok' "./bats-test-${MATRIX_OS}.log" || true
           fi
-          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${{ matrix.os }}.log)"
-          cat "./diagnostics-${{ matrix.os }}.log" 2>/dev/null || true
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${MATRIX_OS}.log)"
+          cat "./diagnostics-${MATRIX_OS}.log" 2>/dev/null || true
           echo "::endgroup::"
-          echo "::group::📜 150 dòng cuối wptangtoc-install-${{ matrix.os }}.log"
-          tail -n 150 "./wptangtoc-install-${{ matrix.os }}.log" 2>/dev/null || echo "Không có log cài đặt"
+          echo "::group::📜 150 dòng cuối wptangtoc-install-${MATRIX_OS}.log"
+          tail -n 150 "./wptangtoc-install-${MATRIX_OS}.log" 2>/dev/null || echo "Không có log cài đặt"
           echo "::endgroup::"
 
       - name: 📤 Upload Artifacts (Logs Ubuntu)
@@ -907,278 +1578,19 @@ jobs:
           retention-days: 7
 
   # ============================================================
-  # JOB 4: INSTALLATION TESTS ALMALINUX (HỢP NHẤT x86_64 & ARM64)
-  # ============================================================
-  install-tests-almalinux:
-    name: Test Install AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})
-    needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
-    if: needs.code-quality.outputs.run_heavy_tests == 'true'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(
-            (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope != 'standard'))
-            && '[{"release":"9","arch":"x86_64","runner":"ubuntu-24.04"},{"release":"9","arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
-            || '[{"release":"9","arch":"x86_64","runner":"ubuntu-24.04"}]'
-          ) }}
-    timeout-minutes: 180
-    steps:
-      - name: 📥 Tải mã nguồn
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
-        with:
-          persist-credentials: false
-
-      - name: 🚀 Khởi chạy Máy ảo KVM AlmaLinux & Test
-        uses: vmactions/almalinux-vm@70b3961b55cb7b3147caec27ef60600a898c0094
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          cpu: 4
-          mem: 8192
-          usesh: true
-          run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (AlmaLinux ${{ matrix.release }} ${{ matrix.arch }})"
-            export TERM=xterm
-            export CI=true
-            export GITHUB_ACTIONS=true
-
-            TAG="alma${{ matrix.release }}-${{ matrix.arch }}"
-            LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
-            LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
-            LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
-            CURRENT_STEP="init"
-
-            cleanup_vm() {
-              rc=$?
-              cp /var/log/wptangtoc-install.log "$LOG_INSTALL" 2>/dev/null || true
-              {
-                echo "=== BUOC DUNG CUOI: [$CURRENT_STEP] (exit=$rc) ==="
-                df -h 2>/dev/null || true
-                free -m 2>/dev/null || true
-                systemctl status lsws mariadb redis memcached --no-pager -l 2>/dev/null || true
-                /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
-                tail -n 60 /usr/local/lsws/logs/error.log 2>/dev/null || true
-                tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
-              } > "$LOG_DIAG" 2>&1 || true
-
-              if [ "$rc" -ne 0 ]; then
-                echo "::endgroup::"
-                echo "::error::VM AlmaLinux dừng sớm tại bước [$CURRENT_STEP] với mã lỗi $rc"
-              fi
-              exit "$rc"
-            }
-            trap cleanup_vm EXIT
-
-            stub_wptt_menus() {
-              printf '#!/bin/bash\nexit 0\n' > /usr/bin/wptangtoc
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status
-              printf '#!/bin/bash\nexit 0\n' > /etc/wptt/wptt-status2
-              find /etc/wptt -maxdepth 2 -type f -name 'wptt-*-main' | while IFS= read -r mfile; do
-                printf '#!/bin/bash\nexit 0\n' > "$mfile"
-                chmod +x "$mfile"
-              done
-              chmod +x /usr/bin/wptangtoc /etc/wptt/wptt-status /etc/wptt/wptt-status2 2>/dev/null || true
-            }
-
-            CURRENT_STEP="disable-dnf-timers"
-            cloud-init status --wait >/dev/null 2>&1 || true
-            systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-            systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
-            pkill -9 -x dnf 2>/dev/null || true
-            pkill -9 -x yum 2>/dev/null || true
-            pkill -9 -x packagekitd 2>/dev/null || true
-            rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
-
-            CURRENT_STEP="configure-dnf"
-            sed -i '/^ip_resolve=/d; /^max_parallel_downloads=/d; /^fastestmirror=/d; /^install_weak_deps=/d; /^timeout=/d; /^minrate=/d' \
-              /etc/dnf/dnf.conf 2>/dev/null || true
-            cat << 'EOF_DNF_CONF' >> /etc/dnf/dnf.conf
-            ip_resolve=4
-            max_parallel_downloads=10
-            fastestmirror=True
-            install_weak_deps=False
-            timeout=15
-            minrate=100k
-            EOF_DNF_CONF
-
-            dnf install -y epel-release sudo curl e2fsprogs gnupg2
-            dnf install -y bats
-
-            CURRENT_STEP="mask-reboot"
-            systemctl mask reboot.target halt.target poweroff.target shutdown.target || true
-            for cmd in reboot shutdown halt poweroff; do
-              chattr -i /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              rm -f /sbin/$cmd /usr/sbin/$cmd /bin/$cmd /usr/bin/$cmd 2>/dev/null || true
-              printf '#!/bin/bash\necho "Đã chặn lệnh %s trên CI/CD!"\n' "$cmd" > "/usr/sbin/$cmd"
-              chmod +x "/usr/sbin/$cmd"
-              ln -sf "/usr/sbin/$cmd" "/sbin/$cmd" 2>/dev/null || true
-              ln -sf "/usr/sbin/$cmd" "/bin/$cmd" 2>/dev/null || true
-              chattr +i "/usr/sbin/$cmd" 2>/dev/null || true
-              chattr +i "/sbin/$cmd" 2>/dev/null || true
-            done
-
-            CURRENT_STEP="wrap-dnf"
-            mv /usr/bin/dnf /usr/bin/dnf_real
-            cat << 'EOF' > /usr/bin/dnf
-            #!/bin/bash
-            for arg in "$@"; do
-              case "$arg" in
-                update|upgrade|distro-sync) exit 0 ;;
-              esac
-            done
-            exec /usr/bin/dnf_real --setopt=ip_resolve=4 --setopt=max_parallel_downloads=10 --setopt=install_weak_deps=False "$@"
-            EOF
-            chmod +x /usr/bin/dnf
-            ln -sf /usr/bin/dnf /usr/bin/yum
-
-            CURRENT_STEP="import-gpg-key"
-            GPG_KEY_FILE="$GITHUB_WORKSPACE/wptangtoc-gpg-pub.key"
-            if [ ! -s "$GPG_KEY_FILE" ]; then
-              echo "::error::Không tìm thấy khóa GPG trong repo: $GPG_KEY_FILE"
-              exit 1
-            fi
-            gpg --batch --import "$GPG_KEY_FILE"
-            if ! gpg --list-keys "EE091EEB9A5189BC80837C059AA528D37B902267" 2>/dev/null \
-              | grep -qi "giatuan@wptangtoc.com"; then
-              echo "::error::Import GPG public key WPTangToc thất bại!"
-              exit 1
-            fi
-
-            CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            if [ ! -f "$INSTALLER_SRC" ]; then
-              echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
-              exit 1
-            fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            (
-              cd /tmp
-              timeout --preserve-status -k 60s 100m \
-                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
-            )
-
-            CURRENT_STEP="sync-commit-code"
-            cd "$GITHUB_WORKSPACE"
-            echo "🔄 Đang chép đè mã nguồn từ commit hiện tại vào /etc/wptt/ và /etc/wptt-user/..."
-            cp -a ./tool-wptangtoc-ols/. /etc/wptt/
-            if [ -d ./tool-wptangtoc-ols-user ]; then
-              mkdir -p /etc/wptt-user
-              cp -a ./tool-wptangtoc-ols-user/. /etc/wptt-user/
-              chmod -R 700 /etc/wptt-user
-            fi
-            chmod -R 755 /etc/wptt/
-            chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
-            mkdir -p /etc/wptt/tmp /etc/wptt/vhost
-            chmod 700 /etc/wptt/tmp /etc/wptt/vhost
-            find /etc/wptt/vhost -maxdepth 1 -type f -name '.*.conf' -exec chmod 600 {} + 2>/dev/null || true
-            [ -f ./tool-wptangtoc-ols/wptt ] && install -m 755 ./tool-wptangtoc-ols/wptt /usr/bin/wptt
-            [ -f ./tool-wptangtoc-ols-user/wptangtoc-user ] && install -m 755 ./tool-wptangtoc-ols-user/wptangtoc-user /usr/bin/wptangtoc-user
-
-            CURRENT_STEP="stub-menus-pre"
-            stub_wptt_menus
-
-            CURRENT_STEP="fetch-version"
-            if [ -s ./version-wptangtoc-ols.txt ]; then
-              head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-              printf '\n' >> /etc/wptt/tmp/wptangtoc-ols-version-main
-            elif [ ! -s /etc/wptt/tmp/wptangtoc-ols-version-main ]; then
-              printf '8.5.0\n' > /etc/wptt/tmp/wptangtoc-ols-version-main
-            fi
-
-            CURRENT_STEP="change-main-domain"
-            echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            timeout --preserve-status -k 30s 15m \
-              bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
-
-            CURRENT_STEP="stub-menus-post"
-            stub_wptt_menus
-            echo "::endgroup::"
-
-            CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
-            chmod +x ./tests/ci-run-tier2-bats.sh
-            bash ./tests/ci-run-tier2-bats.sh \
-              --log "$LOG_BATS" \
-              --summary "${LOG_BATS%.log}.summary.md" \
-              --label "AlmaLinux ${{ matrix.release }} (${{ matrix.arch }})"
-            echo "::endgroup::"
-
-      - name: 🔐 Redact thông tin nhạy cảm trong log
-        if: always()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          shopt -s nullglob
-          for LOG in ./wptangtoc-install-alma*.log ./bats-test-alma*.log ./bats-test-alma*.summary.md ./diagnostics-alma*.log; do
-            [[ -f "$LOG" ]] || continue
-            sudo sed -i -E \
-              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
-              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
-              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
-              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
-              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
-              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
-              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
-              "$LOG" 2>/dev/null || true
-          done
-
-      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
-        if: always()
-        shell: bash
-        run: |
-          shopt -s nullglob
-          for sfile in ./bats-test-alma*.summary.md; do
-            if [[ -s "$sfile" ]]; then
-              cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
-
-      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
-        if: ${{ failure() }}
-        shell: bash
-        run: |
-          TAG="alma${{ matrix.release }}-${{ matrix.arch }}"
-          if [[ -s "./bats-test-${TAG}.log" ]]; then
-            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
-            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
-          fi
-          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
-          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
-          echo "::endgroup::"
-          echo "::group::📜 150 dòng cuối wptangtoc-install-${TAG}.log"
-          tail -n 150 "./wptangtoc-install-${TAG}.log" 2>/dev/null || echo "Không có log cài đặt"
-          echo "::endgroup::"
-
-      - name: 📤 Upload Artifacts (Logs AlmaLinux)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: logs-almalinux-${{ matrix.release }}-${{ matrix.arch }}
-          path: |
-            wptangtoc-install-alma*.log
-            bats-test-alma*.log
-            diagnostics-alma*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # ============================================================
-  # JOB 5: INSTALLATION TESTS ROCKY LINUX (TUẦN / CHẾ ĐỘ FULL)
+  # JOB 5: INSTALLATION TESTS ROCKY LINUX (CHẠY THỦ CÔNG & LỊCH TUẦN)
   # ============================================================
   install-tests-rockylinux:
-    name: Test Install Rocky Linux (${{ matrix.label }})
+    name: Test Install Rocky Linux (${{ matrix.target.label }})
     needs: [code-quality, tier1-hermetic-tests, security-scan, semgrep-scan]
     if: >-
       needs.code-quality.outputs.run_heavy_tests == 'true' &&
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_scope == 'full'))
-    runs-on: ${{ matrix.runner }}
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.test_scope == 'full' || inputs.test_scope == 'rocky-only')))
+    runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        target:
           - release: '9'
             arch: x86_64
             runner: ubuntu-24.04
@@ -1191,7 +1603,7 @@ jobs:
             arch: aarch64
             runner: ubuntu-24.04-arm
             label: '9-aarch64'
-    timeout-minutes: 160
+    timeout-minutes: 90
     steps:
       - name: 📥 Tải mã nguồn
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
@@ -1201,18 +1613,18 @@ jobs:
       - name: 🚀 Khởi chạy Máy ảo Rocky Linux & Test
         uses: vmactions/rockylinux-vm@6d7fc4bb22b1e201a913e36480c2905b2bb4e171
         with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
+          release: ${{ matrix.target.release }}
+          arch: ${{ matrix.target.arch }}
           cpu: 4
           mem: 8192
           usesh: true
           run: |
-            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Rocky Linux ${{ matrix.release }} ${{ matrix.arch }})"
+            echo "::group::🚀 Khởi tạo máy chủ WPTangToc OLS (Rocky Linux ${{ matrix.target.release }} ${{ matrix.target.arch }})"
             export TERM=xterm
             export CI=true
             export GITHUB_ACTIONS=true
 
-            TAG="rocky${{ matrix.release }}-${{ matrix.arch }}"
+            TAG="rocky${{ matrix.target.release }}-${{ matrix.target.arch }}"
             LOG_INSTALL="$GITHUB_WORKSPACE/wptangtoc-install-${TAG}.log"
             LOG_BATS="$GITHUB_WORKSPACE/bats-test-${TAG}.log"
             LOG_DIAG="$GITHUB_WORKSPACE/diagnostics-${TAG}.log"
@@ -1225,7 +1637,7 @@ jobs:
                 echo "=== BUOC DUNG CUOI: [$CURRENT_STEP] (exit=$rc) ==="
                 df -h 2>/dev/null || true
                 free -m 2>/dev/null || true
-                systemctl status lsws mariadb redis memcached --no-pager -l 2>/dev/null || true
+                systemctl status lsws mariadb redis valkey memcached --no-pager -l 2>/dev/null || true
                 /usr/local/lsws/bin/openlitespeed -t 2>&1 || true
                 tail -n 60 /usr/local/lsws/logs/error.log 2>/dev/null || true
                 tail -n 80 /var/log/wptangtoc-ols.log 2>/dev/null || true
@@ -1255,9 +1667,7 @@ jobs:
             systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
             systemctl disable dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
             systemctl mask dnf-makecache.service dnf-automatic.service packagekit.service 2>/dev/null || true
-            pkill -9 -x dnf 2>/dev/null || true
-            pkill -9 -x yum 2>/dev/null || true
-            pkill -9 -x packagekitd 2>/dev/null || true
+            pkill -9 -x dnf yum packagekitd 2>/dev/null || true
             rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
 
             CURRENT_STEP="configure-dnf"
@@ -1316,17 +1726,17 @@ jobs:
             fi
 
             CURRENT_STEP="install-wptangtoc"
-            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            INSTALLER_SRC="$GITHUB_WORKSPACE/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
             if [ ! -f "$INSTALLER_SRC" ]; then
               echo "::error::Không tìm thấy file installer trong repo: $INSTALLER_SRC"
               exit 1
             fi
-            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
-            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}"
+            cp -f "$INSTALLER_SRC" "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
+            chmod +x "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}"
             (
               cd /tmp
-              timeout --preserve-status -k 60s 95m \
-                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.release }}" --auto </dev/null
+              timeout --preserve-status -k 60s 35m \
+                bash "/tmp/wptangtoc-ols-almalinux-${{ matrix.target.release }}" --auto </dev/null
             )
 
             CURRENT_STEP="sync-commit-code"
@@ -1359,7 +1769,7 @@ jobs:
 
             CURRENT_STEP="change-main-domain"
             echo "🌐 Đang đổi domain mặc định sang github.wptangtoc.com..."
-            timeout --preserve-status -k 30s 15m \
+            timeout --preserve-status -k 30s 10m \
               bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
 
             CURRENT_STEP="stub-menus-post"
@@ -1367,12 +1777,13 @@ jobs:
             echo "::endgroup::"
 
             CURRENT_STEP="run-bats"
-            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Ổn định dịch vụ + Timeout + Auto-Retry)"
+            echo "::group::🧪 Chạy Kiểm thử BATS Tier 2 (Rocky Linux ${{ matrix.target.release }} ${{ matrix.target.arch }})"
             chmod +x ./tests/ci-run-tier2-bats.sh
             bash ./tests/ci-run-tier2-bats.sh \
+              --jobs 1 \
               --log "$LOG_BATS" \
               --summary "${LOG_BATS%.log}.summary.md" \
-              --label "Rocky Linux ${{ matrix.release }} (${{ matrix.arch }})"
+              --label "Rocky Linux ${{ matrix.target.release }} (${{ matrix.target.arch }})"
             echo "::endgroup::"
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
@@ -1406,10 +1817,13 @@ jobs:
           done
 
       - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
-        if: ${{ failure() }}
+        if: failure()
         shell: bash
+        env:
+          TARGET_REL: ${{ matrix.target.release }}
+          TARGET_ARCH: ${{ matrix.target.arch }}
         run: |
-          TAG="rocky${{ matrix.release }}-${{ matrix.arch }}"
+          TAG="rocky${TARGET_REL}-${TARGET_ARCH}"
           if [[ -s "./bats-test-${TAG}.log" ]]; then
             echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
             grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
@@ -1425,7 +1839,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: logs-rockylinux-${{ matrix.release }}-${{ matrix.arch }}
+          name: logs-rockylinux-${{ matrix.target.release }}-${{ matrix.target.arch }}
           path: |
             wptangtoc-install-rocky*.log
             bats-test-rocky*.log
@@ -1447,22 +1861,32 @@ jobs:
       - security-scan
       - cve-scan
       - semgrep-scan
+      - alma9-snapshot-plan
+      - alma9-bats-snapshot
+      - alma9-fresh-build-snapshot
+      - alma9-bats-bootstrap
+      - install-tests-almalinux-arm
       - integration-tests-ubuntu
-      - install-tests-almalinux
       - install-tests-rockylinux
     steps:
       - name: 🏁 Đánh giá kết quả toàn Pipeline
         shell: bash
+        env:
+          R_QUALITY: ${{ needs.code-quality.result }}
+          R_TIER1: ${{ needs.tier1-hermetic-tests.result }}
+          R_SEC: ${{ needs.security-scan.result }}
+          R_CVE: ${{ needs.cve-scan.result }}
+          R_SEMGREP: ${{ needs.semgrep-scan.result }}
+          R_PLAN: ${{ needs.alma9-snapshot-plan.result }}
+          R_ALMA_SNAP: ${{ needs.alma9-bats-snapshot.result }}
+          R_ALMA_FRESH: ${{ needs.alma9-fresh-build-snapshot.result }}
+          R_ALMA_BOOT: ${{ needs.alma9-bats-bootstrap.result }}
+          R_ALMA_ARM: ${{ needs.install-tests-almalinux-arm.result }}
+          R_UBUNTU: ${{ needs.integration-tests-ubuntu.result }}
+          R_ROCKY: ${{ needs.install-tests-rockylinux.result }}
+          RUN_HEAVY: ${{ needs.code-quality.outputs.run_heavy_tests }}
         run: |
           set -Eeuo pipefail
-          R_QUALITY="${{ needs.code-quality.result }}"
-          R_TIER1="${{ needs.tier1-hermetic-tests.result }}"
-          R_SEC="${{ needs.security-scan.result }}"
-          R_CVE="${{ needs.cve-scan.result }}"
-          R_SEMGREP="${{ needs.semgrep-scan.result }}"
-          R_UBUNTU="${{ needs.integration-tests-ubuntu.result }}"
-          R_ALMA="${{ needs.install-tests-almalinux.result }}"
-          R_ROCKY="${{ needs.install-tests-rockylinux.result }}"
 
           badge() {
             case "$1" in
@@ -1483,9 +1907,13 @@ jobs:
             printf '| 3. Quét Secret (Gitleaks) & Vệ sinh Repo | **%s** |\n' "$(badge "$R_SEC")"
             printf '| 4. Quét Lỗ hổng CVE (Trivy) | **%s** |\n' "$(badge "$R_CVE")"
             printf '| 5. Quét Bảo mật SAST (Semgrep Bash) | **%s** |\n' "$(badge "$R_SEMGREP")"
-            printf '| 6. Tier 2 Integration Ubuntu | **%s** |\n' "$(badge "$R_UBUNTU")"
-            printf '| 7. Tier 2 KVM AlmaLinux | **%s** |\n' "$(badge "$R_ALMA")"
-            printf '| 8. Tier 2 KVM Rocky Linux | **%s** |\n' "$(badge "$R_ROCKY")"
+            printf '| 6. AlmaLinux 9 Snapshot Plan | **%s** |\n' "$(badge "$R_PLAN")"
+            printf '| 7. AlmaLinux 9 BATS Đa luồng (Snapshot) | **%s** |\n' "$(badge "$R_ALMA_SNAP")"
+            printf '| 8. AlmaLinux 9 Fresh Build & Update Snapshot | **%s** |\n' "$(badge "$R_ALMA_FRESH")"
+            printf '| 9. AlmaLinux 9 Bootstrap BATS (Khi dựng mới) | **%s** |\n' "$(badge "$R_ALMA_BOOT")"
+            printf '| 10. AlmaLinux 9 ARM64 (Full / Lịch tuần) | **%s** |\n' "$(badge "$R_ALMA_ARM")"
+            printf '| 11. Ubuntu 24.04/26.04 (Thủ công / Lịch tuần) | **%s** |\n' "$(badge "$R_UBUNTU")"
+            printf '| 12. Rocky Linux 9/10 (Thủ công / Lịch tuần) | **%s** |\n' "$(badge "$R_ROCKY")"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # 5 cổng kiểm tra nhanh bắt buộc phải là success
@@ -1496,12 +1924,20 @@ jobs:
             fi
           done
 
-          # 3 cổng cài đặt OS cho phép success hoặc skipped (khi docs-only hoặc lịch tuần)
-          for vm_res in "$R_UBUNTU" "$R_ALMA" "$R_ROCKY"; do
+          # Các job máy ảo không được phép failure hoặc cancelled
+          for vm_res in "$R_PLAN" "$R_ALMA_SNAP" "$R_ALMA_FRESH" "$R_ALMA_BOOT" "$R_ALMA_ARM" "$R_UBUNTU" "$R_ROCKY"; do
             if [[ "$vm_res" != "success" && "$vm_res" != "skipped" ]]; then
-              echo "::error::Kiểm thử tích hợp máy chủ thất bại hoặc bị hủy ($vm_res)."
+              echo "::error::Kiểm thử máy chủ thất bại hoặc bị hủy ($vm_res)."
               exit 1
             fi
           done
 
+          # Chống lọt lưới: nếu AlmaLinux 9 Plan đã chạy mà cả Snapshot BATS lẫn Bootstrap BATS đều skipped
+          if [[ "$RUN_HEAVY" == "true" && "$R_PLAN" == "success" \
+            && "$R_ALMA_SNAP" == "skipped" && "$R_ALMA_BOOT" == "skipped" ]]; then
+            echo "::error::Chưa có Golden Snapshot trên GHCR để chạy BATS! Hãy chạy CI trên nhánh main (push hoặc workflow_dispatch) 1 lần để khởi tạo snapshot gốc."
+            exit 1
+          fi
+
           echo "✅ Toàn bộ cổng kiểm định WPTangToc OLS CI đã vượt qua!"
+
