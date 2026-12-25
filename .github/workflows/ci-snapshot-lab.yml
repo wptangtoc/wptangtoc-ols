@@ -50,39 +50,50 @@ jobs:
       - name: 🏷️ Tính khóa Snapshot (Hash Installer + Tuần ISO)
         id: meta
         shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          SHARD_COUNT_INPUT: ${{ inputs.shard_count }}
         run: |
           set -Eeuo pipefail
-          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_LOWER="$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
           INST_HASH="$(sha256sum ./wptangtoc-ols-almalinux-9 | awk '{print substr($1, 1, 12)}')"
           ISO_WEEK="$(date -u +%G-w%V)"
           IMAGE_REF="ghcr.io/${REPO_LOWER}/ci-golden:alma9-x86_64-${INST_HASH}-${ISO_WEEK}"
-          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          printf 'image_ref=%s\n' "$IMAGE_REF" >> "$GITHUB_OUTPUT"
 
-          N="${{ inputs.shard_count || '3' }}"
+          N="${SHARD_COUNT_INPUT:-3}"
+          if [[ ! "$N" =~ ^[1-4]$ ]]; then
+            printf '::error::Giá trị shard_count không hợp lệ: %s\n' "$N"
+            exit 1
+          fi
           SHARDS_JSON="$(python3 -c "import json,sys; n=int(sys.argv[1]); print(json.dumps([{'idx':i,'total':n} for i in range(1,n+1)]))" "$N")"
-          echo "shards_json=${SHARDS_JSON}" >> "$GITHUB_OUTPUT"
-          echo "🔑 Golden Snapshot Ref: ${IMAGE_REF} | Shards: ${N}"
+          printf 'shards_json=%s\n' "$SHARDS_JSON" >> "$GITHUB_OUTPUT"
+          printf '🔑 Golden Snapshot Ref: %s | Shards: %s\n' "$IMAGE_REF" "$N"
 
       - name: 🔐 Đăng nhập GHCR
         shell: bash
         env:
+          GHCR_ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
-          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
 
       - name: 🔍 Kiểm tra Golden Snapshot đã tồn tại trên GHCR chưa
         id: check
         shell: bash
+        env:
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
         run: |
           set -Eeuo pipefail
-          if [[ "${{ inputs.force_rebuild }}" == "true" ]]; then
+          if [[ "$FORCE_REBUILD" == "true" ]]; then
             echo "🔁 Bắt buộc dựng lại Golden Snapshot (force_rebuild=true)."
             echo "cache_hit=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if docker manifest inspect "${{ steps.meta.outputs.image_ref }}" >/dev/null 2>&1; then
+          if docker manifest inspect "$IMAGE_REF" >/dev/null 2>&1; then
             echo "⚡ CACHE HIT! Đã có sẵn Golden Snapshot trên GHCR -> bỏ qua bước cài đặt 10 phút."
             echo "cache_hit=true" >> "$GITHUB_OUTPUT"
           else
@@ -115,27 +126,36 @@ jobs:
       - name: 📤 Đóng gói & Đẩy Golden Snapshot lên GHCR
         if: steps.check.outputs.cache_hit != 'true'
         shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
         run: |
           set -Eeuo pipefail
           STAGE_DIR="/tmp/golden-oci"
           rm -rf "$STAGE_DIR" && mkdir -p "$STAGE_DIR"
           mv ./golden-alma9-x86_64.qcow2.zst "${STAGE_DIR}/golden.qcow2.zst"
-          cat >"${STAGE_DIR}/Dockerfile" <<'EOF'
-          FROM scratch
-          COPY golden.qcow2.zst /golden.qcow2.zst
-          CMD ["/bin/true"]
-          EOF
-          docker build -t "${{ steps.meta.outputs.image_ref }}" "$STAGE_DIR"
-          docker push "${{ steps.meta.outputs.image_ref }}"
+          printf '%s\n' \
+            'FROM scratch' \
+            'COPY golden.qcow2.zst /golden.qcow2.zst' \
+            'CMD ["/bin/true"]' > "${STAGE_DIR}/Dockerfile"
+          docker build -t "$IMAGE_REF" "$STAGE_DIR"
+          docker push "$IMAGE_REF"
           rm -rf "$STAGE_DIR"
 
       - name: 📊 Ghi tóm tắt trạng thái Snapshot
         shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          CACHE_HIT: ${{ steps.check.outputs.cache_hit }}
         run: |
+          set -Eeuo pipefail
+          STATUS_TEXT="🏗️ BUILT & PUSHED"
+          if [[ "$CACHE_HIT" == "true" ]]; then
+            STATUS_TEXT="⚡ CACHE HIT (Bỏ qua bước cài OS)"
+          fi
           {
             printf '### 📸 Golden KVM Snapshot (AlmaLinux 9 x86_64)\n\n'
-            printf -- '- Image: `%s`\n' "${{ steps.meta.outputs.image_ref }}"
-            printf -- '- Trạng thái: **%s**\n' "$([[ "${{ steps.check.outputs.cache_hit }}" == "true" ]] && echo '⚡ CACHE HIT (Bỏ qua bước cài OS)' || echo '🏗️ BUILT & PUSHED')"
+            printf -- '- Image: `%s`\n' "$IMAGE_REF"
+            printf -- '- Trạng thái: **%s**\n' "$STATUS_TEXT"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================
@@ -171,12 +191,13 @@ jobs:
       - name: ⚡ Kéo Golden Snapshot từ GHCR
         shell: bash
         env:
+          GHCR_ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_REF: ${{ needs.ensure-golden-alma9.outputs.image_ref }}
         run: |
           set -Eeuo pipefail
           t0=$SECONDS
-          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
           docker pull --quiet "$IMAGE_REF"
           cid="$(docker create "$IMAGE_REF")"
           docker cp "${cid}:/golden.qcow2.zst" ./golden-alma9-x86_64.qcow2.zst
@@ -187,24 +208,29 @@ jobs:
 
       - name: 🧪 Boot KVM CoW & Chạy BATS Tier 2 (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
         shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
+          SHARD_TOTAL: ${{ matrix.shard.total }}
         run: |
           set -Eeuo pipefail
           chmod +x ./tests/ci-kvm-snapshot.sh ./tests/ci-run-tier2-bats.sh
-          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          TAG="alma9-snap-s${SHARD_IDX}"
           bash ./tests/ci-kvm-snapshot.sh run-tests \
             --golden ./golden-alma9-x86_64.qcow2.zst \
             --workspace "$GITHUB_WORKSPACE" \
-            --shard "${{ matrix.shard.idx }}/${{ matrix.shard.total }}" \
+            --shard "${SHARD_IDX}/${SHARD_TOTAL}" \
             --jobs 1 \
             --tag "$TAG" \
-            --label "AlmaLinux 9 Snapshot (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})"
+            --label "AlmaLinux 9 Snapshot (Shard ${SHARD_IDX}/${SHARD_TOTAL})"
 
       - name: 🔐 Redact thông tin nhạy cảm trong log
         if: always()
         shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
         run: |
           set -Eeuo pipefail
-          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          TAG="alma9-snap-s${SHARD_IDX}"
           shopt -s nullglob
           for LOG in "./bats-test-${TAG}.log" "./bats-test-${TAG}.summary.md" "./diagnostics-${TAG}.log"; do
             [[ -f "$LOG" ]] || continue
@@ -222,18 +248,24 @@ jobs:
       - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
         if: always()
         shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
         run: |
-          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          set -Eeuo pipefail
+          TAG="alma9-snap-s${SHARD_IDX}"
           sfile="./bats-test-${TAG}.summary.md"
           if [[ -s "$sfile" ]]; then
             cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
-        if: ${{ failure() }}
+        if: failure()
         shell: bash
+        env:
+          SHARD_IDX: ${{ matrix.shard.idx }}
         run: |
-          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          set -Eeuo pipefail
+          TAG="alma9-snap-s${SHARD_IDX}"
           if [[ -s "./bats-test-${TAG}.log" ]]; then
             echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
             grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
