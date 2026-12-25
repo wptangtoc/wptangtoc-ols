@@ -162,6 +162,30 @@ _collect_repo_scripts() {
   wptt_assert_not_rundone "Kiểm tra kết nối"
   ! wptt_assert_rundone "Kiểm tra kết nối" 3>/dev/null
   ! wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)" 3>/dev/null
+
+  # Chống xanh ảo: $status rỗng/chưa set hoặc chuỗi tìm kiếm rỗng bắt buộc trả về 1
+  run bash -c '
+    source "$1/tests/helpers/wptt_test_helper.bash"
+    unset status
+    wptt_assert_status 0 3>/dev/null
+  ' _ "$REPO_ROOT"
+  [[ "$status" -eq 1 ]]
+
+  run bash -c '
+    source "$1/tests/helpers/wptt_test_helper.bash"
+    status="abc"
+    wptt_assert_status 0 3>/dev/null
+  ' _ "$REPO_ROOT"
+  [[ "$status" -eq 1 ]]
+
+  run bash -c '
+    source "$1/tests/helpers/wptt_test_helper.bash"
+    output="any output"
+    ! wptt_assert_output_contains "" 3>/dev/null \
+      && ! wptt_assert_rundone "" 3>/dev/null \
+      && ! wptt_assert_runloi "" 3>/dev/null
+  ' _ "$REPO_ROOT"
+  wptt_assert_status 0
 }
 
 @test "Enterprise 8. [Security] Cấm truyền mật khẩu DB trực tiếp qua tham số dòng lệnh (-p / --password=)" {

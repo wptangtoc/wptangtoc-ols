@@ -367,7 +367,8 @@ selected_line=$(
     --prompt="🔍 Tìm kiếm tính năng WPTangToc OLS > " \
     --header="Tìm thấy ${#initial_lines[@]} tính năng | Gõ để lọc | ↑/↓ Di chuyển | Enter Chọn | ESC Hủy"
 ) || true
-local picked="$(printf '%s\n' "${selects[@]}" | fzf --prompt="Tìm website >> " --height=40%)"
+local picked=""
+picked="$(printf '%s\n' "${selects[@]}" | fzf --prompt="Tìm website >> " --height=40%)"
 # --prompt="Comment không được trích xuất"
 SH
 

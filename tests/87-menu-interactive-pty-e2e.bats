@@ -828,18 +828,17 @@ teardown() {
   [[ "${#remaining[@]}" -eq 0 ]]
 
   # 1. WordPress menu khi 0 site -> báo cảnh báo, bấm Enter quay lại menu chính và thoát sạch
-  if [[ -f /etc/wptt/wptt-wordpress-main ]]; then
-    run _pty --unset-ci --timeout 15 \
-      --step "WAIT:CHƯA CÓ WEBSITE WORDPRESS:5" \
-      --step "SENDLINE:" \
-      --step "WAIT:WPTANGTOC OLS phiên bản:6" \
-      --step "WAIT:Lựa chọn của bạn: \[      \]:4" \
-      --step "EOF" \
-      -- bash /etc/wptt/wptt-wordpress-main
-    _assert_not_timeout_or_loop "$status" "wptt-wordpress-main (0 websites)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-  fi
+  [[ -f /etc/wptt/wptt-wordpress-main ]]
+  run _pty --unset-ci --timeout 15 \
+    --step "WAIT:CHƯA CÓ WEBSITE WORDPRESS:5" \
+    --step "SENDLINE:" \
+    --step "WAIT:WPTANGTOC OLS phiên bản:6" \
+    --step "WAIT:Lựa chọn của bạn: \[      \]:4" \
+    --step "EOF" \
+    -- bash /etc/wptt/wptt-wordpress-main
+  _assert_not_timeout_or_loop "$status" "wptt-wordpress-main (0 websites)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
 
   # 2. Mở các menu phụ thuộc website đang tồn tại và bấm 0 hủy sạch
   local m="" cancel_tested=0
@@ -887,25 +886,24 @@ teardown() {
   (( tenmien_tested >= 2 ))
 
   # 4. Tự dò mục Giới hạn dung lượng Page Cache trong wptt-cache-main khi 0 website -> báo lỗi & bấm Enter về lại menu
-  if [[ -f /etc/wptt/wptt-cache-main ]]; then
-    local pclimit_num=""
-    pclimit_num="$(_find_menu_choice_for_script /etc/wptt/wptt-cache-main wptt-setup-gioi-han-dung-luong-page-cache-html)"
-    [[ "$pclimit_num" =~ ^[0-9]+$ ]]
+  [[ -f /etc/wptt/wptt-cache-main ]]
+  local pclimit_num=""
+  pclimit_num="$(_find_menu_choice_for_script /etc/wptt/wptt-cache-main wptt-setup-gioi-han-dung-luong-page-cache-html)"
+  [[ "$pclimit_num" =~ ^[0-9]+$ ]]
 
-    run _pty --unset-ci --timeout 15 \
-      --step "WAIT:Lựa chọn của bạn: \[      \]:5" \
-      --step "SENDLINE:${pclimit_num}" \
-      --step "WAIT:chưa có website nào được khởi tạo:5" \
-      --step "WAIT:Nhấn phím \[Enter\] để quay về Menu Quản lý Cache:5" \
-      --step "SENDLINE:" \
-      --step "WAIT:TRUNG TÂM QUẢN LÝ CACHE:6" \
-      --step "WAIT:Lựa chọn của bạn: \[      \]:4" \
-      --step "EOF" \
-      -- bash /etc/wptt/wptt-cache-main
-    _assert_not_timeout_or_loop "$status" "wptt-cache-main -> page-cache-limit (#$pclimit_num, 0 websites)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-  fi
+  run _pty --unset-ci --timeout 15 \
+    --step "WAIT:Lựa chọn của bạn: \[      \]:5" \
+    --step "SENDLINE:${pclimit_num}" \
+    --step "WAIT:chưa có website nào được khởi tạo:5" \
+    --step "WAIT:Nhấn phím \[Enter\] để quay về Menu Quản lý Cache:5" \
+    --step "SENDLINE:" \
+    --step "WAIT:TRUNG TÂM QUẢN LÝ CACHE:6" \
+    --step "WAIT:Lựa chọn của bạn: \[      \]:4" \
+    --step "EOF" \
+    -- bash /etc/wptt/wptt-cache-main
+  _assert_not_timeout_or_loop "$status" "wptt-cache-main -> page-cache-limit (#$pclimit_num, 0 websites)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
 
   # Khôi phục danh sách vhost ngay sau khi hoàn tất E2E 6
   _restore_stashed_vhosts
@@ -1042,43 +1040,42 @@ teardown() {
   wptt_assert_output_not_contains "Permission denied"
 
   # 5. Kiểm chứng trực tiếp /etc/wptt-user/wptt-status dưới non-root thật (--stdin-eof, PTY chuẩn, TERM=UNSET, 40x15)
-  if [[ -f /etc/wptt-user/wptt-status ]]; then
-    run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- \
-      "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
-    _assert_not_timeout_or_loop "$status" "user wptt-status (--stdin-eof)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "Permission denied"
+  [[ -f /etc/wptt-user/wptt-status ]]
+  run _pty --stdin-eof --unset-ci --timeout 4 --max-bytes 32768 -- \
+    "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
+  _assert_not_timeout_or_loop "$status" "user wptt-status (--stdin-eof)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "Permission denied"
 
-    run _pty --unset-ci --timeout 10 \
-      --step "WAIT:USER CONTROL PANEL:5" \
-      --step "WAIT:Thoát ra dòng lệnh:4" \
-      --step "CHECK_NO_NESTED_BASH:1" \
-      --step "SEND:0" \
-      -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
-    _assert_not_timeout_or_loop "$status" "user wptt-status (PTY)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "Permission denied"
+  run _pty --unset-ci --timeout 10 \
+    --step "WAIT:USER CONTROL PANEL:5" \
+    --step "WAIT:Thoát ra dòng lệnh:4" \
+    --step "CHECK_NO_NESTED_BASH:1" \
+    --step "SEND:0" \
+    -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
+  _assert_not_timeout_or_loop "$status" "user wptt-status (PTY)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "Permission denied"
 
-    run _pty --unset-ci --term UNSET --timeout 10 \
-      --step "WAIT:Thoát ra dòng lệnh:5" \
-      --step "SEND:0" \
-      -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
-    _assert_not_timeout_or_loop "$status" "user wptt-status (TERM=UNSET)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "Permission denied"
+  run _pty --unset-ci --term UNSET --timeout 10 \
+    --step "WAIT:Thoát ra dòng lệnh:5" \
+    --step "SEND:0" \
+    -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
+  _assert_not_timeout_or_loop "$status" "user wptt-status (TERM=UNSET)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "Permission denied"
 
-    run _pty --unset-ci --cols 40 --rows 15 --timeout 10 \
-      --step "WAIT:Thoát ra dòng lệnh:5" \
-      --step "SEND:0" \
-      -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
-    _assert_not_timeout_or_loop "$status" "user wptt-status (40x15)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "Permission denied"
-  fi
+  run _pty --unset-ci --cols 40 --rows 15 --timeout 10 \
+    --step "WAIT:Thoát ra dòng lệnh:5" \
+    --step "SEND:0" \
+    -- "$runuser_bin" -u "$vuser" -- /etc/wptt-user/wptt-status
+  _assert_not_timeout_or_loop "$status" "user wptt-status (40x15)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "Permission denied"
 }
 
 # ==============================================================================
@@ -1249,16 +1246,15 @@ teardown() {
   done
 
   # PTY EOF trực tiếp trên wptt-wordpress-main khi 0 website (phải thoát hẳn, KHÔNG exec vòng lại wptangtoc)
-  if [[ -f /etc/wptt/wptt-wordpress-main ]]; then
-    run _pty --unset-ci --timeout 6 --max-bytes 32768 \
-      --step "WAIT:CHƯA CÓ WEBSITE WORDPRESS:4" \
-      --step "EOF" \
-      -- bash /etc/wptt/wptt-wordpress-main
-    _assert_not_timeout_or_loop "$status" "wptt-wordpress-main PTY EOF (0 websites)"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "Lựa chọn của bạn:"
-  fi
+  [[ -f /etc/wptt/wptt-wordpress-main ]]
+  run _pty --unset-ci --timeout 6 --max-bytes 32768 \
+    --step "WAIT:CHƯA CÓ WEBSITE WORDPRESS:4" \
+    --step "EOF" \
+    -- bash /etc/wptt/wptt-wordpress-main
+  _assert_not_timeout_or_loop "$status" "wptt-wordpress-main PTY EOF (0 websites)"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "Lựa chọn của bạn:"
   _restore_stashed_vhosts
 
   # 2. Raw-TTY Escape Sequence & Spam 15 dòng \n trên wptt-status2 và wptangtoc

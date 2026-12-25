@@ -16,6 +16,7 @@
 #   - /etc/wptt/ssl/wptt-gia-han-ssl
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
@@ -35,7 +36,7 @@ ALL_DOMS=("$DOM_LE" "$DOM_CF" "$DOM_ZEROSSL" "$DOM_GTS")
 
 CF_EMAIL_PLAIN="cf-e2e@wptangtoc.test"
 
-STATE_DIR="/tmp/wptt-autorenew-e2e-state"
+STATE_DIR="/etc/wptt/tmp/wptt-autorenew-e2e-state"
 CA_DIR="${STATE_DIR}/ca"
 SHIM_BIN="/root/.local/bin"
 SHIM_BACKUP_DIR="${STATE_DIR}/orig-local-bin"
@@ -45,7 +46,13 @@ ORIG_CRONTAB_BAK="${STATE_DIR}/orig-crontab.txt"
 HAD_ORIG_CRONTAB="${STATE_DIR}/had-orig-crontab"
 HAD_PAID_HOOK="${STATE_DIR}/had-paid-hook"
 PAID_HOOK_BAK="${STATE_DIR}/paid-hook.bak"
+HAD_SYSTEMD_SERVICE="${STATE_DIR}/had-systemd-service"
+SYSTEMD_SERVICE_BAK="${STATE_DIR}/wptt-certbot.service.bak"
 HAD_SYSTEMD_TIMER="${STATE_DIR}/had-systemd-timer"
+SYSTEMD_TIMER_BAK="${STATE_DIR}/wptt-certbot.timer.bak"
+SYSTEMD_TIMER_WAS_ENABLED="${STATE_DIR}/systemd-timer-was-enabled"
+SYSTEMD_TIMER_WAS_ACTIVE="${STATE_DIR}/systemd-timer-was-active"
+GTS_V3_DIRTY_FLAG="${STATE_DIR}/gts-v3-dirty"
 LE_LOG_FILE="/var/log/letsencrypt/letsencrypt.log"
 LE_LOG_BAK="${STATE_DIR}/letsencrypt.log.bak"
 HAD_LE_LOG="${STATE_DIR}/had-le-log"
@@ -62,24 +69,54 @@ FP_STORE="${STATE_DIR}/fingerprints.env"
 # CÁC HÀM PHỤ TRỢ E2E THẬT
 # ==============================================================================
 
-# Đóng toàn bộ FD > 2 trong subshell riêng mà giữ nguyên stdout/stderr (không gắn 2>/dev/null vào exec)
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
+# Khôi phục sạch cấu hình vhost DOM_GTS và symlink ${DOM_GTS}-paid về V2 (dùng ở E2E 7B & teardown)
+_restore_gts_v2_state() {
+  local gts_bak="${STATE_DIR}/gts-vconf.bak"
+  local gts_conf="/usr/local/lsws/conf/vhosts/${DOM_GTS}/${DOM_GTS}.conf"
+  if [[ -f "$gts_bak" && -f "$gts_conf" ]]; then
+    /bin/cp -fp -- "$gts_bak" "$gts_conf"
+    /bin/rm -f -- "$gts_bak"
+  fi
+  if [[ -f "$GTS_V3_DIRTY_FLAG" ]]; then
+    if [[ -f "/etc/letsencrypt/archive/${DOM_GTS}-paid/cert2.pem" ]]; then
+      ln -sfn "../../archive/${DOM_GTS}-paid/privkey2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/privkey.pem"
+      ln -sfn "../../archive/${DOM_GTS}-paid/cert2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem"
+      ln -sfn "../../archive/${DOM_GTS}-paid/chain2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/chain.pem"
+      ln -sfn "../../archive/${DOM_GTS}-paid/fullchain2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/fullchain.pem"
+    fi
+    /bin/rm -f -- "/etc/letsencrypt/archive/${DOM_GTS}-paid/"*3.pem "$GTS_V3_DIRTY_FLAG" 2>/dev/null || true
+  fi
+}
+
+# Chạy đầy đủ chu trình Cron thực tế và bắt đủ cả 4 mã thoát (prepare-all, certbot, cleanup-all, auto-reset-ssl)
+_run_cron_renew_cycle() {
+  wptt_run_close_fds bash -c '
+    cf_hook="$1"
+    cb_bin="$2"
+    auto_reset="$3"
+
+    prep_rc=0
+    cb_rc=0
+    clean_rc=0
+    reset_rc=0
+
+    /bin/bash "$cf_hook" prepare-all || prep_rc=$?
+    if ((prep_rc == 0)); then
+      "$cb_bin" renew --quiet || cb_rc=$?
+    fi
+    # Luôn chạy cleanup-all như khối finally kể cả khi prepare/certbot lỗi
+    /bin/bash "$cf_hook" cleanup-all || clean_rc=$?
+    if ((prep_rc == 0 && cb_rc == 0 && clean_rc == 0)); then
+      WPTT_RELOAD_SYNC=1 /bin/bash "$auto_reset" || reset_rc=$?
+    fi
+
+    if ((prep_rc != 0 || cb_rc != 0 || clean_rc != 0 || reset_rc != 0)); then
+      printf "CRON_CYCLE_FAIL prep_rc=%d cb_rc=%d clean_rc=%d reset_rc=%d\n" \
+        "$prep_rc" "$cb_rc" "$clean_rc" "$reset_rc" >&2
+      exit 1
+    fi
+    exit 0
+  ' _ "$CF_HOOK_SCRIPT" "${SHIM_BIN}/certbot" "$AUTO_RESET_SCRIPT"
 }
 
 _setup_ephemeral_test_ca() {
@@ -131,7 +168,7 @@ _teardown_ephemeral_test_ca() {
 _issue_real_cert_version() {
   local lineage="$1" dom="$2" ver="$3" org_tag="$4"
   local tmp_work=""
-  tmp_work="$(mktemp -d /tmp/wptt-sign-ver.XXXXXX)"
+  tmp_work="$(umask 077 && mktemp -d -p "$STATE_DIR" sign-ver.XXXXXX)"
 
   openssl ecparam -name secp384r1 -genkey -noout -out "${tmp_work}/privkey.pem" >/dev/null 2>&1
   openssl req -new -key "${tmp_work}/privkey.pem" \
@@ -249,13 +286,13 @@ _install_e2e_shims() {
   done
 
   # 1. Shim `ss`: chuyển sang ss thật trừ khi bật PORT80_FAULT
-  cat >"${SHIM_BIN}/ss" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'PORT80_FAULT=%q\n' "$PORT80_FAULT"
+    cat <<'EOF'
 REAL_SS="/usr/sbin/ss"
 [[ -x "$REAL_SS" ]] || REAL_SS="/sbin/ss"
 [[ -x "$REAL_SS" ]] || REAL_SS="/usr/bin/ss"
-PORT80_FAULT="/tmp/wptt-autorenew-e2e-state/port80-fault"
 
 if [[ -f "$PORT80_FAULT" ]]; then
   mode="$(<"$PORT80_FAULT")"
@@ -278,6 +315,7 @@ OUT
 fi
 exec "$REAL_SS" "$@"
 EOF
+  } >"${SHIM_BIN}/ss"
   chmod 755 -- "${SHIM_BIN}/ss"
 
   # 2. Shim `certbot`: mô phỏng trung thực `certbot renew` của Certbot 3.x cho cả 4 loại chứng chỉ:
@@ -290,18 +328,17 @@ EOF
   #    - Gọi thật renew_hook (wptt-paid-ssl-deploy-hook.sh) với RENEWED_LINEAGE khi renewal thành công
   #    - Xuất đúng định dạng CLI output của Certbot (`The following certificates were successfully renewed:`,
   #      `expires on`, `The following certificates could not be renewed:`) để test parser của wptt-gia-han-ssl!
-  cat >"${SHIM_BIN}/certbot" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-STATE_DIR="/tmp/wptt-autorenew-e2e-state"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'STATE_DIR=%q\n' "$STATE_DIR"
+    printf 'EXPECTED_CF_EMAIL=%q\n' "$CF_EMAIL_PLAIN"
+    cat <<'EOF'
 CA_DIR="${STATE_DIR}/ca"
 DUE_LIST="${STATE_DIR}/due-lineages.txt"
 SKIP_HOOK_LIST="${STATE_DIR}/skip-deploy-hook.txt"
 CF_FAIL_FLAG="${STATE_DIR}/cf-force-fail"
 TRACE_LOG="${STATE_DIR}/renew-trace.log"
 LE_LOG="/var/log/letsencrypt/letsencrypt.log"
-EXPECTED_CF_EMAIL="cf-e2e@wptangtoc.test"
 CF_FIXTURE_FILE="${STATE_DIR}/cf-fixture-val.txt"
 EXPECTED_CF_VAL=""
 [[ -f "$CF_FIXTURE_FILE" ]] && EXPECTED_CF_VAL="$(<"$CF_FIXTURE_FILE")"
@@ -364,7 +401,7 @@ _next_version() {
 _sign_next_cert() {
   local lineage="$1" dom="$2" ver="$3" org_tag="$4"
   local tmp_work
-  tmp_work="$(mktemp -d /tmp/wptt-renew-sign.XXXXXX)"
+  tmp_work="$(umask 077 && mktemp -d -p "$STATE_DIR" renew-sign.XXXXXX)"
 
   openssl ecparam -name secp384r1 -genkey -noout -out "${tmp_work}/privkey.pem" >/dev/null 2>&1
   openssl req -new -key "${tmp_work}/privkey.pem" \
@@ -493,7 +530,7 @@ for rconf in /etc/letsencrypt/renewal/*.conf; do
     printf '%s' "$key_auth" >"$tfile"
     chmod 644 -- "$tfile"
 
-    body_tmp="$(mktemp /tmp/wptt-ren-body.XXXXXX)"
+    body_tmp="$(umask 077 && mktemp -p "$STATE_DIR" ren-body.XXXXXX)"
     hcode="$(/usr/bin/curl -sS -o "$body_tmp" -w "%{http_code}" \
       --resolve "${clean_dom}:80:127.0.0.1" \
       --connect-timeout 5 --max-time 8 \
@@ -571,6 +608,7 @@ if ((${#failed_list[@]} > 0)); then
 fi
 exit 0
 EOF
+  } >"${SHIM_BIN}/certbot"
   chmod 755 -- "${SHIM_BIN}/certbot"
 }
 
@@ -602,10 +640,12 @@ setup_file() {
   export CI="true"
   export PATH="${SHIM_BIN}:${PATH}"
   /bin/rm -rf -- "${STATE_DIR:?}"
-  mkdir -p -- "$STATE_DIR" /etc/wptt/tmp /etc/wptt/.cloudflare /etc/letsencrypt/renewal
-  chmod 700 -- "$STATE_DIR" /etc/wptt/tmp /etc/wptt/.cloudflare
+  /bin/mkdir -p -- /etc/wptt/tmp /etc/wptt/.cloudflare /etc/letsencrypt/renewal
+  /bin/chmod 700 -- /etc/wptt/tmp /etc/wptt/.cloudflare
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  /bin/chmod 700 -- "$STATE_DIR"
 
-  # Sao lưu crontab, letsencrypt.log, paid deploy hook, systemd timer (nếu có)
+  # Sao lưu crontab, letsencrypt.log, paid deploy hook, và đầy đủ systemd service/timer + trạng thái
   if crontab -l >"$ORIG_CRONTAB_BAK" 2>/dev/null; then
     : >"$HAD_ORIG_CRONTAB"
   fi
@@ -617,12 +657,23 @@ setup_file() {
     /bin/cp -fp -- "$PAID_DEPLOY_HOOK" "$PAID_HOOK_BAK"
     : >"$HAD_PAID_HOOK"
   fi
+  if [[ -f /etc/systemd/system/wptt-certbot.service ]]; then
+    /bin/cp -a -- /etc/systemd/system/wptt-certbot.service "$SYSTEMD_SERVICE_BAK"
+    : >"$HAD_SYSTEMD_SERVICE"
+  fi
   if [[ -f /etc/systemd/system/wptt-certbot.timer ]]; then
+    /bin/cp -a -- /etc/systemd/system/wptt-certbot.timer "$SYSTEMD_TIMER_BAK"
     : >"$HAD_SYSTEMD_TIMER"
+  fi
+  if systemctl is-enabled --quiet wptt-certbot.timer 2>/dev/null; then
+    : >"$SYSTEMD_TIMER_WAS_ENABLED"
+  fi
+  if systemctl is-active --quiet wptt-certbot.timer 2>/dev/null; then
+    : >"$SYSTEMD_TIMER_WAS_ACTIVE"
   fi
 
   # Dọn sạch tàn dư từ lần chạy trước nếu có
-  local dom=""
+  local dom="" v_owner=""
   for dom in "${ALL_DOMS[@]}"; do
     if [[ -x "$XOA_SCRIPT" && ( -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ) ]]; then
       printf 'y\ny\n' | CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$XOA_SCRIPT" "$dom" || true
@@ -639,7 +690,9 @@ setup_file() {
   # Tạo 4 website thật trên OpenLiteSpeed
   for dom in "${ALL_DOMS[@]}"; do
     CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$THEM_SCRIPT" "$dom" </dev/null
+    v_owner="$(stat -c '%U:%G' -- "/usr/local/lsws/${dom}/html")"
     printf 'PROBE_%s_OK\n' "$dom" >"/usr/local/lsws/${dom}/html/wptt-renew-probe.txt"
+    /bin/chown -- "$v_owner" "/usr/local/lsws/${dom}/html/wptt-renew-probe.txt"
     chmod 644 -- "/usr/local/lsws/${dom}/html/wptt-renew-probe.txt"
   done
 
@@ -680,10 +733,32 @@ teardown_file() {
   else
     /bin/rm -f -- "$PAID_DEPLOY_HOOK" 2>/dev/null || true
   fi
-  if [[ ! -f "$HAD_SYSTEMD_TIMER" ]]; then
-    systemctl disable --now wptt-certbot.timer >/dev/null 2>&1 || true
+  if [[ -f "$HAD_SYSTEMD_SERVICE" || -f "$HAD_SYSTEMD_TIMER" ]]; then
+    if [[ -f "$HAD_SYSTEMD_SERVICE" && -f "$SYSTEMD_SERVICE_BAK" ]]; then
+      /bin/cp -a -- "$SYSTEMD_SERVICE_BAK" /etc/systemd/system/wptt-certbot.service 2>/dev/null || true
+    else
+      /bin/rm -f -- /etc/systemd/system/wptt-certbot.service 2>/dev/null || true
+    fi
+    if [[ -f "$HAD_SYSTEMD_TIMER" && -f "$SYSTEMD_TIMER_BAK" ]]; then
+      /bin/cp -a -- "$SYSTEMD_TIMER_BAK" /etc/systemd/system/wptt-certbot.timer 2>/dev/null || true
+    else
+      /bin/rm -f -- /etc/systemd/system/wptt-certbot.timer 2>/dev/null || true
+    fi
+    wptt_run_detached systemctl daemon-reload || true
+    if [[ -f "$SYSTEMD_TIMER_WAS_ENABLED" ]]; then
+      wptt_run_detached systemctl enable wptt-certbot.timer || true
+    else
+      wptt_run_detached systemctl disable wptt-certbot.timer || true
+    fi
+    if [[ -f "$SYSTEMD_TIMER_WAS_ACTIVE" ]]; then
+      wptt_run_detached systemctl start wptt-certbot.timer || true
+    else
+      wptt_run_detached systemctl stop wptt-certbot.timer || true
+    fi
+  else
+    wptt_run_detached systemctl disable --now wptt-certbot.timer || true
     /bin/rm -f -- /etc/systemd/system/wptt-certbot.timer /etc/systemd/system/wptt-certbot.service 2>/dev/null || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    wptt_run_detached systemctl daemon-reload || true
   fi
   if [[ -f "$HAD_LE_LOG" && -f "$LE_LOG_BAK" ]]; then
     /bin/cp -fp -- "$LE_LOG_BAK" "$LE_LOG_FILE" 2>/dev/null || true
@@ -703,19 +778,15 @@ setup() {
   export PATH="${SHIM_BIN}:${PATH}"
   /bin/rm -f -- "$DUE_LIST_FILE" "$SKIP_HOOK_LIST_FILE" "$CF_FAIL_FLAG" "$PORT80_FAULT"
   : >"$RENEW_TRACE_LOG"
+  # shellcheck source=/dev/null
   [[ -f "$FP_STORE" ]] && source "$FP_STORE"
 }
 
 teardown() {
   # Dọn shim systemctl tạm của Test 9 nếu còn sót
   /bin/rm -f -- "${SHIM_BIN}/systemctl" 2>/dev/null || true
-  # Khôi phục vhost DOM_GTS nếu Test 7B bị ngắt giữa chừng
-  local gts_bak="${STATE_DIR}/gts-vconf.bak"
-  local gts_conf="/usr/local/lsws/conf/vhosts/${DOM_GTS}/${DOM_GTS}.conf"
-  if [[ -f "$gts_bak" && -f "$gts_conf" ]]; then
-    /bin/cp -fp -- "$gts_bak" "$gts_conf"
-    /bin/rm -f -- "$gts_bak"
-  fi
+  # Khôi phục vhost DOM_GTS và symlink ${DOM_GTS}-paid V2 nếu Test 7B bị ngắt giữa chừng
+  _restore_gts_v2_state
   # Khôi phục vhost DOM_LE nếu Test 8 chặn /.well-known bị ngắt giữa chừng
   local le_bak="${STATE_DIR}/dom-le.test8.conf.bak"
   local le_conf="/usr/local/lsws/conf/vhosts/${DOM_LE}/${DOM_LE}.conf"
@@ -742,25 +813,28 @@ teardown() {
   if systemctl is-active --quiet crond 2>/dev/null || systemctl is-active --quiet cron 2>/dev/null; then
     printf '10 2,14 * * * /usr/bin/certbot renew --quiet\n40 2,14 * * * /etc/wptt/ssl/auto-reset-ssl >/dev/null 2>&1\n' | crontab -
 
-    run _run_close_extra_fds bash "$CRON_SETUP_SCRIPT"
+    run wptt_run_close_fds bash "$CRON_SETUP_SCRIPT"
     wptt_assert_status 0
     # Chạy lần 2 kiểm chứng lũy đẳng tuyệt đối
-    run _run_close_extra_fds bash "$CRON_SETUP_SCRIPT"
+    run wptt_run_close_fds bash "$CRON_SETUP_SCRIPT"
     wptt_assert_status 0
 
     local cur_cron=""
     cur_cron="$(crontab -l 2>/dev/null)"
-    [[ "$(grep -c 'certbot renew' <<<"$cur_cron")" -eq 1 ]]
-    [[ "$(grep -c '/etc/wptt/ssl/auto-reset-ssl' <<<"$cur_cron")" -eq 1 ]]
-    grep -q 'wptt-cf-renew-hook.sh prepare-all' <<<"$cur_cron"
-    grep -q 'wptt-cf-renew-hook.sh cleanup-all' <<<"$cur_cron"
+    [[ "$(grep -cF -- 'certbot renew' <<<"$cur_cron")" -eq 1 ]]
+    [[ "$(grep -cF -- '/etc/wptt/ssl/auto-reset-ssl' <<<"$cur_cron")" -eq 1 ]]
+    grep -qF -- 'wptt-cf-renew-hook.sh prepare-all' <<<"$cur_cron"
+    grep -qF -- 'wptt-cf-renew-hook.sh cleanup-all' <<<"$cur_cron"
   else
-    run _run_close_extra_fds bash "$CRON_SETUP_SCRIPT"
+    run wptt_run_close_fds bash "$CRON_SETUP_SCRIPT"
+    wptt_assert_status 0
+    # Chạy lần 2 kiểm chứng lũy đẳng tuyệt đối trên nhánh systemd
+    run wptt_run_close_fds bash "$CRON_SETUP_SCRIPT"
     wptt_assert_status 0
     [[ -f /etc/systemd/system/wptt-certbot.service ]]
     [[ -f /etc/systemd/system/wptt-certbot.timer ]]
-    grep -q 'wptt-cf-renew-hook.sh prepare-all' /etc/systemd/system/wptt-certbot.service
-    grep -q 'wptt-cf-renew-hook.sh cleanup-all' /etc/systemd/system/wptt-certbot.service
+    grep -qF -- 'wptt-cf-renew-hook.sh prepare-all' /etc/systemd/system/wptt-certbot.service
+    grep -qF -- 'wptt-cf-renew-hook.sh cleanup-all' /etc/systemd/system/wptt-certbot.service
   fi
 }
 
@@ -776,6 +850,7 @@ teardown() {
       if (!in_hd && $0 == "}") exit
     }
   ' "$TRAPHI_SCRIPT" >"$fn_extract"
+  [[ -s "$fn_extract" ]]
   run bash -c '. "$1" && _ensure_paid_deploy_hook' _ "$fn_extract"
   wptt_assert_status 0
   [[ -x "$PAID_DEPLOY_HOOK" ]]
@@ -929,18 +1004,11 @@ EOF
   printf '%s\n' "$DOM_LE" >"$DUE_LIST_FILE"
   touch -d "5 minutes ago" /etc/wptt/tmp/ssl-last-reload.marker
 
-  # Chạy đúng luồng Cron thực tế: prepare-all -> certbot renew --quiet -> cleanup-all -> auto-reset-ssl
-  run _run_close_extra_fds bash -c '
-    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare-all >/dev/null 2>&1 || true
-    /root/.local/bin/certbot renew --quiet
-    rc=$?
-    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup-all >/dev/null 2>&1 || true
-    WPTT_RELOAD_SYNC=1 /bin/bash /etc/wptt/ssl/auto-reset-ssl
-    exit "$rc"
-  '
+  # Chạy đúng luồng Cron thực tế: prepare-all -> certbot renew --quiet -> cleanup-all -> auto-reset-ssl (bắt đủ 4 mã thoát)
+  run _run_cron_renew_cycle
   wptt_assert_status 0
 
-  grep -q "HTTP01 lineage=${DOM_LE} .* code=200" "$RENEW_TRACE_LOG"
+  grep -qE "HTTP01 lineage=${DOM_LE//./\\.} .* code=200" "$RENEW_TRACE_LOG"
   [[ -s "/etc/letsencrypt/archive/${DOM_LE}/cert2.pem" ]]
 
   local fp_le_v2=""
@@ -971,28 +1039,21 @@ authenticator = dns-cloudflare
 server = https://acme-v02.api.letsencrypt.org/directory
 dns_cloudflare_credentials = /dev/shm/wptt_cf_dead99.ini
 EOF
-  grep -q '/dev/shm/wptt_cf_dead99.ini' "/etc/letsencrypt/renewal/${DOM_CF}.conf"
+  grep -qF -- '/dev/shm/wptt_cf_dead99.ini' "/etc/letsencrypt/renewal/${DOM_CF}.conf"
 
-  # A. Chạy đúng luồng Cron thực tế
-  run _run_close_extra_fds bash -c '
-    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare-all >/dev/null 2>&1 || true
-    /root/.local/bin/certbot renew --quiet
-    rc=$?
-    /bin/bash /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup-all >/dev/null 2>&1 || true
-    WPTT_RELOAD_SYNC=1 /bin/bash /etc/wptt/ssl/auto-reset-ssl
-    exit "$rc"
-  '
+  # A. Chạy đúng luồng Cron thực tế (bắt đủ cả 4 mã thoát, không che lỗi hook hay auto-reset-ssl)
+  run _run_cron_renew_cycle
   wptt_assert_status 0
 
   # 1. File renewal phải đã được TỰ CHỮA LÀNH từ /dev/shm sang /etc/wptt/tmp (root:root 700) + gắn pre_hook / post_hook
-  ! grep -q 'wptt_cf_dead99.ini' "/etc/letsencrypt/renewal/${DOM_CF}.conf"
-  ! grep -q '/dev/shm/' "/etc/letsencrypt/renewal/${DOM_CF}.conf"
-  grep -q "dns_cloudflare_credentials = /etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini" "/etc/letsencrypt/renewal/${DOM_CF}.conf"
-  grep -q "pre_hook = /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare ${DOM_CF}" "/etc/letsencrypt/renewal/${DOM_CF}.conf"
-  grep -q "post_hook = /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup ${DOM_CF}" "/etc/letsencrypt/renewal/${DOM_CF}.conf"
+  run ! grep -qF -- 'wptt_cf_dead99.ini' "/etc/letsencrypt/renewal/${DOM_CF}.conf"
+  run ! grep -qF -- '/dev/shm/' "/etc/letsencrypt/renewal/${DOM_CF}.conf"
+  grep -qF -- "dns_cloudflare_credentials = /etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini" "/etc/letsencrypt/renewal/${DOM_CF}.conf"
+  grep -qF -- "pre_hook = /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare ${DOM_CF}" "/etc/letsencrypt/renewal/${DOM_CF}.conf"
+  grep -qF -- "post_hook = /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup ${DOM_CF}" "/etc/letsencrypt/renewal/${DOM_CF}.conf"
 
   # 2. Xác nhận certbot đọc được ĐÚNG email + API key đã giải mã AES-256 trong /etc/wptt/tmp và file có quyền 400
-  grep -q "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
+  grep -qF -- "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
   wptt_assert_file_mode "/etc/wptt/tmp" "700"
 
   # 3. ZERO-TRUST: File bí mật tạm trong /etc/wptt/tmp PHẢI ĐÃ BỊ XÓA SẠCH NGAY LẬP TỨC và tuyệt đối KHÔNG đụng /dev/shm!
@@ -1010,11 +1071,11 @@ EOF
 
   # B. Kiểm chứng chạy ĐỘC LẬP `certbot renew --cert-name` (KHÔNG gọi prepare-all trước) -> pre_hook & post_hook tự gánh 100%!
   : >"$RENEW_TRACE_LOG"
-  run _run_close_extra_fds /root/.local/bin/certbot renew --quiet --cert-name "$DOM_CF"
+  run wptt_run_close_fds "${SHIM_BIN}/certbot" renew --quiet --cert-name "$DOM_CF"
   wptt_assert_status 0
-  grep -q "PRE_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare ${DOM_CF} | PRE_HOOK_RC=0" "$RENEW_TRACE_LOG"
-  grep -q "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
-  grep -q "POST_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup ${DOM_CF} | POST_HOOK_RC=0" "$RENEW_TRACE_LOG"
+  grep -qF -- "PRE_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare ${DOM_CF} | PRE_HOOK_RC=0" "$RENEW_TRACE_LOG"
+  grep -qF -- "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
+  grep -qF -- "POST_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup ${DOM_CF} | POST_HOOK_RC=0" "$RENEW_TRACE_LOG"
   [[ ! -e "/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini" ]]
   [[ ! -e "/dev/shm/wptt-cf-cred-${DOM_CF}.ini" ]]
 
@@ -1025,12 +1086,12 @@ EOF
   # C. Fail-Safe khi certbot renew THẤT BẠI (lỗi API Cloudflare 503): post_hook (finally) VẪN PHẢI XÓA SẠCH file bí mật!
   : >"$RENEW_TRACE_LOG"
   : >"$CF_FAIL_FLAG"
-  run _run_close_extra_fds /root/.local/bin/certbot renew --quiet --cert-name "$DOM_CF"
+  run wptt_run_close_fds "${SHIM_BIN}/certbot" renew --quiet --cert-name "$DOM_CF"
   /bin/rm -f -- "$CF_FAIL_FLAG"
   wptt_assert_status 1
-  grep -q "PRE_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare ${DOM_CF} | PRE_HOOK_RC=0" "$RENEW_TRACE_LOG"
-  grep -q "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
-  grep -q "POST_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup ${DOM_CF} | POST_HOOK_RC=0" "$RENEW_TRACE_LOG"
+  grep -qF -- "PRE_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh prepare ${DOM_CF} | PRE_HOOK_RC=0" "$RENEW_TRACE_LOG"
+  grep -qF -- "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
+  grep -qF -- "POST_HOOK ${DOM_CF} -> /etc/wptt/ssl/wptt-cf-renew-hook.sh cleanup ${DOM_CF} | POST_HOOK_RC=0" "$RENEW_TRACE_LOG"
   [[ ! -e "/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini" ]]
   [[ ! -e "/dev/shm/wptt-cf-cred-${DOM_CF}.ini" ]]
   # Cert V3 cũ vẫn nguyên vẹn không bị hỏng sau lỗi renew
@@ -1041,11 +1102,11 @@ EOF
   printf '%s-paid\n' "$DOM_ZEROSSL" >"$DUE_LIST_FILE"
   touch -d "5 minutes ago" /etc/wptt/tmp/ssl-last-reload.marker
 
-  run _run_close_extra_fds /root/.local/bin/certbot renew --quiet
+  run wptt_run_close_fds "${SHIM_BIN}/certbot" renew --quiet
   wptt_assert_status 0
 
-  grep -q "HTTP01 lineage=${DOM_ZEROSSL}-paid server=https://acme.zerossl.com/v2/DV90 code=200" "$RENEW_TRACE_LOG"
-  grep -q "DEPLOY_HOOK ${DOM_ZEROSSL}-paid -> ${PAID_DEPLOY_HOOK} | DEPLOY_HOOK_RC=0" "$RENEW_TRACE_LOG"
+  grep -qF -- "HTTP01 lineage=${DOM_ZEROSSL}-paid server=https://acme.zerossl.com/v2/DV90 code=200" "$RENEW_TRACE_LOG"
+  grep -qF -- "DEPLOY_HOOK ${DOM_ZEROSSL}-paid -> ${PAID_DEPLOY_HOOK} | DEPLOY_HOOK_RC=0" "$RENEW_TRACE_LOG"
 
   local ssl_dir="/usr/local/lsws/${DOM_ZEROSSL}/ssl"
   local fp_zs_v2=""
@@ -1073,14 +1134,14 @@ EOF
   touch -d "5 minutes ago" /etc/wptt/tmp/ssl-last-reload.marker
   touch -d "2 minutes ago" "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt"
 
-  run _run_close_extra_fds /root/.local/bin/certbot renew --quiet
+  run wptt_run_close_fds "${SHIM_BIN}/certbot" renew --quiet
   wptt_assert_status 0
-  grep -q "HTTP01 lineage=${DOM_GTS}-paid server=https://dv.acme-v02.api.pki.goog/directory code=200" "$RENEW_TRACE_LOG"
+  grep -qF -- "HTTP01 lineage=${DOM_GTS}-paid server=https://dv.acme-v02.api.pki.goog/directory code=200" "$RENEW_TRACE_LOG"
 
   # Lúc này deploy-hook bị bỏ qua nên /ssl/cert.crt vẫn là V1 -> chạy auto-reset-ssl phải phát hiện và đồng bộ nguyên tử!
-  ! cmp -s "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt"
+  run ! cmp -s "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt"
 
-  run _run_close_extra_fds env WPTT_RELOAD_SYNC=1 /bin/bash "$AUTO_RESET_SCRIPT"
+  run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 /bin/bash "$AUTO_RESET_SCRIPT"
   wptt_assert_status 0
 
   local ssl_dir="/usr/local/lsws/${DOM_GTS}/ssl"
@@ -1107,17 +1168,18 @@ EOF
   /bin/rm -f -- "$reload_flag"
 
   cat >"$mock_core" <<EOF
-wptt_logs() { :; }
+# shellcheck source=/dev/null
+. /etc/wptt/core-functions
 wptt_smart_reload_lsws() { : >"${reload_flag}"; }
 EOF
   /bin/cp -f -- "$AUTO_RESET_SCRIPT" "$test_reset"
   sed -i "s|\. /etc/wptt/core-functions|\. ${mock_core}|g" "$test_reset"
-  grep -qF "$mock_core" "$test_reset"
+  grep -qF -- "$mock_core" "$test_reset"
 
   # Đảm bảo marker reload mới hơn toàn bộ cert vừa cấp -> chạy lại auto-reset-ssl TUYỆT ĐỐI không được reload!
   sleep 1
   : >/etc/wptt/tmp/ssl-last-reload.marker
-  run _run_close_extra_fds /bin/bash "$test_reset"
+  run wptt_run_close_fds /bin/bash "$test_reset"
   wptt_assert_status 0
   [[ ! -e "$reload_flag" ]]
 
@@ -1127,44 +1189,48 @@ EOF
   local gts_vconf="/usr/local/lsws/conf/vhosts/${DOM_GTS}/${DOM_GTS}.conf"
   local gts_vconf_bak="${STATE_DIR}/gts-vconf.bak"
   /bin/cp -fp -- "$gts_vconf" "$gts_vconf_bak"
-  local orig_cert_sha
+  local orig_cert_sha=""
   orig_cert_sha="$(sha256sum "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt" | awk '{print $1}')"
 
   # Giả lập vhost đã đổi sang dùng /etc/letsencrypt/live/
   sed -i "s|/usr/local/lsws/${DOM_GTS}/ssl|/etc/letsencrypt/live/${DOM_GTS}|g" "$gts_vconf"
 
-  # Cấp THẬT 1 cert V3 khác hoàn toàn với V2, có mtime mới hơn ssl-last-reload.marker & cert.crt
+  # Cấp THẬT 1 cert V3 khác hoàn toàn với V2 (đặt cờ dirty trước để teardown luôn khôi phục nếu fail giữa chừng)
   sleep 1
+  : >"$GTS_V3_DIRTY_FLAG"
   _issue_real_cert_version "${DOM_GTS}-paid" "$DOM_GTS" 3 "Google Trust Services"
-  ! cmp -s "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt"
+  run ! cmp -s "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt"
   [[ "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" -nt /etc/wptt/tmp/ssl-last-reload.marker ]]
 
-  run _run_close_extra_fds env RENEWED_LINEAGE="/etc/letsencrypt/live/${DOM_GTS}-paid" /bin/bash "$PAID_DEPLOY_HOOK"
+  run wptt_run_close_fds env RENEWED_LINEAGE="/etc/letsencrypt/live/${DOM_GTS}-paid" /bin/bash "$PAID_DEPLOY_HOOK"
   wptt_assert_status 0
-  run _run_close_extra_fds /bin/bash "$test_reset"
+  run wptt_run_close_fds /bin/bash "$test_reset"
   wptt_assert_status 0
 
   # Khôi phục vhost conf và đưa symlink ${DOM_GTS}-paid về lại V2 sạch cho Test 8
-  /bin/cp -fp -- "$gts_vconf_bak" "$gts_vconf"
-  /bin/rm -f -- "$gts_vconf_bak"
-  ln -sfn "../../archive/${DOM_GTS}-paid/privkey2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/privkey.pem"
-  ln -sfn "../../archive/${DOM_GTS}-paid/cert2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem"
-  ln -sfn "../../archive/${DOM_GTS}-paid/chain2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/chain.pem"
-  ln -sfn "../../archive/${DOM_GTS}-paid/fullchain2.pem" "/etc/letsencrypt/live/${DOM_GTS}-paid/fullchain.pem"
-  /bin/rm -f -- "/etc/letsencrypt/archive/${DOM_GTS}-paid/"*3.pem
+  _restore_gts_v2_state
 
   [[ "$(sha256sum "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt" | awk '{print $1}')" == "$orig_cert_sha" ]]
   [[ ! -e "$reload_flag" ]]
 }
 
-@test "Auto-Renew E2E 8. [Manual Renew wptt-gia-han-ssl] Port 80 Guard + Phân tách 4 hãng CA + Cô lập lỗi 1 site không làm sập 3 site còn lại" {
-  # A. Port 80 Conflict Guard (nginx trên *:80) -> phải chặn an toàn trước khi gọi certbot
+@test "Auto-Renew E2E 8. [Manual Renew wptt-gia-han-ssl] Port 80 Guard (IPv4 & IPv6) + Phân tách 4 hãng CA + Cô lập lỗi 1 site" {
+  # A1. Port 80 Conflict Guard IPv4 wildcard (nginx trên *:80) -> phải chặn an toàn trước khi gọi certbot
   printf 'wildcard_nginx' >"$PORT80_FAULT"
-  run _run_close_extra_fds env CI=true bash "$MANUAL_RENEW_SCRIPT" </dev/null
+  run wptt_run_close_fds env CI=true bash "$MANUAL_RENEW_SCRIPT" </dev/null
   /bin/rm -f -- "$PORT80_FAULT"
   wptt_assert_status 1
   wptt_assert_output_contains "XUNG ĐỘT PORT 80"
   wptt_assert_output_contains "nginx"
+  [[ ! -s "$RENEW_TRACE_LOG" ]]
+
+  # A2. Port 80 Conflict Guard IPv6 wildcard (apache2 trên [::]:80) -> phải chặn an toàn trước khi gọi certbot
+  printf 'ipv6_apache' >"$PORT80_FAULT"
+  run wptt_run_close_fds env CI=true bash "$MANUAL_RENEW_SCRIPT" </dev/null
+  /bin/rm -f -- "$PORT80_FAULT"
+  wptt_assert_status 1
+  wptt_assert_output_contains "XUNG ĐỘT PORT 80"
+  wptt_assert_output_contains "apache2"
   [[ ! -s "$RENEW_TRACE_LOG" ]]
 
   # B. Kịch bản hỗn hợp thực tế trên cả 4 website cùng lúc:
@@ -1203,7 +1269,7 @@ EOF
   printf '%s\n%s\n%s-paid\n' "$DOM_LE" "$DOM_CF" "$DOM_ZEROSSL" >"$DUE_LIST_FILE"
   : >"$RENEW_TRACE_LOG"
 
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MANUAL_RENEW_SCRIPT" </dev/null
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MANUAL_RENEW_SCRIPT" </dev/null
 
   # Khôi phục vhost DOM_LE ngay sau khi chạy xong
   /bin/cp -fp -- "$le_bak" "$le_conf"
@@ -1242,29 +1308,41 @@ EOF
   _wait_ols_serves_fingerprint "$DOM_GTS" "$fp_gts_before"
 }
 
-@test "Auto-Renew E2E 9. [Systemd Timer Fallback] Khi Cron không chạy -> sinh wptt-certbot.service (có prepare/cleanup Cloudflare) & timer hợp lệ" {
-  cat >"${SHIM_BIN}/systemctl" <<'EOF'
-#!/usr/bin/env bash
+@test "Auto-Renew E2E 9. [Systemd Timer Fallback] Khi Cron không chạy -> sinh wptt-certbot.service (có prepare/cleanup Cloudflare) & timer hợp lệ, lũy đẳng 2 lần" {
+  local real_systemctl=""
+  real_systemctl="$(command -v systemctl)"
+  [[ -n "$real_systemctl" && -x "$real_systemctl" ]]
+
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'REAL_SYSTEMCTL=%q\n' "$real_systemctl"
+    cat <<'EOF'
 case "${1:-}" in
   is-active) exit 3 ;;
   daemon-reload | enable) exit 0 ;;
-  *) exec /usr/bin/systemctl "$@" ;;
+  *) exec "$REAL_SYSTEMCTL" "$@" ;;
 esac
 EOF
+  } >"${SHIM_BIN}/systemctl"
   chmod 755 -- "${SHIM_BIN}/systemctl"
 
   /bin/rm -f -- /etc/systemd/system/wptt-certbot.service /etc/systemd/system/wptt-certbot.timer
-  run _run_close_extra_fds /bin/bash "$CRON_SETUP_SCRIPT"
+  run wptt_run_close_fds /bin/bash "$CRON_SETUP_SCRIPT"
+  wptt_assert_status 0
+  # Chạy lần 2 kiểm chứng lũy đẳng tuyệt đối trên nhánh systemd fallback
+  run wptt_run_close_fds /bin/bash "$CRON_SETUP_SCRIPT"
   /bin/rm -f -- "${SHIM_BIN}/systemctl"
   wptt_assert_status 0
 
   [[ -f /etc/systemd/system/wptt-certbot.service ]]
   [[ -f /etc/systemd/system/wptt-certbot.timer ]]
-  grep -q 'wptt-cf-renew-hook.sh prepare-all' /etc/systemd/system/wptt-certbot.service
-  grep -q 'renew --quiet' /etc/systemd/system/wptt-certbot.service
-  grep -q 'auto-reset-ssl' /etc/systemd/system/wptt-certbot.service
-  grep -q 'ExecStopPost=.*wptt-cf-renew-hook.sh cleanup-all' /etc/systemd/system/wptt-certbot.service
-  grep -q 'OnCalendar=\*-\*-\* 00,12:00:00' /etc/systemd/system/wptt-certbot.timer
+  [[ "$(grep -cF -- 'renew --quiet' /etc/systemd/system/wptt-certbot.service)" -eq 1 ]]
+  [[ "$(grep -cF -- 'wptt-cf-renew-hook.sh cleanup-all' /etc/systemd/system/wptt-certbot.service)" -eq 1 ]]
+  grep -qF -- 'wptt-cf-renew-hook.sh prepare-all' /etc/systemd/system/wptt-certbot.service
+  grep -qF -- 'renew --quiet' /etc/systemd/system/wptt-certbot.service
+  grep -qF -- 'auto-reset-ssl' /etc/systemd/system/wptt-certbot.service
+  grep -qE '^ExecStopPost=.*wptt-cf-renew-hook\.sh cleanup-all' /etc/systemd/system/wptt-certbot.service
+  grep -qF -- 'OnCalendar=*-*-* 00,12:00:00' /etc/systemd/system/wptt-certbot.timer
 }
 
 @test "Auto-Renew E2E 10. [System Integrity] Zero file bí mật Cloudflare sót trên RAM, binary certbot thật & OLS hoạt động khỏe mạnh" {

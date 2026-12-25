@@ -481,8 +481,10 @@ teardown() {
   [ "$status" -eq 0 ]
   [ "$(grep -cE '^Port[[:space:]]' "$SSHD_CONFIG")" -eq 1 ]
 
-  # 2. Nếu máy chủ đang chạy Nftables Thuần: Kiểm tra Port 22222 đã mở và Port 22 cũ đã thu hồi trong Set @tcp_ports
-  if [ -f "$TEST_BASELINE/nftables.active" ] && nft list set inet filter tcp_ports >/dev/null 2>&1; then
+  # 2. Nếu máy chủ đang chạy Nftables Thuần: Bắt buộc tồn tại Set @tcp_ports, Port 22222 đã mở và Port 22 cũ đã thu hồi
+  if [ -f "$TEST_BASELINE/nftables.active" ]; then
+    run nft list set inet filter tcp_ports
+    [ "$status" -eq 0 ]
     run bash -c "nft list set inet filter tcp_ports | grep -qw 22222"
     [ "$status" -eq 0 ]
     run bash -c "nft list set inet filter tcp_ports | grep -qw 22"

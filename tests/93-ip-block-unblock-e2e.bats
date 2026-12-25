@@ -241,41 +241,48 @@ teardown() {
   wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
   ! _is_ip_blocked_in_fw "198.51.100.200"
 
-  if command -v python3 >/dev/null 2>&1; then
-    run env SSH_CLIENT="198.51.100.200 54321 22" /bin/bash "$KHOA_IP" "198.51.100.0/24"
-    [[ "$status" -ne 0 ]]
-    wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-    ! _is_ip_blocked_in_fw "198.51.100.0/24"
+  command -v python3 >/dev/null 2>&1
+  run env SSH_CLIENT="198.51.100.200 54321 22" /bin/bash "$KHOA_IP" "198.51.100.0/24"
+  [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  ! _is_ip_blocked_in_fw "198.51.100.0/24"
 
-    # Dải CIDR trùm Loopback và DNS công cộng -> phải từ chối
-    run /bin/bash "$KHOA_IP" "127.0.0.0/8"
-    [[ "$status" -ne 0 ]]
-    wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  # Dải CIDR trùm Loopback và DNS công cộng -> phải từ chối
+  run /bin/bash "$KHOA_IP" "127.0.0.0/8"
+  [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
 
-    run /bin/bash "$KHOA_IP" "8.8.8.0/24"
-    [[ "$status" -ne 0 ]]
-    wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-  fi
+  run /bin/bash "$KHOA_IP" "8.8.8.0/24"
+  [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
 
   # 2. Cấm khóa chính IP card mạng của VPS (hostname -I)
   local host_first_ip=""
   host_first_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  if [[ -n "$host_first_ip" ]]; then
-    run /bin/bash "$KHOA_IP" "$host_first_ip"
-    [[ "$status" -ne 0 ]]
-    wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-    ! _is_ip_blocked_in_fw "$host_first_ip"
+  [[ -n "$host_first_ip" ]]
+  run /bin/bash "$KHOA_IP" "$host_first_ip"
+  [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  ! _is_ip_blocked_in_fw "$host_first_ip"
+}
+
+_assert_rejected_invalid_ip() {
+  [[ -n "${status:-}" && "$status" -ne 0 && "$status" -ne 126 && "$status" -ne 127 ]]
+  if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found'; then
+    printf '\n[LỖI RUNTIME BASH TRONG NEGATIVE TEST]:\n%s\n' "${output:-}" >&3
+    return 1
   fi
+  wptt_assert_output_contains "không hợp lệ"
 }
 
 @test "IP Block E2E 8. [Input Validation & Injection] Từ chối IP sai, CIDR quá rộng (/7, /15) và payload injection trên cả khóa & mở khóa" {
   local bad_ip
   for bad_ip in "256.1.1.1" "198.51.100.0/7" "198.51.100.1/33" "2001:db8::/15" "2001:db8:::1" "2001::db8::1" "198.51.100.1;id" "not-an-ip"; do
     run /bin/bash "$KHOA_IP" "$bad_ip"
-    [[ "$status" -ne 0 ]]
+    _assert_rejected_invalid_ip
 
     run /bin/bash "$MOKHOA_IP" "$bad_ip"
-    [[ "$status" -ne 0 ]]
+    _assert_rejected_invalid_ip
   done
 
   _assert_nft_conf_valid_if_active

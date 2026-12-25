@@ -19,6 +19,8 @@
 #   6. Quyền 600 file backup & file bí mật (.wptt.conf, vhost .conf), không rò file tạm / DB tạm
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
+
 load 'helpers/wptt_test_helper'
 
 SAOLUU_SCRIPT="/etc/wptt/backup-restore/wptt-saoluu"
@@ -31,32 +33,51 @@ XOA_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
 DOM_A="bk-site-a.test"
 DOM_B="bk-site-b.test"
 BACKUP_ROOT="/usr/local/backup-website"
-STATE_DIR="/tmp/wptt-bk-restore-e2e-state"
+STATE_DIR="/etc/wptt/tmp/wptt-bk-restore-e2e-state"
 ORIG_WPTT_CONF="${STATE_DIR}/orig-wptt.conf"
 ORIG_RCLONE_CONF="${STATE_DIR}/orig-rclone.conf"
 HAD_RCLONE="${STATE_DIR}/had-rclone"
+FLOCK_HOLDER_PID_FILE="${STATE_DIR}/flock-holder.pid"
 
 # ==============================================================================
 # CÁC HÀM PHỤ TRỢ E2E THẬT
 # ==============================================================================
 
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null
+    WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws
+  ' || true
+}
+
+_cleanup_flock_holder() {
+  local hold_pid=""
+  if [[ -f "$FLOCK_HOLDER_PID_FILE" ]]; then
+    IFS= read -r hold_pid <"$FLOCK_HOLDER_PID_FILE" || true
+    if [[ -n "$hold_pid" && "$hold_pid" =~ ^[0-9]+$ ]]; then
+      kill -- "$hold_pid" 2>/dev/null || true
+      wait "$hold_pid" 2>/dev/null || true
+    fi
+    /bin/rm -f -- "$FLOCK_HOLDER_PID_FILE"
+    /bin/rm -f -- "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
+  fi
+}
+
+_restore_global_configs() {
+  if [[ -f "$ORIG_WPTT_CONF" ]]; then
+    (
+      umask 077
+      /bin/cp -f -- "$ORIG_WPTT_CONF" /etc/wptt/.wptt.conf
+      /bin/chmod 600 -- /etc/wptt/.wptt.conf
+    )
+    /bin/rm -f -- "$ORIG_WPTT_CONF"
+  fi
+  if [[ -f "$ORIG_RCLONE_CONF" ]] && [[ -f "$HAD_RCLONE" || ! -f /root/.config/rclone/rclone.conf ]]; then
+    /bin/mkdir -p -- /root/.config/rclone
+    /bin/mv -f -- "$ORIG_RCLONE_CONF" /root/.config/rclone/rclone.conf
+    /bin/chmod 600 -- /root/.config/rclone/rclone.conf
+    /bin/rm -f -- "$HAD_RCLONE"
+  fi
 }
 
 _decrypt_wptt_value() {
@@ -78,7 +99,7 @@ _read_vhost_field() {
       gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
       out = v
     }
-    END { if (out != "") print out }
+    END { if (out != "") { print out } else { exit 1 } }
   ' "$conf"
 }
 
@@ -106,11 +127,39 @@ _get_site_php_bin() {
 _wp_site() {
   local domain="$1"
   shift
-  local user="" php_bin="" wp_root="/usr/local/lsws/${domain}/html"
+  local user="" php_bin="" runuser_bin="" wp_root="/usr/local/lsws/${domain}/html"
   user="$(_read_vhost_field "$domain" "User_name_vhost")"
   php_bin="$(_get_site_php_bin "$domain")"
-  [[ -n "$user" && -x "$php_bin" && -d "$wp_root" ]] || return 1
-  /sbin/runuser -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
+  runuser_bin="$(command -v runuser 2>/dev/null || true)"
+  [[ -n "$user" && -x "$php_bin" && -n "$runuser_bin" && -x "$runuser_bin" && -d "$wp_root" ]] || return 1
+  "$runuser_bin" -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
+}
+
+_seed_junk_files() {
+  local domain="$1"
+  local html_dir="/usr/local/lsws/${domain}/html"
+  local user="" grp=""
+  user="$(_read_vhost_field "$domain" "User_name_vhost")"
+  grp="$(id -gn -- "$user")"
+  /bin/mkdir -p -- "${html_dir}/wp-content/cache" "${html_dir}/wp-content/updraft"
+  printf 'cache-junk-must-exclude\n' >"${html_dir}/wp-content/cache/junk.tmp"
+  printf 'debug-log-must-exclude\n' >"${html_dir}/wp-content/debug.log"
+  printf 'error-log-must-exclude\n' >"${html_dir}/error_log"
+  printf 'updraft-must-exclude\n' >"${html_dir}/wp-content/updraft/old-bk.zip"
+  /bin/chown -R "${user}:${grp}" -- \
+    "${html_dir}/wp-content/cache" \
+    "${html_dir}/wp-content/updraft" \
+    "${html_dir}/wp-content/debug.log" \
+    "${html_dir}/error_log"
+}
+
+_assert_beta_live_survived() {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  [[ -f "${html_b}/wp-content/uploads/survive-corrupt.txt" ]]
+  [[ "$(cat -- "${html_b}/wp-content/uploads/survive-corrupt.txt")" == "live-file-must-survive" ]]
+  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
+  wptt_assert_status 0
+  grep -qF -- "Beta Live Must Survive Corrupt" <<<"$output"
 }
 
 _curl_site_http() {
@@ -150,8 +199,13 @@ _find_local_wp_source() {
 _provision_real_wp_site() {
   local domain="$1"
   local site_title="$2"
+  local prov_log="${STATE_DIR}/provision-${domain}.log"
 
-  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$domain" >/dev/null 2>&1
+  if ! wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$domain" >"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
   local wp_root="/usr/local/lsws/${domain}/html"
   local user="" db_name="" db_user="" db_enc="" db_plain="" php_bin=""
@@ -203,7 +257,7 @@ _provision_real_wp_site() {
     --admin_email="admin@${domain}" \
     --skip-email >/dev/null 2>&1
 
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
   _wp_site "$domain" core is-installed >/dev/null 2>&1
 }
 
@@ -211,7 +265,7 @@ _cleanup_site_safe() {
   local domain="$1"
   if [[ -f "/etc/wptt/vhost/.${domain}.conf" || -d "/usr/local/lsws/${domain}" ]]; then
     if [[ -f "$XOA_SCRIPT" ]]; then
-      _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" >/dev/null 2>&1 || true
+      wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" || true
     fi
   fi
   if [[ -n "$domain" && -d "${BACKUP_ROOT}/${domain}" ]]; then
@@ -233,9 +287,12 @@ setup_file() {
     return 0
   fi
 
+  # Khôi phục cấu hình gốc còn sót nếu lượt trước bị ngắt đột ngột (SIGKILL/timeout) TRƯỚC khi dọn STATE_DIR
+  _cleanup_flock_holder
+  _restore_global_configs
+
   /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
 
   # Sao lưu cấu hình gốc để khôi phục 100% ở teardown_file (đảm bảo --idempotent)
   if [[ -f /etc/wptt/.wptt.conf ]]; then
@@ -243,8 +300,11 @@ setup_file() {
   fi
   # Tạm tách rclone.conf nếu có để tránh wptt-saoluu dừng hỏi tương tác upload đám mây
   if [[ -f /root/.config/rclone/rclone.conf ]]; then
-    touch "$HAD_RCLONE"
-    (umask 077 && /bin/mv -- /root/.config/rclone/rclone.conf "$ORIG_RCLONE_CONF")
+    (
+      umask 077
+      touch "$HAD_RCLONE"
+      /bin/mv -- /root/.config/rclone/rclone.conf "$ORIG_RCLONE_CONF"
+    )
   fi
 
   _cleanup_site_safe "$DOM_A"
@@ -256,20 +316,12 @@ teardown_file() {
     return 0
   fi
 
+  _cleanup_flock_holder
   _cleanup_site_safe "$DOM_A"
   _cleanup_site_safe "$DOM_B"
+  _restore_global_configs
 
-  if [[ -f "$ORIG_WPTT_CONF" ]]; then
-    /bin/cp -f -- "$ORIG_WPTT_CONF" /etc/wptt/.wptt.conf
-    /bin/chmod 600 -- /etc/wptt/.wptt.conf
-  fi
-  if [[ -f "$HAD_RCLONE" && -f "$ORIG_RCLONE_CONF" ]]; then
-    /bin/mkdir -p -- /root/.config/rclone
-    /bin/mv -f -- "$ORIG_RCLONE_CONF" /root/.config/rclone/rclone.conf
-    /bin/chmod 600 -- /root/.config/rclone/rclone.conf
-  fi
-
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
   /bin/rm -rf -- "${STATE_DIR:?}"
 }
 
@@ -278,6 +330,10 @@ setup() {
   export CI="true"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
+}
+
+teardown() {
+  _cleanup_flock_holder
 }
 
 # ==============================================================================
@@ -304,12 +360,8 @@ setup() {
   user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
   grp_b="$(id -gn -- "$user_b")"
   printf 'beta-v1-upload-data\n' >"/usr/local/lsws/${DOM_B}/html/wp-content/uploads/beta-photo.txt"
-  /bin/mkdir -p -- "/usr/local/lsws/${DOM_B}/html/wp-content/cache" "/usr/local/lsws/${DOM_B}/html/wp-content/updraft"
-  printf 'cache-junk-must-exclude\n' >"/usr/local/lsws/${DOM_B}/html/wp-content/cache/junk.tmp"
-  printf 'debug-log-must-exclude\n' >"/usr/local/lsws/${DOM_B}/html/wp-content/debug.log"
-  printf 'error-log-must-exclude\n' >"/usr/local/lsws/${DOM_B}/html/error_log"
-  printf 'updraft-must-exclude\n' >"/usr/local/lsws/${DOM_B}/html/wp-content/updraft/old-bk.zip"
-  /bin/chown -R "${user_b}:${grp_b}" -- "/usr/local/lsws/${DOM_B}/html/wp-content" "/usr/local/lsws/${DOM_B}/html/error_log"
+  /bin/chown "${user_b}:${grp_b}" -- "/usr/local/lsws/${DOM_B}/html/wp-content/uploads/beta-photo.txt"
+  _seed_junk_files "$DOM_B"
 
   run _curl_site_http "$DOM_A" "WPTT Backup Alpha"
   wptt_assert_status 0
@@ -325,15 +377,18 @@ setup() {
 # ==============================================================================
 @test "E2E 2 [Backup ZIP + SQL]: wptt-saoluu đóng gói .zip + .sql quyền 600, giữ uploads thật và loại trừ cache/debug.log" {
   # Thiết lập định dạng .zip (1) và .sql (1) bằng script cấu hình thật
-  run _run_close_extra_fds bash -c 'printf "1\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
+  run wptt_run_close_fds bash -c 'printf "1\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
   wptt_assert_status 0
-  run _run_close_extra_fds bash -c 'printf "1\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
+  run wptt_run_close_fds bash -c 'printf "1\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
   wptt_assert_status 0
 
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
 
-  run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
+  wptt_assert_rundone "Sao lưu database website ${DOM_B}"
+  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_B}"
+  wptt_assert_no_runloi
   wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
   local zip_file="" sql_file=""
@@ -351,13 +406,13 @@ setup() {
 
   local zip_list=""
   zip_list="$(unzip -Z1 "$zip_file")"
-  grep -qF "wp-content/uploads/beta-photo.txt" <<<"$zip_list"
-  ! grep -qF "wp-content/cache/junk.tmp" <<<"$zip_list"
-  ! grep -qF "wp-content/debug.log" <<<"$zip_list"
-  ! grep -qF "wp-content/updraft/old-bk.zip" <<<"$zip_list"
-  ! grep -qxF "error_log" <<<"$zip_list"
+  grep -qF -- "wp-content/uploads/beta-photo.txt" <<<"$zip_list"
+  run ! grep -qF -- "wp-content/cache/junk.tmp" <<<"$zip_list"
+  run ! grep -qF -- "wp-content/debug.log" <<<"$zip_list"
+  run ! grep -qF -- "wp-content/updraft/old-bk.zip" <<<"$zip_list"
+  run ! grep -qxF -- "error_log" <<<"$zip_list"
 
-  grep -qF "Beta V1 Original Post" "$sql_file"
+  grep -qF -- "Beta V1 Original Post" "$sql_file"
 
   # Không để sót lock file sau khi backup xong
   [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
@@ -377,8 +432,12 @@ setup() {
   printf 'malicious-payload-must-disappear\n' >"${html_b}/wp-content/uploads/hacked-shell.txt"
   _wp_site "$DOM_B" option update blogname "HACKED BETA DEFACED" >/dev/null
   local post_id=""
+  local -a post_ids=()
   post_id="$(_wp_site "$DOM_B" post list --post_type=post --field=ID --format=ids | tr -d '\r\n')"
-  [[ -n "$post_id" ]] && _wp_site "$DOM_B" post delete $post_id --force >/dev/null
+  if [[ -n "$post_id" ]]; then
+    read -ra post_ids <<<"$post_id"
+    _wp_site "$DOM_B" post delete "${post_ids[@]}" --force >/dev/null
+  fi
 
   # Xác nhận trước khi restore siteB thực sự đang mang trạng thái bị phá
   run _curl_site_http "$DOM_B" "HACKED BETA DEFACED"
@@ -387,8 +446,11 @@ setup() {
   [[ -f "${html_b}/wp-content/uploads/hacked-shell.txt" ]]
 
   # 2. Chạy thật wptt-khoiphuc chọn bản #1 mã nguồn + bản #1 Database
-  run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
+  wptt_assert_rundone "Khôi phục database website ${DOM_B}"
+  wptt_assert_rundone "Giải nén mã nguồn website ${DOM_B}"
+  wptt_assert_no_runloi
   wptt_assert_output_contains "Khôi phục website ${DOM_B} thành công"
 
   # 3. Kiểm chứng phục hồi 100% mã nguồn (Atomic Swap xóa sạch file hacker + khôi phục file gốc)
@@ -425,13 +487,13 @@ setup() {
 # ==============================================================================
 # TEST 4: VÒNG ĐỜI ĐẦY ĐỦ TAR.GZ + SQL.GZ (BACKUP -> PHÁ -> RESTORE -> HTTP 200)
 # ==============================================================================
-@test "E2E 4 [Backup & Restore TAR.GZ + SQL.GZ]: Đóng gói & khôi phục chuẩn .tar.gz + .sql.gz, phục hồi bài viết V2 + HTTP 200" {
-  run _run_close_extra_fds bash -c 'printf "3\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
+@test "E2E 4 [Backup & Restore TAR.GZ + SQL.GZ]: Đóng gói & khôi phục chuẩn .tar.gz + .sql.gz, loại trừ file rác, phục hồi bài viết V2 + HTTP 200" {
+  run wptt_run_close_fds bash -c 'printf "3\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
   wptt_assert_status 0
-  run _run_close_extra_fds bash -c 'printf "2\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
+  run wptt_run_close_fds bash -c 'printf "2\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
   wptt_assert_status 0
 
-  # Ghi dữ liệu V2 vào siteB
+  # Ghi dữ liệu V2 và cấy lại bộ file rác vào siteB (E2E 3 đã restore từ bản .zip sạch rác)
   local html_b="/usr/local/lsws/${DOM_B}/html"
   local user_b="" grp_b=""
   user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
@@ -439,12 +501,17 @@ setup() {
   _wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Beta V2 Gzip Post" --post_content="v2-gz-body" >/dev/null
   printf 'beta-v2-gzip-file\n' >"${html_b}/wp-content/uploads/beta-v2-gz.txt"
   /bin/chown "${user_b}:${grp_b}" -- "${html_b}/wp-content/uploads/beta-v2-gz.txt"
+  _seed_junk_files "$DOM_B"
 
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
-  run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
+  wptt_assert_rundone "Sao lưu database website ${DOM_B}"
+  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_B}"
+  wptt_assert_no_runloi
+  wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
-  local tgz_file="" sqlgz_file=""
+  local tgz_file="" sqlgz_file="" tgz_list=""
   tgz_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.gz")"
   sqlgz_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql.gz")"
   [[ -s "$tgz_file" && -s "$sqlgz_file" ]]
@@ -455,17 +522,29 @@ setup() {
   run gzip -t "$sqlgz_file"
   wptt_assert_status 0
 
+  # Kiểm chứng nhánh tar --exclude giữ uploads thật và loại trừ sạch 4 mẫu file rác
+  tgz_list="$(tar -tzf "$tgz_file")"
+  grep -qF -- "wp-content/uploads/beta-v2-gz.txt" <<<"$tgz_list"
+  run ! grep -qF -- "wp-content/cache/junk.tmp" <<<"$tgz_list"
+  run ! grep -qF -- "wp-content/debug.log" <<<"$tgz_list"
+  run ! grep -qF -- "wp-content/updraft/old-bk.zip" <<<"$tgz_list"
+  run ! grep -qE -- '^(\./)?error_log$' <<<"$tgz_list"
+
   # Phá dữ liệu V2 rồi khôi phục bằng đúng bản .tar.gz + .sql.gz
   /bin/rm -f -- "${html_b}/wp-content/uploads/beta-v2-gz.txt"
   _wp_site "$DOM_B" option update blogname "BROKEN BEFORE GZ RESTORE" >/dev/null
 
-  run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
+  wptt_assert_rundone "Khôi phục database website ${DOM_B}"
+  wptt_assert_rundone "Giải nén mã nguồn website ${DOM_B}"
+  wptt_assert_no_runloi
+  wptt_assert_output_contains "Khôi phục website ${DOM_B} thành công"
 
-  [[ "$(cat "${html_b}/wp-content/uploads/beta-v2-gz.txt")" == "beta-v2-gzip-file" ]]
+  [[ "$(cat -- "${html_b}/wp-content/uploads/beta-v2-gz.txt")" == "beta-v2-gzip-file" ]]
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
   wptt_assert_status 0
-  grep -qF "Beta V2 Gzip Post" <<<"$output"
+  grep -qF -- "Beta V2 Gzip Post" <<<"$output"
 
   run _curl_site_http "$DOM_B" "WPTT Backup Beta"
   wptt_assert_status 0
@@ -475,10 +554,10 @@ setup() {
 # ==============================================================================
 # TEST 5: VÒNG ĐỜI ĐẦY ĐỦ TAR.ZST + SQL.ZST (BACKUP -> PHÁ -> RESTORE -> HTTP 200)
 # ==============================================================================
-@test "E2E 5 [Backup & Restore TAR.ZST + SQL.ZST]: Đóng gói & khôi phục chuẩn .tar.zst + .sql.zst, phục hồi bài viết V3 + HTTP 200" {
-  run _run_close_extra_fds bash -c 'printf "2\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
+@test "E2E 5 [Backup & Restore TAR.ZST + SQL.ZST]: Đóng gói & khôi phục chuẩn .tar.zst + .sql.zst, loại trừ file rác, phục hồi bài viết V3 + HTTP 200" {
+  run wptt_run_close_fds bash -c 'printf "2\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
   wptt_assert_status 0
-  run _run_close_extra_fds bash -c 'printf "3\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
+  run wptt_run_close_fds bash -c 'printf "3\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
   wptt_assert_status 0
 
   local html_b="/usr/local/lsws/${DOM_B}/html"
@@ -488,12 +567,17 @@ setup() {
   _wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Beta V3 Zstd Post" --post_content="v3-zst-body" >/dev/null
   printf 'beta-v3-zstd-file\n' >"${html_b}/wp-content/uploads/beta-v3-zst.txt"
   /bin/chown "${user_b}:${grp_b}" -- "${html_b}/wp-content/uploads/beta-v3-zst.txt"
+  _seed_junk_files "$DOM_B"
 
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
-  run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
+  wptt_assert_rundone "Sao lưu database website ${DOM_B}"
+  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_B}"
+  wptt_assert_no_runloi
+  wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
-  local zst_file="" sqlzst_file=""
+  local zst_file="" sqlzst_file="" zst_list=""
   zst_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.zst")"
   sqlzst_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql.zst")"
   [[ -s "$zst_file" && -s "$sqlzst_file" ]]
@@ -504,17 +588,29 @@ setup() {
   run zstd -t "$sqlzst_file"
   wptt_assert_status 0
 
+  # Kiểm chứng nhánh tar --use-compress-program=zstd --exclude giữ uploads thật và loại trừ sạch 4 mẫu file rác
+  zst_list="$(tar --use-compress-program=zstd -tf "$zst_file")"
+  grep -qF -- "wp-content/uploads/beta-v3-zst.txt" <<<"$zst_list"
+  run ! grep -qF -- "wp-content/cache/junk.tmp" <<<"$zst_list"
+  run ! grep -qF -- "wp-content/debug.log" <<<"$zst_list"
+  run ! grep -qF -- "wp-content/updraft/old-bk.zip" <<<"$zst_list"
+  run ! grep -qE -- '^(\./)?error_log$' <<<"$zst_list"
+
   # Phá dữ liệu V3 rồi khôi phục bằng đúng bản .tar.zst + .sql.zst
   /bin/rm -f -- "${html_b}/wp-content/uploads/beta-v3-zst.txt"
   _wp_site "$DOM_B" option update blogname "BROKEN BEFORE ZST RESTORE" >/dev/null
 
-  run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
+  wptt_assert_rundone "Khôi phục database website ${DOM_B}"
+  wptt_assert_rundone "Giải nén mã nguồn website ${DOM_B}"
+  wptt_assert_no_runloi
+  wptt_assert_output_contains "Khôi phục website ${DOM_B} thành công"
 
-  [[ "$(cat "${html_b}/wp-content/uploads/beta-v3-zst.txt")" == "beta-v3-zstd-file" ]]
+  [[ "$(cat -- "${html_b}/wp-content/uploads/beta-v3-zst.txt")" == "beta-v3-zstd-file" ]]
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
   wptt_assert_status 0
-  grep -qF "Beta V3 Zstd Post" <<<"$output"
+  grep -qF -- "Beta V3 Zstd Post" <<<"$output"
 
   run _curl_site_http "$DOM_B" "WPTT Backup Beta"
   wptt_assert_status 0
@@ -548,32 +644,32 @@ setup() {
   /bin/cp -a -- "${STATE_DIR}/valid-older.sql.zst" "${bk_dir}/${DOM_B}_valid.sql.zst"
   /bin/chmod 600 -- "${bk_dir}/${DOM_B}_corrupt.tar.zst" "${bk_dir}/${DOM_B}_valid.sql.zst"
 
-  run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 1
+  wptt_assert_runloi "File TAR.ZST mã nguồn bị hỏng cấu trúc (Corrupt)!"
+  _assert_beta_live_survived
 
-  # Cả file mã nguồn LẪN bài viết mới trong MariaDB đều phải còn nguyên vẹn 100%
-  [[ "$(cat "${html_b}/wp-content/uploads/survive-corrupt.txt")" == "live-file-must-survive" ]]
-  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
-  wptt_assert_status 0
-  grep -qF "Beta Live Must Survive Corrupt" <<<"$output"
-
-  # 6B. File .sql nhỏ hơn 3KB -> bị chặn ngay
+  # 6B. File .sql nhỏ hơn 3KB -> bị chặn ngay ở Pre-flight, bảo toàn 100% DB lẫn mã nguồn
   /bin/rm -rf -- "${bk_dir:?}"/*
   # Tạo archive .tar.gz hợp lệ nhỏ
   tar -czf "${bk_dir}/${DOM_B}_ok.tar.gz" -C "$html_b" index.php
   printf 'SELECT 1;\n' >"${bk_dir}/${DOM_B}_tiny.sql"
   /bin/chmod 600 -- "${bk_dir}/${DOM_B}_ok.tar.gz" "${bk_dir}/${DOM_B}_tiny.sql"
 
-  run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 1
+  wptt_assert_output_contains "quá nhỏ (Dưới 3KB)"
+  _assert_beta_live_survived
 
-  # 6C. File .sql.gz dung lượng > 4KB nhưng hỏng định dạng gzip -> bị chặn ngay, không kẹt .maintenance hay lock
+  # 6C. File .sql.gz dung lượng > 4KB nhưng hỏng định dạng gzip -> bị chặn ngay, bảo toàn DB/mã nguồn, không kẹt .maintenance hay lock
   /bin/rm -f -- "${bk_dir}/${DOM_B}_tiny.sql"
   dd if=/dev/zero bs=1024 count=6 2>/dev/null | tr '\0' 'Z' >"${bk_dir}/${DOM_B}_bad.sql.gz"
   /bin/chmod 600 -- "${bk_dir}/${DOM_B}_bad.sql.gz"
 
-  run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 1
+  wptt_assert_runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
+  _assert_beta_live_survived
 
   [[ ! -e "${html_b}/.maintenance" ]]
   [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
@@ -587,25 +683,26 @@ setup() {
 # ==============================================================================
 @test "E2E 7 [Cancel, Invalid Input & Domain-Isolated Flock]: Bấm 0 thoát sạch; domain sai exit 1; lock siteB không chặn backup siteA" {
   # 1. Domain không tồn tại -> exit 1
-  run _run_close_extra_fds env CI=true bash "$KHOIPHUC_SCRIPT" "khong-ton-tai-bk.test"
+  run wptt_run_close_fds env CI=true bash "$KHOIPHUC_SCRIPT" "khong-ton-tai-bk.test"
   wptt_assert_status 1
 
   # 2. Bấm 0 hủy ở màn hình chọn file của wptt-khoiphuc -> exit 0, không đụng dữ liệu
-  run _run_close_extra_fds bash -c 'printf "0\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "0\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  [[ "$(cat "/usr/local/lsws/${DOM_B}/html/wp-content/uploads/survive-corrupt.txt")" == "live-file-must-survive" ]]
+  [[ "$(cat -- "/usr/local/lsws/${DOM_B}/html/wp-content/uploads/survive-corrupt.txt")" == "live-file-must-survive" ]]
 
-  # 3. Giữ khóa flock trên siteB -> wptt-saoluu siteB bị chặn (exit 1), nhưng wptt-saoluu siteA vẫn chạy thành công!
+  # 3. Giữ khóa flock trên siteB (đóng sạch FD BATS) -> wptt-saoluu siteB bị chặn (exit 1), nhưng wptt-saoluu siteA vẫn chạy thành công!
   local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
-  local hold_pid=""
-  (
-    exec 200>"$lock_b"
+  local wrapper_pid=""
+  wptt_run_detached bash -c '
+    printf "%s\n" "$$" >"$2"
+    exec 200>"$1"
     flock -x 200
-    sleep 30
-  ) </dev/null >/dev/null 2>&1 &
-  hold_pid=$!
+    exec sleep 30
+  ' _ "$lock_b" "$FLOCK_HOLDER_PID_FILE" </dev/null &
+  wrapper_pid=$!
 
-  # Đợi lock thực sự được giữ
+  # Đợi lock thực sự được giữ và xác nhận chắc chắn
   local waited=0
   while ((waited < 20)); do
     if ! flock -n "$lock_b" true 2>/dev/null; then
@@ -614,20 +711,28 @@ setup() {
     sleep 0.1
     ((++waited))
   done
+  run ! flock -n "$lock_b" true
 
-  run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   local rc_b="$status"
+  local out_b="$output"
 
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_A:?}"
-  run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_A"
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_A"
   local rc_a="$status"
+  local out_a="$output"
 
-  kill "$hold_pid" 2>/dev/null || true
-  wait "$hold_pid" 2>/dev/null || true
-  /bin/rm -f -- "$lock_b"
+  _cleanup_flock_holder
+  wait "$wrapper_pid" 2>/dev/null || true
 
   [[ "$rc_b" -eq 1 ]]
+  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình" "$out_b"
+  [[ "$out_b" == *"Website ${DOM_B} đang được thao tác bởi một tiến trình khác"* ]]
+
   [[ "$rc_a" -eq 0 ]]
+  wptt_assert_rundone "Sao lưu database website ${DOM_A}" "$out_a"
+  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_A}" "$out_a"
+  wptt_assert_no_runloi "" "$out_a"
   [[ -n "$(_latest_backup_file "$DOM_A" "${DOM_A}*.tar.zst")" ]]
   [[ -n "$(_latest_backup_file "$DOM_A" "${DOM_A}*.sql.zst")" ]]
 }
@@ -638,7 +743,7 @@ setup() {
 @test "E2E 8 [Cron Environment Backup All]: Chạy wptt-saoluu 'Tất cả website' với PATH tối giản & không TTY tạo đủ backup 600 cho cả 2 site" {
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_A:?}" "${BACKUP_ROOT:?}/${DOM_B:?}"
 
-  run _run_close_extra_fds env -i HOME=/root PATH=/usr/bin:/bin CI=true \
+  run wptt_run_close_fds env -i HOME=/root PATH=/usr/bin:/bin CI=true \
     bash "$SAOLUU_SCRIPT" "Tất cả website" "n" "12345" </dev/null
   wptt_assert_status 0
 
@@ -680,34 +785,71 @@ setup() {
   # Không sót file tạm wptt_db_*.cnf, lock, html_temp_wptt hay .wptt_extract_*
   run bash -c '
     shopt -s nullglob
+    dom_a="$1"
+    dom_b="$2"
     leaked=(
       /etc/wptt/tmp/wptt_db_*.cnf
       /etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_*
       /etc/wptt/tmp/lock_chmod_watcher_*
-      /usr/local/lsws/'"$DOM_A"'/html_temp_wptt*
-      /usr/local/lsws/'"$DOM_B"'/html_temp_wptt*
-      /usr/local/lsws/'"$DOM_A"'/.wptt_extract_*
-      /usr/local/lsws/'"$DOM_B"'/.wptt_extract_*
+      "/usr/local/lsws/${dom_a}/html_temp_wptt"*
+      "/usr/local/lsws/${dom_b}/html_temp_wptt"*
+      "/usr/local/lsws/${dom_a}/.wptt_extract_"*
+      "/usr/local/lsws/${dom_b}/.wptt_extract_"*
     )
     if (( ${#leaked[@]} != 0 )); then
       printf "LEAKED: %s\n" "${leaked[@]}"
       exit 1
     fi
-  '
+  ' _ "$DOM_A" "$DOM_B"
   wptt_assert_status 0
 
-  # Không sót DB tạm (*_temp / *_trash) trong MariaDB
-  local db_b=""
+  # Không sót DB tạm (*_temp / *_trash) cho cả siteA lẫn siteB trong MariaDB/MySQL
+  local db_a="" db_b=""
+  db_a="$(_read_vhost_field "$DOM_A" "DB_Name_web")"
   db_b="$(_read_vhost_field "$DOM_B" "DB_Name_web")"
+  [[ -n "$db_a" && -n "$db_b" ]]
+  [[ "$db_a" =~ ^[a-zA-Z0-9_]+$ && "$db_b" =~ ^[a-zA-Z0-9_]+$ ]]
+
   run bash -c '
+    set -euo pipefail
+    db_a="$1"
+    db_b="$2"
     . /etc/wptt/core-functions 2>/dev/null
     wptt_load_main_conf 2>/dev/null
+
+    db_bin=""
+    if command -v mariadb >/dev/null 2>&1; then
+      db_bin="mariadb"
+    elif command -v mysql >/dev/null 2>&1; then
+      db_bin="mysql"
+    else
+      printf "Không tìm thấy client mariadb hoặc mysql\n" >&2
+      exit 1
+    fi
+
     p="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || printf "%s" "$database_admin_password")"
+    p_esc="${p//\\/\\\\}"
+    p_esc="${p_esc//\"/\\\"}"
+    u_esc="${database_admin_username//\\/\\\\}"
+    u_esc="${u_esc//\"/\\\"}"
+
     cnf="$(umask 077 && mktemp -p /etc/wptt/tmp check_db_XXXXXX.cnf)"
-    trap "rm -f -- \"$cnf\"" EXIT
-    printf "[client]\nuser=%s\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$p" >"$cnf"
-    mariadb --defaults-extra-file="$cnf" -N -B -e "SHOW DATABASES LIKE '\''${1}_%'\'';"
-  ' _ "$db_b"
+    trap '\''/bin/rm -f -- "$cnf"'\'' EXIT
+    printf "[client]\nuser=\"%s\"\npassword=\"%s\"\nhost=localhost\n" "$u_esc" "$p_esc" >"$cnf"
+
+    escape_like() {
+      local s="$1"
+      s="${s//!/!!}"
+      s="${s//_/!_}"
+      s="${s//%/!%}"
+      printf "%s" "$s"
+    }
+
+    esc_a="$(escape_like "$db_a")"
+    esc_b="$(escape_like "$db_b")"
+    sql="SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE '\''${esc_a}!_temp%'\'' ESCAPE '\''!'\'' OR SCHEMA_NAME LIKE '\''${esc_a}!_trash%'\'' ESCAPE '\''!'\'' OR SCHEMA_NAME LIKE '\''${esc_b}!_temp%'\'' ESCAPE '\''!'\'' OR SCHEMA_NAME LIKE '\''${esc_b}!_trash%'\'' ESCAPE '\''!'\'';"
+    "$db_bin" --defaults-extra-file="$cnf" -N -B -e "$sql"
+  ' _ "$db_a" "$db_b"
   wptt_assert_status 0
   [[ -z "$(printf '%s' "$output" | tr -d '\r\n')" ]]
 }

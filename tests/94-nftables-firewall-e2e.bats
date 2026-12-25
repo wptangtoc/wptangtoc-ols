@@ -294,17 +294,27 @@ teardown() {
   wptt_assert_status 0
 }
 
+_assert_nft_rejected() {
+  local expected_msg="$1"
+  [[ -n "${status:-}" && "$status" -ne 0 && "$status" -ne 126 && "$status" -ne 127 ]]
+  if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found'; then
+    printf '\n[LỖI RUNTIME BASH TRONG NEGATIVE TEST]:\n%s\n' "${output:-}" >&3
+    return 1
+  fi
+  wptt_assert_output_contains "$expected_msg"
+}
+
 @test "Nftables E2E 7. [Anti-Lockout SSH Guard] Cấm tuyệt đối đóng Port SSH hiện tại (cả port đơn lẫn dải trùm qua SSH)" {
   # 1. Đóng trực tiếp port SSH -> phải bị chặn
   run /bin/bash "${NFT_DIR}/wptt-dong-port" "$SSH_PORT" tcp
-  [[ "$status" -ne 0 ]]
+  _assert_nft_rejected "CẢNH BÁO TỬ HUYỆT"
   _nft_set_contains_port "tcp_ports" "$SSH_PORT"
 
   # 2. Đóng dải port bao trùm qua port SSH -> phải bị chặn
   local r_start=$((SSH_PORT > 1 ? SSH_PORT - 1 : 1))
   local r_end=$((SSH_PORT < 65535 ? SSH_PORT + 1 : 65535))
   run /bin/bash "${NFT_DIR}/wptt-dong-port" "${r_start}-${r_end}" tcp
-  [[ "$status" -ne 0 ]]
+  _assert_nft_rejected "CẢNH BÁO TỬ HUYỆT"
   _nft_set_contains_port "tcp_ports" "$SSH_PORT"
 }
 
@@ -312,10 +322,10 @@ teardown() {
   local bad_port
   for bad_port in "0" "70000" "abc" "80;id"; do
     run /bin/bash "${NFT_DIR}/wptt-mo-port" "$bad_port" tcp
-    [[ "$status" -ne 0 ]]
+    _assert_nft_rejected "không hợp lệ"
 
     run /bin/bash "${NFT_DIR}/wptt-dong-port" "$bad_port" tcp
-    [[ "$status" -ne 0 ]]
+    _assert_nft_rejected "không hợp lệ"
   done
 
   run nft -c -f /etc/nftables.conf
@@ -367,13 +377,13 @@ teardown() {
   local bad_ip
   for bad_ip in "999.999.1.1" "198.51.100.1/4" "1.2.3.4;id" "not-an-ip" "2001:db8:::1"; do
     run /bin/bash "${NFT_DIR}/ban.sh" "$bad_ip"
-    [[ "$status" -ne 0 ]]
+    _assert_nft_rejected "không hợp lệ"
 
     run /bin/bash "${NFT_DIR}/unban.sh" "$bad_ip"
-    [[ "$status" -ne 0 ]]
+    _assert_nft_rejected "không hợp lệ"
 
     run /bin/bash "${NFT_DIR}/bypass-ip.sh" "$bad_ip"
-    [[ "$status" -ne 0 ]]
+    _assert_nft_rejected "không hợp lệ"
   done
 
   run nft -c -f /etc/nftables.conf

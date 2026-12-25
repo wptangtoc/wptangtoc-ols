@@ -535,8 +535,8 @@ setup() {
 
   local virt_detected=""
   virt_detected="$(systemd-detect-virt 2>/dev/null || true)"
-  if [[ "$virt_detected" != "kvm" ]] || [[ ! -e /dev/lxd/sock && ! -e /dev/incus/sock ]]; then
-    skip "Chỉ áp dụng trên LXD/Incus KVM VM"
+  if [[ "$virt_detected" != "kvm" ]]; then
+    skip "Chỉ áp dụng trên môi trường KVM VM (hiện tại virt='${virt_detected:-none}')"
   fi
 
   # Lưu bản gốc để khôi phục sạch trong E2E 9 / teardown_file nếu snapshot hiện tại chưa bật namespace 2 / workerVault 1
@@ -591,8 +591,8 @@ setup() {
   local ols_errlog="/usr/local/lsws/logs/error.log"
   local virt_detected=""
   virt_detected="$(systemd-detect-virt 2>/dev/null || true)"
-  if [[ "$virt_detected" != "kvm" ]] || [[ ! -e /dev/lxd/sock && ! -e /dev/incus/sock ]]; then
-    skip "Chỉ áp dụng trên LXD/Incus KVM VM"
+  if [[ "$virt_detected" != "kvm" ]]; then
+    skip "Chỉ áp dụng trên môi trường KVM VM (hiện tại virt='${virt_detected:-none}')"
   fi
   [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] || skip "Cần chạy E2E 1 trước"
 

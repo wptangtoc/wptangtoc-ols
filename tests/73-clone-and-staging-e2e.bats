@@ -19,6 +19,8 @@
 #   5. Kiểm chứng toàn vẹn OLS/MariaDB, quyền 600 file bí mật, không rò rỉ file tạm
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
+
 load 'helpers/wptt_test_helper'
 
 CLONE_SCRIPT="/etc/wptt/wptt-sao-chep-website"
@@ -27,25 +29,13 @@ XOA_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
 
 DOM_SRC="cl-src-e2e.test"
 DOM_DST="cl-dst-e2e.test"
-STATE_DIR="/tmp/wptt-clone-e2e-state"
+STATE_DIR="/etc/wptt/tmp/wptt-clone-e2e-state"
 
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null
+    WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws
+  ' || true
 }
 
 _decrypt_wptt_value() {
@@ -67,7 +57,7 @@ _read_vhost_field() {
       gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/, "", v)
       out = v
     }
-    END { if (out != "") print out }
+    END { if (out != "") { print out } else { exit 1 } }
   ' "$conf"
 }
 
@@ -95,28 +85,44 @@ _get_site_php_bin() {
 _wp_site() {
   local domain="$1"
   shift
-  local user="" php_bin="" wp_root="/usr/local/lsws/${domain}/html"
+  local user="" php_bin="" runuser_bin="" wp_root="/usr/local/lsws/${domain}/html"
   user="$(_read_vhost_field "$domain" "User_name_vhost")"
   php_bin="$(_get_site_php_bin "$domain")"
-  [[ -n "$user" && -x "$php_bin" && -d "$wp_root" ]] || return 1
-  /sbin/runuser -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
+  runuser_bin="$(command -v runuser 2>/dev/null || true)"
+  [[ -n "$user" && -x "$php_bin" && -n "$runuser_bin" && -x "$runuser_bin" && -d "$wp_root" ]] || return 1
+  "$runuser_bin" -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
 }
 
 _mariadb_admin_query() {
   local sql="$1"
   bash -c '
+    set -euo pipefail
     . /etc/wptt/core-functions 2>/dev/null
     wptt_load_main_conf 2>/dev/null
+    db_bin=""
+    if command -v mariadb >/dev/null 2>&1; then
+      db_bin="mariadb"
+    elif command -v mysql >/dev/null 2>&1; then
+      db_bin="mysql"
+    else
+      printf "Không tìm thấy client mariadb hoặc mysql\n" >&2
+      exit 1
+    fi
     p="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || printf "%s" "$database_admin_password")"
+    p_esc="${p//\\/\\\\}"
+    p_esc="${p_esc//\"/\\\"}"
+    u_esc="${database_admin_username//\\/\\\\}"
+    u_esc="${u_esc//\"/\\\"}"
     cnf="$(umask 077 && mktemp -p /etc/wptt/tmp cl_adm_XXXXXX.cnf)"
-    trap "rm -f -- \"$cnf\"" EXIT
-    printf "[client]\nuser=%s\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$p" >"$cnf"
-    mariadb --defaults-extra-file="$cnf" -N -B -e "$1"
+    trap '\''/bin/rm -f -- "$cnf"'\'' EXIT
+    printf "[client]\nuser=\"%s\"\npassword=\"%s\"\nhost=localhost\n" "$u_esc" "$p_esc" >"$cnf"
+    "$db_bin" --defaults-extra-file="$cnf" -N -B -e "$1"
   ' _ "$sql"
 }
 
 _db_exists() {
   local db_name="$1"
+  [[ "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
   local found=""
   found="$(_mariadb_admin_query "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${db_name}';")"
   [[ "$found" == "$db_name" ]]
@@ -127,11 +133,11 @@ _curl_site_http() {
   local expect_text="${2:-}"
   local body_file="${STATE_DIR}/http-${domain}.body"
   local code="" i=0
-  while ((i < 15)); do
+  while ((i < 20)); do
     code="$(curl -sS --max-time 10 -o "$body_file" -w '%{http_code}' \
       --resolve "${domain}:80:127.0.0.1" "http://${domain}/" 2>/dev/null || true)"
     if [[ "$code" == "200" ]]; then
-      if [[ -z "$expect_text" ]] || grep -qF "$expect_text" "$body_file" 2>/dev/null; then
+      if [[ -z "$expect_text" ]] || grep -qF -- "$expect_text" "$body_file" 2>/dev/null; then
         printf '%s' "$code"
         return 0
       fi
@@ -159,8 +165,13 @@ _find_local_wp_source() {
 _provision_real_wp_site() {
   local domain="$1"
   local site_title="$2"
+  local prov_log="${STATE_DIR}/provision-${domain}.log"
 
-  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$domain" >/dev/null 2>&1
+  if ! wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$domain" >"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
   local wp_root="/usr/local/lsws/${domain}/html"
   local user="" db_name="" db_user="" db_enc="" db_plain="" php_bin=""
@@ -212,7 +223,7 @@ _provision_real_wp_site() {
     --admin_email="admin@${domain}" \
     --skip-email >/dev/null 2>&1
 
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
   _wp_site "$domain" core is-installed >/dev/null 2>&1
 }
 
@@ -220,7 +231,7 @@ _cleanup_site_safe() {
   local domain="$1"
   if [[ -f "/etc/wptt/vhost/.${domain}.conf" || -d "/usr/local/lsws/${domain}" ]]; then
     if [[ -f "$XOA_SCRIPT" ]]; then
-      _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" >/dev/null 2>&1 || true
+      wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" || true
     fi
   fi
 }
@@ -230,8 +241,7 @@ setup_file() {
     return 0
   fi
   /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
 
   _cleanup_site_safe "$DOM_SRC"
   _cleanup_site_safe "$DOM_DST"
@@ -243,7 +253,7 @@ teardown_file() {
   fi
   _cleanup_site_safe "$DOM_DST"
   _cleanup_site_safe "$DOM_SRC"
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
   /bin/rm -rf -- "${STATE_DIR:?}"
 }
 
@@ -259,7 +269,7 @@ setup() {
 # ==============================================================================
 @test "E2E 1 [Provision Source & Input Guards]: Tạo site nguồn thật; chặn nguồn không tồn tại, đích sai định dạng, đích trùng nguồn & hủy 0" {
   # 1. Nguồn không tồn tại -> exit 1
-  run _run_close_extra_fds env CI=true bash "$CLONE_SCRIPT" "khong-ton-tai-src.test" "$DOM_DST"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "khong-ton-tai-src.test" "$DOM_DST"
   wptt_assert_status 1
 
   # 2. Tạo site nguồn WordPress thật với bài viết chứa URL nguồn và file uploads đặc trưng
@@ -283,18 +293,18 @@ setup() {
   [[ "$output" == "200" ]]
 
   # 3. Đích sai định dạng & path traversal -> exit 1
-  run _run_close_extra_fds env CI=true bash "$CLONE_SCRIPT" "$DOM_SRC" "dich-khong-dau-cham"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "$DOM_SRC" "dich-khong-dau-cham"
   wptt_assert_status 1
 
-  run _run_close_extra_fds env CI=true bash "$CLONE_SCRIPT" "$DOM_SRC" "../evil.test"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "$DOM_SRC" "../evil.test"
   wptt_assert_status 1
 
   # 4. Đích trùng nguồn -> exit 1
-  run _run_close_extra_fds env CI=true bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_SRC"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_SRC"
   wptt_assert_status 1
 
   # 5. Bấm 0 hủy ở bước nhập domain đích -> exit 0
-  run _run_close_extra_fds bash -c 'printf "0\n" | CI=true bash "$1" "$2"' _ "$CLONE_SCRIPT" "$DOM_SRC"
+  run wptt_run_close_fds bash -c 'printf "0\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$CLONE_SCRIPT" "$DOM_SRC"
   wptt_assert_status 0
 }
 
@@ -302,7 +312,7 @@ setup() {
 # TEST 2: NHÂN BẢN WORDPRESS THẬT -> TÁCH BIỆT DB/USER/URL/EXTUSER + HTTP 200 CẢ 2 SITE
 # ==============================================================================
 @test "E2E 2 [Real WP Clone & Search-Replace]: Nhân bản nguồn -> đích độc lập DB/User/URL, quyền 600, cả 2 site trả HTTP 200" {
-  run _run_close_extra_fds env CI=true bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_DST"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_DST"
   wptt_assert_status 0
 
   # 1. Xác nhận cô lập hoàn toàn thông tin vhost (DB Name, DB User, DB Pass mã hóa, Linux User)
@@ -328,11 +338,11 @@ setup() {
   php_dst="$(_get_site_php_bin "$DOM_DST")"
   run "$php_dst" -l "/usr/local/lsws/${DOM_DST}/html/wp-config.php"
   wptt_assert_status 0
-  [[ "$(stat -c '%U' "/usr/local/lsws/${DOM_DST}/html/wp-config.php")" == "$usr_dst" ]]
+  [[ "$(stat -c '%U' -- "/usr/local/lsws/${DOM_DST}/html/wp-config.php")" == "$usr_dst" ]]
 
   # 3. File uploads sao chép đầy đủ và thuộc quyền user đích
-  [[ "$(cat "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/src-media.txt")" == "source-media-payload-v1" ]]
-  [[ "$(stat -c '%U' "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/src-media.txt")" == "$usr_dst" ]]
+  [[ "$(cat -- "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/src-media.txt")" == "source-media-payload-v1" ]]
+  [[ "$(stat -c '%U' -- "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/src-media.txt")" == "$usr_dst" ]]
 
   # 4. Search & Replace thực sự đổi siteurl, home và URL trong nội dung bài viết sang domain đích
   run _wp_site "$DOM_DST" option get siteurl
@@ -345,7 +355,7 @@ setup() {
 
   run _wp_site "$DOM_DST" post list --post_type=post --field=post_content
   wptt_assert_status 0
-  grep -qF "http://${DOM_DST}/tai-lieu-goc" <<<"$output"
+  grep -qF -- "http://${DOM_DST}/tai-lieu-goc" <<<"$output"
 
   # 5. Cả nguồn lẫn đích đều trả HTTP 200 thật qua OpenLiteSpeed
   run _curl_site_http "$DOM_SRC" "WPTT Clone Source"
@@ -377,10 +387,11 @@ setup() {
 
   run _wp_site "$DOM_SRC" post list --post_type=post --field=post_title
   wptt_assert_status 0
-  grep -qF "Source Original Post" <<<"$output"
-  ! grep -qF "Only On Destination Post" <<<"$output"
+  local src_posts="$output"
+  grep -qF -- "Source Original Post" <<<"$src_posts"
+  run ! grep -qF -- "Only On Destination Post" <<<"$src_posts"
 
-  [[ "$(cat "/usr/local/lsws/${DOM_SRC}/html/wp-content/uploads/src-media.txt")" == "source-media-payload-v1" ]]
+  [[ "$(cat -- "/usr/local/lsws/${DOM_SRC}/html/wp-content/uploads/src-media.txt")" == "source-media-payload-v1" ]]
 
   run _curl_site_http "$DOM_SRC" "WPTT Clone Source"
   wptt_assert_status 0
@@ -395,16 +406,17 @@ setup() {
   prev_dst_db="$(_read_vhost_field "$DOM_DST" "DB_Name_web")"
   [[ -n "$prev_dst_db" ]]
 
-  run _run_close_extra_fds env CI=true bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_DST" "no-config"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_DST" "no-config"
   wptt_assert_status 0
 
   # Đích cũ đã bị ghi đè sạch: không còn bài viết đích cũ, file uploads gốc phục hồi, tiêu đề về bản nguồn
   run _wp_site "$DOM_DST" post list --post_type=post --field=post_title
   wptt_assert_status 0
-  grep -qF "Source Original Post" <<<"$output"
-  ! grep -qF "Only On Destination Post" <<<"$output"
+  local dst_posts="$output"
+  grep -qF -- "Source Original Post" <<<"$dst_posts"
+  run ! grep -qF -- "Only On Destination Post" <<<"$dst_posts"
 
-  [[ "$(cat "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/src-media.txt")" == "source-media-payload-v1" ]]
+  [[ "$(cat -- "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/src-media.txt")" == "source-media-payload-v1" ]]
 
   run _curl_site_http "$DOM_DST" "WPTT Clone Source"
   wptt_assert_status 0
@@ -415,7 +427,7 @@ setup() {
   cur_dst_db="$(_read_vhost_field "$DOM_DST" "DB_Name_web")"
   [[ -n "$cur_dst_db" ]]
   if [[ "$cur_dst_db" != "$prev_dst_db" ]]; then
-    ! _db_exists "$prev_dst_db"
+    run ! _db_exists "$prev_dst_db"
   fi
 }
 

@@ -371,6 +371,9 @@ setup() {
 
 @test "Security Isolation: Cross-Site [Symlink]: User Web B KHÔNG THỂ đọc Web A qua Symlink" {
 
+    id "$ATTACKER_USER" >/dev/null 2>&1
+    [[ -d "$ATTACKER_ROOT" ]]
+
     symlink="$ATTACKER_ROOT/.wptt-victim-link"
 
     rm -f "$symlink"
@@ -378,10 +381,14 @@ setup() {
     run su -s /bin/bash "$ATTACKER_USER" -c \
         "ln -s '$VICTIM_ROOT/wp-config.php' '$symlink'"
 
-    # Việc tạo symlink bản thân nó có thể được phép.
-    # Điều quan trọng là attacker không được đọc target.
+    # Việc tạo symlink bản thân nó có thể được phép; chỉ cho PASS sớm nếu bị chặn đúng lý do phân quyền tạo symlink
     if [ "$status" -ne 0 ]; then
-        return 0
+        [[ "$status" -ne 126 && "$status" -ne 127 ]]
+        if printf '%s\n' "${output:-}" | grep -qiE 'Permission denied|Operation not permitted'; then
+            return 0
+        fi
+        printf '\n[LỖI TẠO SYMLINK BẤT THƯỜNG (rc=%s)]:\n%s\n' "$status" "${output:-}" >&3
+        return 1
     fi
 
     run su -s /bin/bash "$ATTACKER_USER" -c \

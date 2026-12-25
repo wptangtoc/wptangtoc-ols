@@ -328,7 +328,7 @@ setup_file() {
     fi
   done
 
-  if [[ ! -f "$ORIG_HAD_ENGINE" ]]; then
+  if [[ ! -f "$ORIG_HAD_ENGINE" || "${CI:-false}" == "true" ]]; then
     # Dọn sạch site test cũ nếu còn sót từ lần chạy bị gián đoạn trước đó
     _cleanup_site_safe "$DOM_A"
     _cleanup_site_safe "$DOM_B"
@@ -340,7 +340,7 @@ teardown_file() {
     return 0
   fi
 
-  if [[ ! -f "$ORIG_HAD_ENGINE" ]]; then
+  if [[ ! -f "$ORIG_HAD_ENGINE" || "${CI:-false}" == "true" ]]; then
     _cleanup_site_safe "$DOM_A"
     _cleanup_site_safe "$DOM_B"
     # Khôi phục đúng trạng thái sạch ban đầu để chạy --idempotent sạch 100%
@@ -353,7 +353,7 @@ teardown_file() {
 
 setup() {
   wptt_require_live_vps
-  if [[ -f "$ORIG_HAD_ENGINE" ]]; then
+  if [[ -f "$ORIG_HAD_ENGINE" && "${CI:-false}" != "true" ]]; then
     skip "Hệ thống đã cài sẵn Object Cache (Valkey/Redis/KeyDB); bỏ qua suite để không ảnh hưởng cấu hình hiện có"
   fi
   export CI="true"

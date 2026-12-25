@@ -20,22 +20,33 @@
 #      - Dọn sạch vhost ảo (dir, conf, SSL tự ký, map httpd_config, Linux user).
 #      - Xóa sạch website nguồn (files + MariaDB DB) khi xác nhận xóa.
 #      - Cô lập đa site: site canary DOM_SAFE luôn HTTP 200 xuyên suốt.
-#   5. Toàn vẹn hệ thống: openlitespeed -t, dịch vụ sống, quyền 600, không sót file tạm.
+#   5. Chroot Jail (domain/wptt-khoi-tao-user) -> Chuyển hướng -> Gỡ chuyển hướng
+#      (cả giữ mã nguồn lẫn đồng ý xóa website): bảo vệ 100% /etc/wptt, /etc/wptt-user,
+#      /usr/bin/wptangtoc-user, MariaDB và cô lập Jail anh em.
+#   6. Gọi trực tiếp nhánh wptt_xoa_vhost_ao_chuyen_huong khi còn Chroot Jail &
+#      bind mount trỏ dữ liệu host (/etc/wptt decoy): bắt buộc unmount trước rm -rf,
+#      không xóa nhầm /etc/wptt hay dữ liệu host, dọn sạch mount/user/group/sshd/cron.
+#   7. Toàn vẹn hệ thống: openlitespeed -t, sshd -t, dịch vụ sống, quyền 600, 0 rò rỉ.
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 REDIRECT_SCRIPT="/etc/wptt/domain/wptt-chuyen-huong"
 XOA_REDIRECT_SCRIPT="/etc/wptt/domain/wptt-xoa-domain-chuyen-huong"
 THEM_WEB_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
 XOA_WEB_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
+KHOI_TAO_USER_SCRIPT="/etc/wptt/domain/wptt-khoi-tao-user"
 OLS_HTTPD_CONF="/usr/local/lsws/conf/httpd_config.conf"
 
 DOM_SAFE="rd-safe-canary.test"
 DOM_EXIST="rd-existing.test"
 DOM_VIRT="rd-virtual.test"
 DOM_TARGET="rd-target.test"
+DOM_JAIL_A="rd-jail-a-76.test"
+DOM_JAIL_B="rd-jail-b-76.test"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-redirect-lifecycle"
+BIND_CANARY_HOST_DIR="/etc/wptt/tmp/wptt-e2e76-bind-canary"
 
 _run_close_extra_fds() {
   (
@@ -164,11 +175,99 @@ _find_local_wp_source() {
   local d=""
   for d in /usr/local/lsws/*/html; do
     [[ -f "${d}/wp-settings.php" && -d "${d}/wp-includes" && -d "${d}/wp-admin" ]] || continue
-    [[ "$d" == "/usr/local/lsws/${DOM_SAFE}/html" || "$d" == "/usr/local/lsws/${DOM_EXIST}/html" || "$d" == "/usr/local/lsws/${DOM_VIRT}/html" ]] && continue
+    [[ "$d" == "/usr/local/lsws/${DOM_SAFE}/html" || "$d" == "/usr/local/lsws/${DOM_EXIST}/html" || "$d" == "/usr/local/lsws/${DOM_VIRT}/html" || "$d" == "/usr/local/lsws/${DOM_JAIL_A}/html" || "$d" == "/usr/local/lsws/${DOM_JAIL_B}/html" ]] && continue
     printf '%s' "$d"
     return 0
   done
   return 1
+}
+
+_skip_if_partial_virt_no_mount() {
+  local virt_lib="/etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan"
+  if [[ -f "$virt_lib" ]]; then
+    if env -u CI -u GITHUB_ACTIONS WPTT_LIB_ONLY=1 bash -c 'source "$1" && wptt_is_partial_virt' _ "$virt_lib" >/dev/null 2>&1; then
+      skip "Môi trường container/ảo hóa 1 phần không hỗ trợ mount Chroot Jail / bind mount"
+    fi
+    return 0
+  fi
+
+  local virt_t=""
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    if systemd-detect-virt --container --quiet 2>/dev/null; then
+      skip "Môi trường container không hỗ trợ mount Chroot Jail / bind mount"
+    fi
+    virt_t="$(systemd-detect-virt 2>/dev/null || printf 'unknown')"
+    case "$virt_t" in
+      lxc | lxc-libvirt | lxd | incus | openvz | docker | podman | systemd-nspawn | wsl)
+        skip "Môi trường container ($virt_t) không hỗ trợ mount Chroot Jail / bind mount"
+        ;;
+    esac
+  fi
+  if [[ -f /proc/user_beancounters || -f /.dockerenv || -f /run/.containerenv ]]; then
+    skip "Môi trường container không hỗ trợ mount Chroot Jail / bind mount"
+  fi
+}
+
+_snapshot_dir_manifest() {
+  local dir="$1"
+  find "$dir" -maxdepth 3 -type f \
+    ! -path '/etc/wptt/tmp/*' \
+    ! -path '/etc/wptt/htaccess_sync/*' \
+    ! -path '/etc/wptt/vhost/.*' \
+    ! -path '/etc/wptt/vhost_bk/.*' \
+    ! -path '/etc/wptt/chuyen-huong/.*' \
+    ! -name '.wptt.conf' \
+    ! -name 'wptt-cron-jail-sync.sh' \
+    -print0 2>/dev/null \
+    | sort -z \
+    | xargs -0 -r sha256sum 2>/dev/null
+}
+
+_provision_light_php_site() {
+  local dom="$1"
+  local marker="$2"
+
+  _cleanup_any_domain "$dom"
+  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
+
+  local user_v="" grp_v="" db_name=""
+  user_v="$(_vhost_conf_val "$dom" "User_name_vhost")"
+  grp_v="$(id -gn -- "$user_v" 2>/dev/null || printf '%s' "$user_v")"
+  db_name="$(_vhost_conf_val "$dom" "DB_Name_web")"
+
+  printf '<?php echo "%s"; ?>\n' "$marker" > "/usr/local/lsws/${dom}/html/index.php"
+  /bin/chown "${user_v}:${grp_v}" -- "/usr/local/lsws/${dom}/html/index.php"
+  /bin/chmod 644 -- "/usr/local/lsws/${dom}/html/index.php"
+
+  _mariadb_admin_query "CREATE TABLE \`${db_name}\`.probe_76 (id INT PRIMARY KEY, tag VARCHAR(64)); INSERT INTO \`${db_name}\`.probe_76 VALUES (1, '${marker}');" >/dev/null
+}
+
+_enable_chroot_jail_real() {
+  local dom="$1"
+  local pty_driver="${BATS_TEST_DIRNAME}/helpers/pty_driver.py"
+  local jail_pass=""
+  jail_pass="WpttJ!$(openssl rand -hex 5)Aa9"
+
+  run env -u CI -u GITHUB_ACTIONS TERM=xterm-256color WPTT_RELOAD_SYNC=1 \
+    python3 "$pty_driver" --timeout 120 \
+    --step "WAIT:\[0=Thoát\]:20" \
+    --step "SLEEP:0.2" \
+    --step "SENDLINE:${dom}" \
+    --step "WAIT:\(1-2\) \[0=Thoát\]:15" \
+    --step "SLEEP:0.2" \
+    --step "SENDLINE:1" \
+    --step "WAIT:(?i)password::15" \
+    --step "SENDLINE:${jail_pass}" \
+    --step "WAIT:(?i)password::15" \
+    --step "SENDLINE:${jail_pass}" \
+    -- bash "$KHOI_TAO_USER_SCRIPT"
+
+  if [[ "$status" -ne 0 ]]; then
+    printf '\n[LỖI KHỞI TẠO JAIL %s] status=%s\n%s\n' "$dom" "$status" "$output" >&3
+    return 1
+  fi
+  return 0
 }
 
 _wp_as_site() {
@@ -239,14 +338,21 @@ _provision_wp_site() {
 
 _cleanup_any_domain() {
   local dom="$1"
+  local jail="/usr/local/lsws/${dom}"
+  if [[ -d "$jail" ]]; then
+    local mp=""
+    while IFS= read -r mp; do
+      [[ -n "$mp" ]] && umount -fl "$mp" 2>/dev/null || true
+    done < <(awk -v p="${jail}/" 'index($2, p) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r)
+  fi
   if [[ -f "/etc/wptt/chuyen-huong/.${dom}.conf" ]]; then
-    CI=true _run_close_extra_fds bash "$XOA_REDIRECT_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$XOA_REDIRECT_SCRIPT" "$dom" >/dev/null 2>&1 || true
   fi
   if [[ -f "/etc/wptt/vhost_bk/.${dom}.conf" && ! -f "/etc/wptt/vhost/.${dom}.conf" ]]; then
     /bin/mv -f -- "/etc/wptt/vhost_bk/.${dom}.conf" "/etc/wptt/vhost/.${dom}.conf" 2>/dev/null || true
   fi
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    _run_close_extra_fds bash -c 'printf "y\ny\n" | WPTT_RELOAD_SYNC=1 CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
   fi
 }
 
@@ -254,9 +360,11 @@ setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
-  /bin/rm -rf -- "${STATE_DIR:?}"
+  /bin/rm -rf -- "${STATE_DIR:?}" "${BIND_CANARY_HOST_DIR:?}"
   /bin/mkdir -p -- "$STATE_DIR"
   /bin/chmod 700 -- "$STATE_DIR"
+  _cleanup_any_domain "$DOM_JAIL_A"
+  _cleanup_any_domain "$DOM_JAIL_B"
   _cleanup_any_domain "$DOM_VIRT"
   _cleanup_any_domain "$DOM_EXIST"
   _cleanup_any_domain "$DOM_SAFE"
@@ -266,10 +374,17 @@ teardown_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
+  _cleanup_any_domain "$DOM_JAIL_A"
+  _cleanup_any_domain "$DOM_JAIL_B"
   _cleanup_any_domain "$DOM_VIRT"
   _cleanup_any_domain "$DOM_EXIST"
   _cleanup_any_domain "$DOM_SAFE"
-  /bin/rm -rf -- "${STATE_DIR:?}"
+  if [[ -s "${STATE_DIR}/jail_b_db" ]]; then
+    local jb_db=""
+    jb_db="$(<"${STATE_DIR}/jail_b_db")"
+    [[ -n "$jb_db" && "$jb_db" =~ ^[a-zA-Z0-9_]+$ ]] && _mariadb_admin_query "DROP DATABASE IF EXISTS \`${jb_db}\`;" >/dev/null 2>&1 || true
+  fi
+  /bin/rm -rf -- "${STATE_DIR:?}" "${BIND_CANARY_HOST_DIR:?}"
   _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
 }
 
@@ -414,7 +529,7 @@ setup() {
   [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_EXIST}.conf" ]]
   [[ -f "/etc/wptt/vhost/.${DOM_EXIST}.conf" ]]
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_EXIST}.conf" "600"
-  ! grep -q '#begin-chuyen-huong-domain-wptangtoc' "/usr/local/lsws/${DOM_EXIST}/html/.htaccess"
+  run ! grep -q '#begin-chuyen-huong-domain-wptangtoc' "/usr/local/lsws/${DOM_EXIST}/html/.htaccess"
 
   _wait_http_code "$DOM_EXIST" "/" "200"
   local body_recovered="" rec_tries=0
@@ -438,20 +553,19 @@ setup() {
   exist_db="$(cat "${STATE_DIR}/exist_db" 2>/dev/null || true)"
 
   # Phần A: Xóa sạch Virtual Redirect Vhost (DOM_VIRT)
-  if [[ -f "/etc/wptt/chuyen-huong/.${DOM_VIRT}.conf" ]]; then
-    run _run_close_extra_fds env CI=true bash "$XOA_REDIRECT_SCRIPT" "$DOM_VIRT"
-    wptt_assert_status 0
-    _wait_ols_ready
-  fi
+  [[ -f "/etc/wptt/chuyen-huong/.${DOM_VIRT}.conf" ]]
+  run _run_close_extra_fds env CI=true bash "$XOA_REDIRECT_SCRIPT" "$DOM_VIRT"
+  wptt_assert_status 0
+  _wait_ols_ready
 
   [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_VIRT}.conf" ]]
   [[ ! -d "/usr/local/lsws/${DOM_VIRT}" ]]
   [[ ! -d "/usr/local/lsws/conf/vhosts/${DOM_VIRT}" ]]
   [[ ! -d "/etc/wptt-ssl-tu-ky/${DOM_VIRT}" ]]
-  ! grep -qE "^[[:space:]]*virtualhost[[:space:]]+${DOM_VIRT//./\\.}[[:space:]]*\{" "$OLS_HTTPD_CONF"
-  ! grep -qE "^[[:space:]]*map[[:space:]]+${DOM_VIRT//./\\.}[[:space:]]+" "$OLS_HTTPD_CONF"
+  run ! grep -qE "^[[:space:]]*virtualhost[[:space:]]+${DOM_VIRT//./\\.}[[:space:]]*\{" "$OLS_HTTPD_CONF"
+  run ! grep -qE "^[[:space:]]*map[[:space:]]+${DOM_VIRT//./\\.}[[:space:]]+" "$OLS_HTTPD_CONF"
   if [[ -n "$virt_user" ]]; then
-    ! id "$virt_user" >/dev/null 2>&1
+    run ! id "$virt_user"
   fi
 
   # Phần B: Đặt lại chuyển hướng cho DOM_EXIST rồi gỡ ở chế độ XÓA SẠCH MÃ NGUỒN & DB (CI=true)
@@ -469,7 +583,7 @@ setup() {
   [[ ! -f "/etc/wptt/vhost_bk/.${DOM_EXIST}.conf" ]]
   [[ ! -d "/usr/local/lsws/${DOM_EXIST}" ]]
   if [[ -n "$exist_db" ]]; then
-    ! _db_exists "$exist_db"
+    run ! _db_exists "$exist_db"
   fi
 
   # Cô lập đa site: DOM_SAFE và DB của nó phải hoàn toàn nguyên vẹn
@@ -480,8 +594,219 @@ setup() {
   [[ "$(_curl_http_body "$DOM_SAFE" "/")" == *"Redirect Safe Canary 76"* ]]
 }
 
-@test "E2E 5 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót file tạm" {
+@test "E2E 5 [CRITICAL: wptt-khoi-tao-user -> Chuyển hướng -> Xóa chuyển hướng (Giữ & Xóa Website)]: Bảo toàn 100% /etc/wptt, /etc/wptt-user, MariaDB và cô lập Jail anh em" {
+  [[ -f "/etc/wptt/vhost/.${DOM_SAFE}.conf" ]] || skip "Cần chạy E2E 1 trước"
+  [[ -x "$KHOI_TAO_USER_SCRIPT" ]] || skip "Không tìm thấy $KHOI_TAO_USER_SCRIPT"
+  _skip_if_partial_virt_no_mount
+
+  # Ghi nhận trạng thái Chroot Jail sẵn có trên VPS trước khi test để kiểm chứng thu hồi cuối E2E 6
+  local pre_jail_members=""
+  pre_jail_members="$(awk -F':' '/^wptangtoc-ols:/ {print $4}' /etc/group 2>/dev/null || true)"
+  printf '%s' "$pre_jail_members" > "${STATE_DIR}/pre_jail_members"
+  shopt -s nullglob
+  local -a pre_spools=(/usr/local/lsws/*/.cron_spool)
+  shopt -u nullglob
+  printf '%s' "${#pre_spools[@]}" > "${STATE_DIR}/pre_spool_count"
+
+  # Tạo 2 website PHP thật và bật Chroot Jail thật bằng domain/wptt-khoi-tao-user
+  _provision_light_php_site "$DOM_JAIL_A" "JAIL_A_MARKER_76"
+  _provision_light_php_site "$DOM_JAIL_B" "JAIL_B_MARKER_76"
+  _wait_ols_ready
+
+  local user_ja="" user_jb="" db_ja="" db_jb=""
+  user_ja="$(_vhost_conf_val "$DOM_JAIL_A" "User_name_vhost")"
+  user_jb="$(_vhost_conf_val "$DOM_JAIL_B" "User_name_vhost")"
+  db_ja="$(_vhost_conf_val "$DOM_JAIL_A" "DB_Name_web")"
+  db_jb="$(_vhost_conf_val "$DOM_JAIL_B" "DB_Name_web")"
+  printf '%s' "$user_jb" > "${STATE_DIR}/jail_b_user"
+  printf '%s' "$db_jb" > "${STATE_DIR}/jail_b_db"
+
+  # Chụp manifest SHA256 toàn bộ /etc/wptt, /etc/wptt-user, /usr/bin/wptangtoc-user & canary DOM_SAFE TRƯỚC khi dựng Jail
+  local wptt_manifest_before="" wptt_user_manifest_before="" bin_user_hash_before="" safe_conf_hash_before=""
+  wptt_manifest_before="$(_snapshot_dir_manifest /etc/wptt)"
+  wptt_user_manifest_before="$(_snapshot_dir_manifest /etc/wptt-user)"
+  [[ -n "$wptt_manifest_before" ]]
+  [[ -n "$wptt_user_manifest_before" ]]
+  bin_user_hash_before="$(sha256sum /usr/bin/wptangtoc-user | awk '{print $1}')"
+  safe_conf_hash_before="$(sha256sum "/etc/wptt/vhost/.${DOM_SAFE}.conf" | awk '{print $1}')"
+  printf '%s\n' "$wptt_manifest_before" > "${STATE_DIR}/wptt_manifest_before"
+  printf '%s\n' "$wptt_user_manifest_before" > "${STATE_DIR}/wptt_user_manifest_before"
+  printf '%s' "$bin_user_hash_before" > "${STATE_DIR}/bin_user_hash_before"
+  printf '%s' "$safe_conf_hash_before" > "${STATE_DIR}/safe_conf_hash_before"
+
+  _enable_chroot_jail_real "$DOM_JAIL_A"
+  _enable_chroot_jail_real "$DOM_JAIL_B"
+
+  # Xác nhận bind mounts thật đang active trong /proc/mounts cho cả 2 Jail
+  grep -qF "/usr/local/lsws/${DOM_JAIL_A}/etc/wptt-user" /proc/mounts
+  grep -qF "/usr/local/lsws/${DOM_JAIL_A}/etc/.${DOM_JAIL_A}.conf" /proc/mounts
+  grep -qF "/usr/local/lsws/${DOM_JAIL_A}/usr/bin/wptangtoc-user" /proc/mounts
+  grep -qF "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt-user" /proc/mounts
+  grep -qF "/usr/local/lsws/${DOM_JAIL_B}/etc/.${DOM_JAIL_B}.conf" /proc/mounts
+  [[ -f "/usr/local/lsws/${DOM_JAIL_A}/.cron_spool" ]]
+  [[ -f "/usr/local/lsws/${DOM_JAIL_B}/.cron_spool" ]]
+  [[ -f /etc/cron.d/wptt-cron-jail-sync ]]
+  grep -qxF "#begin-WPTT_JAIL_${user_ja}" /etc/ssh/sshd_config
+  grep -qxF "#begin-WPTT_JAIL_${user_jb}" /etc/ssh/sshd_config
+
+  # Tạo cron thật trong .cron_spool của DOM_JAIL_A và sync sinh /etc/cron.d/wpttjail_*
+  printf '*/5 * * * * echo ok_rd_jail_a\n' > "/usr/local/lsws/${DOM_JAIL_A}/.cron_spool"
+  /bin/bash /etc/wptt/wptt-cron-jail-sync.sh >/dev/null 2>&1
+  local jail_a_cron="/etc/cron.d/wpttjail_${DOM_JAIL_A//./_}"
+  [[ -f "$jail_a_cron" ]]
+
+  # Chuyển hướng cả 2 site đang có Chroot Jail sang DOM_TARGET
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$REDIRECT_SCRIPT" "$DOM_JAIL_A" "$DOM_TARGET"
+  wptt_assert_status 0
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$REDIRECT_SCRIPT" "$DOM_JAIL_B" "$DOM_TARGET"
+  wptt_assert_status 0
+  _wait_ols_ready
+  _wait_http_code "$DOM_JAIL_A" "/" "301"
+  _wait_http_code "$DOM_JAIL_B" "/" "301"
+
+  # Phần A (Keep-Source với Jail): Gỡ chuyển hướng DOM_JAIL_B chọn '2' (giữ mã nguồn) -> phục hồi conf 640 root:wptangtoc-ols & HTTP 200
+  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false WPTT_RELOAD_SYNC=1 bash "$XOA_REDIRECT_SCRIPT" "$DOM_JAIL_B" <<< $'2\n'
+  wptt_assert_status 0
+  _wait_ols_ready
+  [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_JAIL_B}.conf" ]]
+  [[ -f "/etc/wptt/vhost/.${DOM_JAIL_B}.conf" ]]
+  [[ "$(stat -c '%U:%G' "/etc/wptt/vhost/.${DOM_JAIL_B}.conf")" == "root:wptangtoc-ols" ]]
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_JAIL_B}.conf" "640"
+  grep -qF "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt-user" /proc/mounts
+  _wait_http_code "$DOM_JAIL_B" "/" "200"
+  [[ "$(_curl_http_body "$DOM_JAIL_B" "/")" == *"JAIL_B_MARKER_76"* ]]
+
+  # Phần B (Delete-Website với Jail — Trường hợp 1): Đồng ý XÓA SẠCH DOM_JAIL_A khi xóa chuyển hướng
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_REDIRECT_SCRIPT" "$DOM_JAIL_A"
+  wptt_assert_status 0
+
+  # 1. CHỐT CHẶN SINH TỬ: /etc/wptt, /etc/wptt-user, /usr/bin/wptangtoc-user, canary & MariaDB còn nguyên 100%!
+  [[ "$(_snapshot_dir_manifest /etc/wptt)" == "$wptt_manifest_before" ]]
+  [[ "$(_snapshot_dir_manifest /etc/wptt-user)" == "$wptt_user_manifest_before" ]]
+  [[ "$(sha256sum /usr/bin/wptangtoc-user | awk '{print $1}')" == "$bin_user_hash_before" ]]
+  [[ "$(sha256sum "/etc/wptt/vhost/.${DOM_SAFE}.conf" | awk '{print $1}')" == "$safe_conf_hash_before" ]]
+  [[ "$(_mariadb_admin_query "SELECT 1;")" == "1" ]]
+
+  # 2. DOM_JAIL_A bị dọn sạch hoàn toàn (0 mount, không còn dir/conf/cron/user/DB/sshd block)
+  if awk -v p="/usr/local/lsws/${DOM_JAIL_A}/" 'index($2, p) == 1 {f=1; exit} END {exit !f}' /proc/mounts; then
+    printf '\n[LỖI MOUNT] Vẫn còn điểm mount sót lại của %s!\n' "$DOM_JAIL_A" >&3
+    return 1
+  fi
+  [[ ! -d "/usr/local/lsws/${DOM_JAIL_A}" ]]
+  [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_JAIL_A}.conf" ]]
+  [[ ! -f "/etc/wptt/vhost/.${DOM_JAIL_A}.conf" ]]
+  [[ ! -f "/etc/wptt/vhost_bk/.${DOM_JAIL_A}.conf" ]]
+  [[ ! -f "$jail_a_cron" ]]
+  run ! id -u "$user_ja"
+  run ! _db_exists "$db_ja"
+  run ! grep -qF "WPTT_JAIL_${user_ja}" /etc/ssh/sshd_config
+
+  # 3. CÔ LẬP JAIL ANH EM: DOM_JAIL_B vẫn giữ nguyên mount, group wptangtoc-ols, sshd block & HTTP 200
+  grep -qF "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt-user" /proc/mounts
+  grep -qxF "#begin-WPTT_JAIL_${user_jb}" /etc/ssh/sshd_config
+  id -nG "$user_jb" | grep -qw 'wptangtoc-ols'
+  [[ "$(stat -c '%U:%G' /etc/wptt-user)" == "root:wptangtoc-ols" ]]
+  _wait_ols_ready
+  _wait_http_code "$DOM_JAIL_B" "/" "200"
+  _wait_http_code "$DOM_SAFE" "/" "200"
+}
+
+@test "E2E 6 [CRITICAL: wptt_xoa_vhost_ao_chuyen_huong Direct + Bind-Mount /etc/wptt Defense]: Tháo dỡ trực tiếp Vhost chuyển hướng có Chroot Jail & bind mount host -> 0 xóa nhầm /etc/wptt hay dữ liệu host" {
+  [[ -f "/etc/wptt/vhost/.${DOM_JAIL_B}.conf" ]] || skip "Cần chạy E2E 5 trước"
+  _skip_if_partial_virt_no_mount
+
+  local user_jb="" db_jb="" pre_jail_members="" pre_spool_count=0
+  local wptt_manifest_before="" wptt_user_manifest_before="" bin_user_hash_before="" safe_conf_hash_before=""
+  user_jb="$(<"${STATE_DIR}/jail_b_user")"
+  db_jb="$(<"${STATE_DIR}/jail_b_db")"
+  pre_jail_members="$(<"${STATE_DIR}/pre_jail_members")"
+  pre_spool_count="$(<"${STATE_DIR}/pre_spool_count")"
+  wptt_manifest_before="$(<"${STATE_DIR}/wptt_manifest_before")"
+  wptt_user_manifest_before="$(<"${STATE_DIR}/wptt_user_manifest_before")"
+  bin_user_hash_before="$(<"${STATE_DIR}/bin_user_hash_before")"
+  safe_conf_hash_before="$(<"${STATE_DIR}/safe_conf_hash_before")"
+
+  # 1. Chuyển hướng DOM_JAIL_B (đang bật Chroot Jail thật) sang DOM_TARGET
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$REDIRECT_SCRIPT" "$DOM_JAIL_B" "$DOM_TARGET"
+  wptt_assert_status 0
+  _wait_ols_ready
+  [[ -f "/etc/wptt/chuyen-huong/.${DOM_JAIL_B}.conf" ]]
+
+  # 2. Gắn thêm 1 bind mount RW thật vào bên trong /usr/local/lsws/${DOM_JAIL_B}/ (giả lập thư mục host /etc/wptt bị bind vào Jail)
+  /bin/mkdir -p -- "$BIND_CANARY_HOST_DIR" "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt_host_bind"
+  printf 'DO_NOT_WIPE_ETC_WPTT_76\n' > "${BIND_CANARY_HOST_DIR}/etc_wptt_secret_76.txt"
+  mount --bind "$BIND_CANARY_HOST_DIR" "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt_host_bind"
+  grep -qF "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt_host_bind" /proc/mounts
+  grep -qF "/usr/local/lsws/${DOM_JAIL_B}/etc/wptt-user" /proc/mounts
+
+  # 3. Gỡ hồ sơ vhost_bk/vhost của DOM_JAIL_B để ÉP wptt-xoa-domain-chuyen-huong đi thẳng vào nhánh
+  #    TRƯỜNG HỢP 2 -> gọi trực tiếp hàm wptt_xoa_vhost_ao_chuyen_huong() trên website có Chroot Jail + bind mount!
+  /bin/rm -f -- "/etc/wptt/vhost_bk/.${DOM_JAIL_B}.conf" "/etc/wptt/vhost/.${DOM_JAIL_B}.conf"
+
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_REDIRECT_SCRIPT" "$DOM_JAIL_B"
+  wptt_assert_status 0
+  wptt_assert_rundone "Xóa Virtual Host chuyển hướng ${DOM_JAIL_B}"
+
+  # 4. CHỐT CHẶN SINH TỬ: /etc/wptt, /etc/wptt-user, /usr/bin/wptangtoc-user & dữ liệu host sau bind mount NGUYÊN VẸN 100%!
+  [[ "$(_snapshot_dir_manifest /etc/wptt)" == "$wptt_manifest_before" ]]
+  [[ "$(_snapshot_dir_manifest /etc/wptt-user)" == "$wptt_user_manifest_before" ]]
+  [[ "$(sha256sum /usr/bin/wptangtoc-user | awk '{print $1}')" == "$bin_user_hash_before" ]]
+  [[ "$(sha256sum "/etc/wptt/vhost/.${DOM_SAFE}.conf" | awk '{print $1}')" == "$safe_conf_hash_before" ]]
+  [[ -f "${BIND_CANARY_HOST_DIR}/etc_wptt_secret_76.txt" ]]
+  [[ "$(<"${BIND_CANARY_HOST_DIR}/etc_wptt_secret_76.txt")" == "DO_NOT_WIPE_ETC_WPTT_76" ]]
+  [[ "$(_mariadb_admin_query "SELECT 1;")" == "1" ]]
+
+  # 5. Toàn bộ tài nguyên của DOM_JAIL_B đã được wptt_xoa_vhost_ao_chuyen_huong tháo sạch (0 mount, 0 dir, 0 user, 0 sshd block)
+  if awk -v p="/usr/local/lsws/${DOM_JAIL_B}/" 'index($2, p) == 1 {f=1; exit} END {exit !f}' /proc/mounts; then
+    printf '\n[LỖI MOUNT] wptt_xoa_vhost_ao_chuyen_huong để sót mount của %s!\n' "$DOM_JAIL_B" >&3
+    return 1
+  fi
+  [[ ! -d "/usr/local/lsws/${DOM_JAIL_B}" ]]
+  [[ ! -d "/usr/local/lsws/conf/vhosts/${DOM_JAIL_B}" ]]
+  [[ ! -d "/etc/wptt-ssl-tu-ky/${DOM_JAIL_B}" ]]
+  [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_JAIL_B}.conf" ]]
+  run ! grep -qE "^[[:space:]]*virtualhost[[:space:]]+${DOM_JAIL_B//./\\.}[[:space:]]*\{" "$OLS_HTTPD_CONF"
+  run ! grep -qE "^[[:space:]]*map[[:space:]]+${DOM_JAIL_B//./\\.}[[:space:]]+" "$OLS_HTTPD_CONF"
+  run ! id -u "$user_jb"
+  run ! grep -qF "WPTT_JAIL_${user_jb}" /etc/ssh/sshd_config
+
+  # 6. Thu hồi toàn cục nhóm wptangtoc-ols, quyền 700 /etc/wptt-user & cron sync nếu VPS không có Jail nào trước test
+  if [[ -z "$pre_jail_members" ]]; then
+    run ! grep -q '^wptangtoc-ols:' /etc/group
+    [[ "$(stat -c '%U:%G' /etc/wptt-user)" == "root:root" ]]
+    wptt_assert_file_mode "/etc/wptt-user" "700"
+    [[ "$(stat -c '%U:%G' /usr/bin/wptangtoc-user)" == "root:root" ]]
+    wptt_assert_file_mode "/usr/bin/wptangtoc-user" "700"
+  else
+    grep -q '^wptangtoc-ols:' /etc/group
+  fi
+
+  if (( pre_spool_count == 0 )); then
+    [[ ! -f /etc/cron.d/wptt-cron-jail-sync ]]
+    [[ ! -f /etc/wptt/wptt-cron-jail-sync.sh ]]
+  else
+    [[ -f /etc/cron.d/wptt-cron-jail-sync ]]
+  fi
+
+  # Dọn sạch DB mồ côi của DOM_JAIL_B (do chủ động xóa .conf trước khi gọi nhánh Vhost ảo) & thư mục canary host
+  [[ -n "$db_jb" && "$db_jb" =~ ^[a-zA-Z0-9_]+$ ]] && _mariadb_admin_query "DROP DATABASE IF EXISTS \`${db_jb}\`;" >/dev/null 2>&1 || true
+  /bin/rm -rf -- "${BIND_CANARY_HOST_DIR:?}"
+
+  # 7. sshd_config hợp lệ & site canary DOM_SAFE vẫn HTTP 200
+  [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
+  run /usr/sbin/sshd -t
+  wptt_assert_status 0
+  _wait_ols_ready
+  _wait_http_code "$DOM_SAFE" "/" "200"
+  [[ "$(_curl_http_body "$DOM_SAFE" "/")" == *"Redirect Safe Canary 76"* ]]
+}
+
+@test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t, sshd -t pass, dịch vụ sống, quyền 600, 0 mount rác & 0 file tạm" {
   run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_status 0
+
+  [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
+  run /usr/sbin/sshd -t
   wptt_assert_status 0
 
   pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
@@ -489,6 +814,9 @@ setup() {
 
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
   [[ -f "/etc/wptt/vhost/.${DOM_SAFE}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_SAFE}.conf" "600"
+
+  # 0 điểm mount rác thuộc bất kỳ domain test nào
+  run ! grep -qE "/usr/local/lsws/(rd-jail-a-76|rd-jail-b-76|rd-virtual|rd-existing)\.test/" /proc/mounts
 
   shopt -s nullglob
   local leaked=(

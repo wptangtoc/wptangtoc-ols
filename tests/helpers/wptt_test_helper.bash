@@ -121,7 +121,12 @@ wptt_in_log_neu_loi() {
 # Assertion: kiểm tra exit status
 wptt_assert_status() {
   local expected="$1"
-  if [[ "${status:-}" -ne "$expected" ]]; then
+  if [[ -z "${status:-}" || ! "${status}" =~ ^[0-9]+$ ]]; then
+    printf '\n[LỖI TEST] Biến $status rỗng hoặc không phải số nguyên hợp lệ (nhận được: %s, kỳ vọng: %s)\n' "${status:-unset}" "$expected" >&3
+    printf -- '--- OUTPUT ---\n%s\n--------------\n' "${output:-}" >&3
+    return 1
+  fi
+  if [[ "${status}" -ne "$expected" ]]; then
     wptt_in_log_neu_loi "$expected"
     return 1
   fi
@@ -129,7 +134,11 @@ wptt_assert_status() {
 
 # Assertion: output phải chứa chuỗi con (fixed string, không bị bẫy regex)
 wptt_assert_output_contains() {
-  local needle="$1"
+  local needle="${1:-}"
+  if [[ -z "$needle" ]]; then
+    printf '\n[LỖI ASSERT] Chuỗi cần tìm truyền vào wptt_assert_output_contains không được rỗng!\n' >&3
+    return 1
+  fi
   if [[ "${output:-}" != *"$needle"* ]]; then
     printf '\n[LỖI ASSERT] Output KHÔNG chứa chuỗi kỳ vọng: %s\n' "$needle" >&3
     printf -- '--- OUTPUT THỰC TẾ ---\n%s\n----------------------\n' "${output:-}" >&3
@@ -186,7 +195,11 @@ _wptt_clean_ui_output() {
 
 # Assertion: tác vụ phải hoàn tất chuẩn qua _rundone
 wptt_assert_rundone() {
-  local task="$1"
+  local task="${1:-}"
+  if [[ -z "$task" ]]; then
+    printf '\n[LỖI ASSERT _rundone] Tên tác vụ truyền vào wptt_assert_rundone không được rỗng!\n' >&3
+    return 1
+  fi
   local raw="${2-${output:-}}"
   local clean line
   clean="$(_wptt_clean_ui_output "$raw")"
@@ -204,7 +217,11 @@ wptt_assert_rundone() {
 
 # Assertion: tác vụ phải báo lỗi chuẩn qua _runloi
 wptt_assert_runloi() {
-  local task="$1"
+  local task="${1:-}"
+  if [[ -z "$task" ]]; then
+    printf '\n[LỖI ASSERT _runloi] Tên tác vụ truyền vào wptt_assert_runloi không được rỗng!\n' >&3
+    return 1
+  fi
   local raw="${2-${output:-}}"
   local clean line
   clean="$(_wptt_clean_ui_output "$raw")"

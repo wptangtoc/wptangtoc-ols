@@ -19,6 +19,7 @@
 
 load 'helpers/wptt_test_helper'
 
+ORIG_CI="${CI:-false}"
 PTY_DRIVER=""
 CALLBACK_LIB="/etc/wptt/wptt-callback-menu-chon"
 PWN_MARKER="/tmp/wptt_cb_pwned_90"
@@ -669,43 +670,51 @@ PY
 # NHÓM 4: SUBMENU SEO FZF (00), CLI HINT (_wptt_wait_enter), FUZZ & ORPHAN
 # ==============================================================================
 
-@test "E2E-09 [Submenu SEO FZF 00 & Previewer]: Mở FZF trong menu con, tìm không dấu/typo, hủy ESC/HUP -> 0 rác /etc/wptt/tmp/wptt_sub_* & chống treo regex" {
+@test "E2E-09A [Submenu SEO FZF 00]: Mở FZF trong menu con, tìm không dấu/typo, hủy ESC/HUP -> 0 rác /etc/wptt/tmp/wptt_sub_*" {
+  if ! command -v fzf >/dev/null 2>&1; then
+    if [[ "${ORIG_CI:-false}" == "true" || "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+      printf '\n[LỖI CI] Thiếu nhị phân fzf trên môi trường CI!\n' >&3
+      return 1
+    fi
+    skip "Máy chủ chưa cài fzf (bỏ qua phần kiểm thử FZF tương tác)"
+  fi
+
   local marker="cb90_t09_${BATS_TEST_NUMBER}_$$"
 
   # 1. Mở `00` trong wptt-swap-main -> gõ từ khóa "zram" -> nhấn ESC hủy -> quay lại menu -> EOF
-  if command -v fzf >/dev/null 2>&1; then
-    run _pty --timeout 15 --unset-ci --cols 100 \
-      --step "WAIT:Gõ số hoặc bấm phím:6" \
-      --step "SENDLINE:00" \
-      --step "WAIT:Tìm kiếm trong Menu này:6" \
-      --step "SEND:zram" \
-      --step "SLEEP:0.35" \
-      --step 'SEND:\x1b' \
-      --step "WAIT:Gõ số hoặc bấm phím:6" \
-      --step "EOF" \
-      -- env "WPTT_CB_MARKER=${marker}" bash /etc/wptt/wptt-swap-main 1
+  run _pty --timeout 15 --unset-ci --cols 100 \
+    --step "WAIT:Gõ số hoặc bấm phím:6" \
+    --step "SENDLINE:00" \
+    --step "WAIT:Tìm kiếm trong Menu này:6" \
+    --step "SEND:zram" \
+    --step "SLEEP:0.35" \
+    --step 'SEND:\x1b' \
+    --step "WAIT:Gõ số hoặc bấm phím:6" \
+    --step "EOF" \
+    -- env "WPTT_CB_MARKER=${marker}" bash /etc/wptt/wptt-swap-main 1
 
-    _assert_not_timeout_or_loop "$status" "E2E-09A FZF ESC"
-    wptt_assert_status 0
-    _assert_no_bash_errors
-    _assert_no_sub_tmp_leaks
+  _assert_not_timeout_or_loop "$status" "E2E-09A FZF ESC"
+  wptt_assert_status 0
+  _assert_no_bash_errors
+  _assert_no_sub_tmp_leaks
 
-    # 2. Đứt SSH (SIGHUP) ngay khi FZF đang mở -> trap _wptt_on_exit vẫn phải dọn sạch /etc/wptt/tmp/wptt_sub_*!
-    run _pty --timeout 12 --unset-ci --cols 100 \
-      --step "WAIT:Gõ số hoặc bấm phím:6" \
-      --step "SENDLINE:00" \
-      --step "WAIT:Tìm kiếm trong Menu này:6" \
-      --step "SEND:swap" \
-      --step "SLEEP:0.2" \
-      --step "HUP" \
-      -- env "WPTT_CB_MARKER=${marker}" bash /etc/wptt/wptt-swap-main 1
+  # 2. Đứt SSH (SIGHUP) ngay khi FZF đang mở -> trap _wptt_on_exit vẫn phải dọn sạch /etc/wptt/tmp/wptt_sub_*!
+  run _pty --timeout 12 --unset-ci --cols 100 \
+    --step "WAIT:Gõ số hoặc bấm phím:6" \
+    --step "SENDLINE:00" \
+    --step "WAIT:Tìm kiếm trong Menu này:6" \
+    --step "SEND:swap" \
+    --step "SLEEP:0.2" \
+    --step "HUP" \
+    -- env "WPTT_CB_MARKER=${marker}" bash /etc/wptt/wptt-swap-main 1
 
-    _assert_not_timeout_or_loop "$status" "E2E-09B FZF SIGHUP"
-    _assert_no_leaked_procs "$marker" 2.0
-    _assert_no_sub_tmp_leaks
-  fi
+  _assert_not_timeout_or_loop "$status" "E2E-09B FZF SIGHUP"
+  _assert_no_leaked_procs "$marker" 2.0
+  _assert_no_sub_tmp_leaks
+}
 
-  # 3. Kiểm thử trực tiếp hàm wptt_sub_fzf_previewer với ký tự regex độc hại & dòng dài -> không bao giờ loop vô tận
+@test "E2E-09B [Submenu Previewer Regex Safety]: Hàm wptt_sub_fzf_previewer xử lý ký tự regex độc hại & dòng dài không treo" {
+  # Kiểm thử trực tiếp hàm wptt_sub_fzf_previewer với ký tự regex độc hại & dòng dài -> không bao giờ loop vô tận
   run timeout 6 bash -c '
     set +e
     options=("Demo")

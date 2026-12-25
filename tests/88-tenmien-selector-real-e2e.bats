@@ -673,63 +673,60 @@ teardown() {
   [[ -f "/etc/wptt/vhost/.${DOM_WP1}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
   # 1. Caller 1 (default): /etc/wptt/db/wptt-dung-luong-database -> chọn DOM_WP1 (mục 3) & hủy 0
-  if [[ -f /etc/wptt/db/wptt-dung-luong-database ]]; then
-    run _pty --unset-ci --timeout 15 \
-      --step "WAIT:\[0=Thoát\]:5" \
-      --step "SENDLINE:3" \
-      -- bash /etc/wptt/db/wptt-dung-luong-database
-    _assert_not_timeout_or_loop "$status" "wptt-dung-luong-database select DOM_WP1"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_contains "BÁO CÁO TỔNG QUAN DATABASE"
-    wptt_assert_output_contains "$DOM_WP1"
+  [[ -f /etc/wptt/db/wptt-dung-luong-database ]]
+  run _pty --unset-ci --timeout 15 \
+    --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:3" \
+    -- bash /etc/wptt/db/wptt-dung-luong-database
+  _assert_not_timeout_or_loop "$status" "wptt-dung-luong-database select DOM_WP1"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_contains "BÁO CÁO TỔNG QUAN DATABASE"
+  wptt_assert_output_contains "$DOM_WP1"
 
-    run _pty --unset-ci --timeout 10 \
-      --step "WAIT:\[0=Thoát\]:5" \
-      --step "SENDLINE:0" \
-      -- bash /etc/wptt/db/wptt-dung-luong-database
-    _assert_not_timeout_or_loop "$status" "wptt-dung-luong-database cancel 0"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "BÁO CÁO TỔNG QUAN DATABASE"
-  fi
+  run _pty --unset-ci --timeout 10 \
+    --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:0" \
+    -- bash /etc/wptt/db/wptt-dung-luong-database
+  _assert_not_timeout_or_loop "$status" "wptt-dung-luong-database cancel 0"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "BÁO CÁO TỔNG QUAN DATABASE"
 
   # 2. Caller 2 (--all): /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong -> chọn DOM_STATIC (mục 2) & hủy 0
-  if [[ -f /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong ]]; then
-    run _pty --unset-ci --timeout 15 \
-      --step "WAIT:\[0=Thoát\]:5" \
-      --step "SENDLINE:2" \
-      -- bash /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong
-    _assert_not_timeout_or_loop "$status" "wptt-kiem-tra-dung-luong select DOM_STATIC"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_contains "Dung lượng mã nguồn website ${DOM_STATIC}"
+  [[ -f /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong ]]
+  run _pty --unset-ci --timeout 15 \
+    --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:2" \
+    -- bash /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong
+  _assert_not_timeout_or_loop "$status" "wptt-kiem-tra-dung-luong select DOM_STATIC"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_contains "Dung lượng mã nguồn website ${DOM_STATIC}"
 
-    run _pty --unset-ci --timeout 10 \
-      --step "WAIT:\[0=Thoát\]:5" \
-      --step "SENDLINE:0" \
-      -- bash /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong
-    _assert_not_timeout_or_loop "$status" "wptt-kiem-tra-dung-luong cancel 0"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "Dung lượng mã nguồn website"
-  fi
+  run _pty --unset-ci --timeout 10 \
+    --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:0" \
+    -- bash /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong
+  _assert_not_timeout_or_loop "$status" "wptt-kiem-tra-dung-luong cancel 0"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "Dung lượng mã nguồn website"
 
   # 3. Caller 3 (--wp-all): /etc/wptt/cache/wptt-xoacache -> bấm 0 hủy, xác minh file canary cache trên DOM_WP1 nguyên vẹn 100%
-  if [[ -f /etc/wptt/cache/wptt-xoacache ]]; then
-    local canary_dir="/usr/local/lsws/${DOM_WP1}/luucache"
-    local canary_file="${canary_dir}/canary_keep_88.cache"
-    /bin/mkdir -p -- "$canary_dir"
-    printf 'CANARY_SAFE_88\n' > "$canary_file"
+  [[ -f /etc/wptt/cache/wptt-xoacache ]]
+  local canary_dir="/usr/local/lsws/${DOM_WP1}/luucache"
+  local canary_file="${canary_dir}/canary_keep_88.cache"
+  /bin/mkdir -p -- "$canary_dir"
+  printf 'CANARY_SAFE_88\n' > "$canary_file"
 
-    run _pty --unset-ci --timeout 10 \
-      --step "WAIT:\[0=Thoát\]:5" \
-      --step "SENDLINE:0" \
-      -- bash /etc/wptt/cache/wptt-xoacache
-    _assert_not_timeout_or_loop "$status" "wptt-xoacache cancel 0"
-    wptt_assert_status 0
-    _assert_no_bash_errors "$output"
-    [[ -f "$canary_file" ]]
-    grep -qxF "CANARY_SAFE_88" "$canary_file"
-  fi
+  run _pty --unset-ci --timeout 10 \
+    --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:0" \
+    -- bash /etc/wptt/cache/wptt-xoacache
+  _assert_not_timeout_or_loop "$status" "wptt-xoacache cancel 0"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  [[ -f "$canary_file" ]]
+  grep -qxF "CANARY_SAFE_88" "$canary_file"
 }

@@ -821,9 +821,8 @@ setup() {
   # BẮT BUỘC xác nhận nhánh upload thực sự đã chạy (tránh false-pass nếu rclone chưa từng được gọi)
   grep -q '^COPYTO ' "$RCLONE_TRACE"
   wptt_assert_runloi "File backup uploads Google Drive"
-  if [[ -f /var/log/wptangtoc-ols.log ]]; then
-    tail -n +"$((log_before + 1))" /var/log/wptangtoc-ols.log | grep -q "Auto Backup Upload"
-  fi
+  [[ -f /var/log/wptangtoc-ols.log ]]
+  tail -n +"$((log_before + 1))" /var/log/wptangtoc-ols.log | grep -q "Auto Backup Upload"
 
   # Cloud phải rỗng (upload thất bại)
   local cloud_cnt
@@ -968,19 +967,18 @@ setup() {
 
   # 2. Symlink Defense: đặt symlink evil.tar.zst -> /etc/wptt/.wptt.conf (cũ nhất) trong thư mục backup
   local conf_sha_before=""
-  if [[ -f /etc/wptt/.wptt.conf ]]; then
-    conf_sha_before="$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')"
-    ln -sf /etc/wptt/.wptt.conf "$dir_a/evil.tar.zst"
-    touch -h -d "2025-01-01 00:00:00" "$dir_a/evil.tar.zst"
+  [[ -f /etc/wptt/.wptt.conf ]]
+  conf_sha_before="$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')"
+  ln -sf /etc/wptt/.wptt.conf "$dir_a/evil.tar.zst"
+  touch -h -d "2025-01-01 00:00:00" "$dir_a/evil.tar.zst"
 
-    # Giữ 2 bản mới nhất (new_a + old_a) -> chỉ gỡ symlink evil.tar.zst, tuyệt đối không làm hỏng file đích .wptt.conf
-    run bash "$RUN_DEL_LOCAL_SCRIPT" "$DOM_A" 2
-    wptt_assert_status 0
-    [[ ! -L "$dir_a/evil.tar.zst" ]]
-    [[ -f /etc/wptt/.wptt.conf ]]
-    [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_sha_before" ]]
-    [[ -f "$dir_a/old_a.tar.zst" && -f "$dir_a/new_a.tar.zst" ]]
-  fi
+  # Giữ 2 bản mới nhất (new_a + old_a) -> chỉ gỡ symlink evil.tar.zst, tuyệt đối không làm hỏng file đích .wptt.conf
+  run bash "$RUN_DEL_LOCAL_SCRIPT" "$DOM_A" 2
+  wptt_assert_status 0
+  [[ ! -L "$dir_a/evil.tar.zst" ]]
+  [[ -f /etc/wptt/.wptt.conf ]]
+  [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_sha_before" ]]
+  [[ -f "$dir_a/old_a.tar.zst" && -f "$dir_a/new_a.tar.zst" ]]
 
   # 3. Priority Override: DOM_A có cron riêng -> chế độ "Tất cả website" giữ 1 bản phải bỏ qua DOM_A và chỉ cắt DOM_B
   : >"/etc/cron.d/delete${DOM_A}.cron"
