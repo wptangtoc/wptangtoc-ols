@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: đổi Website_chinh/.wptt.conf, mount --bind, chattr +i, dừng wptt-htaccess & reload lsws
 # ==============================================================================
 # E2E Real Test: Xóa Website Toàn Diện (wptt-xoa-website) & Chống Xóa Nhầm Root
 # ==============================================================================

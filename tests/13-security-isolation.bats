@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa user Linux cố định & ghi trực tiếp /etc/wptt/vhost/*
 
 set -u
 

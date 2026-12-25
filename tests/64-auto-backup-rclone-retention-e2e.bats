@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: ghi đè /usr/local/bin/rclone & rclone.conf, sửa /etc/cron.d/*, restart cron & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Auto Backup Website + Rclone Cloud Backup + Auto Delete Local & Cloud Backup

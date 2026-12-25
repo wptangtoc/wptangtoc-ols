@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: xóa/tạo drop-in systemd cho 12 daemon, daemon-reload & ghi probe vào domain chính
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: OOM Score Protection (Zero-Mock Live VPS)
 # ==============================================================================

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: bật/tắt WPTT_TRASH_ENABLE trong .wptt.conf, sửa /etc/cron.d/*, xóa sạch .wptt_trash & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Xóa Website Đa Site + Thùng Rác Ảo (Soft Delete, Restore, Cron Expiry & Permanent Delete)

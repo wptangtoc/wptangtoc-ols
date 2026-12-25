@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa vhost thật, reload/restart lsws & STATE_DIR cố định
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: QUIC / HTTP/3 Protocol (Zero-Mock Live VPS)
 # ==============================================================================

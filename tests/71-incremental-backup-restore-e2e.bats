@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: chạm .wptt.conf & rclone.conf, tạo vhost WP, backup tất cả website & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Sao lưu & Khôi phục Lũy tiến từng phần (Incremental Core + Monthly Uploads + DB)

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa httpd_config.conf, đổi/xóa user Linux, phụ thuộc index vhost & reload lsws
 # ==============================================================================
 # E2E Real Test: Multi-Site Domain Lifecycle (Lock/Unlock, Alias, Change User)
 # ==============================================================================

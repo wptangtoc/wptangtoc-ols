@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: chạy wptt-setup-nftables, mở/đóng port, sửa /etc/nftables.conf & nạp ruleset
 # ==============================================================================
 # WPTangToc OLS - Nftables Firewall End-to-End Security & Operations Suite
 # ==============================================================================

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: xóa/ghi đè toàn cây /etc/wptt/*, /usr/bin/wptt*, core-functions & .wptt.conf
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: Switch Branch & Self-Healing (wptt-update2)
 # ==============================================================================

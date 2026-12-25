@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: cài Root CA, ghi shim /root/.local/bin, sửa crontab/systemd/vhost & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Cài đặt SSL Let's Encrypt miễn phí (ssl/wptt-caissl)

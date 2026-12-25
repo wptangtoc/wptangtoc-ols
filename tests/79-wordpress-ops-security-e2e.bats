@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa 2 site WP, ghi /etc/cron.d/*, đọc index vhost toàn cục & reload lsws
 # ==============================================================================
 # E2E Real Test: WordPress Operations & Security Lifecycle
 # ==============================================================================

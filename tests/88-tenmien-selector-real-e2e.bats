@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: stash toàn bộ /etc/wptt/vhost/.*.conf, cấy file vào vhost/, tạo 4 site & reload lsws
 # ==============================================================================
 # E2E Real Test: /etc/wptt/tenmien (Unified Domain Selector - Live VPS PTY)
 # ==============================================================================

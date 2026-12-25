@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: đổi PHP toàn server, cài/gỡ gói lsphp*/ext, sửa php.ini & reload lsws
 # ==============================================================================
 # WPTangToc OLS - PHP Engine Live E2E Test Suite
 # ==============================================================================

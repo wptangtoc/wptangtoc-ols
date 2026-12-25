@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa /etc/hosts, tạo vhost WP, reload lsws & xả cache
 # ==============================================================================
 # E2E Real Test: Preload Cache (wptt-preload-cache2) — Sitemap & Spider Crawl
 # ==============================================================================

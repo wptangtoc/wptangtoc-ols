@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: xóa/phá/sửa mariadb.service.d/jemalloc.conf, daemon-reload & restart mariadb
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: MariaDB jemalloc (Zero-Mock Live VPS)
 # ==============================================================================

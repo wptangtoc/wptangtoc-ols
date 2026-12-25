@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: cài Root CA, ghi shim /root/.local/bin, sửa /etc/wptt/ssl/*, crontab/timer & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Gia hạn SSL Tự động & Thủ công cho cả 4 hệ chứng chỉ ACME:

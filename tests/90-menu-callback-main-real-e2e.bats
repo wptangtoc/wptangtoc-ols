@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: ghi đè tạm /usr/bin/wptangtoc & /etc/wptt/*-main, xóa/assert glob /etc/wptt/tmp/wptt_sub_*
 # ==============================================================================
 # E2E Real Test: Toàn bộ *-main & Engine /etc/wptt/wptt-callback-menu-chon
 # ==============================================================================

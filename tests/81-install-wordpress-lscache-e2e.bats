@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa 2 site WP + plugin LSCache, reload lsws & kiểm tra leak tmp toàn cục
 # ==============================================================================
 # E2E Real Test: Auto-Install WordPress & LiteSpeed Cache HIT Verification
 # ==============================================================================

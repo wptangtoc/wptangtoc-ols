@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa OS CA trust, shim /root/.local/bin, crontab/timer, vhost & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   SSL Trả phí / ZeroSSL / Google Trust Services (GTS) & Xóa SSL Trả phí

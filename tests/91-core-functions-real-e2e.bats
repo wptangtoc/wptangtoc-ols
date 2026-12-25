@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: chủ động systemctl stop mariadb/lsws & bắn bão wptt_smart_reload_lsws
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: Core Functions (Zero-Mock Live VM)
 # ==============================================================================

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: phá/tái tạo httpd_config.conf & sshd_config, dừng/bật wptt-htaccess & restart lsws
 # ==============================================================================
 # WPTangToc OLS - Factory Reset OpenLiteSpeed (wptt-reset) Real E2E Test Suite
 # ==============================================================================

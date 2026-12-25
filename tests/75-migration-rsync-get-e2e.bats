@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: quét/xóa file trên mọi webroot /usr/local/lsws/*/html, tạo vhost & reload lsws
 # ==============================================================================
 # E2E Real Test: Website Migration via Get-Rsync (chuyen-web/get-rsync-move)
 # ==============================================================================

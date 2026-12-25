@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: ghi đè tạm /usr/bin/wptangtoc* & /etc/wptt/*-main, stash toàn bộ vhost & reload lsws
 # ==============================================================================
 # E2E Real Test: Interactive Menu PTY (Admin Panel & Non-Root User Panel)
 # ==============================================================================

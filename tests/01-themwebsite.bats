@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa 2 vhost thật (httpd_config.conf, DB, user) & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Integration Tests: Thêm Website & SSL Tự Ký (Tier 2 Live VPS)
 # ==============================================================================

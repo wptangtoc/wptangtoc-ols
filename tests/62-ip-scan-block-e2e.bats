@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa httpd_config.conf, tạo fake vhost, dùng chattr +i/-i & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Anti IP-Scan (ip-scan-block) Real E2E Security & Ops Suite
 # ==============================================================================

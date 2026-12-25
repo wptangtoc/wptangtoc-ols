@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa httpd_config.conf, /etc/wptt/{vhost,chuyen-huong}/*, tạo vhost & reload lsws
 # ==============================================================================
 # E2E Real Test: Redirect Vhost Lifecycle (wptt-chuyen-huong & xoa-chuyen-huong)
 # ==============================================================================

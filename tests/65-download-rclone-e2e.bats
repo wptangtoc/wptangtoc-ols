@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: ghi đè /usr/local/bin/rclone & rclone.conf, tạo vhost thật & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Download Backup từ Lưu trữ Cloud (backup-restore/wptt-download-rclone)

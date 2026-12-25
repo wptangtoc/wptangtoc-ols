@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: chaos test dừng/pkill -9 lsws, mariadb, object cache & memcached
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: Monit Auto-Healing (Zero-Mock Live VPS)
 # ==============================================================================

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa 3 vhost, reload lsws & xả LSCache/OPcache toàn server
 # ==============================================================================
 # E2E Real Test: Multi-Site Cache Purge (cache/wptt-xoacache)
 # ==============================================================================

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/nhân bản/xóa vhost thật (httpd_config.conf, DB, user) & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Nhân bản (Clone) Website WordPress Đa Site & Cô lập Hoàn toàn

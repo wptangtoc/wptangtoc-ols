@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa sshd_config/.wptt.conf/nftables, mount --bind sshd & restart sshd
 
 # ==============================================================================
 # WPTangToc OLS - Kiểm thử wptt-ssh-port (Hỗ trợ Nftables Set & Hoàn nguyên toàn diện)

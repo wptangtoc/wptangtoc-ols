@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: stop/start/restart wptt-htaccess.service, sửa /etc/wptt/*, sync --all & reload lsws
 # ==============================================================================
 # E2E Real Test: wptt-htaccess-sync (Trình biên dịch .htaccess -> Native OLS Vhost)
 # ==============================================================================

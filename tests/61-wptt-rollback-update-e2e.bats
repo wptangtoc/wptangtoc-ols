@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: ghi đè /etc/wptt/*, .wptt.conf, /usr/bin/wptt* & di chuyển wptt-backup-system
 # ==============================================================================
 # WPTangToc OLS - System Rollback (wptt-rollback-update-wptangtoc) Real E2E Suite
 # ==============================================================================

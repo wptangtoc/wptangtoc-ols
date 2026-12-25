@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: dừng mariadb + cấy tc.log 0-byte, sửa server.cnf, tạo vhost & restart mariadb/lsws
 # ==============================================================================
 # WPTangToc OLS - MariaDB Rescue & Lifecycle Live E2E Test Suite
 # ==============================================================================

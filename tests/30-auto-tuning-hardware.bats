@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: chạy wptt-auto-tune sửa config OLS/MariaDB/PHP/sysctl & restart lsws/mariadb
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: Hardware Auto-Tuning (Zero-Mock Live VPS)
 # ==============================================================================

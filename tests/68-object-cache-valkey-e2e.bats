@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: cài/gỡ Valkey & pecl-redis, sửa .wptt.conf/systemd, FLUSHALL & restart valkey/lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Valkey Object Cache + WordPress Multi-Site Isolation & Lifecycle

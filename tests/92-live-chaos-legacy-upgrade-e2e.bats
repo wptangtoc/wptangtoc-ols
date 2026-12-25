@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: mount tmpfs ENOSPC lên /etc/wptt/tmp, ghi đè .wptt.conf, tạm move rclone.conf & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Live Chaos & Legacy Upgrade E2E Suite (Tier 2 - Zero-Mock)
 # ==============================================================================

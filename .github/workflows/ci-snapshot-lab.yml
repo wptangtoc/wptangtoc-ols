@@ -1,0 +1,255 @@
+name: WPTangToc OLS KVM Snapshot Lab (AlmaLinux 9)
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Ép dựng lại Golden Snapshot mới (bỏ qua snapshot đã lưu trên GHCR)"
+        required: false
+        default: false
+        type: boolean
+      shard_count:
+        description: "Số shard BATS song song chạy từ Golden Snapshot"
+        required: false
+        default: "3"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+
+concurrency:
+  group: wptt-kvm-snapshot-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ============================================================
+  # JOB 1: KIỂM TRA / DỰNG GOLDEN SNAPSHOT ALMA9 (LƯU TRÊN GHCR)
+  # ============================================================
+  ensure-golden-alma9:
+    name: Golden Snapshot AlmaLinux 9 (Check / Build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+      cache_hit: ${{ steps.check.outputs.cache_hit }}
+      shards_json: ${{ steps.meta.outputs.shards_json }}
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: 🏷️ Tính khóa Snapshot (Hash Installer + Tuần ISO)
+        id: meta
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          REPO_LOWER="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          INST_HASH="$(sha256sum ./wptangtoc-ols-almalinux-9 | awk '{print substr($1, 1, 12)}')"
+          ISO_WEEK="$(date -u +%G-w%V)"
+          IMAGE_REF="ghcr.io/${REPO_LOWER}/ci-golden:alma9-x86_64-${INST_HASH}-${ISO_WEEK}"
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+
+          N="${{ inputs.shard_count || '3' }}"
+          SHARDS_JSON="$(python3 -c "import json,sys; n=int(sys.argv[1]); print(json.dumps([{'idx':i,'total':n} for i in range(1,n+1)]))" "$N")"
+          echo "shards_json=${SHARDS_JSON}" >> "$GITHUB_OUTPUT"
+          echo "🔑 Golden Snapshot Ref: ${IMAGE_REF} | Shards: ${N}"
+
+      - name: 🔐 Đăng nhập GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: 🔍 Kiểm tra Golden Snapshot đã tồn tại trên GHCR chưa
+        id: check
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "${{ inputs.force_rebuild }}" == "true" ]]; then
+            echo "🔁 Bắt buộc dựng lại Golden Snapshot (force_rebuild=true)."
+            echo "cache_hit=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if docker manifest inspect "${{ steps.meta.outputs.image_ref }}" >/dev/null 2>&1; then
+            echo "⚡ CACHE HIT! Đã có sẵn Golden Snapshot trên GHCR -> bỏ qua bước cài đặt 10 phút."
+            echo "cache_hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "🏗️ CACHE MISS -> sẽ dựng mới Golden Snapshot AlmaLinux 9 và đẩy lên GHCR."
+            echo "cache_hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: ⚙️ Cài đặt QEMU/KVM & Cloud-Init (chỉ khi Cache Miss)
+        if: steps.check.outputs.cache_hit != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils zstd e2fsprogs
+
+      - name: 🏗️ Dựng Golden Snapshot AlmaLinux 9 bằng KVM
+        if: steps.check.outputs.cache_hit != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./tests/ci-kvm-snapshot.sh
+          bash ./tests/ci-kvm-snapshot.sh build-golden \
+            --golden ./golden-alma9-x86_64.qcow2.zst \
+            --workspace "$GITHUB_WORKSPACE" \
+            --cpus 4 \
+            --mem 8192
+
+      - name: 📤 Đóng gói & Đẩy Golden Snapshot lên GHCR
+        if: steps.check.outputs.cache_hit != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          STAGE_DIR="/tmp/golden-oci"
+          rm -rf "$STAGE_DIR" && mkdir -p "$STAGE_DIR"
+          mv ./golden-alma9-x86_64.qcow2.zst "${STAGE_DIR}/golden.qcow2.zst"
+          cat >"${STAGE_DIR}/Dockerfile" <<'EOF'
+          FROM scratch
+          COPY golden.qcow2.zst /golden.qcow2.zst
+          CMD ["/bin/true"]
+          EOF
+          docker build -t "${{ steps.meta.outputs.image_ref }}" "$STAGE_DIR"
+          docker push "${{ steps.meta.outputs.image_ref }}"
+          rm -rf "$STAGE_DIR"
+
+      - name: 📊 Ghi tóm tắt trạng thái Snapshot
+        shell: bash
+        run: |
+          {
+            printf '### 📸 Golden KVM Snapshot (AlmaLinux 9 x86_64)\n\n'
+            printf -- '- Image: `%s`\n' "${{ steps.meta.outputs.image_ref }}"
+            printf -- '- Trạng thái: **%s**\n' "$([[ "${{ steps.check.outputs.cache_hit }}" == "true" ]] && echo '⚡ CACHE HIT (Bỏ qua bước cài OS)' || echo '🏗️ BUILT & PUSHED')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # JOB 2: RESTORE SNAPSHOT & CHẠY BATS TIER 2 SONG SONG
+  # ============================================================
+  test-almalinux-snapshot:
+    name: Snapshot BATS Alma9 (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
+    needs: [ensure-golden-alma9]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.ensure-golden-alma9.outputs.shards_json) }}
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Cài đặt QEMU/KVM & Zstd
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils zstd e2fsprogs
+
+      - name: ⚡ Kéo Golden Snapshot từ GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ needs.ensure-golden-alma9.outputs.image_ref }}
+        run: |
+          set -Eeuo pipefail
+          t0=$SECONDS
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull --quiet "$IMAGE_REF"
+          cid="$(docker create "$IMAGE_REF")"
+          docker cp "${cid}:/golden.qcow2.zst" ./golden-alma9-x86_64.qcow2.zst
+          docker rm -f "$cid" >/dev/null
+          docker rmi -f "$IMAGE_REF" >/dev/null 2>&1 || true
+          ls -lh ./golden-alma9-x86_64.qcow2.zst
+          printf '✅ Kéo & trích xuất Golden Snapshot xong trong %ds.\n' "$((SECONDS - t0))"
+
+      - name: 🧪 Boot KVM CoW & Chạy BATS Tier 2 (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./tests/ci-kvm-snapshot.sh ./tests/ci-run-tier2-bats.sh
+          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          bash ./tests/ci-kvm-snapshot.sh run-tests \
+            --golden ./golden-alma9-x86_64.qcow2.zst \
+            --workspace "$GITHUB_WORKSPACE" \
+            --shard "${{ matrix.shard.idx }}/${{ matrix.shard.total }}" \
+            --jobs 1 \
+            --tag "$TAG" \
+            --label "AlmaLinux 9 Snapshot (Shard ${{ matrix.shard.idx }}/${{ matrix.shard.total }})"
+
+      - name: 🔐 Redact thông tin nhạy cảm trong log
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          shopt -s nullglob
+          for LOG in "./bats-test-${TAG}.log" "./bats-test-${TAG}.summary.md" "./diagnostics-${TAG}.log"; do
+            [[ -f "$LOG" ]] || continue
+            sed -i -E \
+              -e 's/(password|passwd|pwd|secret|token|api_key|apikey)[=:][[:space:]]*"?([^"[:space:]]+)"?/\1=[REDACTED]/gi' \
+              -e "s/(IDENTIFIED BY)[[:space:]]+'[^']+'/\1 '[REDACTED]'/gi" \
+              -e 's/(^|[[:space:]])(-p|--password=)[^[:space:]]+/\1\2[REDACTED]/g' \
+              -e 's/(WebAdmin user\/password is )[^[:space:]]+/\1[REDACTED]/g' \
+              -e 's#(mysql|https?|ftp)://[^:]+:[^@]+@#\1://[REDACTED]@#gi' \
+              -e 's/U2FsdGVkX1[A-Za-z0-9+\/=]+/[REDACTED]/g' \
+              -e 's/bot[0-9]{6,}:[A-Za-z0-9_-]{20,}/bot[REDACTED]/g' \
+              "$LOG" 2>/dev/null || true
+          done
+
+      - name: 📊 Xuất bảng tổng kết BATS lên Step Summary
+        if: always()
+        shell: bash
+        run: |
+          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          sfile="./bats-test-${TAG}.summary.md"
+          if [[ -s "$sfile" ]]; then
+            cat "$sfile" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 🖨️ In Chẩn đoán Trọng tâm nếu thất bại
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          TAG="alma9-snap-s${{ matrix.shard.idx }}"
+          if [[ -s "./bats-test-${TAG}.log" ]]; then
+            echo "❌ Các bài kiểm thử BATS thất bại (not ok):"
+            grep -n -C 3 '^not ok' "./bats-test-${TAG}.log" || true
+          fi
+          echo "::group::🩺 Chẩn đoán trạng thái dịch vụ (diagnostics-${TAG}.log)"
+          cat "./diagnostics-${TAG}.log" 2>/dev/null || true
+          echo "::endgroup::"
+
+      - name: 📤 Upload Artifacts (Logs Snapshot AlmaLinux 9)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-alma9-snapshot-s${{ matrix.shard.idx }}
+          path: |
+            bats-test-alma9-snap-s*.log
+            diagnostics-alma9-snap-s*.log
+          if-no-files-found: ignore
+          retention-days: 7
+

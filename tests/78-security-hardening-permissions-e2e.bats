@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: dừng/bật wptt-htaccess, sửa httpd_config.conf, tạo/xóa 3 vhost & reload lsws
 # ==============================================================================
 # E2E Real Test: Security Hardening, Permissions, Uploads Whitelist, 8G FW & Lockdown
 # ==============================================================================

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa toàn bộ /etc/cron.d/delete-cache-page-*, reload cron/lsws & dọn cache toàn server
 # ==============================================================================
 # E2E Real Test: Page Cache HTML Size Limit & Auto-Purge
 # ==============================================================================

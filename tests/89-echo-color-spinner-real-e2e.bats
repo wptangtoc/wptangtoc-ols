@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: dùng đường dẫn PWN_MARKER cố định trong /tmp & ghi/slice log chung /var/log/wptangtoc-ols.log
 # ==============================================================================
 # E2E Real Test: /etc/wptt/echo-color (_runing / _rundone / _runloi & Spinner)
 # ==============================================================================

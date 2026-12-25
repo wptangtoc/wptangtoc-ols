@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa .wptt.conf, tạm move rclone.conf, backup tất cả website & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Sao lưu & Khôi phục Toàn diện Đa Website (ZIP / TAR.GZ / TAR.ZST + SQL / GZ / ZST)

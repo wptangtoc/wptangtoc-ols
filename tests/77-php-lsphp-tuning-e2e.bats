@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa php.ini toàn cục, pkill lsphp, tạo/xóa vhost & reload lsws
 # ==============================================================================
 # E2E Real Test: Multi-Site PHP/LSPHP Version Switch & php.ini Tuning / Recovery
 # ==============================================================================

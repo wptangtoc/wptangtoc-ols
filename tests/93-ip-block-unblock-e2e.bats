@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa /etc/nftables.conf & kernel firewall sets (ban/unban-all)
 # ==============================================================================
 # WPTangToc OLS - User IP Block & Unblock E2E Test Suite
 # ==============================================================================

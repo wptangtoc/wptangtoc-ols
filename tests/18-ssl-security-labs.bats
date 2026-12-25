@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: parallel
 # ==============================================================================
 # WPTangToc OLS - Tier 2 Real E2E Tests: TLS/SSL Security Labs (Zero-Mock Live VPS)
 # ==============================================================================

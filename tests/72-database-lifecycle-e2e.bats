@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: phụ thuộc menu index toàn cục vhost/DB, chạm .wptt.conf/rclone.conf & reload lsws
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite:
 #   Quản trị Database Độc lập (Backup/Import DB, Đổi mật khẩu + Auto-Sync, Wipe, Add/Delete Orphan & Primary DB)

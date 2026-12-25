@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: tạo/xóa 3 vhost, restart/reload lsws, kill lsphp & xả OPcache toàn server
 # ==============================================================================
 # WPTangToc OLS - Real End-to-End Test Suite: Clear PHP OPcache (Zero-Downtime)
 # ==============================================================================

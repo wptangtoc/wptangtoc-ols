@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# wptt-ci: serial  # lý do: sửa httpd_config.conf/my.cnf/cron, restart mariadb, reload lsws & truncate log toàn server
 # ==============================================================================
 # E2E Real Test: Logs Management Suite (wptt-logs-main)
 # ==============================================================================
