@@ -1,24 +1,29 @@
 #!/bin/bash
 # Ghi chú cơ bản:
-# - Ảo hóa 1 phần (LXC, LXD, OpenVZ, Docker) dùng chung kernel với host và thường bị chặn
-#   quyền mount trong Linux Namespace (CAP_SYS_ADMIN / AppArmor).
+# - Ảo hóa 1 phần / Container (LXC, LXD Container, Incus Container, OpenVZ, Docker, Podman)
+#   dùng chung kernel với host và thường bị chặn quyền mount trong Linux Namespace
+#   (CAP_SYS_ADMIN / AppArmor).
+# - Ngược lại, LXD/Incus VM chạy KVM (--vm) là ảo hóa toàn phần có kernel độc lập:
+#   dù tiến trình lxd-agent/incus-agent vẫn tạo socket /dev/lxd/sock hoặc /dev/incus/sock,
+#   môi trường này KHÔNG phải container nên phải GIỮ NGUYÊN namespace và workerVault.
 # - OpenLiteSpeed có 2 tính năng dùng mount namespace ở 2 tầng khác nhau:
-#     1) namespace   (tầng PHP/CGI): 0 = Not Set (tắt), 1 = Off (tắt), 2 = On (bật) -> bật trên LXC dễ gây lỗi 503.
-#     2) workerVault (tầng Worker, từ OLS 1.9.6): 0 = tắt, 1 = bật -> bật trên LXC dễ làm worker lỗi khởi động.
+#     1) namespace   (tầng PHP/CGI): 0 = Not Set (tắt), 1 = Off (tắt), 2 = On (bật) -> bật trên container dễ gây lỗi 503.
+#     2) workerVault (tầng Worker, từ OLS 1.9.6): 0 = tắt, 1 = bật -> bật trên container dễ làm worker lỗi khởi động.
 # - Riêng workerUser lswrkr dùng setuid/setgid chuẩn Linux nên vẫn giữ nguyên trên mọi loại ảo hóa.
-# Tắt namespace và workerVault của OpenLiteSpeed trên ảo hóa 1 phần (LXC, LXD, Incus, OpenVZ, Docker).
-# Không dùng trap và không bật set -e toàn cục để an toàn cả khi source lẫn khi chạy trực tiếp.
-# tương thích fix lỗi: al8 namespace + workerVault Dọn symlink rác crypto-policies, tránh báo lỗi [ERROR] [3775] [Worker vault] line 40: special file, directory symlink or nested filesystem '/etc/crypto-policies/back-ends/.config' note: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.8_release_notes/bug-fixes
+# - Không dùng trap và không bật set -e toàn cục để an toàn cả khi source với WPTT_LIB_ONLY=1 lẫn khi chạy trực tiếp.
+# - Tương thích fix lỗi AL8 namespace + workerVault: dọn symlink rác crypto-policies tránh báo lỗi
+#   [ERROR] [Worker vault] special file, directory symlink or nested filesystem '/etc/crypto-policies/back-ends/.config'
+#   (tham chiếu: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/8.8_release_notes/bug-fixes).
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   set -uo pipefail
 fi
 
-
-#fix lỗi trên al8, lỗi này al9 và 10 đã fix sẵn rồi tương thích namespace + workerVault
-#phải viết hàm như thế này để tình huống: người dùng họ dùng AlmaLinux 8 có dùng Leapp để upgrade os thì bug vẫn còn vẫn có sót
+# Dọn symlink rác trên AlmaLinux/RHEL 8 cũ (hoạt động trên cả KVM/Dedicated lẫn Container)
+# nhằm tương thích với namespace + workerVault kể cả sau khi nâng cấp OS bằng Leapp.
 wptt_fix_crypto_policies_symlink() {
-  local target="/etc/crypto-policies/back-ends/.config"
+  local target="${WPTT_CRYPTO_POLICIES_LINK:-/etc/crypto-policies/back-ends/.config}"
+  local allowed_prefix="${WPTT_CRYPTO_POLICIES_PREFIX:-/usr/share/crypto-policies/}"
   local readlink_bin unlink_bin link_dest
 
   # Chỉ xử lý khi tồn tại đúng symlink trỏ tới thư mục (thoát ngay 0 subshell trên máy sạch/Ubuntu)
@@ -30,7 +35,7 @@ wptt_fix_crypto_policies_symlink() {
 
   link_dest="$("$readlink_bin" -- "$target" 2>/dev/null || true)"
   case "$link_dest" in
-    /usr/share/crypto-policies/*)
+    "${allowed_prefix}"*)
       if ! "$unlink_bin" -- "$target"; then
         printf '[ERROR] Không thể gỡ symlink lỗi: %s\n' "$target" >&2
         return 1
@@ -41,26 +46,73 @@ wptt_fix_crypto_policies_symlink() {
   return 0
 }
 
+# Predicate: trả về 0 nếu máy đang chạy trên máy ảo phần cứng (KVM/QEMU VM)
+wptt_is_hw_vm() {
+  local dmi_vendor_file="${WPTT_DMI_SYS_VENDOR:-/sys/class/dmi/id/sys_vendor}"
+  local vendor=""
+
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    if systemd-detect-virt --vm --quiet 2>/dev/null; then
+      return 0
+    fi
+  fi
+
+  if [[ -r "$dmi_vendor_file" ]]; then
+    IFS= read -r vendor < "$dmi_vendor_file" 2>/dev/null || vendor=""
+    case "${vendor,,}" in
+      *qemu* | *kvm*) return 0 ;;
+    esac
+  fi
+
+  return 1
+}
+
+# Predicate: trả về 0 nếu môi trường là ảo hóa 1 phần (Container) hoặc CI; trả về 1 trên Bare-metal / KVM VM (kể cả LXD/Incus --vm)
 wptt_is_partial_virt() {
   local virt_type="unknown"
+  local beancounters="${WPTT_PROC_USER_BEANCOUNTERS:-/proc/user_beancounters}"
+  local dockerenv="${WPTT_DOCKERENV_FILE:-/.dockerenv}"
+  local containerenv="${WPTT_CONTAINERENV_FILE:-/run/.containerenv}"
+  local proc_vz="${WPTT_PROC_VZ_DIR:-/proc/vz}"
+  local proc_bc="${WPTT_PROC_BC_DIR:-/proc/bc}"
+  local cgroup_file="${WPTT_PROC_1_CGROUP:-/proc/1/cgroup}"
+  local lxd_sock="${WPTT_DEV_LXD_SOCK:-/dev/lxd/sock}"
+  local incus_sock="${WPTT_DEV_INCUS_SOCK:-/dev/incus/sock}"
 
   if command -v systemd-detect-virt >/dev/null 2>&1; then
     systemd-detect-virt --container --quiet 2>/dev/null && return 0
     virt_type="$(systemd-detect-virt 2>/dev/null || printf 'unknown')"
     case "$virt_type" in
-      lxc|lxc-libvirt|lxd|incus|openvz|docker|podman|systemd-nspawn|wsl) return 0 ;;
+      lxc | lxc-libvirt | lxd | incus | openvz | docker | podman | systemd-nspawn | wsl) return 0 ;;
     esac
   fi
 
-  if [[ -f /proc/user_beancounters || -f /.dockerenv || -f /run/.containerenv || -e /dev/lxd/sock || -e /dev/incus/sock ]]; then
+  if [[ -f "$beancounters" || -f "$dockerenv" || -f "$containerenv" ]]; then
     return 0
   fi
 
-  if [[ -d /proc/vz && ! -d /proc/bc ]] || [[ "${GITHUB_ACTIONS:-}" == "true" || "${CI:-}" == "true" ]]; then
+  if [[ -d "$proc_vz" && ! -d "$proc_bc" ]] || [[ "${GITHUB_ACTIONS:-}" == "true" || "${CI:-}" == "true" ]]; then
     return 0
   fi
 
-  if [[ -r /proc/1/cgroup ]] && grep -qE '(:/lxc/|:/lxc\.payload\.|:/lxd/|:/incus/|:/docker/|:/kubepods|:/containerd/)' -- /proc/1/cgroup 2>/dev/null; then
+  if [[ -r "$cgroup_file" ]]; then
+    local cg_line=""
+    while IFS= read -r cg_line || [[ -n "$cg_line" ]]; do
+      case "$cg_line" in
+        *:/lxc/* | *:/lxc.payload.* | *:/lxd/* | *:/incus/* | *:/docker/* | *:/kubepods* | *:/containerd/*)
+          return 0
+          ;;
+      esac
+    done < "$cgroup_file"
+  fi
+
+  # Tách riêng kiểm tra /dev/lxd/sock và /dev/incus/sock xuống cuối:
+  # LXD/Incus VM (--vm, KVM) vẫn có các socket này do lxd-agent/incus-agent tạo ra.
+  # Chỉ coi là container khi KHÔNG phải VM phần cứng (KVM/QEMU).
+  if [[ -e "$lxd_sock" || -e "$incus_sock" ]]; then
+    if wptt_is_hw_vm; then
+      return 1
+    fi
     return 0
   fi
 
@@ -70,8 +122,9 @@ wptt_is_partial_virt() {
 wptt_has_lswrkr_support() {
   id -u lswrkr >/dev/null 2>&1 || return 1
 
-  local ols_bin="/usr/local/lsws/bin/openlitespeed"
-  [[ -f "$ols_bin" ]] || ols_bin="/usr/local/lsws/bin/lshttpd"
+  local ols_bin="${WPTT_OLS_BIN:-/usr/local/lsws/bin/openlitespeed}"
+  local ols_bin_alt="${WPTT_OLS_BIN_ALT:-/usr/local/lsws/bin/lshttpd}"
+  [[ -f "$ols_bin" ]] || ols_bin="$ols_bin_alt"
   if [[ -f "$ols_bin" ]]; then
     LC_ALL=C grep -a -qi 'workeruser' -- "$ols_bin" 2>/dev/null || return 1
   fi
@@ -93,14 +146,16 @@ wptt_restore_file_attrs() {
 }
 
 wptt_disable_ols_container_isolation() {
-  local conf_file="/usr/local/lsws/conf/httpd_config.conf"
+  local conf_file="${WPTT_OLS_CONF_FILE:-/usr/local/lsws/conf/httpd_config.conf}"
+  local vault_conf="${WPTT_OLS_WORKER_VAULT_CONF:-/usr/local/lsws/conf/worker_vault.conf}"
+  local tmp_base="${WPTT_TMP_DIR:-/etc/wptt/tmp}"
 
   if (( EUID != 0 )); then
     printf '[ERROR] Cần quyền root để cập nhật %s\n' "$conf_file" >&2
     return 1
   fi
 
-	# Dọn symlink rác crypto-policies (RHEL/AlmaLinux 8 cũ) trước khi thoát sớm trên KVM/Dedicated
+  # Dọn symlink rác crypto-policies (RHEL/AlmaLinux 8 cũ) trước khi thoát sớm trên KVM/Dedicated
   wptt_fix_crypto_policies_symlink || true
 
   [[ -e "$conf_file" ]] || return 0
@@ -114,14 +169,14 @@ wptt_disable_ols_container_isolation() {
   local fix_vault=0
 
   if wptt_has_lswrkr_support; then
-    # Có lswrkr: giữ nguyên trên KVM/Dedicated, chỉ hạ workerVault -> 0 & namespace -> 1 trên Container/CI
+    # Có lswrkr: giữ nguyên trên KVM/Dedicated (gồm LXD/Incus VM), chỉ hạ workerVault -> 0 & namespace -> 1 trên Container/CI
     if wptt_is_partial_virt; then
       if grep -qE '^[[:space:]]*namespace[[:space:]]+[2-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
         fix_ns=1
       fi
       if grep -qiE '^[[:space:]]*workerVault[[:space:]]+[1-9][0-9]*([[:space:]]|$)' -- "$conf_file"; then
         fix_vault=1
-      elif [[ -f /usr/local/lsws/conf/worker_vault.conf ]] && ! grep -qiE '^[[:space:]]*workerVault[[:space:]]+0([[:space:]]|$)' -- "$conf_file"; then
+      elif [[ -f "$vault_conf" ]] && ! grep -qiE '^[[:space:]]*workerVault[[:space:]]+0([[:space:]]|$)' -- "$conf_file"; then
         fix_vault=1
       fi
     fi
@@ -140,15 +195,19 @@ wptt_disable_ols_container_isolation() {
     return 0
   fi
 
-  /bin/mkdir -p -m 700 -- /etc/wptt/tmp || return 1
+  if [[ ! -d "$tmp_base" ]]; then
+    (umask 077 && /bin/mkdir -p -- "$tmp_base") || return 1
+  fi
+  /bin/chmod 700 -- "$tmp_base" || return 1
 
   local ts=""
   printf -v ts '%(%Y%m%d_%H%M%S)T' -1
-  local backup_file="/etc/wptt/tmp/httpd_config.conf.bak.${ts}"
+  local backup_file="${tmp_base}/httpd_config.conf.bak.${ts}"
+  local conf_dir="${conf_file%/*}"
   local tmp_conf=""
 
   (umask 077 && /bin/cp -a -- "$conf_file" "$backup_file") || return 1
-  tmp_conf="$(umask 077 && mktemp -p /usr/local/lsws/conf .httpd_config.conf.XXXXXX)" || return 1
+  tmp_conf="$(umask 077 && mktemp -p "$conf_dir" .httpd_config.conf.XXXXXX)" || return 1
 
   if ! LC_ALL=C awk \
     -v strip_worker="$strip_worker" \

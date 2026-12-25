@@ -328,22 +328,104 @@ wptt_smart_reload_lsws() {
     (umask 077 && /bin/mkdir -p -- "$run_dir") 2>/dev/null || return 1
   fi
 
+  # Hỗ trợ nhận diện PID master và tiến trình worker con của OpenLiteSpeed (0-subshell qua /proc)
+  _wptt_ols_read_pid() {
+    local pid=""
+    if [[ -r "$pid_file" ]]; then
+      pid="$(<"$pid_file")" 2>/dev/null || pid=""
+      pid="${pid%%[![:digit:]]*}"
+    fi
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)); then
+      printf '%s' "$pid"
+      return 0
+    fi
+    return 1
+  }
+
+  _wptt_ols_is_real_master() {
+    local mpid="${1:-0}" comm=""
+    [[ "$mpid" =~ ^[0-9]+$ ]] && ((mpid > 1)) && kill -0 "$mpid" 2>/dev/null || return 1
+    [[ -r "/proc/${mpid}/comm" ]] || return 1
+    comm="$(<"/proc/${mpid}/comm")" 2>/dev/null || comm=""
+    case "${comm,,}" in
+      openlitespeed* | lshttpd* | litespeed*) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+
+  _wptt_ols_get_worker_pids() {
+    local mpid="${1:-0}" out="" f="" chunk=""
+    [[ "$mpid" =~ ^[0-9]+$ ]] && ((mpid > 1)) || return 0
+    if [[ -d "/proc/${mpid}/task" ]]; then
+      for f in "/proc/${mpid}/task"/*/children; do
+        [[ -r "$f" ]] || continue
+        chunk="$(<"$f")" 2>/dev/null || chunk=""
+        [[ -n "$chunk" ]] && out+="${out:+ }${chunk}"
+      done
+    fi
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    if [[ -z "$out" ]] && command -v pgrep >/dev/null 2>&1; then
+      out="$(pgrep -P "$mpid" 2>/dev/null | tr '\n' ' ' || true)"
+      out="${out#"${out%%[![:space:]]*}"}"
+      out="${out%"${out##*[![:space:]]}"}"
+    fi
+    printf '%s' "$out"
+  }
+
+  _wptt_ols_has_new_worker() {
+    local old_list=" ${1:-} "
+    local cur_list="${2:-}"
+    local p=""
+    [[ -n "${1:-}" && -n "$cur_list" ]] || return 1
+    for p in $cur_list; do
+      [[ "$old_list" == *" $p "* ]] || return 0
+    done
+    return 1
+  }
+
   # Hỗ trợ chế độ đồng bộ (--sync) khi cần xác nhận kết quả ngay lập tức
   # Luôn đồng bộ qua flock trên cùng lock_file để KHÔNG BAO GIỜ chồng chéo SIGUSR1 với worker nền đang chạy
   if [[ "$mode" == "--sync" || "${WPTT_RELOAD_SYNC:-0}" == "1" ]]; then
     [[ -x "$lswsctrl" ]] || return 1
     local sync_rc=0
+    _wptt_sync_do_reload() {
+      local old_pid="" old_workers="" wait_real=0 cur_pid="" cur_workers="" i=0
+      old_pid="$(_wptt_ols_read_pid 2>/dev/null || printf '0')"
+      if _wptt_ols_is_real_master "$old_pid"; then
+        old_workers="$(_wptt_ols_get_worker_pids "$old_pid")"
+        [[ -n "$old_workers" ]] && wait_real=1
+      fi
+      # Đóng FD 9 (9>&-) để tiến trình OLS con không kế thừa khóa flock
+      "$lswsctrl" reload >/dev/null 2>&1 9>&- || return $?
+      # Xóa pending cũ vì vừa nạp cấu hình mới nhất thành công, tránh worker nền reload trùng ngay sau đó
+      /bin/rm -f -- "$pending_file" 2>/dev/null || true
+      # Chờ OLS thật hoàn tất tách worker mới (tránh caller gọi curl ngay vào worker cũ chưa nạp .htaccess)
+      if ((wait_real == 1)); then
+        while ((i < 32)); do
+          cur_pid="$(_wptt_ols_read_pid 2>/dev/null || printf '0')"
+          if [[ "$cur_pid" != "0" && "$cur_pid" != "$old_pid" ]]; then
+            sleep 0.5
+            break
+          fi
+          cur_workers="$(_wptt_ols_get_worker_pids "$cur_pid")"
+          if _wptt_ols_has_new_worker "$old_workers" "$cur_workers"; then
+            sleep 0.5
+            break
+          fi
+          sleep 0.25
+          i=$((i + 1))
+        done
+      fi
+      return 0
+    }
     if command -v flock >/dev/null 2>&1; then
       (
         flock -w 30 9 || exit 1
-        # Đóng FD 9 (9>&-) để tiến trình OLS con không kế thừa khóa flock
-        "$lswsctrl" reload >/dev/null 2>&1 9>&- || exit $?
-        # Xóa pending cũ vì vừa nạp cấu hình mới nhất thành công, tránh worker nền reload trùng ngay sau đó
-        /bin/rm -f -- "$pending_file" 2>/dev/null || true
+        _wptt_sync_do_reload || exit $?
       ) 9>"$lock_file" || sync_rc=$?
     else
-      "$lswsctrl" reload >/dev/null 2>&1 || sync_rc=$?
-      ((sync_rc == 0)) && /bin/rm -f -- "$pending_file" 2>/dev/null || true
+      _wptt_sync_do_reload || sync_rc=$?
     fi
     return "$sync_rc"
   fi
@@ -532,9 +614,10 @@ wptt_smart_reload_lsws() {
       # Gom toàn bộ các lệnh pending phát sinh trong lúc chờ vào đúng 1 lần chạy này
       /bin/mv -f -- "$pending_file" "$processing_file" 2>/dev/null || break
 
-      local old_pid="" old_cgid_stamp=""
+      local old_pid="" old_cgid_stamp="" old_worker_pids=""
       old_pid="$(_get_pid 2>/dev/null || printf '0')"
       old_cgid_stamp="$(_get_cgid_stamp)"
+      old_worker_pids="$(_wptt_ols_get_worker_pids "$old_pid")"
 
       if [[ "$old_pid" == "0" ]] || ! _alive "$old_pid"; then
         _log "WARN" "OLS không chạy. Kích hoạt systemd start."
@@ -578,21 +661,28 @@ wptt_smart_reload_lsws() {
         continue
       fi
 
-      # --- KIỂM TRA CHUYỂN GIAO TIẾN TRÌNH BẰNG CGID NANO-TIMESTAMP & PID ---
+      # --- KIỂM TRA CHUYỂN GIAO TIẾN TRÌNH BẰNG CGID NANO-TIMESTAMP, MASTER PID HOẶC WORKER PID MỚI ---
+      # (OpenLiteSpeed graceful reload giữ nguyên master PID & mtime cgid nhưng luôn tách worker con mới)
       local success=0 consecutive_ok=0
       while true; do
-        local now="" elapsed=0 current_pid="" current_cgid_stamp=""
+        local now="" elapsed=0 current_pid="" current_cgid_stamp="" current_worker_pids="" reloaded=0
         now="$(_now_epoch)"
         elapsed=$((now - reload_start))
         current_pid="$(_get_pid 2>/dev/null || printf '0')"
         current_cgid_stamp="$(_get_cgid_stamp)"
+        current_worker_pids="$(_wptt_ols_get_worker_pids "$current_pid")"
 
-        # Xác nhận đã nạp nếu timestamp cgid thay đổi (độ chính xác nano-giây) hoặc PID thay đổi
         if [[ "$current_cgid_stamp" != "$old_cgid_stamp" || ( "$current_pid" != "0" && "$current_pid" != "$old_pid" ) ]]; then
+          reloaded=1
+        elif [[ "$current_pid" == "$old_pid" ]] && _wptt_ols_has_new_worker "$old_worker_pids" "$current_worker_pids"; then
+          reloaded=1
+        fi
+
+        if ((reloaded == 1)); then
           if [[ "$current_pid" != "0" ]] && _health "$current_pid"; then
             consecutive_ok=$((consecutive_ok + 1))
             if ((consecutive_ok >= 2)); then
-              _log "INFO" "Graceful reload hoàn tất (CGID đã nạp). PID=$current_pid."
+              _log "INFO" "Graceful reload hoàn tất (Worker/CGID đã nạp). PID=$current_pid."
               success=1
               break
             fi

@@ -236,7 +236,7 @@ EOF
   in_log_neu_loi 0
   [ "$STATUS_UPDATE" -eq 0 ]
   wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)" "$OUT_UPDATE"
-  wptt_assert_rundone "Tiến hành cập nhật WPTangToc OLS lên phiên bản" "$OUT_UPDATE"
+  wptt_assert_rundone "Cập nhật WPTangToc OLS lên phiên bản" "$OUT_UPDATE"
   wptt_assert_no_runloi "" "$OUT_UPDATE"
   
   # Đánh giá kết quả Zero-Downtime

@@ -273,6 +273,10 @@ teardown_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
+  if [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
+    /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
+    /bin/rm -f -- "${STATE_DIR}/httpd_config.conf.orig" 2>/dev/null || true
+  fi
   _cleanup_domain "$DOM_NOWP"
   _cleanup_domain "$DOM_B"
   _cleanup_domain "$DOM_A"
@@ -504,4 +508,133 @@ setup() {
   )
   shopt -u nullglob
   [[ "${#leaked[@]}" -eq 0 ]]
+}
+
+@test "E2E 7 [LXD/Incus KVM VM Detection]: Có /dev/lxd/sock (hoặc /dev/incus/sock) trên KVM VM nhưng wptt_is_partial_virt phải trả về 1" {
+  local ns_script="/etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan"
+  [[ -f "$ns_script" ]] || skip "Chưa có $ns_script"
+
+  local virt_detected=""
+  virt_detected="$(systemd-detect-virt 2>/dev/null || true)"
+  if [[ "$virt_detected" != "kvm" ]] || [[ ! -e /dev/lxd/sock && ! -e /dev/incus/sock ]]; then
+    skip "Chỉ áp dụng trên LXD/Incus KVM VM (hiện tại virt='${virt_detected:-none}', lxd_sock=$( [[ -e /dev/lxd/sock ]] && echo yes || echo no ))"
+  fi
+
+  [[ "$virt_detected" == "kvm" ]]
+  [[ -e /dev/lxd/sock || -e /dev/incus/sock ]]
+
+  run env -u CI -u GITHUB_ACTIONS WPTT_LIB_ONLY=1 bash -c 'source "$1" && wptt_is_partial_virt' _ "$ns_script"
+  wptt_assert_status 1
+}
+
+@test "E2E 8 [KVM VM OLS Isolation Preservation]: Chạy wptt_disable_ols_container_isolation KHÔNG tắt oan namespace 2 & workerVault 1, giữ nguyên owner/mode/SELinux" {
+  local ns_script="/etc/wptt/wptt-namespace-tuong-thich-ao-hoa-1-phan"
+  local ols_conf="/usr/local/lsws/conf/httpd_config.conf"
+  [[ -f "$ns_script" && -f "$ols_conf" ]] || skip "Thiếu $ns_script hoặc $ols_conf"
+
+  local virt_detected=""
+  virt_detected="$(systemd-detect-virt 2>/dev/null || true)"
+  if [[ "$virt_detected" != "kvm" ]] || [[ ! -e /dev/lxd/sock && ! -e /dev/incus/sock ]]; then
+    skip "Chỉ áp dụng trên LXD/Incus KVM VM"
+  fi
+
+  # Lưu bản gốc để khôi phục sạch trong E2E 9 / teardown_file nếu snapshot hiện tại chưa bật namespace 2 / workerVault 1
+  if [[ ! -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
+    /bin/cp -a -- "$ols_conf" "${STATE_DIR}/httpd_config.conf.orig"
+  fi
+
+  # Đảm bảo cấu hình có namespace 2 và workerVault 1 trước khi chạy kiểm chứng
+  local tmp_prep=""
+  tmp_prep="$(umask 077 && mktemp -p /usr/local/lsws/conf .httpd_config.e2e78.XXXXXX)"
+  awk '
+    {
+      low = tolower($0)
+      if ($0 ~ /^[[:space:]]*namespace[[:space:]]+/) {
+        print "namespace                 2"
+        ns_seen = 1
+        next
+      }
+      if (low ~ /^[[:space:]]*workervault[[:space:]]+/) {
+        print "workerVault               1"
+        wv_seen = 1
+        next
+      }
+      print
+    }
+    END {
+      if (!ns_seen) print "namespace                 2"
+      if (!wv_seen) print "workerVault               1"
+    }
+  ' "$ols_conf" > "$tmp_prep"
+  /bin/chown --reference="$ols_conf" -- "$tmp_prep"
+  /bin/chmod --reference="$ols_conf" -- "$tmp_prep"
+  command -v chcon >/dev/null 2>&1 && chcon --reference="$ols_conf" -- "$tmp_prep" 2>/dev/null || true
+  /bin/mv -T -- "$tmp_prep" "$ols_conf"
+
+  local owner_before mode_before se_before hash_before
+  owner_before="$(stat -c '%U:%G' -- "$ols_conf")"
+  mode_before="$(stat -c '%a' -- "$ols_conf")"
+  se_before="$(stat -c '%C' -- "$ols_conf" 2>/dev/null || true)"
+  hash_before="$(sha256sum -- "$ols_conf" | awk '{print $1}')"
+
+  run env -u CI -u GITHUB_ACTIONS bash "$ns_script"
+  wptt_assert_status 0
+
+  grep -qE '^[[:space:]]*namespace[[:space:]]+2([[:space:]]|$)' -- "$ols_conf"
+  grep -qiE '^[[:space:]]*workerVault[[:space:]]+1([[:space:]]|$)' -- "$ols_conf"
+  [[ "$(stat -c '%U:%G' -- "$ols_conf")" == "$owner_before" ]]
+  [[ "$(stat -c '%a' -- "$ols_conf")" == "$mode_before" ]]
+  [[ "$(stat -c '%C' -- "$ols_conf" 2>/dev/null || true)" == "$se_before" ]]
+  [[ "$(sha256sum -- "$ols_conf" | awk '{print $1}')" == "$hash_before" ]]
+}
+
+@test "E2E 9 [Live OLS Runtime with Namespace & WorkerVault]: openlitespeed -t PASS, HTTP 200 (không 503), không phát sinh lỗi [Worker vault]" {
+  local ols_conf="/usr/local/lsws/conf/httpd_config.conf"
+  local ols_errlog="/usr/local/lsws/logs/error.log"
+  local virt_detected=""
+  virt_detected="$(systemd-detect-virt 2>/dev/null || true)"
+  if [[ "$virt_detected" != "kvm" ]] || [[ ! -e /dev/lxd/sock && ! -e /dev/incus/sock ]]; then
+    skip "Chỉ áp dụng trên LXD/Incus KVM VM"
+  fi
+  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  local err_lines_before=0
+  if [[ -f "$ols_errlog" ]]; then
+    err_lines_before="$(wc -l < "$ols_errlog" 2>/dev/null || printf '0')"
+  fi
+
+  # 1. Xác thực cú pháp binary OLS thật với namespace 2 + workerVault 1
+  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_status 0
+
+  # 2. Nạp cấu hình OLS thật và kiểm tra dịch vụ sống + HTTP 200 (không 503)
+  _sync_reload_ols
+  _wait_ols_ready
+
+  pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
+
+  local live_code=""
+  live_code="$(_curl_http_code "$DOM_A" "/")"
+  [[ "$live_code" != "503" ]]
+  _wait_http_code "$DOM_A" "/" "200"
+
+  # 3. Không phát sinh lỗi [Worker vault] mới trong error.log
+  local new_vault_errs=""
+  if [[ -f "$ols_errlog" ]]; then
+    new_vault_errs="$(tail -n +"$((err_lines_before + 1))" "$ols_errlog" 2>/dev/null | grep -i '\[Worker vault\]' || true)"
+  fi
+  if [[ -n "$new_vault_errs" ]]; then
+    printf '\n[LỖI WORKER VAULT]\n%s\n' "$new_vault_errs" >&3
+    return 1
+  fi
+
+  # Khôi phục httpd_config.conf gốc về trạng thái trước test (nếu đã sửa tạm ở E2E 8)
+  if [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
+    if ! cmp -s "${STATE_DIR}/httpd_config.conf.orig" "$ols_conf"; then
+      /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" "$ols_conf"
+      _sync_reload_ols
+      _wait_ols_ready
+    fi
+    /bin/rm -f -- "${STATE_DIR}/httpd_config.conf.orig"
+  fi
 }

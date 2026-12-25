@@ -234,3 +234,78 @@ EOF
   wptt_assert_status 0
   wptt_assert_output_contains "ok 1 nhanh chong thoat khong bi treo TAP pipe"
 }
+
+@test "Core 8. [Smart Reload Worker-PID Detection] Phát hiện graceful reload qua worker PID mới khi master PID & cgid không đổi (không treo 25s)" {
+  wptt_mock_bin "curl" 'printf "200"; exit 0'
+
+  # Giả lập master OLS giữ nguyên PID, nhận SIGUSR1 thì tách worker con mới (giống hành vi OLS thật)
+  (
+    local _fd_path="" _fd=""
+    for _fd_path in /proc/self/fd/*; do
+      _fd="${_fd_path##*/}"
+      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
+        exec {_fd}>&- 2>/dev/null || true
+      fi
+    done
+    exec bash -c '
+      child_pids=()
+      cleanup_master() {
+        for p in "${child_pids[@]}"; do kill "$p" 2>/dev/null || true; done
+        exit 0
+      }
+      spawn_worker() {
+        sleep 30 &
+        child_pids+=("$!")
+      }
+      trap cleanup_master TERM INT EXIT
+      trap spawn_worker USR1
+      spawn_worker
+      printf "%s\n" "$$" > "$1"
+      while true; do
+        wait "${child_pids[-1]}" 2>/dev/null || true
+      done
+    ' _ "$TEST_TMP/lshttpd.pid"
+  ) </dev/null >/dev/null 2>&1 &
+  local fake_master_pid=$!
+
+  local wait_pid=0
+  while [[ ! -s "$TEST_TMP/lshttpd.pid" ]] && ((wait_pid < 20)); do
+    sleep 0.1
+    ((++wait_pid))
+  done
+  [[ -s "$TEST_TMP/lshttpd.pid" ]]
+
+  cat >"$TEST_TMP/lsws/bin/lswsctrl" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == "reload" && -r "$TEST_TMP/lshttpd.pid" ]]; then
+  kill -USR1 "\$(cat "$TEST_TMP/lshttpd.pid")" 2>/dev/null || true
+fi
+exit 0
+EOF
+  chmod +x "$TEST_TMP/lsws/bin/lswsctrl"
+
+  run bash -c '
+    source "$1"
+    export PATH="$2:$PATH"
+    wptt_smart_reload_lsws async
+    i=0
+    while ((i < 80)); do
+      if grep -q "Graceful reload hoàn tất" "$3" 2>/dev/null; then
+        exit 0
+      fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+    cat "$3" 2>/dev/null >&2 || true
+    exit 1
+  ' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR" "$TEST_TMP/log/wptangtoc-ols.log"
+
+  kill -TERM "$fake_master_pid" 2>/dev/null || true
+  wait "$fake_master_pid" 2>/dev/null || true
+
+  wptt_assert_status 0
+  grep -q "Graceful reload hoàn tất" "$TEST_TMP/log/wptangtoc-ols.log"
+  if grep -q "Timeout 25s" "$TEST_TMP/log/wptangtoc-ols.log"; then
+    return 1
+  fi
+}
