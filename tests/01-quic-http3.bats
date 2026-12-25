@@ -9,7 +9,10 @@
 #      UDP 443 đang lắng nghe bởi chính tiến trình litespeed/openlitespeed.
 #   2. HTTPS 200 qua --resolve SNI thật, trả đúng nội dung `QUIC E2E TEST`,
 #      header `Alt-Svc` chứa `h3=` và đúng `ma=2592000`.
-#   3. Live HTTP/3 handshake qua `curl --http3-only` nếu bản curl hỗ trợ HTTP3.
+#   3. Live QUIC / HTTP/3 Handshake 3 tầng (0 skip trên mọi OS):
+#      - Tầng 1 (Bắt buộc): Python3 stdlib RFC 9000 Version Negotiation -> QUIC v1.
+#      - Tầng 2 (OpenSSL >= 3.2): Live QUICv1 + TLS 1.3 + SNI + ALPN h3.
+#      - Tầng 3 (curl hỗ trợ HTTP3): Live HTTP/3 GET --http3-only -> HTTP 200.
 # ==============================================================================
 
 bats_require_minimum_version 1.5.0
@@ -20,25 +23,6 @@ SCRIPT_THEM="/etc/wptt/domain/wptt-themwebsite"
 SCRIPT_XOA="/etc/wptt/domain/wptt-xoa-website"
 HTTPD_CONF="/usr/local/lsws/conf/httpd_config.conf"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e01-quic-state"
-
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
-}
 
 _vhost_conf_val() {
   local dom="$1" field="$2"
@@ -85,17 +69,16 @@ setup_file() {
   fi
 
   /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
 
   # 0. Dọn domain cũ nếu tồn đọng từ lượt chạy gián đoạn trước đó
   if [[ -f "$SCRIPT_XOA" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$SCRIPT_XOA" "$TEST_DOMAIN" || true
   fi
 
   # 1. Tạo website mồi thật (KHÔNG nuốt lỗi bằng || true; xuất log nếu thất bại)
   local setup_log="${STATE_DIR}/setup.log"
-  if ! _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_THEM" "$TEST_DOMAIN" </dev/null >"$setup_log" 2>&1; then
+  if ! wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_THEM" "$TEST_DOMAIN" </dev/null >"$setup_log" 2>&1; then
     printf '[E2E 01-quic SETUP ERROR] wptt-themwebsite thất bại cho %s:\n' "$TEST_DOMAIN" >&2
     cat "$setup_log" >&2
     return 1
@@ -118,7 +101,7 @@ setup_file() {
 
   # 3. Chờ UDP 443 / HTTPS sẵn sàng; fallback 1 lần restart sạch nếu socket QUIC chưa kịp lên
   if ! _wait_quic_ready 15; then
-    _run_close_extra_fds bash -c '
+    wptt_run_detached bash -c '
       if command -v systemctl >/dev/null 2>&1 && systemctl cat lsws.service >/dev/null 2>&1; then
         systemctl restart lsws 2>/dev/null || true
       else
@@ -143,7 +126,7 @@ teardown_file() {
     return 0
   fi
   if [[ -f "$SCRIPT_XOA" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$SCRIPT_XOA" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$SCRIPT_XOA" "$TEST_DOMAIN" || true
   fi
   /bin/rm -rf -- "${STATE_DIR:?}"
 }
@@ -204,18 +187,87 @@ teardown_file() {
   fi
 }
 
-@test "QUIC E2E 3 [Live HTTP/3 Handshake]: Gửi request --http3-only thực tế nếu bản curl hệ thống hỗ trợ HTTP3" {
-  if ! curl --version 2>/dev/null | grep -qiE 'Features:.*HTTP3'; then
-    skip "Bản curl của hệ điều hành ($(curl --version 2>/dev/null | head -n 1)) chưa biên dịch hỗ trợ HTTP3"
+@test "QUIC E2E 3 [Live QUIC / HTTP/3 Handshake]: Kiểm chứng QUIC RFC 9000 (Python3), TLS+ALPN h3 (OpenSSL >=3.2) và HTTP/3 GET (curl)" {
+  # Tầng 1 (Bắt buộc trên 100% OS, 0 dependency ngoài):
+  # Gửi gói QUIC Long Header 1200-byte với GREASE version 0x0a0a0a0a qua UDP 443.
+  # Theo RFC 9000, OpenLiteSpeed (lsquic) BẮT BUỘC trả về gói Version Negotiation (0x00000000)
+  # đảo đúng cặp DCID/SCID ngẫu nhiên và liệt kê QUIC v1 (0x00000001).
+  command -v python3 >/dev/null 2>&1
+  run python3 - <<'PY'
+import os, socket, struct, sys
+
+dcid = os.urandom(8)
+scid = os.urandom(8)
+# Long Header (0xC0: Form=1, Fixed=1, Initial), GREASE version 0x0a0a0a0a, pad đủ 1200 bytes (RFC 9000 §14.1)
+pkt = bytearray([0xC0])
+pkt += struct.pack("!I", 0x0A0A0A0A)
+pkt += bytes([len(dcid)]) + dcid
+pkt += bytes([len(scid)]) + scid
+pkt += b"\x00" * (1200 - len(pkt))
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(3.0)
+try:
+    sock.sendto(bytes(pkt), ("127.0.0.1", 443))
+    resp, _ = sock.recvfrom(4096)
+finally:
+    sock.close()
+
+if len(resp) < 7 or not (resp[0] & 0x80):
+    sys.exit(f"Không phải gói QUIC Long Header (len={len(resp)})")
+ver = struct.unpack("!I", resp[1:5])[0]
+if ver != 0:
+    sys.exit(f"Kỳ vọng Version Negotiation (0x00000000), nhận được 0x{ver:08x}")
+
+idx = 5
+r_dcid_len = resp[idx]; idx += 1
+r_dcid = resp[idx:idx + r_dcid_len]; idx += r_dcid_len
+r_scid_len = resp[idx]; idx += 1
+r_scid = resp[idx:idx + r_scid_len]; idx += r_scid_len
+
+if r_dcid != scid or r_scid != dcid:
+    sys.exit("Sai lệch DCID/SCID trong gói QUIC Version Negotiation trả về")
+
+rem = resp[idx:]
+if len(rem) < 4 or len(rem) % 4 != 0:
+    sys.exit(f"Danh sách phiên bản QUIC không hợp lệ (bytes={len(rem)})")
+
+versions = [struct.unpack("!I", rem[i:i+4])[0] for i in range(0, len(rem), 4)]
+if 0x00000001 not in versions:
+    sys.exit("OpenLiteSpeed không quảng bá QUIC v1 (0x00000001): " + ", ".join(f"0x{v:08x}" for v in versions))
+
+print("QUIC_VN_OK versions=" + ",".join(f"0x{v:08x}" for v in versions))
+PY
+  wptt_assert_status 0
+  wptt_assert_output_contains "QUIC_VN_OK"
+
+  # Tầng 2 (Tự kích hoạt trên OpenSSL >= 3.2 — có sẵn trên AlmaLinux 9.7+/10 & Ubuntu 26.04):
+  # Bắt tay QUICv1 + TLS 1.3 + SNI thật với ALPN "h3".
+  # Ghi output ra file rồi lọc null byte (\0) từ HTTP/3 SETTINGS frame để sạch warning BATS.
+  if openssl s_client -help 2>&1 | grep -q -- '-quic'; then
+    local q_out="${STATE_DIR}/quic-sclient.out"
+    local clean_q=""
+    run bash -c 'timeout 8 openssl s_client -quic -alpn h3 -servername "$1" -connect 127.0.0.1:443 </dev/null >"$2" 2>&1' _ "$TEST_DOMAIN" "$q_out"
+    clean_q="$(LC_ALL=C tr -d '\0\r' < "$q_out" 2>/dev/null || true)"
+    if [[ "$status" -ne 0 ]] \
+      || ! printf '%s\n' "$clean_q" | LC_ALL=C grep -aiqE 'Protocol([[:space:]]+version)?[[:space:]]*:[[:space:]]*QUICv1' \
+      || ! printf '%s\n' "$clean_q" | LC_ALL=C grep -aiqE 'ALPN[, ]+protocol:[[:space:]]*h3([[:space:]]|$)' \
+      || ! printf '%s\n' "$clean_q" | LC_ALL=C grep -aqF -- "$TEST_DOMAIN"; then
+      printf '\n[LỖI QUIC TLS HANDSHAKE] (exit=%s):\n%s\n' "$status" "$clean_q" >&3
+      return 1
+    fi
   fi
 
-  local h3_body="${STATE_DIR}/h3.body"
-  local code=""
-  code="$(curl -sk --http3-only --connect-timeout 5 --max-time 10 \
-    -o "$h3_body" -w '%{http_code}' \
-    --resolve "${TEST_DOMAIN}:443:127.0.0.1" \
-    "https://${TEST_DOMAIN}/quic-probe.html" 2>/dev/null || printf '000')"
-
-  [[ "$code" == "200" ]]
-  grep -qF "QUIC E2E TEST" "$h3_body"
+  # Tầng 3 (Tự kích hoạt khi curl biên dịch hỗ trợ HTTP3):
+  # Gửi full HTTP/3 GET và xác nhận HTTP 200 + body thật.
+  if curl --version 2>/dev/null | grep -qiE 'Features:.*HTTP3'; then
+    local h3_body="${STATE_DIR}/h3.body"
+    local code=""
+    code="$(curl -sk --http3-only --connect-timeout 5 --max-time 10 \
+      -o "$h3_body" -w '%{http_code}' \
+      --resolve "${TEST_DOMAIN}:443:127.0.0.1" \
+      "https://${TEST_DOMAIN}/quic-probe.html" 2>/dev/null || printf '000')"
+    [[ "$code" == "200" ]]
+    grep -qF "QUIC E2E TEST" "$h3_body"
+  fi
 }
