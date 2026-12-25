@@ -66,15 +66,12 @@ _ensure_luucache_owner() {
   local dom="$1"
   local cache_dir="/usr/local/lsws/${dom}/luucache"
   [[ -d "$cache_dir" && ! -L "$cache_dir" ]] || return 0
-  local ols_grp="nobody" ols_user=""
+  local ols_grp="nobody"
   if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
     ols_grp="nogroup"
   fi
-  ols_user="$(awk 'tolower($1)=="workeruser" {print $2; exit}' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
-  if [[ -z "$ols_user" ]] || ! id -u "$ols_user" >/dev/null 2>&1; then
-    ols_user="nobody"
-  fi
-  chown "${ols_user}:${ols_grp}" -- "$cache_dir" 2>/dev/null || chown "nobody:${ols_grp}" -- "$cache_dir" 2>/dev/null || true
+  # OLS yêu cầu storagePath luucache thuộc server user (nobody) hoặc root, không dùng workerUser lswrkr
+  chown "nobody:${ols_grp}" -- "$cache_dir" 2>/dev/null || true
   chmod 750 -- "$cache_dir" 2>/dev/null || true
 }
 
