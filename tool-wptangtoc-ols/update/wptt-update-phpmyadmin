@@ -19,9 +19,11 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
 wptt_load_main_conf
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color
 
 check_menu_wptangtoc_active="${1:-}"
@@ -45,8 +47,8 @@ fi
 echo ""
 
 # Kiểm tra sự tồn tại của phpMyAdmin trước khi update
-PMA_ROOT="/usr/local/lsws/$Website_chinh/html/phpmyadmin"
-if [[ -z "$id_dang_nhap_phpmyadmin" || ! -d "$PMA_ROOT" ]]; then
+PMA_ROOT="/usr/local/lsws/${Website_chinh:-}/html/phpmyadmin"
+if [[ -z "${Website_chinh:-}" || -z "${id_dang_nhap_phpmyadmin:-}" || ! -d "$PMA_ROOT" ]]; then
   _runloi "Bạn chưa kích hoạt PhpMyAdmin"
   wptt_quay_ve_menu "$check_menu_wptangtoc_active" 1 "enter"
 fi
@@ -54,7 +56,13 @@ fi
 # ==============================================================================
 # KIỂM TRA PHIÊN BẢN HIỆN TẠI
 # ==============================================================================
-check_version=$(ls "$PMA_ROOT" 2>/dev/null | grep 'RELEASE-DATE-' | sed 's/RELEASE-DATE-//g')
+check_version=""
+for _rel_file in "$PMA_ROOT"/RELEASE-DATE-*; do
+  if [[ -f "$_rel_file" ]]; then
+    check_version="${_rel_file##*RELEASE-DATE-}"
+    break
+  fi
+done
 phpmyadmin_version="5.2.3"
 
 if [[ "$check_version" == "$phpmyadmin_version" ]]; then
@@ -74,7 +82,7 @@ prompt="Nhập lựa chọn của bạn [1-2]: "
 dongy="n"
 options=("Đồng ý" "Không đồng ý")
 PS3="$prompt"
-select opt in "${options[@]}"; do
+select _opt in "${options[@]}"; do
   case "$REPLY" in
   1) dongy="y"; break ;;
   2) dongy="n"; break ;;
@@ -86,7 +94,7 @@ if [[ "$dongy" == "y" ]]; then
   UI_STRING="Cập nhật PhpMyadmin phiên bản $phpmyadmin_version (GPG Secure)"
   _runing "$UI_STRING"
 
-  if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+  if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
     tuong_thich_nhom_litespeed="nogroup"
   else
     tuong_thich_nhom_litespeed="nobody"
@@ -94,6 +102,10 @@ if [[ "$dongy" == "y" ]]; then
 
   # 1. Tải bản mới về thư mục tạm
   tmp_dir=$(mktemp -d /etc/wptt/tmp/XXXXXX)
+  cleanup_pma_up_tmp() {
+    [[ -n "${tmp_dir:-}" && -d "$tmp_dir" ]] && /bin/rm -rf -- "${tmp_dir:?}"
+  }
+  trap cleanup_pma_up_tmp EXIT INT TERM HUP
   if [[ -z "$tmp_dir" || ! -d "$tmp_dir" ]] || ! cd "$tmp_dir"; then
     _runloi "$UI_STRING"
     wptt_quay_ve_menu "$check_menu_wptangtoc_active" 1 "enter"
@@ -104,7 +116,7 @@ if [[ "$dongy" == "y" ]]; then
   URL_1="https://files.phpmyadmin.net/phpMyAdmin/$phpmyadmin_version/phpMyAdmin-$phpmyadmin_version-all-languages.zip"
   URL_2="https://github.com/phpmyadmin/phpmyadmin/releases/download/RELEASE_${git_version}/phpMyAdmin-$phpmyadmin_version-all-languages.zip"
 
-  curl -sL https://files.phpmyadmin.net/phpmyadmin.keyring | gpg --import --quiet >/dev/null 2>&1
+  curl -sfL --tlsv1.2 --connect-timeout 10 --max-time 30 https://files.phpmyadmin.net/phpmyadmin.keyring | gpg --import --quiet >/dev/null 2>&1 || true
 
   function wptt_download_pma_ux() {
     local url="$1"
@@ -123,13 +135,13 @@ if [[ "$dongy" == "y" ]]; then
         fi
       fi
     fi
-    rm -f "${pma_zip:?}" "${pma_zip:?}.asc"
+    /bin/rm -f -- "${pma_zip:?}" "${pma_zip:?}.asc"
   done
 
   if [[ $success_download -eq 0 ]]; then
-    _runloi "Tải hoặc Xác thực GPG PhpMyAdmin thất bại!"
+    _runloi "$UI_STRING"
     echo -e "${C_RED}Lỗi: Mạng quốc tế nghẽn hoặc xác thực GPG không thành công. Cập nhật bị hủy bỏ.${C_RESET}"
-    rm -rf "${tmp_dir:?}"
+    cleanup_pma_up_tmp
     wptt_quay_ve_menu "$check_menu_wptangtoc_active" 1 "enter"
   fi
 
@@ -166,8 +178,8 @@ if [[ "$dongy" == "y" ]]; then
   # Phân quyền 100% hoàn chỉnh ở khu vực nháp trước khi đưa vào thực chiến
   chown -hR "nobody:${tuong_thich_nhom_litespeed}" "$PMA_PREPARED"
 
-  find "$PMA_PREPARED" -type d -exec chmod 555 {} \;
-  find "$PMA_PREPARED" -type f -exec chmod 555 {} \;
+  find "$PMA_PREPARED" -type d -exec chmod 555 -- {} +
+  find "$PMA_PREPARED" -type f -exec chmod 444 -- {} +
 
   # ==========================================================================
   # 5. ATOMIC SWAP (HOÁN ĐỔI NGUYÊN TỬ)

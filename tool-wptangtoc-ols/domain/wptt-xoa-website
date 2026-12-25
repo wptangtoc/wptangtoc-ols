@@ -185,18 +185,48 @@ $(tput setab 0)-//-Nhập lựa chọn của bạn [0=Thoát]:$(tput sgr0) "
   # ATOMIC TRANSACTION: Cập nhật biến Website_chinh vào .wptt.conf
   wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "Website_chinh=$NAMEPHU"
 
-  # Chuyển giao phpMyAdmin sang website chính mới
+  # Chuyển giao phpMyAdmin sang website chính mới (bảo toàn quyền File Manager trên $NAMEPHU nếu có)
   if [[ -n "${id_dang_nhap_phpmyadmin:-}" && -d "/usr/local/lsws/${CLEAN}/html/phpmyadmin" ]]; then
-    /bin/cp -rf "/usr/local/lsws/${CLEAN}/html/phpmyadmin" "/usr/local/lsws/${NAMEPHU}/html/"
-    mkdir -p "/usr/local/lsws/${NAMEPHU}/passwd"
-    /bin/cp -f "/usr/local/lsws/${Website_chinh}/passwd/.phpmyadmin" "/usr/local/lsws/${NAMEPHU}/passwd/" 2>/dev/null || true
+    /bin/rm -rf -- "/usr/local/lsws/${NAMEPHU:?}/html/phpmyadmin"
+    /bin/cp -a -- "/usr/local/lsws/${CLEAN}/html/phpmyadmin" "/usr/local/lsws/${NAMEPHU}/html/"
+    /bin/mkdir -p -- "/usr/local/lsws/${NAMEPHU}/passwd"
+    if [[ -f "/usr/local/lsws/${Website_chinh}/passwd/.phpmyadmin" ]]; then
+      (
+        umask 077
+        /bin/cp -f -- "/usr/local/lsws/${Website_chinh}/passwd/.phpmyadmin" "/usr/local/lsws/${NAMEPHU}/passwd/.phpmyadmin"
+      )
+    fi
 
     tuong_thich_nhom_litespeed="nobody"
-    grep -qi "ubuntu" /etc/*release 2>/dev/null && tuong_thich_nhom_litespeed="nogroup"
-    chown -hR "nobody:${tuong_thich_nhom_litespeed}" "/usr/local/lsws/${NAMEPHU}/passwd"
+    grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null && tuong_thich_nhom_litespeed="nogroup"
+    if [[ -f "/usr/local/lsws/${NAMEPHU}/passwd/.phpmyadmin" ]]; then
+      ols_worker_user="$(wptt_ols_worker_user)"
+      chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" -- "/usr/local/lsws/${NAMEPHU}/passwd/.phpmyadmin"
+      chmod 440 -- "/usr/local/lsws/${NAMEPHU}/passwd/.phpmyadmin"
+    fi
 
-    cat <<EOF >>"/usr/local/lsws/conf/vhosts/${NAMEPHU}/${NAMEPHU}.conf"
-realm ${NAMEPHU}phpphpmyadmin {
+    # Cập nhật chủ sở hữu thư mục tạm phpMyAdmin cho vhost mới
+    pma_new_owner="nobody"
+    if [[ -f "/etc/wptt/vhost/.${NAMEPHU}.conf" ]]; then
+      pma_cand_user="$(awk -F'=' '/^[[:space:]]*User_name_vhost=/{v=substr($0,index($0,"=")+1); gsub(/^[\x27" ]+|[\x27"\r\n ]+$/,"",v); print v; exit}' "/etc/wptt/vhost/.${NAMEPHU}.conf" 2>/dev/null || true)"
+      if [[ -n "$pma_cand_user" ]] && id -u "$pma_cand_user" >/dev/null 2>&1; then
+        pma_new_owner="$pma_cand_user"
+      fi
+    fi
+    if [[ -d /usr/local/lsws/phpmyadmin ]]; then
+      chown -hR "${pma_new_owner}:${tuong_thich_nhom_litespeed}" -- /usr/local/lsws/phpmyadmin
+      chmod 770 -- /usr/local/lsws/phpmyadmin
+    fi
+
+    pma_new_vconf="/usr/local/lsws/conf/vhosts/${NAMEPHU}/${NAMEPHU}.conf"
+    pma_new_esc="${NAMEPHU//./\\.}"
+    tmp_pma_vconf="$(wptt_atomic_begin "$pma_new_vconf")"
+    if [[ -n "$tmp_pma_vconf" ]]; then
+      sed -i -e "/^realm ${pma_new_esc}phpmyadmin/,/^}/d" "$tmp_pma_vconf" 2>/dev/null || true
+      sed -i -e "/^realm ${pma_new_esc}phpphpmyadmin/,/^}/d" "$tmp_pma_vconf" 2>/dev/null || true
+      sed -i -e "/^context \/phpmyadmin\//,/^}/d" "$tmp_pma_vconf" 2>/dev/null || true
+      cat <<EOF >>"$tmp_pma_vconf"
+realm ${NAMEPHU}phpmyadmin {
   userDB  {
     location              /usr/local/lsws/${NAMEPHU}/passwd/.phpmyadmin
   }
@@ -204,7 +234,7 @@ realm ${NAMEPHU}phpphpmyadmin {
 context /phpmyadmin/ {
   location                phpmyadmin/
   allowBrowse             1
-  realm                   ${NAMEPHU}phpphpmyadmin
+  realm                   ${NAMEPHU}phpmyadmin
   accessControl  {
     allow                 ALL
   }
@@ -212,9 +242,16 @@ context /phpmyadmin/ {
   }
   addDefaultCharset       off
   phpIniOverride  {
+php_value upload_max_filesize 10G
+php_value max_file_uploads 10000
+php_value post_max_size 10G
+php_value max_execution_time 10000
+php_admin_value open_basedir "/usr/local/lsws/${NAMEPHU}/html/phpmyadmin/:/tmp/:/usr/local/lsws/phpmyadmin/"
   }
 }
 EOF
+      wptt_atomic_commit_with_rollback "$tmp_pma_vconf" "$pma_new_vconf" /usr/local/lsws/bin/openlitespeed -t || true
+    fi
   fi
 
   wptt_smart_reload_lsws >/dev/null 2>&1

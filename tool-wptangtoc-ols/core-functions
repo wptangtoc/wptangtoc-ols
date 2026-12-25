@@ -2907,3 +2907,55 @@ wptt_fallback_listeners_ipv4() {
   /bin/rm -f -- "$backup_file" 2>/dev/null || true
   return 0
 }
+
+# Băm mật khẩu chuẩn bcrypt ($2y$) qua STDIN (không lộ mật khẩu ra ps/argv,
+# hỗ trợ cả PHP CLI lẫn fallback admin_php -q của OpenLiteSpeed và validate tiền tố $2y$).
+wptt_hash_bcrypt_stdin() {
+  local php_cli="" cand="" h="" tmp_php="" admin_php=""
+  php_cli="$(command -v php 2>/dev/null || true)"
+  if [[ -z "$php_cli" || ! -x "$php_cli" ]]; then
+    for cand in /usr/local/lsws/lsphp[0-9]*/bin/php; do
+      if [[ -x "$cand" ]]; then
+        php_cli="$cand"
+        break
+      fi
+    done
+  fi
+
+  if [[ -n "$php_cli" && -x "$php_cli" ]]; then
+    h="$("$php_cli" -r 'echo password_hash(stream_get_contents(STDIN), PASSWORD_BCRYPT);' 2>/dev/null || true)"
+  else
+    for cand in /usr/local/lsws/admin/fcgi-bin/admin_php /usr/local/lsws/admin/fcgi-bin/admin_php5; do
+      if [[ -x "$cand" ]]; then
+        admin_php="$cand"
+        break
+      fi
+    done
+    if [[ -n "$admin_php" ]]; then
+      /bin/mkdir -p -- /etc/wptt/tmp 2>/dev/null || true
+      tmp_php="$(mktemp -p /etc/wptt/tmp wptt_htp_XXXXXX.php)" || return 1
+      printf '<?php echo password_hash(stream_get_contents(STDIN), PASSWORD_BCRYPT);\n' >"$tmp_php"
+      h="$("$admin_php" -q "$tmp_php" 2>/dev/null || true)"
+      /bin/rm -f -- "$tmp_php"
+    fi
+  fi
+
+  h="${h//$'\r'/}"
+  h="${h//$'\n'/}"
+  [[ "$h" == \$2[aby]\$* ]] || return 1
+  printf '%s' "$h"
+}
+
+# Trả về user chạy worker OpenLiteSpeed thực tế (workerUser lswrkr trên KVM, fallback nobody)
+wptt_ols_worker_user() {
+  local conf="${1:-/usr/local/lsws/conf/httpd_config.conf}"
+  local wuser=""
+  if [[ -r "$conf" ]]; then
+    wuser="$(awk '/^[[:space:]]*workerUser[[:space:]]+/{print $2; exit}' "$conf" 2>/dev/null | tr -d '\r')"
+  fi
+  if [[ -n "$wuser" ]] && id -u "$wuser" >/dev/null 2>&1; then
+    printf '%s' "$wuser"
+  else
+    printf 'nobody'
+  fi
+}

@@ -186,40 +186,83 @@ function thay_name_domain_chinh() {
   wptt_atomic_commit "$tmp_ols" "$ols_conf"
 
   if [[ -n "$id_dang_nhap_phpmyadmin" ]]; then
-    cp -rf "/usr/local/lsws/$NAME_OLD/html/phpmyadmin" "/usr/local/lsws/$NAME_NEW/html/"
-    rm -rf "/usr/local/lsws/${NAME_OLD:?}/html/phpmyadmin"
-    mkdir -p "/usr/local/lsws/$NAME_NEW/passwd"
-    cp -f "/usr/local/lsws/$NAME_OLD/passwd/.phpmyadmin" "/usr/local/lsws/$NAME_NEW/passwd"
+    /bin/rm -rf -- "/usr/local/lsws/${NAME_NEW:?}/html/phpmyadmin"
+    /bin/cp -a -- "/usr/local/lsws/$NAME_OLD/html/phpmyadmin" "/usr/local/lsws/$NAME_NEW/html/"
+    /bin/rm -rf -- "/usr/local/lsws/${NAME_OLD:?}/html/phpmyadmin"
+    /bin/mkdir -p -- "/usr/local/lsws/$NAME_NEW/passwd"
+    if [[ -f "/usr/local/lsws/$NAME_OLD/passwd/.phpmyadmin" ]]; then
+      (
+        umask 077
+        /bin/cp -f -- "/usr/local/lsws/$NAME_OLD/passwd/.phpmyadmin" "/usr/local/lsws/$NAME_NEW/passwd/.phpmyadmin"
+      )
+      /bin/rm -f -- "/usr/local/lsws/${NAME_OLD:?}/passwd/.phpmyadmin"
+    fi
 
-    if grep -q "Ubuntu" /etc/*release 2>/dev/null; then tuong_thich_nhom_litespeed="nogroup"; else tuong_thich_nhom_litespeed="nobody"; fi
-    chown -hR nobody:$tuong_thich_nhom_litespeed "/usr/local/lsws/$NAME_NEW/passwd"
+    if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then tuong_thich_nhom_litespeed="nogroup"; else tuong_thich_nhom_litespeed="nobody"; fi
+    if [[ -f "/usr/local/lsws/$NAME_NEW/passwd/.phpmyadmin" ]]; then
+      ols_worker_user="$(wptt_ols_worker_user)"
+      chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" -- "/usr/local/lsws/$NAME_NEW/passwd/.phpmyadmin"
+      chmod 440 -- "/usr/local/lsws/$NAME_NEW/passwd/.phpmyadmin"
+    fi
 
-    sed -i -e '/^realm '"${NAME_OLD}"'phpphpmyadmin/,/^}$/d' "/usr/local/lsws/conf/vhosts/$NAME_OLD/$NAME_OLD.conf"
-    sed -i -e '/^context \/phpmyadmin\//,/^}$/d' "/usr/local/lsws/conf/vhosts/$NAME_OLD/$NAME_OLD.conf"
+    pma_new_owner="nobody"
+    if [[ -f "/etc/wptt/vhost/.${NAME_NEW}.conf" ]]; then
+      pma_cand_user="$(awk -F'=' '/^[[:space:]]*User_name_vhost=/{v=substr($0,index($0,"=")+1); gsub(/^[\x27" ]+|[\x27"\r\n ]+$/,"",v); print v; exit}' "/etc/wptt/vhost/.${NAME_NEW}.conf" 2>/dev/null || true)"
+      if [[ -n "$pma_cand_user" ]] && id -u "$pma_cand_user" >/dev/null 2>&1; then
+        pma_new_owner="$pma_cand_user"
+      fi
+    fi
+    if [[ -d /usr/local/lsws/phpmyadmin ]]; then
+      chown -hR "${pma_new_owner}:${tuong_thich_nhom_litespeed}" -- /usr/local/lsws/phpmyadmin
+      chmod 770 -- /usr/local/lsws/phpmyadmin
+    fi
 
-    echo 'realm '"${NAME_NEW}"phpphpmyadmin' {
-        userDB  {
-        location              /usr/local/lsws/'"$NAME_NEW"'/passwd/.phpmyadmin
-    }
+    pma_old_vconf="/usr/local/lsws/conf/vhosts/$NAME_OLD/$NAME_OLD.conf"
+    if [[ -f "$pma_old_vconf" ]]; then
+      tmp_old_vconf="$(wptt_atomic_begin "$pma_old_vconf")"
+      if [[ -n "$tmp_old_vconf" ]]; then
+        sed -i -e '/^realm '"${NAME_OLD//./\\.}"'phpmyadmin/,/^}$/d' "$tmp_old_vconf" 2>/dev/null || true
+        sed -i -e '/^realm '"${NAME_OLD//./\\.}"'phpphpmyadmin/,/^}$/d' "$tmp_old_vconf" 2>/dev/null || true
+        sed -i -e '/^context \/phpmyadmin\//,/^}$/d' "$tmp_old_vconf" 2>/dev/null || true
+        wptt_atomic_commit_with_rollback "$tmp_old_vconf" "$pma_old_vconf" /usr/local/lsws/bin/openlitespeed -t || true
+      fi
+    fi
+
+    pma_new_vconf="/usr/local/lsws/conf/vhosts/$NAME_NEW/$NAME_NEW.conf"
+    if [[ -f "$pma_new_vconf" ]]; then
+      tmp_new_vconf="$(wptt_atomic_begin "$pma_new_vconf")"
+      if [[ -n "$tmp_new_vconf" ]]; then
+        sed -i -e '/^realm '"${NAME_NEW//./\\.}"'phpmyadmin/,/^}$/d' "$tmp_new_vconf" 2>/dev/null || true
+        sed -i -e '/^realm '"${NAME_NEW//./\\.}"'phpphpmyadmin/,/^}$/d' "$tmp_new_vconf" 2>/dev/null || true
+        sed -i -e '/^context \/phpmyadmin\//,/^}$/d' "$tmp_new_vconf" 2>/dev/null || true
+        cat <<EOF >>"$tmp_new_vconf"
+realm ${NAME_NEW}phpmyadmin {
+  userDB  {
+    location              /usr/local/lsws/${NAME_NEW}/passwd/.phpmyadmin
+  }
 }
 context /phpmyadmin/ {
-location                phpmyadmin/
-allowBrowse             1
-realm                   '"${NAME_NEW}"phpphpmyadmin'
-
-accessControl  {
-allow                 ALL
+  location                phpmyadmin/
+  allowBrowse             1
+  realm                   ${NAME_NEW}phpmyadmin
+  accessControl  {
+    allow                 ALL
+  }
+  rewrite  {
+  }
+  addDefaultCharset       off
+  phpIniOverride  {
+php_value upload_max_filesize 10G
+php_value max_file_uploads 10000
+php_value post_max_size 10G
+php_value max_execution_time 10000
+php_admin_value open_basedir "/usr/local/lsws/${NAME_NEW}/html/phpmyadmin/:/tmp/:/usr/local/lsws/phpmyadmin/"
+  }
 }
-
-rewrite  {
-
-}
-addDefaultCharset     off
-
-phpIniOverride  {
-
-}
-}' >>"/usr/local/lsws/conf/vhosts/$NAME_NEW/$NAME_NEW.conf"
+EOF
+        wptt_atomic_commit_with_rollback "$tmp_new_vconf" "$pma_new_vconf" /usr/local/lsws/bin/openlitespeed -t || true
+      fi
+    fi
   fi
 }
 

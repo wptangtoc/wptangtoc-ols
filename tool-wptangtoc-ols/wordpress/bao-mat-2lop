@@ -35,15 +35,9 @@ center_text "${C_YELLOW}BẢO MẬT ➜ Bật / Tắt Bảo mật wp-admin 2 l�
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 
 # ==============================================================================
-# BIẾN MÔI TRƯỜNG PHP VÀ QUYỀN LITESPEED
+# BIẾN MÔI TRƯỜNG QUYỀN LITESPEED
 # ==============================================================================
-if [[ -f "/usr/local/lsws/admin/fcgi-bin/admin_php" ]]; then
-  PHP_Command="/usr/local/lsws/admin/fcgi-bin/admin_php"
-else
-  PHP_Command="/usr/local/lsws/admin/fcgi-bin/admin_php5"
-fi
-
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
   tuong_thich_nhom_litespeed="nogroup"
 else
   tuong_thich_nhom_litespeed="nobody"
@@ -370,23 +364,50 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
 
   _runing "$action_text cho website $DOMAIN"
 
+  if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ || "$DOMAIN" == *..* ]]; then
+    _runloi "$action_text cho website $DOMAIN"
+    continue
+  fi
+
+  dom_esc="${DOMAIN//./\\.}"
+
   if [[ "$wp_action" == "bat" ]]; then
     if [[ ! -f "$mk_path" ]]; then
-      # 1. Tạo thư mục và sinh mật khẩu
-      mkdir -p "/usr/local/lsws/$DOMAIN/passwd"
+      # 1. Tạo thư mục và sinh mật khẩu (hash qua STDIN, umask 077, chown workerUser:group 440)
+      /bin/mkdir -p -- "/usr/local/lsws/$DOMAIN/passwd"
+      if [[ -L "/usr/local/lsws/$DOMAIN/passwd" || -L "$mk_path" ]]; then
+        _runloi "$action_text cho website $DOMAIN"
+        continue
+      fi
+
       Webadmin_Pass=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)
       id_ols_admin=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)
-      Encrypt_string=$($PHP_Command -q /usr/local/lsws/admin/misc/htpasswd.php "${Webadmin_Pass}")
+      Encrypt_string="$(printf '%s' "$Webadmin_Pass" | wptt_hash_bcrypt_stdin)"
+      if [[ -z "$Encrypt_string" ]]; then
+        _runloi "$action_text cho website $DOMAIN"
+        continue
+      fi
 
-      echo "$id_ols_admin:$Encrypt_string" >"$mk_path"
-      chown nobody:$tuong_thich_nhom_litespeed "$mk_path"
-      chmod 400 "$mk_path"
+      (
+        umask 077
+        /bin/rm -f -- "$mk_path"
+        printf '%s:%s\n' "$id_ols_admin" "$Encrypt_string" >"$mk_path"
+      )
+      ols_worker_user="$(wptt_ols_worker_user)"
+      chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" -- "$mk_path"
+      chmod 440 -- "$mk_path"
 
-      # 2. Xóa cấu hình cũ (nếu sót) và Tiêm cấu hình Vhost mới bằng EOF
-      sed -i "/^realm ${DOMAIN}wp/,/^}/d" "$vhost_conf" 2>/dev/null
-      sed -i "/^context exp:wp-login\.php/,/^}/d" "$vhost_conf" 2>/dev/null
+      # 2. Xóa cấu hình cũ (nếu sót) và Tiêm cấu hình Vhost mới nguyên tử kèm validate & rollback
+      tmp_vhost_conf="$(wptt_atomic_begin "$vhost_conf")"
+      if [[ -z "$tmp_vhost_conf" ]]; then
+        /bin/rm -f -- "$mk_path"
+        _runloi "$action_text cho website $DOMAIN"
+        continue
+      fi
+      sed -i "/^realm ${dom_esc}wp/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+      sed -i "/^context exp:wp-login\.php/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
 
-      cat <<EOF >>"$vhost_conf"
+      cat <<EOF >>"$tmp_vhost_conf"
 
 realm ${DOMAIN}wp {
   userDB  {
@@ -406,24 +427,34 @@ context exp:wp-login.php {
 }
 EOF
 
-      # 3. Lưu mật khẩu vào config của WPTangToc
-      sed -i "/id_dang_nhap_wordpress_2/d" "$wptt_vhost" 2>/dev/null
-      sed -i "/password_dang_nhap_wordpress_2/d" "$wptt_vhost" 2>/dev/null
-      echo "id_dang_nhap_wordpress_2=$id_ols_admin" >>"$wptt_vhost"
-      echo "password_dang_nhap_wordpress_2=$Webadmin_Pass" >>"$wptt_vhost"
+      if ! wptt_atomic_commit_with_rollback "$tmp_vhost_conf" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+        /bin/rm -f -- "$mk_path"
+        _runloi "$action_text cho website $DOMAIN"
+        continue
+      fi
+
+      # 3. Lưu mật khẩu nguyên tử vào config của WPTangToc (giữ nguyên quyền 600)
+      wptt_atomic_edit_config "$wptt_vhost" "id_dang_nhap_wordpress_2=${id_ols_admin}" "secure"
+      wptt_atomic_edit_config "$wptt_vhost" "password_dang_nhap_wordpress_2=${Webadmin_Pass}" "secure"
 
       CREDENTIALS_LIST+=("$DOMAIN|$id_ols_admin|$Webadmin_Pass")
     fi
   else
-    if [[ -f "$mk_path" ]]; then
-      # 1. Xóa cấu hình Vhost bằng SED an toàn
-      sed -i "/^realm ${DOMAIN}wp/,/^}/d" "$vhost_conf" 2>/dev/null
-      sed -i "/^context exp:wp-login\.php/,/^}/d" "$vhost_conf" 2>/dev/null
+    if [[ -f "$mk_path" ]] || grep -qE "^realm ${dom_esc}wp|^context exp:wp-login\.php" "$vhost_conf" 2>/dev/null; then
+      # 1. Xóa cấu hình Vhost nguyên tử kèm validate & rollback
+      if [[ -f "$vhost_conf" ]]; then
+        tmp_vhost_conf="$(wptt_atomic_begin "$vhost_conf")"
+        if [[ -n "$tmp_vhost_conf" ]]; then
+          sed -i "/^realm ${dom_esc}wp/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+          sed -i "/^context exp:wp-login\.php/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+          wptt_atomic_commit_with_rollback "$tmp_vhost_conf" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t || true
+        fi
+      fi
 
-      # 2. Xóa file passwd và thông tin trong config
-      rm -rf "/usr/local/lsws/${DOMAIN:?}/passwd/.mk"
-      sed -i "/id_dang_nhap_wordpress_2/d" "$wptt_vhost" 2>/dev/null
-      sed -i "/password_dang_nhap_wordpress_2/d" "$wptt_vhost" 2>/dev/null
+      # 2. Xóa file passwd và thông tin trong config (giữ nguyên quyền 600)
+      /bin/rm -f -- "/usr/local/lsws/${DOMAIN:?}/passwd/.mk"
+      wptt_atomic_edit_config "$wptt_vhost" "id_dang_nhap_wordpress_2" "delete"
+      wptt_atomic_edit_config "$wptt_vhost" "password_dang_nhap_wordpress_2" "delete"
     fi
   fi
 

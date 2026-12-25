@@ -19,9 +19,11 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UI Xác nhận
 wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
 clear
@@ -29,15 +31,25 @@ echo -e "${C_CYAN}╭───────────────────�
 center_text "${C_YELLOW}QUẢN LÝ PHPMYADMIN ➜ Xoá PhpMyAdmin${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-if [[ -z "$Website_chinh" ]]; then
+if [[ -z "${Website_chinh:-}" ]]; then
   echo -e "${C_RED}❌ Lỗi: Không xác định được website chính của hệ thống này!${C_RESET}"
   echo -e "Hủy tác vụ xóa PhpMyAdmin."
   sleep 3
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
-# Kiểm tra xem phpMyAdmin có đang tồn tại hay không
-if [[ -z "$id_dang_nhap_phpmyadmin" && ! -d "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]]; then
+if [[ ! "$Website_chinh" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ || "$Website_chinh" == *..* ]]; then
+  echo -e "${C_RED}❌ Lỗi: Tên website chính không hợp lệ!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+vhost_conf="/usr/local/lsws/conf/vhosts/$Website_chinh/$Website_chinh.conf"
+
+# Kiểm tra xem phpMyAdmin (hoặc dấu vết cấu hình) có đang tồn tại hay không
+if [[ -z "${id_dang_nhap_phpmyadmin:-}" ]] \
+  && [[ ! -d "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]] \
+  && [[ ! -f "/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin" ]] \
+  && ! grep -qE '^context /phpmyadmin/' "$vhost_conf" 2>/dev/null; then
   echo -e "${C_YELLOW}Hệ thống chưa kích hoạt PhpMyAdmin hoặc đã được xóa trước đó!${C_RESET}"
   sleep 2
   wptt_quay_ve_menu "${1:-}" 1
@@ -51,27 +63,36 @@ if wptt_xac_nhan "Bạn có chắc chắn muốn XÓA PhpMyAdmin khỏi hệ th�
   _runing "Tiến hành gỡ bỏ PhpMyAdmin và dọn dẹp cấu hình"
 
   # 1. XÓA FILE NGUỒN VÀ THƯ MỤC TẠM
-  rm -rf "/usr/local/lsws/${Website_chinh:?}/html/phpmyadmin"
-  rm -rf "/usr/local/lsws/phpmyadmin"
+  /bin/rm -rf -- "/usr/local/lsws/${Website_chinh:?}/html/phpmyadmin"
+  /bin/rm -rf -- "/usr/local/lsws/phpmyadmin"
 
   # 2. XÓA TÀI KHOẢN BẢO MẬT 2 LỚP (HTTP BASIC AUTH)
-  rm -f "/usr/local/lsws/${Website_chinh:?}/passwd/.phpmyadmin"
+  /bin/rm -f -- "/usr/local/lsws/${Website_chinh:?}/passwd/.phpmyadmin"
 
   wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "id_dang_nhap_phpmyadmin" "delete"
   wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "password_dang_nhap_phpmyadmin" "delete"
 
-  # 3. DỌN DẸP CẤU HÌNH TRONG VHOST BẰNG SED
-  vhost_conf="/usr/local/lsws/conf/vhosts/$Website_chinh/$Website_chinh.conf"
-  sed -i -e "/^realm ${Website_chinh}phpmyadmin/,/^}/d" "$vhost_conf" 2>/dev/null
-  sed -i -e "/^context \/phpmyadmin\//,/^}/d" "$vhost_conf" 2>/dev/null
+  # 3. DỌN DẸP CẤU HÌNH TRONG VHOST NGUYÊN TỬ KÈM VALIDATE & ROLLBACK
+  if [[ -f "$vhost_conf" ]]; then
+    pma_dom_esc="${Website_chinh//./\\.}"
+    tmp_vhost_conf="$(wptt_atomic_begin "$vhost_conf")"
+    if [[ -n "$tmp_vhost_conf" ]]; then
+      sed -i -e "/^realm ${pma_dom_esc}phpmyadmin/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+      sed -i -e "/^context \/phpmyadmin\//,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+      # Tương thích ngược phiên bản cũ
+      sed -i -e "/^realm ${pma_dom_esc}phpphpmyadmin/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+      wptt_atomic_commit_with_rollback "$tmp_vhost_conf" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t || true
+    fi
+  fi
 
-  # Tương thích ngược phiên bản cũ
-  sed -i -e '/^realm '"${Website_chinh}"phpphpmyadmin'/,/^}$/d' "$vhost_conf" 2>/dev/null
-
-  # 4. RÚT CỜ BYPASS TƯỜNG LỬA 8G (NẾU CÓ)
+  # 4. RÚT CỜ BYPASS TƯỜNG LỬA 8G (NẾU CÓ) VÀ ĐỒNG BỘ VHOST REWRITE
   htaccess_path="/usr/local/lsws/$Website_chinh/html/.htaccess"
-  if [[ -f "$htaccess_path" ]]; then
-    sed -i '/phpmyadmin\/index/d' "$htaccess_path" 2>/dev/null
+  if [[ -f "$htaccess_path" ]] && grep -q 'phpmyadmin/index' "$htaccess_path" 2>/dev/null; then
+    sed -i '/phpmyadmin\/index/d' "$htaccess_path" 2>/dev/null || true
+    if [[ -f "/etc/wptt/cau-hinh/htaccess-cache-active" ]]; then
+      /bin/bash "/etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost" "$Website_chinh" --no-reload >/dev/null 2>&1 || true
+    fi
+    /bin/bash "/etc/wptt/wptt-htaccess-sync" "$Website_chinh" --no-reload >/dev/null 2>&1 || true
   fi
 
   # 5. KHỞI ĐỘNG LẠI DỊCH VỤ
@@ -89,7 +110,8 @@ if wptt_xac_nhan "Bạn có chắc chắn muốn XÓA PhpMyAdmin khỏi hệ th�
   function in_dong() {
     local raw_text="$1"
     local colored_text="$2"
-    local len=$(echo -n "$raw_text" | awk '{print length($0)}')
+    local len
+    len=$(echo -n "$raw_text" | awk '{print length($0)}')
     local pad=$((box_inner_width - len))
     [[ $pad -lt 0 ]] && pad=0
     echo -e "${C_GREEN}│${C_RESET}${colored_text}$(printf '%*s' "$pad" "")${C_GREEN}│${C_RESET}"
