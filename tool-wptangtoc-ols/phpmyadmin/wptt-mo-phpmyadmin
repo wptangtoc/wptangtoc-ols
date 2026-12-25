@@ -25,9 +25,11 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null # Thư viện Xác nhận
 wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
 # Ép chuẩn UX 78 ký tự cho bảng hiển thị
@@ -38,14 +40,29 @@ echo -e "${C_CYAN}╭───────────────────�
 center_text "${C_YELLOW}QUẢN LÝ PHPMYADMIN ➜ Kích hoạt PhpMyAdmin${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
-[[ -z "$Website_chinh" ]] && {
+[[ -z "${Website_chinh:-}" ]] && {
   echo -e "${C_RED}❌ Lỗi: Không xác định được website chính của hệ thống này!${C_RESET}"
   echo -e "Không thể bật PhpMyAdmin."
   sleep 3
   wptt_quay_ve_menu "${1:-}" 1
 }
 
-if [[ -n "$id_dang_nhap_phpmyadmin" && -d "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]]; then
+if [[ ! "$Website_chinh" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ || "$Website_chinh" == *..* ]]; then
+  echo -e "${C_RED}❌ Lỗi: Tên website chính không hợp lệ!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+if [[ ! -d "/usr/local/lsws/$Website_chinh/html" || -L "/usr/local/lsws/$Website_chinh/html" ]]; then
+  echo -e "${C_RED}❌ Lỗi: Thư mục /usr/local/lsws/$Website_chinh/html không hợp lệ!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+if [[ -L "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]]; then
+  echo -e "${C_RED}❌ Lỗi bảo mật: /usr/local/lsws/$Website_chinh/html/phpmyadmin là symlink!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+if [[ -n "${id_dang_nhap_phpmyadmin:-}" && -d "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]]; then
   echo -e "${C_YELLOW}⚠️ Bạn đã kích hoạt PhpMyadmin trước đó rồi!${C_RESET}"
   sleep 3
   wptt_quay_ve_menu "${1:-}" 0
@@ -59,30 +76,33 @@ wptt_check_lsws "${1:-}"
 # ==============================================================================
 phpmyadmin_version="5.2.3"
 
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
+if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
   tuong_thich_nhom_litespeed="nogroup"
 else
   tuong_thich_nhom_litespeed="nobody"
 fi
 
-if [[ -f "/usr/local/lsws/admin/fcgi-bin/admin_php" ]]; then
-  PHP_Command="/usr/local/lsws/admin/fcgi-bin/admin_php"
-else
-  PHP_Command="/usr/local/lsws/admin/fcgi-bin/admin_php5"
-fi
+# ==============================================================================
+# TẢI, XÁC THỰC GPG VÀ GIẢI NÉN PHPMYADMIN TRONG VÙNG TẠM AN TOÀN (/etc/wptt/tmp)
+# ==============================================================================
+TASK_PMA_DL="Tải và xác thực GPG PhpMyadmin $phpmyadmin_version"
+_runing "$TASK_PMA_DL"
 
-# ==============================================================================
-# TẢI, XÁC THỰC GPG VÀ GIẢI NÉN PHPMYADMIN (UX TÀNG HÌNH & CHỐNG NGHẼN)
-# ==============================================================================
-_runing "Tải và xác thực GPG PhpMyadmin $phpmyadmin_version"
-if ! cd "/usr/local/lsws/$Website_chinh/html"; then
-  _runloi "Tải và xác thực GPG PhpMyadmin $phpmyadmin_version"
-  echo -e "${C_RED:-}Đang tải và xác thực GPG PhpMyadmin $phpmyadmin_version...${C_RESET:-}"
+/bin/mkdir -p -- /etc/wptt/tmp
+/bin/chmod 700 -- /etc/wptt/tmp
+pma_tmp_dir="$(/bin/mktemp -d /etc/wptt/tmp/pma_XXXXXX)"
+cleanup_pma_tmp() {
+  [[ -n "${pma_tmp_dir:-}" && -d "$pma_tmp_dir" ]] && /bin/rm -rf -- "${pma_tmp_dir:?}"
+}
+trap cleanup_pma_tmp EXIT INT TERM HUP
+
+if [[ -z "$pma_tmp_dir" || ! -d "$pma_tmp_dir" ]]; then
+  _runloi "$TASK_PMA_DL"
+  echo -e "${C_RED:-}Không thể khởi tạo thư mục tạm an toàn cho PhpMyAdmin.${C_RESET:-}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-pma_zip="/usr/local/lsws/$Website_chinh/html/phpMyAdmin-$phpmyadmin_version-all-languages.zip"
-rm -f "${pma_zip:?}" "${pma_zip:?}.asc" # Dọn rác file cũ nếu có
+pma_zip="$pma_tmp_dir/phpMyAdmin-$phpmyadmin_version-all-languages.zip"
 
 git_version="${phpmyadmin_version//./_}"
 # 1. Trạm gốc phpMyAdmin
@@ -90,8 +110,8 @@ URL_1="https://files.phpmyadmin.net/phpMyAdmin/$phpmyadmin_version/phpMyAdmin-$p
 # 2. Trạm Github Release
 URL_2="https://github.com/phpmyadmin/phpmyadmin/releases/download/RELEASE_${git_version}/phpMyAdmin-$phpmyadmin_version-all-languages.zip"
 
-# Nhập Public Keyring (Chùm khóa gốc) của đội ngũ phpMyAdmin
-curl -sL https://files.phpmyadmin.net/phpmyadmin.keyring | gpg --import --quiet >/dev/null 2>&1
+# Nhập Public Keyring (Chùm khóa gốc) của đội ngũ phpMyAdmin với timeout an toàn
+curl -sfL --tlsv1.2 --connect-timeout 10 --max-time 30 https://files.phpmyadmin.net/phpmyadmin.keyring | gpg --import --quiet >/dev/null 2>&1 || true
 
 echo "" # Tạo một dòng trống cho thanh tiến trình PV chạy mượt
 
@@ -135,11 +155,12 @@ for url in "$URL_1" "$URL_2"; do
       echo -e "\n${C_RED}❌ CẢNH BÁO BẢO MẬT: Chữ ký GPG không hợp lệ hoặc bị giả mạo! Bỏ qua nguồn tải này.${C_RESET}"
     fi
   fi
-  rm -f "${pma_zip:?}" "${pma_zip:?}.asc" # Nếu lỗi, GPG sai hoặc file hỏng, xóa đi để thử link tiếp theo
+  /bin/rm -f -- "${pma_zip:?}" "${pma_zip:?}.asc" # Nếu lỗi, GPG sai hoặc file hỏng, xóa đi để thử link tiếp theo
 done
 
 if [[ $success_download -eq 0 ]]; then
-  _runloi "Tải và Xác thực PhpMyAdmin thất bại"
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
   echo -e "${C_RED}Lỗi: Mạng quốc tế nghẽn hoặc xác thực GPG không thành công. Vui lòng thử lại sau!${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1
 fi
@@ -148,53 +169,92 @@ fi
 echo -en "\033[1A\033[2K\r"
 
 # ==============================================================================
-# BẮT ĐẦU XỬ LÝ FILE VÀ CẤU HÌNH
+# GIẢI NÉN VÀ CHUẨN BỊ CẤU HÌNH TRONG VÙNG TẠM (CHỈ ĐƯA VÀO WEBROOT KHI HOÀN TẤT)
 # ==============================================================================
-unzip -oq "$pma_zip"
-mv "/usr/local/lsws/$Website_chinh/html/phpMyAdmin-$phpmyadmin_version-all-languages" "/usr/local/lsws/$Website_chinh/html/phpmyadmin"
-
-if [[ ! -d "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]]; then
-  _runloi "Giải nén PhpMyadmin $phpmyadmin_version..."
-  exec /etc/wptt/wptt-phpmyadmin-main 1
+/bin/mkdir -p -- "$pma_tmp_dir/extracted"
+if ! unzip -oq "$pma_zip" -d "$pma_tmp_dir/extracted"; then
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
+  echo -e "${C_RED}Lỗi: Giải nén PhpMyAdmin thất bại!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
 fi
-_rundone "Tải, xác thực GPG và cài đặt PhpMyadmin $phpmyadmin_version"
 
-rm -f "${pma_zip:?}" "${pma_zip:?}.asc"
+pma_staged="$pma_tmp_dir/extracted/phpMyAdmin-$phpmyadmin_version-all-languages"
+if [[ ! -d "$pma_staged" ]]; then
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
+  echo -e "${C_RED}Lỗi: Không tìm thấy thư mục giải nén PhpMyAdmin $phpmyadmin_version.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 
-cp -f "/usr/local/lsws/$Website_chinh/html/phpmyadmin/config.sample.inc.php" "/usr/local/lsws/$Website_chinh/html/phpmyadmin/config.inc.php"
-mkdir -p /usr/local/lsws/phpmyadmin
-echo "\$cfg['TempDir'] = '/usr/local/lsws/phpmyadmin';" >>"/usr/local/lsws/$Website_chinh/html/phpmyadmin/config.inc.php"
+/bin/rm -f -- "${pma_zip:?}" "${pma_zip:?}.asc"
 
-#secret=$(date | md5sum | cut -c '1-32')
+/bin/cp -f -- "$pma_staged/config.sample.inc.php" "$pma_staged/config.inc.php"
+/bin/mkdir -p -- /usr/local/lsws/phpmyadmin
+printf "\$cfg['TempDir'] = '/usr/local/lsws/phpmyadmin';\n" >>"$pma_staged/config.inc.php"
+
 secret=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 32)
-sed -i "s/\$cfg\['blowfish_secret'\] = '';/\$cfg\['blowfish_secret'\] = '$secret';/" "/usr/local/lsws/$Website_chinh/html/phpmyadmin/config.inc.php"
+sed -i "s/\$cfg\['blowfish_secret'\] = '';/\$cfg\['blowfish_secret'\] = '$secret';/" "$pma_staged/config.inc.php"
 
 pma_tmp_owner="nobody"
 if wptt_load_vhost_conf "$Website_chinh" 2>/dev/null && [[ -n "${User_name_vhost:-}" ]] && id -u "$User_name_vhost" >/dev/null 2>&1; then
   pma_tmp_owner="$User_name_vhost"
 fi
-chown -hR "${pma_tmp_owner}:${tuong_thich_nhom_litespeed}" /usr/local/lsws/phpmyadmin
-chown -hR "nobody:${tuong_thich_nhom_litespeed}" "/usr/local/lsws/$Website_chinh/html/phpmyadmin"
-chmod 770 /usr/local/lsws/phpmyadmin
+chown -hR "${pma_tmp_owner}:${tuong_thich_nhom_litespeed}" -- /usr/local/lsws/phpmyadmin
+chmod 770 -- /usr/local/lsws/phpmyadmin
+chown -hR "nobody:${tuong_thich_nhom_litespeed}" -- "$pma_staged"
+find "$pma_staged" -type d -exec chmod 755 -- {} +
+find "$pma_staged" -type f -exec chmod 644 -- {} +
 
 # ==============================================================================
-# TẠO TÀI KHOẢN BẢO MẬT 2 LỚP VÀ GHI VÀO VHOST
+# TẠO TÀI KHOẢN BẢO MẬT 2 LỚP (HASH QUA STDIN, UMASK 077) VÀ GHI VHOST NGUYÊN TỬ
 # ==============================================================================
-mkdir -p "/usr/local/lsws/$Website_chinh/passwd"
+/bin/mkdir -p -- "/usr/local/lsws/$Website_chinh/passwd"
+if [[ -L "/usr/local/lsws/$Website_chinh/passwd" ]]; then
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
+  echo -e "${C_RED}Lỗi bảo mật: /usr/local/lsws/$Website_chinh/passwd là symlink!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 
 # Biến độc lập chứa Cleartext
 Webadmin_Pass=$(openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c 36)
 id_ols_admin=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)
 
-# Băm theo chuẩn OLS và ghi vào file htpasswd
-Encrypt_string=$($PHP_Command -q /usr/local/lsws/admin/misc/htpasswd.php "${Webadmin_Pass}")
-echo "$id_ols_admin:$Encrypt_string" >"/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
+# Băm theo chuẩn OLS qua STDIN (không lộ mật khẩu ra ps /proc)
+Encrypt_string="$(printf '%s' "$Webadmin_Pass" | wptt_hash_bcrypt_stdin)"
+if [[ -z "$Encrypt_string" ]]; then
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
+  echo -e "${C_RED}Lỗi: Không thể mã hóa mật khẩu Basic Auth cho PhpMyAdmin.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 
-# Dọn dẹp cấu hình cũ và tiêm cấu hình mới vào Vhost
-sed -i -e "/^realm ${Website_chinh}phpmyadmin/,/^}/d" "/usr/local/lsws/conf/vhosts/$Website_chinh/$Website_chinh.conf" 2>/dev/null
-sed -i -e "/^context \/phpmyadmin\//,/^}/d" "/usr/local/lsws/conf/vhosts/$Website_chinh/$Website_chinh.conf" 2>/dev/null
+(
+  umask 077
+  /bin/rm -f -- "/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
+  printf '%s:%s\n' "$id_ols_admin" "$Encrypt_string" >"/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
+)
+ols_worker_user="$(wptt_ols_worker_user)"
+chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" -- "/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
+chmod 440 -- "/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
 
-cat <<EOF >>"/usr/local/lsws/conf/vhosts/$Website_chinh/$Website_chinh.conf"
+# Dọn dẹp cấu hình cũ và tiêm cấu hình mới vào Vhost nguyên tử kèm rollback
+vhost_conf="/usr/local/lsws/conf/vhosts/$Website_chinh/$Website_chinh.conf"
+pma_dom_esc="${Website_chinh//./\\.}"
+tmp_vhost_conf="$(wptt_atomic_begin "$vhost_conf")"
+if [[ -z "$tmp_vhost_conf" ]]; then
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
+  echo -e "${C_RED}Lỗi: Không thể tạo file tạm cấu hình vhost $Website_chinh.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+sed -i -e "/^realm ${pma_dom_esc}phpmyadmin/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+sed -i -e "/^realm ${pma_dom_esc}phpphpmyadmin/,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+sed -i -e "/^context \/phpmyadmin\//,/^}/d" "$tmp_vhost_conf" 2>/dev/null || true
+
+cat <<EOF >>"$tmp_vhost_conf"
 realm ${Website_chinh}phpmyadmin {
   userDB  {
     location              /usr/local/lsws/$Website_chinh/passwd/.phpmyadmin
@@ -224,57 +284,60 @@ php_admin_value open_basedir "/usr/local/lsws/$Website_chinh/html/phpmyadmin/:/t
 }
 EOF
 
-# ==============================================================================
-# MÃ HÓA AES-256 VÀ LƯU VÀO CONFIG .wptt.conf
-# ==============================================================================
-# 1. Bộ dọn rác Syntax: Nếu file conf có dòng rớt Base64 (Lỗi cũ), dọn sạch!
-sed -i -e '/^[a-zA-Z_][a-zA-Z0-9_]*=/b' -e '/^#/b' -e '/^[[:space:]]*$/b' -e 'd' /etc/wptt/.wptt.conf
+# Đưa thư mục phpMyAdmin đã phân quyền vào webroot trước khi validate & commit vhost
+if [[ -e "/usr/local/lsws/$Website_chinh/html/phpmyadmin" ]]; then
+  /bin/rm -rf -- "/usr/local/lsws/${Website_chinh:?}/html/phpmyadmin"
+fi
+if ! /bin/mv -T -- "$pma_staged" "/usr/local/lsws/$Website_chinh/html/phpmyadmin"; then
+  /bin/rm -f -- "$tmp_vhost_conf"
+  _runloi "$TASK_PMA_DL"
+  cleanup_pma_tmp
+  echo -e "${C_RED}Lỗi: Không thể di chuyển PhpMyAdmin vào /usr/local/lsws/$Website_chinh/html/phpmyadmin.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+cleanup_pma_tmp
 
-# 2. Xóa thông tin phpmyadmin cũ
-sed -i "/^id_dang_nhap_phpmyadmin=/d" /etc/wptt/.wptt.conf
-sed -i "/^password_dang_nhap_phpmyadmin=/d" /etc/wptt/.wptt.conf
+if ! wptt_atomic_commit_with_rollback "$tmp_vhost_conf" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+  /bin/rm -rf -- "/usr/local/lsws/${Website_chinh:?}/html/phpmyadmin"
+  /bin/rm -f -- "/usr/local/lsws/${Website_chinh:?}/passwd/.phpmyadmin"
+  _runloi "$TASK_PMA_DL"
+  echo -e "${C_RED}Lỗi: Cấu hình OpenLiteSpeed cho PhpMyAdmin không hợp lệ, đã tự động rollback.${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1
+fi
 
-# 3. Mã hóa bằng thuật toán Core (Ép phẳng chuỗi)
+# ==============================================================================
+# MÃ HÓA AES-256 VÀ LƯU NGUYÊN TỬ VÀO CONFIG .wptt.conf (GIỮ NGUYÊN QUYỀN 600)
+# ==============================================================================
 enc_id_pma=$(wptt_ma_hoa "$id_ols_admin" | tr -d '\n\r')
 enc_pass_pma=$(wptt_ma_hoa "$Webadmin_Pass" | tr -d '\n\r')
 
-# 4. Ghi biến đã mã hóa vào Config (Bọc nháy đơn an toàn tuyệt đối)
-echo "id_dang_nhap_phpmyadmin='${enc_id_pma}'" >>/etc/wptt/.wptt.conf
-echo "password_dang_nhap_phpmyadmin='${enc_pass_pma}'" >>/etc/wptt/.wptt.conf
+wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "id_dang_nhap_phpmyadmin=${enc_id_pma}" "secure"
+wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "password_dang_nhap_phpmyadmin=${enc_pass_pma}" "secure"
 
-chown nobody:$tuong_thich_nhom_litespeed "/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
-chmod 400 "/usr/local/lsws/$Website_chinh/passwd/.phpmyadmin"
+_rundone "$TASK_PMA_DL"
 
 # ==============================================================================
 # TƯƠNG THÍCH TƯỜNG LỬA 8G
 # ==============================================================================
 htaccess_path="/usr/local/lsws/$Website_chinh/html/.htaccess"
 if grep -q '#begin-tuong-lua-bao-mat-8g' "$htaccess_path" 2>/dev/null; then
-	if ! grep -q 'phpmyadmin/index\\.php' "$htaccess_path" 2>/dev/null; then
-		sed -i '/RewriteCond %{QUERY_STRING} \^(%2d|-)/i \ \ \ \ RewriteCond %{REQUEST_URI} !^\/phpmyadmin\/index\\.php$ [NC]' "$htaccess_path"
-	fi
+  if ! grep -q 'phpmyadmin/index\\.php' "$htaccess_path" 2>/dev/null; then
+    sed -i '/RewriteCond %{QUERY_STRING} \^(%2d|-)/i \ \ \ \ RewriteCond %{REQUEST_URI} !^\/phpmyadmin\/index\\.php$ [NC]' "$htaccess_path"
+  fi
 
-#htaccess Watcher thì nó sinh ra để bắt sự kiện thủ công người dùng thôi, còn mà bash script echo siêu nhanh này khó mà bắt được, nên phải chạy thủ công
-# --------- THÊM PHẦN NÀY ĐỂ ÉP ĐỒNG BỘ NGAY LẬP TỨC ---------
-# 1. Ép đồng bộ RewriteRule nếu đang bật tính năng "Tắt .htaccess chuyển Vhost"
-if [[ -f "/etc/wptt/cau-hinh/htaccess-cache-active" ]]; then
-	/bin/bash "/etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost" "$Website_chinh" --no-reload >/dev/null 2>&1 || true
+  # Ép đồng bộ RewriteRule nếu đang bật tính năng "Tắt .htaccess chuyển Vhost"
+  if [[ -f "/etc/wptt/cau-hinh/htaccess-cache-active" ]]; then
+    /bin/bash "/etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost" "$Website_chinh" --no-reload >/dev/null 2>&1 || true
+  fi
+  /bin/bash "/etc/wptt/wptt-htaccess-sync" "$Website_chinh" --no-reload >/dev/null 2>&1 || true
 fi
-/bin/bash "/etc/wptt/wptt-htaccess-sync" "$Website_chinh" --no-reload >/dev/null 2>&1 || true
-
-fi
-
-
-
 
 # ==============================================================================
 # RELOAD SERVICE VÀ BÁO CÁO
 # ==============================================================================
 _runing "Nạp lại cấu hình OpenLiteSpeed"
 
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
-
-# wptt_smart_reload_lsws >/dev/null 2>&1
+wptt_smart_reload_lsws >/dev/null 2>&1
 
 _rundone "Nạp lại cấu hình OpenLiteSpeed"
 echo -e "${C_GREEN:-}Cài đặt và kích hoạt PhpMyadmin $phpmyadmin_version${C_RESET:-}"
