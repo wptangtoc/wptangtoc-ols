@@ -3,13 +3,14 @@
 # WPTangToc OLS - Unified Tier 2 Live VPS BATS Runner (GitHub Actions CI)
 # ==============================================================================
 # Dùng chung cho Ubuntu (x86_64/ARM64), AlmaLinux KVM (x86_64/ARM64) và Rocky Linux.
-# Kiến trúc 3 pha chuẩn Enterprise (Cài 1 lần/OS, chạy song song nội bộ):
-#   - Pha 0 (Gate):      00-*.bats chạy tuần tự đầu tiên, fail-fast (1 lượt).
+# Kiến trúc 3 pha chuẩn Enterprise (tối ưu tốc độ & chống khựng):
+#   - Pha 0 (Gate):      00-*.bats chạy đầu tiên, fail-fast (1 lượt).
+#                        (Bỏ qua 00-static-* trên shard phụ > 1 để tránh lặp).
 #   - Pha 1 (Parallel):  Các file gắn nhãn "# wptt-ci: parallel" (15 dòng đầu)
-#                        chạy song song theo worker pool thuần Bash (--jobs N),
+#                        chạy song song bằng worker pool thuần Bash (--jobs N),
 #                        cô lập log từng file; file lỗi tự đẩy sang Pha 2 retry.
 #   - Pha 2 (Serial):    Các file stateful/global mặc định + file retry từ Pha 1,
-#                        chạy tuần tự kèm khôi phục core-functions & healthcheck.
+#                        chạy tuần tự kèm healthcheck nhanh & tự dọn cờ reload kẹt.
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -17,6 +18,7 @@ set -Eeuo pipefail
 USE_SUDO=0
 LOG_BATS="bats-test.log"
 FILE_TIMEOUT=600
+RELOAD_WAIT_MAX=6
 SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
 RUNNER_LABEL="Tier 2 Live VPS"
 SHARD_SPEC="1/1"
@@ -30,10 +32,11 @@ Cách dùng:
 
 Tùy chọn:
   --sudo                  Chạy lệnh hệ thống & bats thông qua sudo (Ubuntu runner)
-  --jobs <N>              Số luồng song song cho Pha 1 (mặc định: 2; đặt 1 để chạy thuần tuần tự)
-  --shard <k>/<N>         Chia shard xoay vòng (mặc định: 1/1 - chạy trọn bộ trên 1 máy)
+  --jobs <N>              Số luồng song song cho Pha 1 (mặc định: 2; đặt 1 để chạy tuần tự)
+  --shard <k>/<N>         Chia shard xoay vòng cho bài Tier 2 (mặc định: 1/1; vd: 1/2, 2/2)
   --log <file>            Đường dẫn file log đầu ra (mặc định: bats-test.log)
   --file-timeout <giây>   Thời gian tối đa cho 1 file .bats (mặc định: 600)
+  --reload-wait <giây>    Thời gian tối đa chờ cờ lsws-reload trước khi dọn cờ mồ côi (mặc định: 6)
   --summary <file>        File Markdown tổng kết (mặc định: $GITHUB_STEP_SUMMARY)
   --label <tên>           Nhãn môi trường hiển thị trong bảng tổng kết
   --continue-on-error     Không dừng sớm ở Pha 2 khi có file fail
@@ -52,7 +55,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --shard)
-      SHARD_SPEC="${2:?Thiếu giá trị sau --shard (vd: 1/1)}"
+      SHARD_SPEC="${2:?Thiếu giá trị sau --shard (vd: 1/2)}"
       shift 2
       ;;
     --log)
@@ -61,6 +64,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --file-timeout)
       FILE_TIMEOUT="${2:?Thiếu giá trị sau --file-timeout}"
+      shift 2
+      ;;
+    --reload-wait)
+      RELOAD_WAIT_MAX="${2:?Thiếu giá trị sau --reload-wait}"
       shift 2
       ;;
     --summary)
@@ -97,8 +104,13 @@ if [[ ! "$FILE_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+if [[ ! "$RELOAD_WAIT_MAX" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'Giá trị --reload-wait không hợp lệ: %s (phải là số nguyên dương)\n' "$RELOAD_WAIT_MAX" >&2
+  exit 2
+fi
+
 if [[ ! "$SHARD_SPEC" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
-  printf 'Giá trị --shard không hợp lệ: %s (định dạng chuẩn: k/N, vd: 1/1)\n' "$SHARD_SPEC" >&2
+  printf 'Giá trị --shard không hợp lệ: %s (định dạng chuẩn: k/N, vd: 1/2)\n' "$SHARD_SPEC" >&2
   exit 2
 fi
 SHARD_IDX="${BASH_REMATCH[1]}"
@@ -121,10 +133,14 @@ chmod 700 -- "$WORK_DIR"
 CORE_BACKUP="${WORK_DIR}/core-functions.master"
 
 restore_core_functions() {
-  if [[ -s "$CORE_BACKUP" ]]; then
-    # Dùng tee ghi đè nội dung để giữ nguyên owner, chmod và SELinux context của file gốc
-    run_root tee /etc/wptt/core-functions <"$CORE_BACKUP" >/dev/null 2>&1 || true
+  [[ -s "$CORE_BACKUP" ]] || return 0
+  # Chỉ ghi lại nếu file thực sự bị sửa đổi để tránh I/O thừa và giữ nguyên mtime
+  if cmp -s -- "$CORE_BACKUP" /etc/wptt/core-functions 2>/dev/null \
+    || run_root cmp -s -- "$CORE_BACKUP" /etc/wptt/core-functions 2>/dev/null; then
+    return 0
   fi
+  # Dùng tee ghi đè nội dung để giữ nguyên owner, chmod và SELinux context của file gốc
+  run_root tee /etc/wptt/core-functions <"$CORE_BACKUP" >/dev/null 2>&1 || true
 }
 
 cleanup() {
@@ -184,7 +200,7 @@ for svc in lsws lshttpd mariadb mysql redis redis-server keydb valkey fail2ban; 
 done
 run_root systemctl daemon-reload 2>/dev/null || true
 
-# Phát hiện dịch vụ một lần duy nhất thay vì quét unit-files lặp lại trước từng bài test
+# Phát hiện dịch vụ & công cụ 1 lần duy nhất thay vì quét lặp lại trước từng bài test
 DB_SVC=""
 if systemctl list-unit-files mariadb.service 2>/dev/null | grep -q '^mariadb\.service'; then
   DB_SVC="mariadb"
@@ -202,51 +218,131 @@ if command -v timeout >/dev/null 2>&1; then
   HAS_TIMEOUT=1
 fi
 
-# 2. Chốt chờ dịch vụ thực sự sẵn sàng (tối đa 30s, tối ưu fast-path khi dịch vụ đang khỏe)
+HAS_STDBUF=0
+if command -v stdbuf >/dev/null 2>&1; then
+  HAS_STDBUF=1
+fi
+
+is_ols_running() {
+  # /proc/<pid>/comm của OpenLiteSpeed là "litespeed" (không phải "openlitespeed")
+  pgrep -x litespeed >/dev/null 2>&1 \
+    || pgrep -x openlitespeed >/dev/null 2>&1 \
+    || pgrep -x lshttpd >/dev/null 2>&1
+}
+
+is_db_ready() {
+  local defaults_opt=()
+  if run_root test -r /root/.my.cnf 2>/dev/null; then
+    defaults_opt=(--defaults-extra-file=/root/.my.cnf)
+  fi
+
+  if run_root mariadb-admin "${defaults_opt[@]+"${defaults_opt[@]}"}" ping --silent >/dev/null 2>&1 \
+    || run_root mysqladmin "${defaults_opt[@]+"${defaults_opt[@]}"}" ping --silent >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # Fallback: service đang active và socket/port 3306 đã mở (tránh treo 30s nếu chỉ lệch quyền client)
+  if systemctl is-active --quiet "$DB_SVC" 2>/dev/null \
+    && {
+      run_root test -S /run/mysqld/mysqld.sock 2>/dev/null \
+        || run_root test -S /var/lib/mysql/mysql.sock 2>/dev/null \
+        || ss -lnt 2>/dev/null | grep -qE ':3306([[:space:]]|$)'
+    }; then
+    return 0
+  fi
+
+  return 1
+}
+
+wait_lsws_reload_clear() {
+  local proc_flag="/etc/wptt/tmp/run/lsws-reload.processing"
+  local pend_flag="/etc/wptt/tmp/run/lsws-reload.pending"
+  local max_ticks=$((RELOAD_WAIT_MAX * 4))  # poll mỗi 0.25s
+  local tick=0
+
+  while ((tick < max_ticks)); do
+    if ! run_root test -f "$proc_flag" 2>/dev/null \
+      && ! run_root test -f "$pend_flag" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.25
+    tick=$((tick + 1))
+  done
+
+  # Quá ngưỡng chờ vẫn còn file cờ -> xác định file mồ côi và tự dọn để cắt hiệu ứng domino
+  local stuck=""
+  run_root test -f "$proc_flag" 2>/dev/null && stuck+="processing "
+  run_root test -f "$pend_flag" 2>/dev/null && stuck+="pending "
+  if [[ -n "$stuck" ]]; then
+    printf '🧹 [wait_services_ready] Dọn cờ lsws-reload mồ côi (%s) sau %ds để tránh nghẽn bài sau\n' \
+      "${stuck% }" "$RELOAD_WAIT_MAX" | tee -a -- "$LOG_BATS"
+    run_root rm -f -- "$proc_flag" "$pend_flag" 2>/dev/null || true
+    # Đảm bảo OLS nhận cấu hình mới nhất nếu file pending bị kẹt thật
+    run_root /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  fi
+}
+
+# 2. Chốt chờ dịch vụ thực sự sẵn sàng (tối đa 30s, fast-path < 1s khi dịch vụ khỏe)
 wait_services_ready() {
-  local max_wait=30
+  local max_ticks=60  # 60 * 0.5s = 30s
   local i=0
+  local t_all=$SECONDS
+  local t0=0
+  local wait_db=0
+  local wait_reload=0
+  local wait_lsws=0
 
   if [[ -n "$DB_SVC" ]]; then
+    t0=$SECONDS
     if ! systemctl is-active --quiet "$DB_SVC" 2>/dev/null; then
       run_root systemctl reset-failed "$DB_SVC" 2>/dev/null || true
       run_root systemctl start "$DB_SVC" 2>/dev/null || true
     fi
     i=0
-    while ((i < max_wait)); do
-      if run_root mariadb-admin ping --silent >/dev/null 2>&1 \
-        || run_root mysqladmin ping --silent >/dev/null 2>&1; then
+    while ((i < max_ticks)); do
+      if is_db_ready; then
         break
       fi
-      sleep 1
+      sleep 0.5
       i=$((i + 1))
     done
+    wait_db=$((SECONDS - t0))
+    if ((i >= max_ticks)); then
+      printf '⚠️  [wait_services_ready] MariaDB/MySQL quá thời gian chờ (%ds)\n' "$wait_db" \
+        | tee -a -- "$LOG_BATS" >&2
+    fi
   fi
 
   if ((HAS_LSWS == 1)); then
-    # Chờ worker reload nền (cả đang xử lý lẫn đang gộp pending) hoàn tất tối đa 20s
-    i=0
-    while ((i < 20)) && {
-      run_root test -f /etc/wptt/tmp/run/lsws-reload.processing 2>/dev/null \
-        || run_root test -f /etc/wptt/tmp/run/lsws-reload.pending 2>/dev/null
-    }; do
-      sleep 1
-      i=$((i + 1))
-    done
+    t0=$SECONDS
+    wait_lsws_reload_clear
+    wait_reload=$((SECONDS - t0))
 
-    if ! systemctl is-active --quiet lsws 2>/dev/null && ! pgrep -x openlitespeed >/dev/null 2>&1; then
+    t0=$SECONDS
+    if ! systemctl is-active --quiet lsws 2>/dev/null && ! is_ols_running; then
       run_root systemctl reset-failed lsws 2>/dev/null || true
       run_root /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
     fi
     i=0
-    while ((i < max_wait)); do
-      if pgrep -x openlitespeed >/dev/null 2>&1 \
-        && { ss -lnt 2>/dev/null | grep -qE '(:80\b)' || curl -s --max-time 2 -o /dev/null http://127.0.0.1; }; then
+    while ((i < max_ticks)); do
+      if is_ols_running \
+        && { ss -lnt 2>/dev/null | grep -qE ':80([[:space:]]|$)' || curl -s --max-time 2 -o /dev/null http://127.0.0.1; }; then
         break
       fi
-      sleep 1
+      sleep 0.5
       i=$((i + 1))
     done
+    wait_lsws=$((SECONDS - t0))
+    if ((i >= max_ticks)); then
+      printf '⚠️  [wait_services_ready] OpenLiteSpeed quá thời gian chờ (%ds)\n' "$wait_lsws" \
+        | tee -a -- "$LOG_BATS" >&2
+    fi
+  fi
+
+  local total_wait=$((SECONDS - t_all))
+  if ((total_wait >= 3)); then
+    printf '⏱️  [wait_services_ready] Chờ dịch vụ hết %ds (db=%ds, lsws-reload=%ds, lsws=%ds)\n' \
+      "$total_wait" "$wait_db" "$wait_reload" "$wait_lsws" | tee -a -- "$LOG_BATS"
   fi
 }
 
@@ -271,11 +367,16 @@ fi
 
 run_single_bats() {
   local test_file="$1"
+  local cmd=(bats "${BATS_ARGS[@]+"${BATS_ARGS[@]}"}" "$test_file")
+  # Bật line-buffering để CI xả từng dòng kết quả ngay, không bị treo trắng khi qua pipe
+  if ((HAS_STDBUF == 1)); then
+    cmd=(stdbuf -oL -eL "${cmd[@]}")
+  fi
   # Không bọc eatmydata khi chạy bats để tránh cảnh báo LD_PRELOAD và giữ fsync thật
   if ((HAS_TIMEOUT == 1)); then
-    run_root timeout --kill-after=30s "$FILE_TIMEOUT" bats "${BATS_ARGS[@]+"${BATS_ARGS[@]}"}" "$test_file"
+    run_root timeout --kill-after=30s "$FILE_TIMEOUT" "${cmd[@]}"
   else
-    run_root bats "${BATS_ARGS[@]+"${BATS_ARGS[@]}"}" "$test_file"
+    run_root "${cmd[@]}"
   fi
 }
 
@@ -309,15 +410,24 @@ for test_file in "${ALL_BATS[@]}"; do
     continue
   fi
 
+  # Các bài Gate (00-*) luôn chạy để kiểm tra sức khỏe đầu vào của từng VM;
+  # riêng 00-static-* chỉ cần chạy trên shard 1 vì không phụ thuộc trạng thái VM.
+  if [[ "$base_name" == 00-* ]]; then
+    if ((SHARD_TOTAL > 1 && SHARD_IDX > 1)) && [[ "$base_name" == 00-static-* ]]; then
+      SKIPPED_SHARD=$((SKIPPED_SHARD + 1))
+      continue
+    fi
+    GATE_FILES+=("$test_file")
+    continue
+  fi
+
   TIER2_POS=$((TIER2_POS + 1))
   if ((SHARD_TOTAL > 1 && (TIER2_POS - 1) % SHARD_TOTAL != SHARD_IDX - 1)); then
     SKIPPED_SHARD=$((SKIPPED_SHARD + 1))
     continue
   fi
 
-  if [[ "$base_name" == 00-* ]]; then
-    GATE_FILES+=("$test_file")
-  elif ((JOBS > 1)) && is_parallel_safe_file "$test_file"; then
+  if ((JOBS > 1)) && is_parallel_safe_file "$test_file"; then
     PAR_FILES+=("$test_file")
   else
     SER_FILES+=("$test_file")
@@ -332,11 +442,11 @@ TOTAL_RUN=0
 
 printf '=== KHỞI CHẠY BATS TIER 2 [%s] — Shard %d/%d | Jobs=%d (Gate=%d, Parallel=%d, Serial=%d) ===\n' \
   "$RUNNER_LABEL" "$SHARD_IDX" "$SHARD_TOTAL" "$JOBS" \
-  "${#GATE_FILES[@]}" "${#PAR_FILES[@]}" "${#SER_FILES[@]}" | tee -a "$LOG_BATS"
+  "${#GATE_FILES[@]}" "${#PAR_FILES[@]}" "${#SER_FILES[@]}" | tee -a -- "$LOG_BATS"
 
 if ((JOBS > 1 && ${#PAR_FILES[@]} == 0)); then
   printf 'ℹ️  Chưa có file Tier 2 nào gắn nhãn "# wptt-ci: parallel" ở 15 dòng đầu -> toàn bộ chạy Pha 2 tuần tự an toàn.\n' \
-    | tee -a "$LOG_BATS"
+    | tee -a -- "$LOG_BATS"
 fi
 
 run_serial_file() {
@@ -355,17 +465,17 @@ run_serial_file() {
 
   while ((attempt <= max_attempts)); do
     if ((attempt == 1)); then
-      printf '\n=== [%s] ĐANG CHẠY BÀI TEST: %s ===\n' "$phase_label" "$test_file" | tee -a "$LOG_BATS"
+      printf '\n=== [%s] ĐANG CHẠY BÀI TEST: %s ===\n' "$phase_label" "$test_file" | tee -a -- "$LOG_BATS"
     else
       printf '\n⚠️  [RETRY %d/%d • %s] Chạy lại bài test bị lỗi: %s\n' \
-        "$((attempt - 1))" "$((max_attempts - 1))" "$phase_label" "$test_file" | tee -a "$LOG_BATS"
+        "$((attempt - 1))" "$((max_attempts - 1))" "$phase_label" "$test_file" | tee -a -- "$LOG_BATS"
       sleep 3
     fi
 
     restore_core_functions
     wait_services_ready
 
-    if run_single_bats "$test_file" 2>&1 | tee -a "$LOG_BATS"; then
+    if run_single_bats "$test_file" 2>&1 | tee -a -- "$LOG_BATS"; then
       passed=1
       if ((attempt > 1)); then
         FLAKY_FILES+=("${test_file} (${phase_label}, qua ở lượt ${attempt}/${max_attempts})")
@@ -376,7 +486,7 @@ run_serial_file() {
       last_rc="${pipe_rc[0]}"
       if ((last_rc == 124 || last_rc == 137)); then
         printf '\n⏱️  [TIMEOUT %ss] File %s vượt quá thời gian cho phép (exit %d)\n' \
-          "$FILE_TIMEOUT" "$test_file" "$last_rc" | tee -a "$LOG_BATS"
+          "$FILE_TIMEOUT" "$test_file" "$last_rc" | tee -a -- "$LOG_BATS"
       fi
     fi
     attempt=$((attempt + 1))
@@ -395,7 +505,7 @@ run_serial_file() {
 
   SUMMARY_ROWS+=("| \`${base_name}\` | ${phase_label} | ❌ Fail (exit ${last_rc}) | ${max_attempts}/${max_attempts} | ${elapsed}s |")
   FAILED_FILES+=("$test_file")
-  printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a "$LOG_BATS"
+  printf '\n❌ THẤT BẠI SAU %d LƯỢT CHẠY: %s\n' "$max_attempts" "$test_file" | tee -a -- "$LOG_BATS"
   restore_core_functions
   return 1
 }
@@ -441,7 +551,7 @@ if ((GATE_FAILED == 0 && ${#PAR_FILES[@]} > 0)); then
   wait_services_ready
 
   printf '\n⚡ Bắt đầu Pha 1: Chạy song song %d file BATS (jobs=%d)...\n' \
-    "${#PAR_FILES[@]}" "$JOBS" | tee -a "$LOG_BATS"
+    "${#PAR_FILES[@]}" "$JOBS" | tee -a -- "$LOG_BATS"
 
   for idx in "${!PAR_FILES[@]}"; do
     wait_for_worker_slot "$JOBS"
@@ -457,7 +567,7 @@ if ((GATE_FAILED == 0 && ${#PAR_FILES[@]} > 0)); then
 
     TOTAL_RUN=$((TOTAL_RUN + 1))
     if [[ -f "$wlog" ]]; then
-      tee -a "$LOG_BATS" <"$wlog"
+      tee -a -- "$LOG_BATS" <"$wlog"
     fi
 
     par_rc=1
@@ -471,10 +581,10 @@ if ((GATE_FAILED == 0 && ${#PAR_FILES[@]} > 0)); then
     else
       if ((par_rc == 124 || par_rc == 137)); then
         printf '\n⏱️  [TIMEOUT %ss • Pha 1] File %s vượt thời gian (exit %d)\n' \
-          "$FILE_TIMEOUT" "$test_file" "$par_rc" | tee -a "$LOG_BATS"
+          "$FILE_TIMEOUT" "$test_file" "$par_rc" | tee -a -- "$LOG_BATS"
       fi
       printf '↩️  [Pha 1 -> Pha 2] %s lỗi (exit %d) khi chạy song song -> đưa sang Pha 2 retry tuần tự.\n' \
-        "$test_file" "$par_rc" | tee -a "$LOG_BATS"
+        "$test_file" "$par_rc" | tee -a -- "$LOG_BATS"
       DEFERRED_FILES+=("$test_file")
       DEFERRED_ELAPSED+=("$par_elapsed")
     fi
