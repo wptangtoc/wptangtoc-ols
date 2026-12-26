@@ -1,3 +1,19 @@
+## 🚀 Phiên bản 8.5.2
+
+## WPTangToc OLS v8.5.2
+
+### 🛠️ Tối ưu hệ thống
+- **Giảm tải CPU và ổ cứng:** Tắt mặc định nhật ký truy cập cấp server (`/usr/local/lsws/logs/access.log`) để tiết kiệm tài nguyên mặc định; quản trị viên có nhu cầu theo dõi vẫn có thể bật lại dễ dàng trong menu quản lý logs.
+- **Tương thích công cụ quản trị với OpenLiteSpeed 1.9.6 (`lswrkr`):** Đảm bảo phpMyAdmin, trình quản lý tệp và lớp bảo mật 2 lớp hoạt động ổn định, an toàn trên nền tảng mới của OpenLiteSpeed 1.9.6.
+- **Tối ưu LSCache và độ ổn định hệ thống:** Nâng cao khả năng tương thích giữa LiteSpeed Cache và OpenLiteSpeed 1.9.6, giúp máy chủ vận hành mượt mà và bền bỉ hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.1.9
 
 ## WPTangToc OLS 8.5.1.9
