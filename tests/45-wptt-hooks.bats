@@ -204,7 +204,7 @@ inspect_env_and_fds() {
       extra+="${fd},"
     fi
   done
-  printf 'FD200=%d|FD7=%d|EXTRA_FDS=[%s]|SECRETS=[%s|%s|%s|%s|%s|%s|%s|%s|%s|%s]\n' \
+  printf 'FD200=%d|FD7=%d|EXTRA_FDS=[%s]|SECRETS=[%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s]\n' \
     "$([[ -e /proc/self/fd/200 ]] && echo 1 || echo 0)" \
     "$([[ -e /proc/self/fd/7 ]] && echo 1 || echo 0)" \
     "$extra" \
@@ -216,6 +216,7 @@ inspect_env_and_fds() {
     "${redis_acl_pass:-UNSET}" \
     "${redis_acl_pass_luu:-UNSET}" \
     "${telegram_api:-UNSET}" \
+    "${telegram_id:-UNSET}" \
     "${cloudflare_api_token:-UNSET}" \
     "${CLOUDFLARE_API_TOKEN:-UNSET}"
 }
@@ -235,6 +236,7 @@ EOF
     export redis_acl_pass="secret_redis_acl"
     export redis_acl_pass_luu="secret_redis_acl_saved"
     export telegram_api="secret_tg_token"
+    export telegram_id="secret_tg_chat_id"
     export cloudflare_api_token="secret_cf_tok"
     export CLOUDFLARE_API_TOKEN="secret_CF_TOK"
     . "$3"
@@ -248,7 +250,7 @@ EOF
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$TEST_TMP"
   wptt_assert_status 0
   wptt_assert_output_contains "FD200=0|FD7=0|EXTRA_FDS=[]"
-  wptt_assert_output_contains "SECRETS=[UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET]"
+  wptt_assert_output_contains "SECRETS=[UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET]"
   wptt_assert_output_contains "PARENT_FD200_ALIVE"
 }
 
@@ -1316,4 +1318,225 @@ EOF
   dep_err="$(cat -- "$err_used")"
   [[ "$dep_err" == *"legacy_before_ssl"* && "$dep_err" == *"9.0.0"* && "$dep_err" == *"before_ssl_issue"* ]]
   [[ "$dep_err" == *"legacy_vhost_filter"* && "$dep_err" == *"vhost_conf_content"* ]]
+}
+
+@test "Hooks 22. [SSL Auto-Renew Cron] auto-reset-ssl bắn after_ssl_renew cho cả Let's Encrypt lẫn Paid SSL và không bắn trùng lần sau" {
+  local sim_root="$TEST_TMP/ssl-sim"
+  local lsws_root="$sim_root/lsws"
+  local live_dir="$sim_root/letsencrypt/live"
+  local arch_dir="$sim_root/letsencrypt/archive"
+  local marker_file="$sim_root/tmp/ssl-last-reload.marker"
+  local hook_log="$sim_root/ssl-renew-hook.log"
+
+  mkdir -p \
+    "$lsws_root/bin" \
+    "$lsws_root/le-site.test/html" \
+    "$lsws_root/paid-site.test/html" \
+    "$lsws_root/paid-site.test/ssl" \
+    "$lsws_root/conf/vhosts/paid-site.test" \
+    "$live_dir/le-site.test" \
+    "$arch_dir/le-site.test" \
+    "$live_dir/paid-site.test-paid" \
+    "$sim_root/tmp"
+
+  # Tạo mốc cgid cũ hơn 10 giây so với chứng chỉ mới gia hạn
+  touch -d "10 seconds ago" "$lsws_root/cgid"
+
+  # Mock lswsctrl reload
+  cat >"$lsws_root/bin/lswsctrl" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+  chmod +x "$lsws_root/bin/lswsctrl"
+
+  # Tạo vhost conf của paid-site.test trỏ vào /ssl (để auto-reset-ssl nhận diện đang dùng Paid SSL)
+  printf 'vhssl { certFile %s/paid-site.test/ssl/cert.crt }\n' "$lsws_root" >"$lsws_root/conf/vhosts/paid-site.test/paid-site.test.conf"
+  printf 'OLD_CERT\n' >"$lsws_root/paid-site.test/ssl/cert.crt"
+  touch -d "10 seconds ago" "$lsws_root/paid-site.test/ssl/cert.crt"
+
+  # Giả lập chứng chỉ mới gia hạn (cả Paid lẫn Let's Encrypt trong cùng 1 cửa sổ cron)
+  printf 'NEW_PAID_KEY\n' >"$live_dir/paid-site.test-paid/privkey.pem"
+  printf 'NEW_PAID_CERT\n' >"$live_dir/paid-site.test-paid/cert.pem"
+  printf 'NEW_PAID_CHAIN\n' >"$live_dir/paid-site.test-paid/chain.pem"
+  printf 'NEW_PAID_FULL\n' >"$live_dir/paid-site.test-paid/fullchain.pem"
+  printf 'NEW_LE_FULL\n' >"$arch_dir/le-site.test/fullchain2.pem"
+
+  # Đăng ký hook after_ssl_renew
+  cat >"$HOOK_DIR/50-ssl-sync.sh" <<EOF
+on_ssl_renew() {
+  printf 'RENEW dom=%s cert_dir=%s env_dom=%s\n' "\$1" "\$2" "\${WPTT_HOOK_DOMAIN:-}" >>"$hook_log"
+}
+add_action "after_ssl_renew" "on_ssl_renew" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/50-ssl-sync.sh"
+
+  # Lượt chạy 1: phải sync Paid SSL, reload OLS, ghi marker và bắn after_ssl_renew cho CẢ 2 domain
+  run env \
+    WPTT_HOOK_ALLOW_NONROOT=1 \
+    WPTT_HOOK_DIR="$HOOK_DIR" \
+    WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    WPTT_LSWS_ROOT="$lsws_root" \
+    WPTT_SSL_LIVE_DIR="$live_dir" \
+    WPTT_SSL_ARCHIVE_DIR="$arch_dir" \
+    WPTT_RELOAD_MARKER="$marker_file" \
+    WPTT_CORE_FUNCTIONS="$CORE_LIB" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/ssl/auto-reset-ssl"
+  wptt_assert_status 0
+
+  [[ -f "$marker_file" ]]
+  [[ "$(cat "$lsws_root/paid-site.test/ssl/cert.crt")" == "NEW_PAID_CERT" ]]
+  [[ -f "$hook_log" ]]
+  grep -qxF "RENEW dom=paid-site.test cert_dir=${lsws_root}/paid-site.test/ssl env_dom=paid-site.test" "$hook_log"
+  grep -qxF "RENEW dom=le-site.test cert_dir=${live_dir}/le-site.test env_dom=le-site.test" "$hook_log"
+  [[ "$(wc -l <"$hook_log" | tr -d ' ')" == "2" ]]
+
+  # Lượt chạy 2 (idempotent): marker đã mới hơn cert -> KHÔNG được bắn trùng hook
+  touch -d "2 seconds" "$marker_file"
+  run env \
+    WPTT_HOOK_ALLOW_NONROOT=1 \
+    WPTT_HOOK_DIR="$HOOK_DIR" \
+    WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    WPTT_LSWS_ROOT="$lsws_root" \
+    WPTT_SSL_LIVE_DIR="$live_dir" \
+    WPTT_SSL_ARCHIVE_DIR="$arch_dir" \
+    WPTT_RELOAD_MARKER="$marker_file" \
+    WPTT_CORE_FUNCTIONS="$CORE_LIB" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/ssl/auto-reset-ssl"
+  wptt_assert_status 0
+  [[ "$(wc -l <"$hook_log" | tr -d ' ')" == "2" ]]
+}
+
+@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 37 hook và lọc theo từ khóa ngay cả khi chưa init" {
+  local missing_dir="$TEST_TMP/non-existent-hook-dir"
+
+  # Toàn bộ 37 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog
+  wptt_assert_status 0
+  wptt_assert_output_contains "DANH MỤC 37 HOOK & FILTER CHÍNH THỨC"
+  wptt_assert_output_contains "htaccess_default_content"
+  wptt_assert_output_contains "lscache_import_data"
+  wptt_assert_output_contains "on_resource_alert"
+  wptt_assert_output_contains "before_staging_push"
+  wptt_assert_output_contains "after_staging_push"
+  wptt_assert_output_contains "after_migrate_website"
+  wptt_assert_output_contains "after_toggle_website"
+  wptt_assert_output_contains "after_add_alias"
+  wptt_assert_output_contains "mariadb_tuning_cnf"
+  wptt_assert_output_contains "after_auto_tune"
+
+  local hook_count=""
+  hook_count="$(grep -cE '^[[:space:]]+-[[:space:]]+[a-z0-9_]+[[:space:]]+\(' <<<"$output")"
+  [[ "$hook_count" == "37" ]]
+
+  # Lọc theo từ khóa ssl
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog ssl
+  wptt_assert_status 0
+  wptt_assert_output_contains "after_ssl_issue"
+  wptt_assert_output_contains "after_ssl_renew"
+  local ssl_out="$output"
+  run ! grep -qF "mariadb_tuning_cnf" <<<"$ssl_out"
+
+  # Lọc theo từ khóa staging
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog staging
+  wptt_assert_status 0
+  wptt_assert_output_contains "before_staging_push"
+  wptt_assert_output_contains "after_staging_push"
+
+  # Từ khóa không khớp -> thông báo gọn và trả exit 0
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog khong_ton_tai_xyz
+  wptt_assert_status 0
+  wptt_assert_output_contains "Không tìm thấy"
+}
+
+@test "Hooks 24. [Round 2 Filters & Dry-Run] wptt hooks test hỗ trợ htaccess_default_content/lscache_import_data/mariadb_tuning_cnf và chặn output hỏng" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+add_ht_rule() { cat; printf '\n# CUSTOM_HT_RULE_%s\n' "$1"; }
+add_ls_opt() { cat; printf 'custom_lscache_opt=true\n'; }
+add_mdb_opt() { cat; printf 'sql_mode = NO_ENGINE_SUBSTITUTION\n'; }
+add_filter "htaccess_default_content" "add_ht_rule" 10
+add_filter "lscache_import_data" "add_ls_opt" 10
+add_filter "mariadb_tuning_cnf" "add_mdb_opt" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test htaccess_default_content "shop.vn" "/var/www"
+  wptt_assert_status 0
+  wptt_assert_output_contains "# BEGIN WordPress"
+  wptt_assert_output_contains "# CUSTOM_HT_RULE_shop.vn"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test lscache_import_data "shop.vn" "valkey" "/etc/wptt/data"
+  wptt_assert_status 0
+  wptt_assert_output_contains "custom_lscache_opt=true"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test mariadb_tuning_cnf "2048" "/etc/my.cnf"
+  wptt_assert_status 0
+  wptt_assert_output_contains "[mysqld]"
+  wptt_assert_output_contains "sql_mode = NO_ENGINE_SUBSTITUTION"
+
+  # Kiểm chứng chốt chặn an toàn: mariadb_tuning_cnf bỏ mất [mysqld] và htaccess_default_content trả khoảng trắng
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+bad_mdb() { printf 'max_allowed_packet = 128M\n'; }
+bad_ht() { printf '   \n'; }
+add_filter "mariadb_tuning_cnf" "bad_mdb" 10
+add_filter "htaccess_default_content" "bad_ht" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    mdb_orig=$'"'"'[mysqld]\nmax_allowed_packet = 64M'"'"'
+    mdb_out="$(printf "%s\n" "$mdb_orig" | wptt_hook_filter "mariadb_tuning_cnf" "2048" "/etc/my.cnf")"
+    if [[ -n "$mdb_out" ]] && grep -qi "^[[:blank:]]*\[mysqld\]" <<<"$mdb_out"; then
+      echo "MDB_ACCEPTED"
+    else
+      echo "MDB_REJECTED_SAFE"
+    fi
+    ht_orig="# BEGIN WordPress"
+    ht_out="$(printf "%s\n" "$ht_orig" | wptt_hook_filter "htaccess_default_content" "demo.vn" "/var/www")"
+    if [[ -n "${ht_out//[[:space:]]/}" ]]; then
+      echo "HT_ACCEPTED"
+    else
+      echo "HT_REJECTED_SAFE"
+    fi
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "MDB_REJECTED_SAFE"
+  wptt_assert_output_contains "HT_REJECTED_SAFE"
+}
+
+@test "Hooks 25. [No-Trap & Coverage Static Audit] wptt-auto-tune giữ 0 lệnh trap và toàn bộ file Vòng 1 & Vòng 2 có mặt đầy đủ" {
+  # 1. Tuyệt đối không đặt trap trong tool-wptangtoc-ols/cau-hinh/wptt-auto-tune
+  run ! grep -nE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tool-wptangtoc-ols/cau-hinh/wptt-auto-tune"
+
+  # 2. Xác minh các điểm gắn hook mới Vòng 1 & Vòng 2 đã có mặt
+  grep -qF 'wptt_hook_action "after_ssl_renew"' "$REPO_ROOT/tool-wptangtoc-ols/ssl/auto-reset-ssl"
+  grep -qF 'wptt_hook_action "before_restore"' "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-khoiphuc-luy-tien-tung-phan"
+  grep -qF 'wptt_hook_action "after_restore"' "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-khoiphuc-luy-tien-tung-phan"
+  grep -qF 'wptt_format_backup_timestamp "$NAME" "db"' "$REPO_ROOT/tool-wptangtoc-ols/db/wptt-saoluu-database"
+  grep -qF 'wptt_hook_action "before_backup"' "$REPO_ROOT/tool-wptangtoc-ols/db/wptt-saoluu-database"
+  grep -qF 'wptt_hook_action "after_backup"' "$REPO_ROOT/tool-wptangtoc-ols/db/wptt-saoluu-database"
+  grep -qF 'wptt_hook_action "after_change_php" "all"' "$REPO_ROOT/tool-wptangtoc-ols/php/wptt-php-version-all-server"
+  grep -qF 'wptt_has_filter "htaccess_default_content"' "$REPO_ROOT/tool-wptangtoc-ols/wptt-htaccess-reset"
+  grep -qF 'wptt_has_filter "htaccess_default_content"' "$REPO_ROOT/tool-wptangtoc-ols/wptt-install-wordpress2"
+  grep -qF 'wptt_has_filter "lscache_import_data"' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/nhap-du-lieu-litespeed-wptangtoc"
+  grep -qF 'wptt_hook_action "on_resource_alert"' "$REPO_ROOT/tool-wptangtoc-ols/bao-mat/wptt-thong-bao-het-tai-nguyen"
+  grep -qF 'wptt_hook_action "before_staging_push"' "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/gia-lap-website-dua-vao-website-chinh"
+  grep -qF 'wptt_hook_action "after_staging_push"' "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/gia-lap-website-dua-vao-website-chinh"
+  grep -qF 'wptt_hook_action "after_migrate_website"' "$REPO_ROOT/tool-wptangtoc-ols/chuyen-web/wptt-chuyen-website"
+  grep -qF 'wptt_hook_action "after_migrate_website"' "$REPO_ROOT/tool-wptangtoc-ols/chuyen-web/rsync-move-only"
+  grep -qF 'wptt_hook_action "after_migrate_website"' "$REPO_ROOT/tool-wptangtoc-ols/chuyen-web/rsync-move"
+  grep -qF 'wptt_hook_action "after_toggle_website"' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-bat-tat-domain"
+  grep -qF 'wptt_hook_action "after_add_alias"' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-alias-domain"
+  grep -qF 'wptt_has_filter "mariadb_tuning_cnf"' "$REPO_ROOT/tool-wptangtoc-ols/cau-hinh/wptt-auto-tune"
+  grep -qF 'wptt_hook_action "after_auto_tune"' "$REPO_ROOT/tool-wptangtoc-ols/cau-hinh/wptt-auto-tune"
 }

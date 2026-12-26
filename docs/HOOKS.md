@@ -59,6 +59,7 @@ Cấu trúc siêu phẳng (không có thư mục con lồng nhau):
 | Lệnh | Công dụng |
 | :--- | :--- |
 | `wptt hooks init` | Tạo `/etc/wptt-hook.d` (`700`), `functions.sh` (`600` — không ghi đè nếu đã có) và `README.txt` |
+| `wptt hooks catalog [từ-khóa]` | Tra cứu nhanh danh mục đầy đủ 37 Hook & Filter (hoặc lọc theo từ khóa như `ssl`, `backup`, `staging`, `filter`) ngay cả khi chưa chạy `init` |
 | `wptt hooks edit [tên]` | Mở trình soạn thảo (mặc định `functions.sh`), lưu xong tự chạy `bash -n` báo lỗi cú pháp ngay |
 | `wptt hooks new <tên>` | Tạo snippet mới `<tên>.sh` quyền `600` có khung mẫu sẵn rồi mở trình soạn thảo |
 | `wptt hooks list` | Liệt kê tất cả file đang **Bật** (`.sh`), **Tắt** (`.sh.off`), file **Lỗi** và bảng hook/filter đã đăng ký |
@@ -101,7 +102,7 @@ Khi viết mã trong `/etc/wptt-hook.d/*.sh`, hệ thống cung cấp sẵn đ�
 - `__return_empty_string` — Xuất chuỗi rỗng (exit `0`, dùng với filter cho phép rỗng)
 
 ### Quy ước Hủy thao tác chủ động (Veto `42`)
-- Chỉ áp dụng cho các action tiền xử lý bắt đầu bằng **`before_*`** (`before_add_website`, `before_delete_website`, `before_install_wordpress`, `before_backup`, `before_restore`).
+- Chỉ áp dụng cho các action tiền xử lý bắt đầu bằng **`before_*`** (`before_add_website`, `before_delete_website`, `before_install_wordpress`, `before_backup`, `before_restore`, `before_staging_push`).
 - Trả về **`return 42`** để chủ động hủy thao tác một cách sạch sẽ (tự giải phóng `flock`, dừng các callback sau đó).
 - Mọi mã lỗi khác (`1`, `124` timeout, `127`...) đều vận hành theo nguyên tắc **fail-open**: ghi cảnh báo `WARN` và cho phép thao tác tiếp tục để lỗi code tùy biến không làm liệt VPS.
 - Các hook `after_*` **không bao giờ** veto hay làm fail tác vụ chính.
@@ -119,7 +120,7 @@ Ngoài các tham số vị trí `$1, $2...`, mọi callback đều được xu�
 
 ---
 
-## 6. Bảng tra cứu đầy đủ 27 Hook & Filter chính thức
+## 6. Bảng tra cứu đầy đủ 37 Hook & Filter chính thức
 
 | # | Tên Hook / Filter | Loại | Veto `42` | Thời điểm thực thi | Tham số vị trí (`$1, $2...`) |
 | :-: | :--- | :---: | :---: | :--- | :--- |
@@ -127,29 +128,39 @@ Ngoài các tham số vị trí `$1, $2...`, mọi callback đều được xu�
 | 2 | `vhost_conf_content` | Filter | — | Trong `wptt-themwebsite` & `wptt-reset` (Factory Reset), sau khi hoàn thiện `X-Powered-By`, `vhssl`, `lsphp`, trước `reload`/`restart` OLS (**tự kiểm định `openlitespeed -t` & rollback riêng từng domain nếu hỏng**) | `stdin`=nội dung `vhost.conf`; `$1`=domain, `$2`=user, `$3`=đường dẫn `vhost.conf` |
 | 3 | `default_index_php` | Filter | — | Trong `wptt-themwebsite`, khi tạo trang `index.php` chào mừng mặc định cho domain mới (**tự kiểm định `php -l` & rollback nếu lỗi cú pháp**) | `stdin`=nội dung `index.php` gốc; `$1`=domain, `$2`=user, `$3`=docroot |
 | 4 | `after_add_website` | Action | Không | Cuối `wptt-themwebsite`, sau khi OLS đã reload xong | `$1`=domain, `$2`=user, `$3`=docroot |
-| 5 | `before_delete_website` | Action | Có | Trong `wptt-xoa-website`, ngay sau khi xác nhận xóa, trước khi đụng DB/vhost/mã nguồn | `$1`=domain, `$2`=user |
-| 6 | `after_delete_website` | Action | Không | Cuối `wptt-xoa-website`, sau khi đã dọn sạch và reload OLS | `$1`=domain, `$2`=trash_enabled (`0` hoặc `1`) |
-| 7 | `before_install_wordpress` | Action | Có | Trong `wptt-install-wordpress2`, sau bước xác nhận, trước khi xóa mã nguồn/DB cũ | `$1`=domain, `$2`=user, `$3`=has_existing (`0` hoặc `1`) |
-| 8 | `wp_config_extra` | Filter | — | Trong `wptt-install-wordpress2`, trước khi `wp core config` tạo `wp-config.php` (**tự kiểm định `php -l` & hoàn nguyên về mặc định nếu lỗi cú pháp**) | `stdin`=các dòng `define(...)` mặc định; `$1`=domain, `$2`=user, `$3`=docroot |
-| 9 | `wp_robots_txt` | Filter | — | Trong `wptt-install-wordpress2`, khi sinh file `robots.txt` cho website WordPress mới | `stdin`=nội dung `robots.txt` mặc định; `$1`=domain, `$2`=docroot |
-| 10 | `after_install_wordpress` | Action | Không | Cuối `wptt-install-wordpress2`, sau khi phân quyền và reload OLS | `$1`=domain, `$2`=user, `$3`=docroot, `$4`=url |
-| 11 | `after_clone_website` | Action | Không | Cuối `wptt-sao-chep-website`, sau khi hoàn tất nhân bản & reload OLS | `$1`=source_domain, `$2`=target_domain, `$3`=target_docroot |
-| 12 | `after_ssl_issue` | Action | Không | Cuối `wptt-caissl` (Let's Encrypt), `wptt-caissl-cloudflare-api-dns` (Cloudflare DNS API) & `wptt-caissl-traphi` (ZeroSSL / Google GTS / SSL trả phí) sau khi kích hoạt & reload OLS | `$1`=domain, `$2`=provider (`letsencrypt` \| `cloudflare-dns` \| `zerossl` \| `gts` \| `paid`), `$3`=cert_dir |
-| 13 | `after_ssl_renew` | Action | Không | Trong `wptt-gia-han-ssl`, gọi 1 lần cho **mỗi domain** gia hạn thành công sau khi reload OLS | `$1`=domain, `$2`=cert_dir |
-| 14 | `after_malware_scan` | Action | Không | Trong `wptt-scan-virus`, gọi sau khi quét YARA xong từng website | `$1`=domain, `$2`=hits_count (`0` nếu sạch), `$3`=scan_path |
-| 15 | `backup_timestamp` | Filter | — | Trong `wptt-saoluu` & `wptt-saoluu-luy-tien-tung-phan` khi sinh chuỗi thời gian đặt tên file backup (chỉ nhận `[a-zA-Z0-9_-]`, dài 1..64; sai tự fallback về `HHgio_DD_MM_YYYY`) | `stdin`=timestamp mặc định; `$1`=domain, `$2`=mode (`full` hoặc `incremental`) |
-| 16 | `backup_exclude_patterns` | Filter | — | Trong `wptt-saoluu` & `wptt-saoluu-luy-tien-tung-phan`, trước khi đóng gói mã nguồn (`zstd` / `gzip` / `zip`) — mỗi dòng 1 đường dẫn/mẫu tương đối cần loại trừ (tự chặn `/`, `..`, `-`; chế độ lũy tiến luôn giữ cứng loại trừ `wp-content/uploads/*`) | `stdin`=8 mẫu loại trừ mặc định; `$1`=domain, `$2`=format (`zstd` \| `gzip` \| `zip`) |
-| 17 | `before_backup` | Action | Có | Trong `wptt-saoluu` & `wptt-saoluu-luy-tien-tung-phan`, trước khi dump DB & nén mã nguồn (nếu veto tự xả `flock`) | `$1`=domain, `$2`=backup_dir |
-| 18 | `after_backup` | Action | Không | Cuối `wptt-saoluu` & `wptt-saoluu-luy-tien-tung-phan`, sau khi xả `flock` và sao lưu thành công (`exit 0`) | `$1`=domain, `$2`=file_ma_nguon, `$3`=file_db |
-| 19 | `before_restore` | Action | Có | Trong `wptt-khoiphuc`, sau khi kiểm định file backup & giữ khóa, trước khi đụng DB/mã nguồn (nếu veto tự xả `flock`) | `$1`=domain, `$2`=file_ma_nguon, `$3`=file_db |
-| 20 | `after_restore` | Action | Không | Cuối `wptt-khoiphuc`, sau khi xả `flock` và khôi phục thành công | `$1`=domain, `$2`=file_ma_nguon, `$3`=file_db |
-| 21 | `after_purge_cache` | Action | Không | Cuối `wptt-xoacache`, sau khi dọn xong LSCache/plugin cache (lý tưởng để gọi API xóa CDN ngoài như BunnyCDN/Fastly) | `$1`=domain, `$2`=docroot |
-| 22 | `after_change_php` | Action | Không | Cuối `wptt-domain-php`, sau khi đổi phiên bản PHP cho website thành công | `$1`=domain, `$2`=new_php_ver (vd `8.3`), `$3`=old_php_ver |
-| 23 | `app_title` | Filter | — | Tên phần mềm trên Menu, Header, Dashboard `status`, `wptt-check`, khởi tạo VPS & Telegram (lọc ANSI, tối đa 40 ký tự) | `stdin`=`WPTANGTOC OLS`; `$1`=context (`menu` \| `header` \| `status` \| `update_check` \| `telegram` \| `init`) |
-| 24 | `author_name` | Filter | — | Tên tác giả hiển thị trên Menu chính, Header sub-menu, Dashboard `status`, `wptt-check`, khởi tạo VPS, LSCache & Telegram (lọc ANSI, tối đa 52 ký tự) | `stdin`=`Gia Tuấn`; `$1`=context (`menu` \| `header` \| `status` \| `update_check` \| `telegram` \| `init` \| `lscache`) |
-| 25 | `after_wptt_update` | Action | Không | Cuối `wptt-update`, `wptt-update2`, `wptt-update-wptangtoc-ols` sau khi cập nhật thành công | `$1`=new_version, `$2`=old_version, `$3`=branch (`stable`/`beta`) |
-| 26 | `ols_tuning_params` | Filter | — | Cuối `wptt_calc_ols_tuning` trong `core-functions` (chỉ nhận whitelist biến `WPTT_*` hợp lệ, tự giữ đẳng thức WaitQ `WORKERS * MAX_CONNS`) | `stdin`=danh sách `KEY=VAL`; `$1`=ram_mb, `$2`=cpu_threads, `$3`=active_webs |
-| 27 | `php_ini_tuning_params` | Filter | — | Cuối `wptt_calc_php_ini_tuning` trong `core-functions` (chỉ nhận whitelist 8 biến PHP/OPcache hợp lệ, tự bảo vệ `STRINGS < MEM`) | `stdin`=danh sách `KEY=VAL`; `$1`=ram_mb, `$2`=active_webs |
+| 5 | `after_toggle_website` | Action | Không | Cuối `wptt-bat-tat-domain`, sau khi bật/khóa domain & restart OLS xong (gọi 1 lần cho mỗi domain thực sự đổi trạng thái) | `$1`=domain, `$2`=state (`enabled` \| `disabled`) |
+| 6 | `after_add_alias` | Action | Không | Cuối `wptt-alias-domain`, sau khi gắn domain bí danh (alias) và reload OLS xong | `$1`=domain, `$2`=alias_domain, `$3`=ssl_issued (`0` \| `1`) |
+| 7 | `before_delete_website` | Action | Có | Trong `wptt-xoa-website`, ngay sau khi xác nhận xóa, trước khi đụng DB/vhost/mã nguồn | `$1`=domain, `$2`=user |
+| 8 | `after_delete_website` | Action | Không | Cuối `wptt-xoa-website`, sau khi đã dọn sạch và reload OLS | `$1`=domain, `$2`=trash_enabled (`0` hoặc `1`) |
+| 9 | `htaccess_default_content` | Filter | — | Trong `wptt-htaccess-reset` & `wptt-install-wordpress2`, trước khi ghi `.htaccess` và trước bước đồng bộ sang vhost OLS (chặn output rỗng) | `stdin`=khối `# BEGIN WordPress` mặc định; `$1`=domain, `$2`=docroot |
+| 10 | `before_install_wordpress` | Action | Có | Trong `wptt-install-wordpress2`, sau bước xác nhận, trước khi xóa mã nguồn/DB cũ | `$1`=domain, `$2`=user, `$3`=has_existing (`0` hoặc `1`) |
+| 11 | `wp_config_extra` | Filter | — | Trong `wptt-install-wordpress2`, trước khi `wp core config` tạo `wp-config.php` (**tự kiểm định `php -l` & hoàn nguyên về mặc định nếu lỗi cú pháp**) | `stdin`=các dòng `define(...)` mặc định; `$1`=domain, `$2`=user, `$3`=docroot |
+| 12 | `wp_robots_txt` | Filter | — | Trong `wptt-install-wordpress2`, khi sinh file `robots.txt` cho website WordPress mới | `stdin`=nội dung `robots.txt` mặc định; `$1`=domain, `$2`=docroot |
+| 13 | `after_install_wordpress` | Action | Không | Cuối `wptt-install-wordpress2`, sau khi phân quyền và reload OLS | `$1`=domain, `$2`=user, `$3`=docroot, `$4`=url |
+| 14 | `lscache_import_data` | Filter | — | Trong `wordpress/nhap-du-lieu-litespeed-wptangtoc`, trước khi chạy `wp litespeed-option import` (**tự fallback về file mẫu gốc nếu import lỗi**) | `stdin`=nội dung file cấu hình LSCache; `$1`=domain, `$2`=active_cache, `$3`=template_file |
+| 15 | `after_clone_website` | Action | Không | Cuối `wptt-sao-chep-website`, sau khi hoàn tất nhân bản & reload OLS | `$1`=source_domain, `$2`=target_domain, `$3`=target_docroot |
+| 16 | `before_staging_push` | Action | Có | Trong `gia-lap-website-dua-vao-website-chinh`, ngay sau bước xác nhận, trước khi xóa DB & file web chính | `$1`=staging_domain, `$2`=main_domain (kèm `WPTT_HOOK_SOURCE_DOMAIN`) |
+| 17 | `after_staging_push` | Action | Không | Cuối `gia-lap-website-dua-vao-website-chinh`, sau khi đẩy staging lên web chính, search-replace, xóa cache & phân quyền | `$1`=staging_domain, `$2`=main_domain, `$3`=main_docroot |
+| 18 | `after_migrate_website` | Action | Không | Cuối `wptt-chuyen-website` (mode `pull`), `rsync-move-only` & `rsync-move` (mode `rsync-push`) sau khi hoàn tất chuyển website & xả khóa | `$1`=domain\|`all`, `$2`=mode (`pull` \| `rsync-push`), `$3`=docroot\|dest_ip |
+| 19 | `after_ssl_issue` | Action | Không | Cuối `wptt-caissl` (Let's Encrypt), `wptt-caissl-cloudflare-api-dns` (Cloudflare DNS API) & `wptt-caissl-traphi` (ZeroSSL / Google GTS / SSL trả phí) sau khi kích hoạt & reload OLS | `$1`=domain, `$2`=provider (`letsencrypt` \| `cloudflare-dns` \| `zerossl` \| `gts` \| `paid`), `$3`=cert_dir |
+| 20 | `after_ssl_renew` | Action | Không | Trong `auto-reset-ssl` (cron tự động), `wptt-paid-ssl-deploy-hook.sh` (Certbot deploy hook ZeroSSL/GTS) & `wptt-gia-han-ssl` (gia hạn tay), gọi **đúng 1 lần cho mỗi domain** gia hạn thành công sau khi reload OLS | `$1`=domain, `$2`=cert_dir |
+| 21 | `after_malware_scan` | Action | Không | Trong `wptt-scan-virus`, gọi sau khi quét YARA xong từng website | `$1`=domain, `$2`=hits_count (`0` nếu sạch), `$3`=scan_path |
+| 22 | `on_resource_alert` | Action | Không | Trong `bao-mat/wptt-thong-bao-het-tai-nguyen`, ngay khi CPU/RAM/Disk vượt ngưỡng (trước bước gửi Telegram & trước giải mã token) | `$1`=cpu_pct, `$2`=ram_pct, `$3`=disk_pct, `$4`=threshold, `$5`=server_ip |
+| 23 | `backup_timestamp` | Filter | — | Trong `wptt-saoluu`, `wptt-saoluu-luy-tien-tung-phan` & `db/wptt-saoluu-database` khi sinh chuỗi thời gian đặt tên file backup (chỉ nhận `[a-zA-Z0-9_-]`, dài 1..64; sai tự fallback về `HHgio_DD_MM_YYYY`) | `stdin`=timestamp mặc định; `$1`=domain, `$2`=mode (`full` \| `incremental` \| `db`) |
+| 24 | `backup_exclude_patterns` | Filter | — | Trong `wptt-saoluu` & `wptt-saoluu-luy-tien-tung-phan`, trước khi đóng gói mã nguồn (`zstd` / `gzip` / `zip`) — mỗi dòng 1 đường dẫn/mẫu tương đối cần loại trừ (tự chặn `/`, `..`, `-`; chế độ lũy tiến luôn giữ cứng loại trừ `wp-content/uploads/*`) | `stdin`=8 mẫu loại trừ mặc định; `$1`=domain, `$2`=format (`zstd` \| `gzip` \| `zip`) |
+| 25 | `before_backup` | Action | Có | Trong `wptt-saoluu`, `wptt-saoluu-luy-tien-tung-phan` & `db/wptt-saoluu-database`, trước khi dump DB & nén mã nguồn (nếu veto tự xả `flock`) | `$1`=domain, `$2`=backup_dir |
+| 26 | `after_backup` | Action | Không | Cuối `wptt-saoluu`, `wptt-saoluu-luy-tien-tung-phan` & `db/wptt-saoluu-database`, sau khi xả `flock` và sao lưu thành công (`exit 0`) | `$1`=domain, `$2`=file_ma_nguon (`""` với backup chỉ DB), `$3`=file_db |
+| 27 | `before_restore` | Action | Có | Trong `wptt-khoiphuc` & `wptt-khoiphuc-luy-tien-tung-phan`, sau khi kiểm định file backup & giữ khóa, trước khi đụng DB/mã nguồn (nếu veto tự xả `flock`) | `$1`=domain, `$2`=file_ma_nguon, `$3`=file_db |
+| 28 | `after_restore` | Action | Không | Cuối `wptt-khoiphuc` & `wptt-khoiphuc-luy-tien-tung-phan`, sau khi xả `flock` và khôi phục thành công | `$1`=domain, `$2`=file_ma_nguon, `$3`=file_db |
+| 29 | `after_purge_cache` | Action | Không | Cuối `wptt-xoacache`, sau khi dọn xong LSCache/plugin cache (lý tưởng để gọi API xóa CDN ngoài như BunnyCDN/Fastly) | `$1`=domain, `$2`=docroot |
+| 30 | `after_change_php` | Action | Không | Cuối `php/wptt-domain-php` (1 domain) & `php/wptt-php-version-all-server` (`$1="all"`), sau khi đổi phiên bản PHP thành công | `$1`=domain\|`all`, `$2`=new_php_ver (vd `8.3`), `$3`=old_php_ver |
+| 31 | `app_title` | Filter | — | Tên phần mềm trên Menu, Header, Dashboard `status`, `wptt-check`, khởi tạo VPS & Telegram (lọc ANSI, tối đa 40 ký tự) | `stdin`=`WPTANGTOC OLS`; `$1`=context (`menu` \| `header` \| `status` \| `update_check` \| `telegram` \| `init`) |
+| 32 | `author_name` | Filter | — | Tên tác giả hiển thị trên Menu chính, Header sub-menu, Dashboard `status`, `wptt-check`, khởi tạo VPS, LSCache & Telegram (lọc ANSI, tối đa 52 ký tự) | `stdin`=`Gia Tuấn`; `$1`=context (`menu` \| `header` \| `status` \| `update_check` \| `telegram` \| `init` \| `lscache`) |
+| 33 | `after_wptt_update` | Action | Không | Cuối `wptt-update`, `wptt-update2`, `wptt-update-wptangtoc-ols` sau khi cập nhật thành công | `$1`=new_version, `$2`=old_version, `$3`=branch (`stable`/`beta`) |
+| 34 | `ols_tuning_params` | Filter | — | Cuối `wptt_calc_ols_tuning` trong `core-functions` (chỉ nhận whitelist biến `WPTT_*` hợp lệ, tự giữ đẳng thức WaitQ `WORKERS * MAX_CONNS`) | `stdin`=danh sách `KEY=VAL`; `$1`=ram_mb, `$2`=cpu_threads, `$3`=active_webs |
+| 35 | `php_ini_tuning_params` | Filter | — | Cuối `wptt_calc_php_ini_tuning` trong `core-functions` (chỉ nhận whitelist 8 biến PHP/OPcache hợp lệ, tự bảo vệ `STRINGS < MEM`) | `stdin`=danh sách `KEY=VAL`; `$1`=ram_mb, `$2`=active_webs |
+| 36 | `mariadb_tuning_cnf` | Filter | — | Trong `cau-hinh/wptt-auto-tune`, ngay trước `wptt_atomic_commit` vào file cấu hình MariaDB (chỉ nhận output không rỗng và còn `[mysqld]`; sai cú pháp tự rollback qua `mariadbd --help --verbose`) | `stdin`=nội dung `my.cnf`/`server.cnf`; `$1`=ram_mb, `$2`=cnf_path |
+| 37 | `after_auto_tune` | Action | Không | Cuối `cau-hinh/wptt-auto-tune` (cả nhánh `--ols-only` lẫn nhánh `full`), sau khi hoàn tất cân chỉnh tài nguyên | `$1`=mode (`ols-only` \| `full`), `$2`=ram_mb, `$3`=cpu_threads |
 
 ---
 
@@ -420,6 +431,52 @@ purge_external_cdn() {
 add_action "after_purge_cache" "purge_external_cdn" 10
 ```
 
+### Công thức 11: Giữ cứng `max_allowed_packet` & `sql_mode` MariaDB khi Auto-Tune
+Tạo file: `wptt hooks new 85-mariadb-tuning`
+
+```bash
+#!/bin/bash
+pin_mariadb_tuning() {
+  sed -E 's/^max_allowed_packet[[:space:]]*=.*/max_allowed_packet = 256M/'
+  printf 'sql_mode = NO_ENGINE_SUBSTITUTION\n'
+}
+add_filter "mariadb_tuning_cnf" "pin_mariadb_tuning" 10
+```
+
+### Công thức 12: Bắn cảnh báo quá tải CPU/RAM/Disk sang Discord Webhook
+Tạo file: `wptt hooks new 88-resource-discord`
+
+```bash
+#!/bin/bash
+discord_resource_alert() {
+  local cpu="$1" ram="$2" disk="$3" threshold="$4" ip="$5"
+  local webhook="https://discord.com/api/webhooks/YOUR_ID/YOUR_TOKEN"
+  curl -fsS -m 8 -X POST "$webhook" \
+    -H 'Content-Type: application/json' \
+    -d "{\"content\":\"[ALERT ${ip}] Quá tải >= ${threshold}% — CPU: ${cpu}%, RAM: ${ram}%, Disk: ${disk}%\"}" \
+    >/dev/null 2>&1 || true
+}
+add_action "on_resource_alert" "discord_resource_alert" 10
+```
+
+### Công thức 13: Chèn quy tắc bảo mật / CORS mặc định vào `.htaccess`
+Tạo file: `wptt hooks new 90-htaccess-defaults`
+
+```bash
+#!/bin/bash
+append_default_htaccess_rules() {
+  cat # giữ nguyên khối # BEGIN WordPress ... # END WordPress
+  cat <<'HT'
+
+# Custom Agency Hardening
+<Files xmlrpc.php>
+  Require all denied
+</Files>
+HT
+}
+add_filter "htaccess_default_content" "append_default_htaccess_rules" 10
+```
+
 ---
 
 ## 8. Bảo mật, Recovery Mode & Safe Mode
@@ -429,7 +486,7 @@ add_action "after_purge_cache" "purge_external_cdn" 10
    - Mọi file `*.sh` phải là file thường (cấm symlink), thuộc `root:root`, quyền `600` (cấm `g+w`/`o+w`).
    - Trước khi chạy callback trong subshell cô lập, engine tự động:
      - Đóng toàn bộ File Descriptor `> 2` (tránh rò `flock` FD 200 của `wptt-saoluu`/`wptt-khoiphuc`).
-     - `unset` toàn bộ biến mật khẩu/token nhạy cảm (`MYSQL_PWD`, `DB_Password_web`, `password_database_root_ma_hoa_luu_tru`, `password_database_website_giai_ma`, `REDIS_MASTER_PASS`, `redis_acl_pass`, `redis_acl_pass_luu`, `telegram_api`, `id_bot_telegram`, `chat_id_telegram`, `cloudflare_api_key`, `cloudflare_api_token`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_KEY`).
+     - `unset` toàn bộ biến mật khẩu/token nhạy cảm (`MYSQL_PWD`, `DB_Password_web`, `password_database_root_ma_hoa_luu_tru`, `password_database_website_giai_ma`, `REDIS_MASTER_PASS`, `redis_acl_pass`, `redis_acl_pass_luu`, `telegram_api`, `telegram_id`, `id_bot_telegram`, `chat_id_telegram`, `cloudflare_api_key`, `cloudflare_api_token`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_KEY`).
      - Đặt watchdog timeout thuần Bash (`WPTT_HOOK_TIMEOUT=30` giây mặc định; có thể chỉnh qua biến môi trường).
      - Chặn đệ quy vòng lặp và giới hạn độ sâu lồng nhau tối đa (`WPTT_HOOK_MAX_DEPTH=3`).
 

@@ -1173,7 +1173,7 @@ EOF
 wptt_smart_reload_lsws() { : >"${reload_flag}"; }
 EOF
   /bin/cp -f -- "$AUTO_RESET_SCRIPT" "$test_reset"
-  sed -i "s|\. /etc/wptt/core-functions|\. ${mock_core}|g" "$test_reset"
+  sed -i "s#/etc/wptt/core-functions#${mock_core}#g" "$test_reset"
   grep -qF -- "$mock_core" "$test_reset"
 
   # Đảm bảo marker reload mới hơn toàn bộ cert vừa cấp -> chạy lại auto-reset-ssl TUYỆT ĐỐI không được reload!

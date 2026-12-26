@@ -8,15 +8,20 @@
 export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 022
 
-# Chốt chặn an toàn: Nếu mốc /usr/local/lsws/cgid chưa tồn tại (OLS chưa chạy), thoát sớm
-[[ -e /usr/local/lsws/cgid ]] || exit 0
+LSWS_ROOT="${WPTT_LSWS_ROOT:-/usr/local/lsws}"
+SSL_LIVE_DIR="${WPTT_SSL_LIVE_DIR:-/etc/letsencrypt/live}"
+SSL_ARCHIVE_DIR="${WPTT_SSL_ARCHIVE_DIR:-/etc/letsencrypt/archive}"
+CORE_FUNCTIONS_FILE="${WPTT_CORE_FUNCTIONS:-/etc/wptt/core-functions}"
 
-RELOAD_MARKER="/etc/wptt/tmp/ssl-last-reload.marker"
+# Chốt chặn an toàn: Nếu mốc /usr/local/lsws/cgid chưa tồn tại (OLS chưa chạy), thoát sớm
+[[ -e "${LSWS_ROOT}/cgid" ]] || exit 0
+
+RELOAD_MARKER="${WPTT_RELOAD_MARKER:-/etc/wptt/tmp/ssl-last-reload.marker}"
 
 # Chọn mốc thời gian mới hơn giữa /usr/local/lsws/cgid và marker lần reload gần nhất
 # (do `lswsctrl reload` graceful không cập nhật mtime của cgid, dùng marker tránh reload lặp 27 giờ liền)
-ref_ts_file="/usr/local/lsws/cgid"
-if [[ -f "$RELOAD_MARKER" && "$RELOAD_MARKER" -nt /usr/local/lsws/cgid ]]; then
+ref_ts_file="${LSWS_ROOT}/cgid"
+if [[ -f "$RELOAD_MARKER" && "$RELOAD_MARKER" -nt "${LSWS_ROOT}/cgid" ]]; then
   ref_ts_file="$RELOAD_MARKER"
 fi
 
@@ -42,22 +47,25 @@ _atomic_copy_ssl_file() {
 
 need_reload=0
 reload_log_msg=""
+renewed_domains=()
+declare -A renewed_cert_dirs=()
 
 # ==============================================================================
 # 1. KIỂM TRA & ĐỒNG BỘ SSL TRẢ PHÍ / ZEROSSL / GTS (/etc/letsencrypt/live/*-paid)
 # ==============================================================================
-if [[ -d /etc/letsencrypt/live ]]; then
+if [[ -d "$SSL_LIVE_DIR" ]]; then
   shopt -s nullglob
-  for paid_live_dir in /etc/letsencrypt/live/*-paid; do
+  for paid_live_dir in "${SSL_LIVE_DIR}"/*-paid; do
     [[ -d "$paid_live_dir" ]] || continue
 
     cert_folder_name="${paid_live_dir##*/}"
     domain_name="${cert_folder_name%-paid}"
-    target_ssl_dir="/usr/local/lsws/${domain_name}/ssl"
-    vhost_conf="/usr/local/lsws/conf/vhosts/${domain_name}/${domain_name}.conf"
+    [[ -n "$domain_name" && "$domain_name" =~ ^[a-zA-Z0-9._-]+$ ]] || continue
+    target_ssl_dir="${LSWS_ROOT}/${domain_name}/ssl"
+    vhost_conf="${LSWS_ROOT}/conf/vhosts/${domain_name}/${domain_name}.conf"
 
     # Bỏ qua nếu thư mục vhost của domain không còn tồn tại hoặc thiếu file cert.pem nguồn
-    if [[ ! -d "/usr/local/lsws/${domain_name}" || ! -f "${paid_live_dir}/cert.pem" ]]; then
+    if [[ ! -d "${LSWS_ROOT}/${domain_name}" || ! -f "${paid_live_dir}/cert.pem" ]]; then
       continue
     fi
 
@@ -91,6 +99,10 @@ if [[ -d /etc/letsencrypt/live ]]; then
 
       need_reload=1
       reload_log_msg="Gia hạn tự động SSL trả phí / ZeroSSL / GTS ($domain_name)"
+      if [[ -z "${renewed_cert_dirs[$domain_name]+x}" ]]; then
+        renewed_cert_dirs["$domain_name"]="$target_ssl_dir"
+        renewed_domains+=("$domain_name")
+      fi
     fi
   done
   shopt -u nullglob
@@ -99,30 +111,47 @@ fi
 # ==============================================================================
 # 2. KIỂM TRA SSL LET'S ENCRYPT MIỄN PHÍ & CLOUDFLARE API (/etc/letsencrypt/archive)
 # ==============================================================================
-# Tối ưu I/O: Chỉ chạy lệnh find này nếu Bước 1 chưa bật cờ need_reload;
-# loại trừ /*-paid/* vì nhánh Paid ACME đã được kiểm định riêng theo vhost ở Bước 1
-if ((need_reload == 0)) && [[ -d /etc/letsencrypt/archive ]]; then
-  if [[ -n "$(find /etc/letsencrypt/archive -type f -name "*.pem" ! -path '/etc/letsencrypt/archive/*-paid/*' -mmin -1640 -newer "$ref_ts_file" -print -quit 2>/dev/null)" ]]; then
+# Quét đủ mọi domain LE/Cloudflare vừa gia hạn (loại trừ /*-paid/* đã kiểm định riêng ở Bước 1)
+# để bắn hook after_ssl_renew chính xác cho từng domain (kể cả khi nhiều domain gia hạn cùng lúc)
+if [[ -d "$SSL_ARCHIVE_DIR" ]]; then
+  while IFS= read -r _pem_file; do
+    [[ -z "$_pem_file" ]] && continue
+    _rel="${_pem_file#"${SSL_ARCHIVE_DIR}/"}"
+    _le_dom="${_rel%%/*}"
+    [[ -z "$_le_dom" || "$_le_dom" == *-paid || ! "$_le_dom" =~ ^[a-zA-Z0-9._-]+$ ]] && continue
     need_reload=1
-    reload_log_msg="Gia hạn tự động SSL Let's Encrypt"
-  fi
+    [[ -z "$reload_log_msg" ]] && reload_log_msg="Gia hạn tự động SSL Let's Encrypt"
+    if [[ -z "${renewed_cert_dirs[$_le_dom]+x}" ]]; then
+      renewed_cert_dirs["$_le_dom"]="${SSL_LIVE_DIR}/${_le_dom}"
+      renewed_domains+=("$_le_dom")
+    fi
+  done < <(find "$SSL_ARCHIVE_DIR" -mindepth 2 -maxdepth 2 -type f -name "*.pem" ! -path "${SSL_ARCHIVE_DIR}/*-paid/*" -mmin -1640 -newer "$ref_ts_file" 2>/dev/null)
 fi
 
 # ==============================================================================
-# 3. DỒN VỀ CUỐI: RELOAD OPENLITESPEED ĐÚNG 1 LẦN DUY NHẤT (ZERO-DOWNTIME)
+# 3. DỒN VỀ CUỐI: RELOAD OPENLITESPEED ĐÚNG 1 LẦN DUY NHẤT (ZERO-DOWNTIME) + HOOK
 # ==============================================================================
 if ((need_reload == 1)); then
   # shellcheck source=/dev/null
-  if [[ -f /etc/wptt/core-functions ]]; then . /etc/wptt/core-functions 2>/dev/null || true; fi
+  if [[ -f "$CORE_FUNCTIONS_FILE" ]]; then . "$CORE_FUNCTIONS_FILE" 2>/dev/null || true; fi
   if declare -F wptt_logs >/dev/null 2>&1; then
     wptt_logs "INFO" "$reload_log_msg"
   fi
   if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
     wptt_smart_reload_lsws >/dev/null 2>&1 || true
-  else
-    /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  elif [[ -x "${LSWS_ROOT}/bin/lswsctrl" ]]; then
+    "${LSWS_ROOT}/bin/lswsctrl" reload >/dev/null 2>&1 || true
   fi
-  if [[ -d /etc/wptt/tmp ]]; then
+  _marker_dir="$(dirname -- "$RELOAD_MARKER")"
+  if [[ -d "$_marker_dir" ]]; then
     : >"$RELOAD_MARKER" 2>/dev/null || true
+  fi
+
+  if declare -F wptt_hook_action >/dev/null 2>&1 && ((${#renewed_domains[@]} > 0)); then
+    for _hook_dom in "${renewed_domains[@]}"; do
+      _hook_cert_dir="${renewed_cert_dirs[$_hook_dom]}"
+      WPTT_HOOK_DOMAIN="$_hook_dom" WPTT_HOOK_DOCROOT="${LSWS_ROOT}/${_hook_dom}/html" \
+        wptt_hook_action "after_ssl_renew" "$_hook_dom" "$_hook_cert_dir" || true
+    done
   fi
 fi

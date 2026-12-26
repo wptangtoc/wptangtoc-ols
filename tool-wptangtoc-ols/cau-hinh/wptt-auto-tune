@@ -192,8 +192,12 @@ _wptt_tune_ols_and_vhosts() {
 
 # Chế độ chỉ cân đối lại OLS & VHosts (gọi khi Thêm/Xóa Website)
 if (( WPTT_TUNE_OLS_ONLY == 1 )); then
-  _wptt_tune_ols_and_vhosts "reload"
-  exit $?
+  _ols_tune_rc=0
+  _wptt_tune_ols_and_vhosts "reload" || _ols_tune_rc=$?
+  if ((_ols_tune_rc == 0)) && declare -F wptt_hook_action >/dev/null 2>&1; then
+    wptt_hook_action "after_auto_tune" "ols-only" "${WPTT_RAM_MB:-0}" "${WPTT_CPU_THREADS:-0}" || true
+  fi
+  exit "$_ols_tune_rc"
 fi
 
 FILE_CACHE="/etc/wptt/.ram_hien_tai"
@@ -328,6 +332,24 @@ tmp_table_size = ${db_table_size}M
 max_heap_table_size = ${db_table_size}M
 max_allowed_packet = 64M
 EOF
+        if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+          && declare -F wptt_hooks_preload_once >/dev/null 2>&1 \
+          && wptt_hooks_preload_once \
+          && declare -F wptt_has_filter >/dev/null 2>&1 \
+          && wptt_has_filter "mariadb_tuning_cnf"; then
+          _tmp_mdb_hook="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_mdb_hook_XXXXXX.cnf 2>/dev/null || true)"
+          if [[ -n "$_tmp_mdb_hook" ]]; then
+            if wptt_hook_filter "mariadb_tuning_cnf" "$TOTAL_RAM" "$duong_dan_cau_hinh_mariadb" \
+              <"$tmp_mariadb" >"$_tmp_mdb_hook" \
+              && [[ -s "$_tmp_mdb_hook" ]] \
+              && grep -qi '^[[:blank:]]*\[mysqld\]' "$_tmp_mdb_hook"; then
+              /bin/cat -- "$_tmp_mdb_hook" >"$tmp_mariadb"
+            else
+              wptt_logs "WARN" "[hooks] Filter mariadb_tuning_cnf trả output rỗng hoặc thiếu [mysqld] -> giữ cấu hình MariaDB mặc định"
+            fi
+            /bin/rm -f -- "$_tmp_mdb_hook" 2>/dev/null || true
+          fi
+        fi
         wptt_atomic_commit "$tmp_mariadb" "$duong_dan_cau_hinh_mariadb"
       fi
     fi
@@ -727,4 +749,7 @@ EOF
   _wptt_autotune_cleanup
   echo "$TOTAL_RAM" >"$FILE_CACHE"
   wptt_logs "INFO" "$(date '+%d-%m-%Y %H:%M') - Auto-Tuning hoàn tất toàn diện!"
+  if declare -F wptt_hook_action >/dev/null 2>&1; then
+    wptt_hook_action "after_auto_tune" "full" "${TOTAL_RAM:-0}" "$(nproc 2>/dev/null || echo 1)" || true
+  fi
 fi

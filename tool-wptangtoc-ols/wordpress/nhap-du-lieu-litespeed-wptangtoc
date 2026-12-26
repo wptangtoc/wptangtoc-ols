@@ -33,6 +33,7 @@ readonly RUNUSER_BIN
 
 tmp_import_file=""
 tmp_import_owner=""
+tmp_lscache_hook_file=""
 
 cleanup_temp_import() {
   if [[ -n "${tmp_import_file:-}" ]]; then
@@ -43,6 +44,10 @@ cleanup_temp_import() {
     fi
     tmp_import_file=""
     tmp_import_owner=""
+  fi
+  if [[ -n "${tmp_lscache_hook_file:-}" ]]; then
+    /bin/rm -f -- "$tmp_lscache_hook_file" 2>/dev/null || true
+    tmp_lscache_hook_file=""
   fi
 }
 
@@ -344,8 +349,29 @@ fi
 # TẠO FILE TẠM TRONG KHÔNG GIAN VHOST TỪ STDIN CỦA ROOT & IMPORT
 # (Giữ nguyên /etc/wptt ở quyền 700, tương thích open_basedir & SELinux)
 # ====================================================================
-tmp_import_owner="$User_name_vhost"
-if ! tmp_import_file="$(
+_lscache_src_file="$data_wptangtoc"
+_lscache_filtered_used=0
+if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+  && declare -F wptt_hooks_preload_once >/dev/null 2>&1 \
+  && wptt_hooks_preload_once \
+  && declare -F wptt_has_filter >/dev/null 2>&1 \
+  && wptt_has_filter "lscache_import_data"; then
+  tmp_lscache_hook_file="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_lscache_hook_XXXXXX.data 2>/dev/null || true)"
+  if [[ -n "$tmp_lscache_hook_file" ]]; then
+    if WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="$path" \
+      wptt_hook_filter "lscache_import_data" "$NAME" "${ACTIVE_CACHE:-none}" "$data_wptangtoc" \
+      <"$data_wptangtoc" >"$tmp_lscache_hook_file" && [[ -s "$tmp_lscache_hook_file" ]]; then
+      _lscache_src_file="$tmp_lscache_hook_file"
+      _lscache_filtered_used=1
+    else
+      /bin/rm -f -- "$tmp_lscache_hook_file" 2>/dev/null || true
+      tmp_lscache_hook_file=""
+    fi
+  fi
+fi
+
+_create_vhost_tmp_import() {
+  local src_file="$1"
   "$RUNUSER_BIN" -u "$User_name_vhost" -- /bin/sh -c '
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     umask 077
@@ -355,17 +381,32 @@ if ! tmp_import_file="$(
       exit 1
     fi
     printf "%s" "$tmp_f"
-  ' _ "$path/wp-content" < "$data_wptangtoc"
-)"; then
+  ' _ "$path/wp-content" <"$src_file"
+}
+
+tmp_import_owner="$User_name_vhost"
+if ! tmp_import_file="$(_create_vhost_tmp_import "$_lscache_src_file")"; then
   _runloi "$opt_task"
   wptt_logs "ERROR" "Không thể khởi tạo file tạm import LSCache trong $path/wp-content cho $NAME"
   safe_quay_ve_menu "$menu_arg" 1
 fi
 
 if ! "${wp_cli[@]}" litespeed-option import "$tmp_import_file" >/dev/null 2>&1; then
-  _runloi "$opt_task"
-  wptt_logs "ERROR" "Lệnh wp litespeed-option import thất bại cho website $NAME (file mẫu: $data_wptangtoc)"
-  safe_quay_ve_menu "$menu_arg" 1
+  if ((_lscache_filtered_used == 1)); then
+    wptt_logs "WARN" "[hooks] Filter lscache_import_data cho $NAME gây lỗi wp litespeed-option import -> thử lại bằng file gốc $data_wptangtoc"
+    cleanup_temp_import
+    tmp_import_owner="$User_name_vhost"
+    if ! tmp_import_file="$(_create_vhost_tmp_import "$data_wptangtoc")" \
+      || ! "${wp_cli[@]}" litespeed-option import "$tmp_import_file" >/dev/null 2>&1; then
+      _runloi "$opt_task"
+      wptt_logs "ERROR" "Lệnh wp litespeed-option import thất bại cho website $NAME (file mẫu: $data_wptangtoc)"
+      safe_quay_ve_menu "$menu_arg" 1
+    fi
+  else
+    _runloi "$opt_task"
+    wptt_logs "ERROR" "Lệnh wp litespeed-option import thất bại cho website $NAME (file mẫu: $data_wptangtoc)"
+    safe_quay_ve_menu "$menu_arg" 1
+  fi
 fi
 
 # Xóa ngay file tạm sau khi import xong
