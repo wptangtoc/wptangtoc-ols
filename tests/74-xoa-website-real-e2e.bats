@@ -19,6 +19,7 @@
 #   - System Integrity & Zero Leaks: openlitespeed -t, sshd -t, dịch vụ sống, quyền 600, 0 mount rác.
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 THEM_WEB_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
@@ -48,25 +49,7 @@ ALL_TEST_DOMAINS=(
 
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-xoa-website"
 BIND_CANARY_HOST_DIR="/etc/wptt/tmp/wptt-e2e74-bind-host-canary"
-HTACCESS_WATCHER_FLAG="/tmp/wptt-bats-74xoa-htaccess-watcher.flag"
-
-_run_close_extra_fds() {
-  (
-    local _fd_path _fd
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
-      if (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      [[ -e "/proc/self/fd/${_fd}" ]] && exec {_fd}>&-
-    done
-    exec "$@"
-  )
-}
+HTACCESS_WATCHER_FLAG="${STATE_DIR}/watcher_was_active"
 
 _vhost_conf_val() {
   local dom="$1"
@@ -186,7 +169,7 @@ _restore_listener_https_ssl_atomic() {
 }
 
 _sync_reload_ols() {
-  _run_close_extra_fds bash -c '
+  wptt_run_detached bash -c '
     . /etc/wptt/core-functions 2>/dev/null || true
     if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
       WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
@@ -265,14 +248,60 @@ _db_exec_root() {
   return "$rc"
 }
 
-_db_exists() {
+_assert_db_exists() {
   local db="$1"
-  [[ "$(_db_exec_root "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = '${db}');")" == "1" ]]
+  [[ -n "$db" && "$db" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB không hợp lệ: "%s"\n' "$db" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_db_exec_root "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = '${db}');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "1" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB "%s" tồn tại (1), nhận rc=%s out="%s"\n' "$db" "$rc" "$out" >&3
+    return 1
+  fi
 }
 
-_db_user_exists() {
+_assert_db_not_exists() {
+  local db="$1"
+  [[ -n "$db" && "$db" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB không hợp lệ: "%s"\n' "$db" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_db_exec_root "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = '${db}');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "0" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB "%s" đã bị xóa (0), nhận rc=%s out="%s"\n' "$db" "$rc" "$out" >&3
+    return 1
+  fi
+}
+
+_assert_db_user_exists() {
   local dbu="$1"
-  [[ "$(_db_exec_root "SELECT EXISTS(SELECT 1 FROM mysql.user WHERE user = '${dbu}' AND host = 'localhost');")" == "1" ]]
+  [[ -n "$dbu" && "$dbu" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB user không hợp lệ: "%s"\n' "$dbu" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_db_exec_root "SELECT EXISTS(SELECT 1 FROM mysql.user WHERE user = '${dbu}' AND host = 'localhost');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "1" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB user "%s" tồn tại (1), nhận rc=%s out="%s"\n' "$dbu" "$rc" "$out" >&3
+    return 1
+  fi
+}
+
+_assert_db_user_not_exists() {
+  local dbu="$1"
+  [[ -n "$dbu" && "$dbu" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB user không hợp lệ: "%s"\n' "$dbu" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_db_exec_root "SELECT EXISTS(SELECT 1 FROM mysql.user WHERE user = '${dbu}' AND host = 'localhost');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "0" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB user "%s" đã bị xóa (0), nhận rc=%s out="%s"\n' "$dbu" "$rc" "$out" >&3
+    return 1
+  fi
 }
 
 _provision_site_with_marker() {
@@ -280,7 +309,7 @@ _provision_site_with_marker() {
   local marker="$2"
 
   _force_cleanup_domain "$dom"
-  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  WPTT_RELOAD_SYNC=1 CI=true wptt_run_detached bash "$THEM_WEB_SCRIPT" "$dom"
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
 
   local user_v grp_v db_name
@@ -343,13 +372,20 @@ _force_cleanup_domain() {
   fi
 
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "$jail" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | WPTT_RELOAD_SYNC=1 CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | WPTT_RELOAD_SYNC=1 CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" || true
   fi
 
-  # Dọn thùng rác sinh ra từ domain test (tránh làm đầy đĩa giữa các lượt --idempotent)
+  # Dọn thùng rác sinh ra từ domain test (kèm DROP DB lưu trong .trash_db_name nếu có)
   shopt -s nullglob
-  local td
+  local td="" tdb=""
   for td in "/usr/local/.wptt_trash/${dom}_"*; do
+    [[ -d "$td" ]] || continue
+    if [[ -f "${td}/.trash_db_name" ]]; then
+      tdb="$(tr -d '\r\n' <"${td}/.trash_db_name" 2>/dev/null || true)"
+      if [[ -n "$tdb" && "$tdb" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        _db_exec_root "DROP DATABASE IF EXISTS \`${tdb}\`;" >/dev/null 2>&1 || true
+      fi
+    fi
     case "$td" in
       /usr/local/.wptt_trash/xoa-*) /bin/rm -rf -- "${td:?}" 2>/dev/null || true ;;
     esac
@@ -373,21 +409,83 @@ _snapshot_dir_manifest() {
     | xargs -0 -r sha256sum 2>/dev/null
 }
 
+_restore_host_config_from_state() {
+  # Khôi phục Website_chinh gốc trước khi dọn domain test
+  if [[ -s "${STATE_DIR}/orig_website_chinh" ]]; then
+    local orig_main=""
+    orig_main="$(<"${STATE_DIR}/orig_website_chinh")"
+    if [[ -n "$orig_main" ]]; then
+      bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "Website_chinh=$1"' _ "$orig_main" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  local d=""
+  for d in "${ALL_TEST_DOMAINS[@]}"; do
+    _force_cleanup_domain "$d"
+  done
+  _cleanup_test_trash_dbs
+
+  # Khôi phục listener https SSL gốc (hỗ trợ cả Let's Encrypt, SSL trả phí và SSL tự ký)
+  if [[ -s "${STATE_DIR}/orig_https_ssl_lines" ]]; then
+    local cur_https_ssl="" orig_https_ssl=""
+    cur_https_ssl="$(_extract_listener_https_ssl_lines /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
+    orig_https_ssl="$(<"${STATE_DIR}/orig_https_ssl_lines")"
+    if [[ "$cur_https_ssl" != "$orig_https_ssl" ]]; then
+      _restore_listener_https_ssl_atomic >/dev/null 2>&1 || {
+        [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]] && /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
+      }
+    fi
+  elif [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
+    /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
+  fi
+
+  # Khôi phục trạng thái Thùng rác gốc
+  if [[ -f "${STATE_DIR}/orig_trash_enable" ]]; then
+    local orig_trash=""
+    orig_trash="$(<"${STATE_DIR}/orig_trash_enable")"
+    if [[ "$orig_trash" == "0" ]]; then
+      WPTT_RELOAD_SYNC=1 CI=true wptt_run_detached bash "$TRASH_TOGGLE_SCRIPT" off || true
+    elif [[ "$orig_trash" == "1" || -f "${STATE_DIR}/had_trash_cron" ]]; then
+      WPTT_RELOAD_SYNC=1 CI=true wptt_run_detached bash "$TRASH_TOGGLE_SCRIPT" on || true
+    fi
+  fi
+}
+
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
 
-  # Tạm dừng wptt-htaccess-watcher trong lúc chạy bộ test để tránh race khi xóa/tạo nhiều vhost liên tiếp
-  if systemctl is-active --quiet wptt-htaccess 2>/dev/null; then
-    : >"$HTACCESS_WATCHER_FLAG"
-    systemctl stop wptt-htaccess >/dev/null 2>&1 || true
+  # Quy tắc vàng chống mất backup/trạng thái watcher khi lượt trước bị SIGKILL/timeout:
+  # Đọc watcher_was_active và khôi phục toàn bộ cấu hình gốc TRƯỚC khi xóa $STATE_DIR.
+  local preserved_watcher_active=0
+  if [[ -d "$STATE_DIR" ]]; then
+    [[ -f "$HTACCESS_WATCHER_FLAG" ]] && preserved_watcher_active=1
+    _restore_host_config_from_state
+    _sync_reload_ols
+    /bin/rm -rf -- "${STATE_DIR:?}"
+  fi
+  if [[ -f /tmp/wptt-bats-74xoa-htaccess-watcher.flag ]]; then
+    preserved_watcher_active=1
+    /bin/rm -f -- /tmp/wptt-bats-74xoa-htaccess-watcher.flag
   fi
 
+  # Tạm dừng wptt-htaccess-watcher (bọc wptt_run_detached, bắt cả active/activating/reloading)
+  local watcher_state=""
+  watcher_state="$(systemctl show -p ActiveState --value wptt-htaccess.service 2>/dev/null || true)"
+  case "$watcher_state" in
+    active | activating | reloading)
+      preserved_watcher_active=1
+      wptt_run_detached systemctl stop wptt-htaccess.service || true
+      ;;
+  esac
+
   _wait_ols_ready
-  /bin/rm -rf -- "${STATE_DIR:?}" "${BIND_CANARY_HOST_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  /bin/rm -rf -- "${BIND_CANARY_HOST_DIR:?}"
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  if (( preserved_watcher_active == 1 )); then
+    printf '1\n' >"$HTACCESS_WATCHER_FLAG"
+  fi
 
   # Lưu trạng thái gốc của Website_chinh, httpd_config.conf, listener https SSL và Trash để khôi phục 100%
   _main_conf_val "Website_chinh" > "${STATE_DIR}/orig_website_chinh" 2>/dev/null || true
@@ -396,7 +494,7 @@ setup_file() {
   /bin/cp -a -- /usr/local/lsws/conf/httpd_config.conf "${STATE_DIR}/httpd_config.conf.orig"
   _extract_listener_https_ssl_lines "${STATE_DIR}/httpd_config.conf.orig" > "${STATE_DIR}/orig_https_ssl_lines" 2>/dev/null || true
 
-  local d
+  local d=""
   for d in "${ALL_TEST_DOMAINS[@]}"; do
     _force_cleanup_domain "$d"
   done
@@ -408,49 +506,14 @@ teardown_file() {
     return 0
   fi
 
-  # Khôi phục Website_chinh gốc trước khi xóa các domain test (tránh kích hoạt nhánh xóa Website_chinh)
-  if [[ -s "${STATE_DIR}/orig_website_chinh" ]]; then
-    local orig_main=""
-    orig_main="$(<"${STATE_DIR}/orig_website_chinh")"
-    if [[ -n "$orig_main" ]]; then
-      bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "Website_chinh=$1"' _ "$orig_main" >/dev/null 2>&1 || true
-    fi
-  fi
+  local watcher_was_active=0
+  [[ -f "$HTACCESS_WATCHER_FLAG" ]] && watcher_was_active=1
 
-  local d
-  for d in "${ALL_TEST_DOMAINS[@]}"; do
-    _force_cleanup_domain "$d"
-  done
-  _cleanup_test_trash_dbs
-
-  # Khôi phục listener https SSL gốc nếu E2E 6 dừng giữa chừng (hỗ trợ cả Let's Encrypt, SSL trả phí và SSL tự ký)
-  if [[ -s "${STATE_DIR}/orig_https_ssl_lines" ]]; then
-    local cur_https_ssl="" orig_https_ssl=""
-    cur_https_ssl="$(_extract_listener_https_ssl_lines /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
-    orig_https_ssl="$(<"${STATE_DIR}/orig_https_ssl_lines")"
-    if [[ "$cur_https_ssl" != "$orig_https_ssl" ]]; then
-      _restore_listener_https_ssl_atomic >/dev/null 2>&1 || {
-        [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]] && /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
-      }
-    fi
-  fi
-
-  # Khôi phục trạng thái Thùng rác gốc
-  if [[ -f "${STATE_DIR}/orig_trash_enable" ]]; then
-    local orig_trash=""
-    orig_trash="$(<"${STATE_DIR}/orig_trash_enable")"
-    if [[ "$orig_trash" == "0" ]]; then
-      WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$TRASH_TOGGLE_SCRIPT" off >/dev/null 2>&1 || true
-    elif [[ "$orig_trash" == "1" || -f "${STATE_DIR}/had_trash_cron" ]]; then
-      WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$TRASH_TOGGLE_SCRIPT" on >/dev/null 2>&1 || true
-    fi
-  fi
-
+  _restore_host_config_from_state
   /bin/rm -rf -- "${STATE_DIR:?}" "${BIND_CANARY_HOST_DIR:?}"
   _sync_reload_ols
-  if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
-    /bin/rm -f -- "$HTACCESS_WATCHER_FLAG"
-    systemctl start wptt-htaccess >/dev/null 2>&1 || true
+  if (( watcher_was_active == 1 )); then
+    wptt_run_detached systemctl start wptt-htaccess.service || true
   fi
 }
 
@@ -464,12 +527,12 @@ setup() {
 
 @test "E2E 1 [Guards & Provision Multi-Site]: Chặn domain không tồn tại, hủy 0 an toàn; tạo bộ website canary + subdomain trùng tiền tố" {
   # Guard 1: Domain không tồn tại -> exit 1
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "xoa-khong-ton-tai-74.test"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "xoa-khong-ton-tai-74.test"
   [[ "$status" -ne 0 ]]
-  [[ "$output" == *"không tồn tại"* ]]
+  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
 
   # Guard 2: Thoát an toàn với đối số 0 -> exit 0
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "0"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "0"
   wptt_assert_status 0
 
   # Khởi tạo website hàng xóm (DEL_CANARY) và subdomain trùng đuôi (sub.xoa-target-74.test)
@@ -502,11 +565,23 @@ setup() {
   _provision_site_with_marker "$DEL_JAIL_2" "JAIL_TWO_74"
   _wait_ols_ready
 
-  local user_j1 user_j2 db_j1 db_j2
+  local user_j1 user_j2 db_j1 db_j2 dbu_j1 dbu_j2
   user_j1="$(_vhost_conf_val "$DEL_JAIL_1" "User_name_vhost")"
   user_j2="$(_vhost_conf_val "$DEL_JAIL_2" "User_name_vhost")"
   db_j1="$(_vhost_conf_val "$DEL_JAIL_1" "DB_Name_web")"
   db_j2="$(_vhost_conf_val "$DEL_JAIL_2" "DB_Name_web")"
+  dbu_j1="$(_vhost_conf_val "$DEL_JAIL_1" "DB_User_web")"
+  dbu_j2="$(_vhost_conf_val "$DEL_JAIL_2" "DB_User_web")"
+
+  # Khẳng định dương tính tài nguyên DB, DB user và Linux user tồn tại thật TRƯỚC khi xóa
+  [[ -n "$db_j1" && -n "$dbu_j1" && -n "$user_j1" ]]
+  [[ -n "$db_j2" && -n "$dbu_j2" && -n "$user_j2" ]]
+  _assert_db_exists "$db_j1"
+  _assert_db_user_exists "$dbu_j1"
+  id -u "$user_j1" >/dev/null 2>&1
+  _assert_db_exists "$db_j2"
+  _assert_db_user_exists "$dbu_j2"
+  id -u "$user_j2" >/dev/null 2>&1
 
   # Chụp manifest SHA256 toàn bộ /etc/wptt, /etc/wptt-user và /usr/bin/wptangtoc-user TRƯỚC khi dựng & xóa Jail
   local wptt_manifest_before wptt_user_manifest_before bin_user_hash_before canary_conf_hash_before
@@ -541,7 +616,7 @@ setup() {
   [[ -f "$jail1_cron" ]]
 
   # === SÁT HẠCH 1: Xóa DEL_JAIL_1 trong khi DEL_JAIL_2 vẫn đang bật Jail ===
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_JAIL_1"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_JAIL_1"
   wptt_assert_status 0
 
   # 1. CHỐT CHẶN SINH TỬ: /etc/wptt, /etc/wptt-user, /usr/bin/wptangtoc-user, vhost canary & MariaDB còn nguyên 100%!
@@ -551,7 +626,7 @@ setup() {
   [[ "$(sha256sum "/etc/wptt/vhost/.${DEL_CANARY}.conf" | awk '{print $1}')" == "$canary_conf_hash_before" ]]
   [[ "$(_db_exec_root "SELECT 1;")" == "1" ]]
 
-  # 2. DEL_JAIL_1 bị dọn sạch hoàn toàn: 0 mount sót, xóa dir, user, DB, cron jail, sshd_config block
+  # 2. DEL_JAIL_1 bị dọn sạch hoàn toàn: 0 mount sót, xóa dir, user, DB, DB user, cron jail, sshd_config block
   if awk -v p="/usr/local/lsws/${DEL_JAIL_1}/" 'index($2, p) == 1 {f=1; exit} END {exit !f}' /proc/mounts; then
     printf '\n[LỖI MOUNT] Vẫn còn điểm mount sót lại của %s!\n' "$DEL_JAIL_1" >&3
     return 1
@@ -559,9 +634,10 @@ setup() {
   [[ ! -d "/usr/local/lsws/${DEL_JAIL_1}" ]]
   [[ ! -f "/etc/wptt/vhost/.${DEL_JAIL_1}.conf" ]]
   [[ ! -f "$jail1_cron" ]]
-  if id -u "$user_j1" >/dev/null 2>&1; then return 1; fi
-  if _db_exists "$db_j1"; then return 1; fi
-  if grep -qF "WPTT_JAIL_${user_j1}" /etc/ssh/sshd_config; then return 1; fi
+  run ! id -u "$user_j1"
+  _assert_db_not_exists "$db_j1"
+  _assert_db_user_not_exists "$dbu_j1"
+  run ! grep -qF "WPTT_JAIL_${user_j1}" /etc/ssh/sshd_config
 
   # 3. CÔ LẬP JAIL ANH EM: DEL_JAIL_2 vẫn còn đủ bind mount, group wptangtoc-ols, sshd block và HTTP 200
   grep -qF "/usr/local/lsws/${DEL_JAIL_2}/etc/wptt-user" /proc/mounts
@@ -572,7 +648,7 @@ setup() {
   _wait_http_body_contains "$DEL_JAIL_2" "JAIL_TWO_74"
 
   # === SÁT HẠCH 2: Xóa nốt DEL_JAIL_2 ===
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_JAIL_2"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_JAIL_2"
   wptt_assert_status 0
 
   # 1. /etc/wptt & /etc/wptt-user vẫn NGUYÊN VẸN 100% (không mất 1 file hay 1 byte nào!)
@@ -586,9 +662,10 @@ setup() {
     return 1
   fi
   [[ ! -d "/usr/local/lsws/${DEL_JAIL_2}" ]]
-  if id -u "$user_j2" >/dev/null 2>&1; then return 1; fi
-  if _db_exists "$db_j2"; then return 1; fi
-  if grep -qF "WPTT_JAIL_${user_j2}" /etc/ssh/sshd_config; then return 1; fi
+  run ! id -u "$user_j2"
+  _assert_db_not_exists "$db_j2"
+  _assert_db_user_not_exists "$dbu_j2"
+  run ! grep -qF "WPTT_JAIL_${user_j2}" /etc/ssh/sshd_config
 
   if [[ -z "$pre_jail_members" ]]; then
     if grep -q '^wptangtoc-ols:' /etc/group; then return 1; fi
@@ -625,7 +702,7 @@ setup() {
   mount --bind "$BIND_CANARY_HOST_DIR" "/usr/local/lsws/${DEL_BIND_TEST}/custom_mount_point"
   grep -qF "/usr/local/lsws/${DEL_BIND_TEST}/custom_mount_point" /proc/mounts
 
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_BIND_TEST"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_BIND_TEST"
   wptt_assert_status 0
 
   # Điểm mount bị gỡ sạch, thư mục web bị xóa, NHƯNG dữ liệu thật phía sau trên host còn nguyên 100%!
@@ -641,7 +718,7 @@ setup() {
   [[ -f "/etc/wptt/vhost/.${DEL_TARGET}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
   # Bật Thùng rác ảo để xác minh cả cơ chế Soft Delete ở E2E 5
-  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$TRASH_TOGGLE_SCRIPT" on >/dev/null 2>&1 || true
+  WPTT_RELOAD_SYNC=1 CI=true wptt_run_detached bash "$TRASH_TOGGLE_SCRIPT" on || true
 
   local user_t grp_t db_t dbu_t user_c db_c user_s db_s
   user_t="$(_vhost_conf_val "$DEL_TARGET" "User_name_vhost")"
@@ -652,6 +729,12 @@ setup() {
   db_c="$(_vhost_conf_val "$DEL_CANARY" "DB_Name_web")"
   user_s="$(_vhost_conf_val "$DEL_PREFIX_SIBLING" "User_name_vhost")"
   db_s="$(_vhost_conf_val "$DEL_PREFIX_SIBLING" "DB_Name_web")"
+
+  # Khẳng định dương tính tài nguyên DB, DB user và Linux user của DEL_TARGET tồn tại thật TRƯỚC khi xóa
+  [[ -n "$db_t" && -n "$dbu_t" && -n "$user_t" ]]
+  _assert_db_exists "$db_t"
+  _assert_db_user_exists "$dbu_t"
+  id -u "$user_t" >/dev/null 2>&1
 
   # Gieo các thành phần thực tế trên DEL_TARGET: wp-config.php khóa chattr +i, backup .zip, cronjob
   local wp_cfg="/usr/local/lsws/${DEL_TARGET}/html/wp-config.php"
@@ -672,7 +755,7 @@ setup() {
   printf '* * * * * root true\n' > "/etc/cron.d/backup${DEL_TARGET}.cron"
 
   # Thực hiện xóa DEL_TARGET
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_TARGET"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_TARGET"
   wptt_assert_status 0
   wptt_assert_rundone "Xoá database website $DEL_TARGET"
   wptt_assert_rundone "Xoá website $DEL_TARGET trên hệ thống"
@@ -687,12 +770,12 @@ setup() {
   [[ ! -e "/home/${DEL_TARGET}" ]]
   [[ ! -f "/etc/cron.d/wp-cron-job-${DEL_TARGET}.cron" ]]
   [[ ! -f "/etc/cron.d/backup${DEL_TARGET}.cron" ]]
-  if id -u "$user_t" >/dev/null 2>&1; then return 1; fi
-  if _db_exists "$db_t"; then return 1; fi
-  if _db_user_exists "$dbu_t"; then return 1; fi
-  if grep -qE "^[[:space:]]*virtualhost[[:space:]]+${DEL_TARGET//./\\.}[[:space:]]*\{" /usr/local/lsws/conf/httpd_config.conf; then return 1; fi
-  if grep -qE "^[[:space:]]*map[[:space:]]+${DEL_TARGET//./\\.}[[:space:]]+" /usr/local/lsws/conf/httpd_config.conf; then return 1; fi
-  if grep -qF "WPTT_JAIL_${user_t}" /etc/ssh/sshd_config; then return 1; fi
+  run ! id -u "$user_t"
+  _assert_db_not_exists "$db_t"
+  _assert_db_user_not_exists "$dbu_t"
+  run ! grep -qE "^[[:space:]]*virtualhost[[:space:]]+${DEL_TARGET//./\\.}[[:space:]]*\{" /usr/local/lsws/conf/httpd_config.conf
+  run ! grep -qE "^[[:space:]]*map[[:space:]]+${DEL_TARGET//./\\.}[[:space:]]+" /usr/local/lsws/conf/httpd_config.conf
+  run ! grep -qF "WPTT_JAIL_${user_t}" /etc/ssh/sshd_config
 
   # 2. Xác nhận bản xóa mềm đã nằm an toàn trong Thùng rác ảo (quyền 700 + DB _trash_)
   shopt -s nullglob
@@ -703,8 +786,8 @@ setup() {
   [[ -f "${trash_hits[0]}/html/index.php" ]]
   [[ -s "${trash_hits[0]}/.trash_db_name" ]]
   local trash_db_name=""
-  trash_db_name="$(<"${trash_hits[0]}/.trash_db_name")"
-  _db_exists "$trash_db_name"
+  trash_db_name="$(tr -d '\r\n' <"${trash_hits[0]}/.trash_db_name")"
+  _assert_db_exists "$trash_db_name"
 
   # 3. CÔ LẬP TUYỆT ĐỐI: DEL_CANARY và DEL_PREFIX_SIBLING (sub.xoa-target-74.test) còn nguyên vẹn 100%!
   id -u "$user_c" >/dev/null 2>&1
@@ -725,7 +808,7 @@ setup() {
 @test "E2E 5 [Hard Delete khi Trash OFF]: Xóa vĩnh viễn DEL_HARD sạch DB & mã nguồn, KHÔNG sinh thư mục rác hay DB rác" {
   [[ -f "/etc/wptt/vhost/.${DEL_CANARY}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
-  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$TRASH_TOGGLE_SCRIPT" off >/dev/null 2>&1
+  WPTT_RELOAD_SYNC=1 CI=true wptt_run_detached bash "$TRASH_TOGGLE_SCRIPT" off
   _provision_site_with_marker "$DEL_HARD" "HARD_DELETE_74"
   _wait_ols_ready
   _wait_http_body_contains "$DEL_HARD" "HARD_DELETE_74"
@@ -735,14 +818,20 @@ setup() {
   dbu_h="$(_vhost_conf_val "$DEL_HARD" "DB_User_web")"
   user_h="$(_vhost_conf_val "$DEL_HARD" "User_name_vhost")"
 
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_HARD"
+  # Khẳng định dương tính tài nguyên DB, DB user và Linux user tồn tại thật TRƯỚC khi xóa vĩnh viễn
+  [[ -n "$db_h" && -n "$dbu_h" && -n "$user_h" ]]
+  _assert_db_exists "$db_h"
+  _assert_db_user_exists "$dbu_h"
+  id -u "$user_h" >/dev/null 2>&1
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_HARD"
   wptt_assert_status 0
 
   [[ ! -d "/usr/local/lsws/${DEL_HARD}" ]]
   [[ ! -f "/etc/wptt/vhost/.${DEL_HARD}.conf" ]]
-  if id -u "$user_h" >/dev/null 2>&1; then return 1; fi
-  if _db_exists "$db_h"; then return 1; fi
-  if _db_user_exists "$dbu_h"; then return 1; fi
+  run ! id -u "$user_h"
+  _assert_db_not_exists "$db_h"
+  _assert_db_user_not_exists "$dbu_h"
 
   # Không được tạo thư mục rác hay DB rác khi Trash OFF
   shopt -s nullglob
@@ -789,7 +878,7 @@ setup() {
   done
   (( target_idx >= 1 ))
 
-  run _run_close_extra_fds bash -c 'printf "%s\n" "$1" | CI=true WPTT_RELOAD_SYNC=1 bash "$2" "$3"' _ "$target_idx" "$XOA_WEB_SCRIPT" "$DEL_MAIN_TMP"
+  run wptt_run_close_fds bash -c 'printf "%s\n" "$1" | CI=true WPTT_RELOAD_SYNC=1 bash "$2" "$3"' _ "$target_idx" "$XOA_WEB_SCRIPT" "$DEL_MAIN_TMP"
   wptt_assert_status 0
   wptt_assert_rundone "Chuyển đổi website chính từ ${DEL_MAIN_TMP} thành ${DEL_CANARY}"
 
@@ -799,14 +888,30 @@ setup() {
   grep -qF "/etc/wptt-ssl-tu-ky/${DEL_CANARY}/cert.crt" /usr/local/lsws/conf/httpd_config.conf
   [[ ! -d "/usr/local/lsws/${DEL_MAIN_TMP}" ]]
 
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
-  # Xác thực HTTPS 443 phản hồi bình thường sau khi chuyển giao Website chính
+  # Xác thực HTTPS 443 phản hồi đúng HTTP 200 + body thật của DEL_CANARY
   _wait_ols_ready
-  local https_code=""
-  https_code="$(curl -sk --max-time 10 --resolve "${DEL_CANARY}:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://${DEL_CANARY}/" 2>/dev/null || printf '000')"
+  local https_tries=0 https_resp="" https_code="000" https_body=""
+  while (( https_tries < 15 )); do
+    https_resp="$(curl -skS --max-time 10 --resolve "${DEL_CANARY}:443:127.0.0.1" -w $'\n%{http_code}' "https://${DEL_CANARY}/" 2>/dev/null || true)"
+    https_code="${https_resp##*$'\n'}"
+    https_body="${https_resp%$'\n'*}"
+    if [[ "$https_code" == "200" && "$https_body" == *"CANARY_ALIVE_74"* ]]; then
+      break
+    fi
+    sleep 1
+    ((++https_tries))
+  done
   [[ "$https_code" == "200" ]]
+  [[ "$https_body" == *"CANARY_ALIVE_74"* ]]
+
+  # Xác thực chứng chỉ TLS thực tế trên cổng 443 khớp đúng SHA-256 fingerprint của /etc/wptt-ssl-tu-ky/${DEL_CANARY}/cert.crt
+  local expected_fp="" actual_fp=""
+  expected_fp="$(openssl x509 -in "/etc/wptt-ssl-tu-ky/${DEL_CANARY}/cert.crt" -noout -fingerprint -sha256 | sed 's/^.*=//')"
+  actual_fp="$(timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$DEL_CANARY" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//')"
+  [[ -n "$expected_fp" && "$actual_fp" == "$expected_fp" ]]
 
   # Khôi phục Website_chinh & đúng các dòng SSL gốc (Let's Encrypt / trả phí / tự ký) trong listener https
   bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "Website_chinh=$1"' _ "$orig_main"
@@ -816,7 +921,7 @@ setup() {
 }
 
 @test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t, sshd -t, dịch vụ sống, quyền 600, 0 mount rác & 0 file tạm rò rỉ" {
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
   [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true

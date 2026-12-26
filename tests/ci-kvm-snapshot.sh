@@ -570,6 +570,17 @@ timeout --preserve-status -k 30s 10m \
   bash /etc/wptt/domain/wptt-thay-domain-chinh-wptangtoc-ols-com github.wptangtoc.com </dev/null
 stub_wptt_menus
 
+# Xác minh WP-CLI có mặt và thực thi được trước khi đóng gói Golden Snapshot
+if [[ ! -x /usr/local/bin/wp ]]; then
+  echo "🔧 /usr/local/bin/wp chưa tồn tại sau installer -> tự phục hồi qua /etc/wptt/update/wptt-wp-cli..."
+  CI=true bash /etc/wptt/update/wptt-wp-cli
+fi
+if [[ ! -x /usr/local/bin/wp ]]; then
+  echo "::error::Thiếu /usr/local/bin/wp sau khi cài đặt Golden Snapshot!"
+  exit 1
+fi
+chmod 755 /usr/local/bin/wp
+
 # Tối ưu tốc độ khởi động cho mọi shard restore (tiết kiệm ~8-12s mỗi lần boot)
 if [[ -f /etc/default/grub ]]; then
   if grep -q '^GRUB_TIMEOUT=' /etc/default/grub; then

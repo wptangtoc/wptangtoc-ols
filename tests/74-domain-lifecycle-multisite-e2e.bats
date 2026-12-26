@@ -13,10 +13,12 @@
 #   1. Cô lập đa website (siteA canary luôn HTTP 200 khi khóa/đổi user/sửa alias siteB).
 #   2. Guard người dùng: nhập sai, hủy `0`, từ chối xác nhận (`2`), xung đột cross-vhost.
 #   3. Kiểm chứng hành vi thật: HTTP thật qua OLS, quyền thư mục `000`/`root:root`,
-#      runtime PHP `posix_getpwuid(posix_geteuid())` xác nhận worker đổi user thật.
+#      runtime PHP đọc EUID tiến trình thật (`posix_geteuid()` / `/proc/self/status`)
+#      xác nhận worker LSPHP đổi user thật (không fallback `get_current_user()`).
 #   4. Tính toàn vẹn: `openlitespeed -t`, quyền `600` file bí mật, không rò file tạm.
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 BAT_TAT_SCRIPT="/etc/wptt/domain/wptt-bat-tat-domain"
@@ -33,22 +35,32 @@ ALIAS_1="dm-alias-1.test"
 ALIAS_2="dm-alias-2.test"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-domain-lifecycle"
 
-_run_close_extra_fds() {
-  (
-    local _fd_path _fd
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
-      if (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      [[ -e "/proc/self/fd/${_fd}" ]] && exec {_fd}>&-
-    done
-    exec "$@"
-  )
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || true
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
+    else
+      /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1
+    fi
+  ' || true
+}
+
+_drop_trash_db_safe() {
+  local tdb="$1"
+  [[ -n "$tdb" && "$tdb" =~ ^[a-zA-Z0-9_]+$ ]] || return 0
+  bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || exit 0
+    wptt_load_main_conf 2>/dev/null || exit 0
+    pw="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+    [[ -z "$pw" ]] && pw="$database_admin_password"
+    pw="${pw//\\/\\\\}"
+    pw="${pw//\"/\\\"}"
+    cnf="$(umask 077 && mktemp -p /etc/wptt/tmp dm_db_XXXXXX.cnf)"
+    trap "/bin/rm -f -- \"$cnf\"" EXIT
+    printf "[client]\nuser=\"%s\"\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$pw" >"$cnf"
+    mariadb --defaults-extra-file="$cnf" -N -s -e "DROP DATABASE IF EXISTS \`${1}\`;" >/dev/null 2>&1 || true
+  ' _ "$tdb"
 }
 
 _vhost_conf_val() {
@@ -92,16 +104,34 @@ _find_tenmien_index() {
 }
 
 _wait_ols_ready() {
-  local tries=0
+  local tries=0 wpid=""
+  while (( tries < 25 )); do
+    if [[ -f /etc/wptt/tmp/run/lsws-reload.pending ]]; then
+      sleep 1
+      ((++tries))
+      continue
+    fi
+    if [[ -f /etc/wptt/tmp/run/lsws-reload.processing && -r /etc/wptt/tmp/run/lsws-reload.worker.pid ]]; then
+      wpid="$(</etc/wptt/tmp/run/lsws-reload.worker.pid)" 2>/dev/null || wpid=""
+      if [[ "$wpid" =~ ^[0-9]+$ ]] && kill -0 "$wpid" 2>/dev/null; then
+        sleep 1
+        ((++tries))
+        continue
+      fi
+    fi
+    break
+  done
+  tries=0
   while (( tries < 15 )); do
-    if (pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws 2>/dev/null) \
+    if (pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws 2>/dev/null) \
       && curl -sS --max-time 3 -o /dev/null "http://127.0.0.1/" 2>/dev/null; then
       return 0
     fi
     sleep 1
     ((++tries))
   done
-  return 0
+  printf '\n[LỖI OLS] OpenLiteSpeed không sẵn sàng sau thời gian chờ!\n' >&3
+  return 1
 }
 
 _curl_http_code() {
@@ -179,7 +209,7 @@ _provision_wp_site() {
   local title="$2"
 
   _cleanup_domain "$dom"
-  CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$THEM_WEB_SCRIPT" "$dom"
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
 
   local db_name db_user db_enc db_plain user_vhost grp wp_root="/usr/local/lsws/${dom}/html"
@@ -229,27 +259,71 @@ _provision_wp_site() {
     --admin_email="admin@${dom}" \
     --skip-email >/dev/null 2>&1
 
-  cat > "${wp_root}/wptt-dom-probe.php" <<EOF_PHP
-<?php
-header('Content-Type: text/plain');
-\$pw = function_exists('posix_getpwuid') ? posix_getpwuid(posix_geteuid()) : null;
-\$euser = (\$pw && isset(\$pw['name'])) ? \$pw['name'] : get_current_user();
-echo "SITE=${dom}|HOST=" . (\$_SERVER['HTTP_HOST'] ?? '') . "|EUID_USER=" . \$euser . "\n";
+  {
+    printf "<?php\nheader('Content-Type: text/plain');\n\$site = '%s';\n" "$dom"
+    cat <<'EOF_PHP'
+$euid = null;
+if (function_exists('posix_geteuid')) {
+  $euid = posix_geteuid();
+} elseif (is_readable('/proc/self/status')) {
+  $st = file_get_contents('/proc/self/status');
+  if ($st !== false && preg_match('/^Uid:\s+\d+\s+(\d+)/m', $st, $m)) {
+    $euid = (int) $m[1];
+  }
+}
+$euser = 'EUID_UNKNOWN';
+if ($euid !== null) {
+  if (function_exists('posix_getpwuid')) {
+    $pw = posix_getpwuid($euid);
+    if (is_array($pw) && isset($pw['name']) && $pw['name'] !== '') {
+      $euser = $pw['name'];
+    }
+  }
+  if ($euser === 'EUID_UNKNOWN' && is_readable('/etc/passwd')) {
+    $lines = file('/etc/passwd', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if (is_array($lines)) {
+      foreach ($lines as $line) {
+        $parts = explode(':', $line);
+        if (count($parts) >= 3 && (string) $parts[2] === (string) $euid) {
+          $euser = $parts[0];
+          break;
+        }
+      }
+    }
+  }
+}
+echo "SITE=" . $site . "|HOST=" . ($_SERVER['HTTP_HOST'] ?? '') . "|EUID_USER=" . $euser . "\n";
 EOF_PHP
+  } > "${wp_root}/wptt-dom-probe.php"
   /bin/chown "${user_vhost}:${grp}" -- "${wp_root}/wptt-dom-probe.php"
   /bin/chmod 644 -- "${wp_root}/wptt-dom-probe.php"
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 }
 
 _cleanup_domain() {
   local dom="$1"
   if [[ -f "/usr/local/lsws/conf/vhosts/${dom}/${dom}.conf.bkwptt" ]]; then
-    CI=true _run_close_extra_fds bash "$BAT_TAT_SCRIPT" "$dom" on >/dev/null 2>&1 || true
+    CI=true WPTT_RELOAD_SYNC=1 wptt_run_detached bash "$BAT_TAT_SCRIPT" "$dom" on || true
   fi
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
     if [[ -f "$XOA_WEB_SCRIPT" ]]; then
-      _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+      wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" || true
     fi
+  fi
+  if [[ -d /usr/local/.wptt_trash ]]; then
+    local td="" tdb=""
+    shopt -s nullglob
+    for td in "/usr/local/.wptt_trash/${dom}_"*; do
+      [[ -d "$td" ]] || continue
+      if [[ -f "${td}/.trash_db_name" ]]; then
+        tdb="$(tr -d '\r\n' <"${td}/.trash_db_name" 2>/dev/null || true)"
+        _drop_trash_db_safe "$tdb"
+      fi
+      case "$td" in
+        /usr/local/.wptt_trash/dm-*) /bin/rm -rf -- "${td:?}" ;;
+      esac
+    done
+    shopt -u nullglob
   fi
 }
 
@@ -258,8 +332,7 @@ setup_file() {
     return 0
   fi
   /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
   _cleanup_domain "$DOM_A"
   _cleanup_domain "$DOM_B"
 }
@@ -278,13 +351,14 @@ teardown_file() {
     fi
   fi
   /bin/rm -rf -- "${STATE_DIR:?}"
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 }
 
 setup() {
   wptt_require_live_vps
   [[ -x /usr/local/bin/wp ]] || skip "Chưa cài WP-CLI tại /usr/local/bin/wp"
   export CI="true"
+  export WPTT_RELOAD_SYNC="1"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
 }
@@ -312,6 +386,7 @@ setup() {
 
   probe_a="$(_curl_http_body "$DOM_A" "/wptt-dom-probe.php")"
   probe_b="$(_curl_http_body "$DOM_B" "/wptt-dom-probe.php")"
+  [[ "$probe_a" != *"EUID_UNKNOWN"* && "$probe_b" != *"EUID_UNKNOWN"* ]]
   [[ "$probe_a" == *"SITE=${DOM_A}|HOST=${DOM_A}|EUID_USER=${user_a}"* ]]
   [[ "$probe_b" == *"SITE=${DOM_B}|HOST=${DOM_B}|EUID_USER=${user_b}"* ]]
 
@@ -325,12 +400,14 @@ setup() {
   local orig_user_b
   orig_user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
 
-  # Guard 1: Domain không tồn tại phải trả exit 1 sạch
-  run _run_close_extra_fds env CI=true bash "$BAT_TAT_SCRIPT" "dm-nonexistent-999.test" off
+  # Guard 1: Domain không tồn tại phải trả exit != 0 kèm thông điệp đúng nguyên nhân
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "dm-nonexistent-999.test" off
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
+  wptt_assert_output_not_contains "syntax error"
 
   # Bước 1: Khóa cứng DOM_B
-  run _run_close_extra_fds env CI=true bash "$BAT_TAT_SCRIPT" "$DOM_B" off
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -341,20 +418,22 @@ setup() {
   [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}/html")" == "root:root" ]]
   grep -qE "^#bkwptt_virtualhost[[:space:]]+${DOM_B//./\\.}[[:space:]]*\{" "$OLS_HTTPD_CONF"
 
-  # HTTP thực tế tới DOM_B phải bị chặn (không còn trả nội dung siteB)
-  local locked_code locked_body
-  locked_code="$(_curl_http_code "$DOM_B" "/wptt-dom-probe.php")"
-  locked_body="$(_curl_http_body "$DOM_B" "/wptt-dom-probe.php")"
-  [[ "$locked_code" != "200" || "$locked_body" != *"SITE=${DOM_B}"* ]]
-
-  # CÔ LẬP ĐA SITE: DOM_A phải hoàn toàn bình thường (HTTP 200 + đúng nội dung WordPress)
+  # CÔ LẬP ĐA SITE: Khẳng định OLS vẫn sống thật và DOM_A vẫn trả HTTP 200 đúng nội dung WordPress
   _wait_http_200 "$DOM_A" "/"
   local body_a_while_locked
   body_a_while_locked="$(_curl_http_body "$DOM_A" "/")"
   [[ "$body_a_while_locked" == *"Domain Canary Site A"* ]]
 
+  # HTTP thực tế tới DOM_B: OLS phải phản hồi (code != 000), không trả 200 cho probe của DOM_B và không phục vụ SITE=DOM_B
+  local locked_code locked_body
+  locked_code="$(_curl_http_code "$DOM_B" "/wptt-dom-probe.php")"
+  locked_body="$(_curl_http_body "$DOM_B" "/wptt-dom-probe.php")"
+  [[ "$locked_code" != "000" ]]
+  [[ "$locked_code" != "200" ]]
+  [[ "$locked_body" != *"SITE=${DOM_B}"* ]]
+
   # Bước 2: Mở khóa DOM_B
-  run _run_close_extra_fds env CI=true bash "$BAT_TAT_SCRIPT" "$DOM_B" on
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "$DOM_B" on
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -380,27 +459,33 @@ setup() {
   [[ -n "$idx_a" && -n "$idx_b" ]]
 
   # Guard 1: Hủy 0 ở bước chọn domain
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
   # Guard 2: Alias sai định dạng (không được loop vô hạn)
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"not_a_domain"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"not_a_domain"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "không hợp lệ"
+  wptt_assert_output_not_contains "syntax error"
 
   # Guard 3: Alias trùng với chính domain gốc
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${DOM_B}"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${DOM_B}"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "không được trùng với tên miền gốc"
+  wptt_assert_output_not_contains "syntax error"
 
   # Guard 4: Alias trùng với Website độc lập khác (DOM_A)
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${DOM_A}"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${DOM_A}"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "đã tồn tại như một Website độc lập"
+  wptt_assert_output_not_contains "syntax error"
 
   # Bước 1: Gắn ALIAS_1 vào DOM_B
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${ALIAS_1}"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${ALIAS_1}"$'\n'
   wptt_assert_status 0
 
   # Bước 2: Gắn ALIAS_2 vào DOM_B
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${ALIAS_2}"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${ALIAS_2}"$'\n'
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -420,12 +505,15 @@ setup() {
   [[ "$probe_a1" == *"SITE=${DOM_B}|HOST=${ALIAS_1}"* ]]
   [[ "$probe_a2" == *"SITE=${DOM_B}|HOST=${ALIAS_2}"* ]]
 
-  # Guard 5 (Cross-Vhost Conflict): Cố gắn ALIAS_1 sang DOM_A phải bị chặn
-  run _run_close_extra_fds env CI=true bash "$ALIAS_ADD_SCRIPT" <<< "${idx_a}"$'\n'"${ALIAS_1}"$'\n'
+  # Guard 5 (Cross-Vhost Conflict): Cố gắn ALIAS_1 sang DOM_A phải bị chặn đúng nguyên nhân
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_a}"$'\n'"${ALIAS_1}"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "đang là Alias của website"
+  wptt_assert_output_contains "$DOM_B"
+  wptt_assert_output_not_contains "syntax error"
 
   # Cô lập đa site: DOM_A không bị dính vhAliases và vẫn trả đúng nội dung của nó
-  ! grep -q "$ALIAS_1" "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf"
+  run ! grep -q "$ALIAS_1" "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf"
   _wait_http_200 "$DOM_A" "/"
   local probe_a
   probe_a="$(_curl_http_body "$DOM_A" "/wptt-dom-probe.php")"
@@ -440,25 +528,25 @@ setup() {
   vconf_b="/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf"
 
   # Guard 1: Hủy 0 ở bước chọn Alias
-  run _run_close_extra_fds env CI=true bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"0"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"0"$'\n'
   wptt_assert_status 0
   grep -q "$ALIAS_1" "$vconf_b"
   grep -q "$ALIAS_2" "$vconf_b"
 
   # Guard 2: Từ chối ở hộp thoại xác nhận (CI=false, chọn số 1 rồi nhập 2=Hủy)
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"1"$'\n'"2"$'\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false WPTT_RELOAD_SYNC=1 bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"1"$'\n'"2"$'\n'
   wptt_assert_status 0
   grep -q "$ALIAS_1" "$vconf_b"
   grep -q "$ALIAS_2" "$vconf_b"
 
   # Bước 1: Xóa chọn lọc ALIAS_1 (vị trí 1 trong danh sách alias của DOM_B)
-  run _run_close_extra_fds env CI=true bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"1"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"1"$'\n'
   wptt_assert_status 0
   _wait_ols_ready
 
   # ALIAS_1 bị gỡ khỏi vhost & httpd_config; ALIAS_2 vẫn còn và trả HTTP 200
-  ! grep -q "$ALIAS_1" "$vconf_b"
-  ! grep -q "$ALIAS_1" "$OLS_HTTPD_CONF"
+  run ! grep -q "$ALIAS_1" "$vconf_b"
+  run ! grep -q "$ALIAS_1" "$OLS_HTTPD_CONF"
   grep -q "$ALIAS_2" "$vconf_b"
   _wait_http_200 "$ALIAS_2" "/wptt-dom-probe.php"
   local probe_a2_after
@@ -476,18 +564,20 @@ setup() {
   [[ "$body_a1_gone" != *"SITE=${DOM_B}"* ]]
 
   # Bước 2: Xóa nốt Alias cuối cùng (ALIAS_2, giờ ở vị trí 1)
-  run _run_close_extra_fds env CI=true bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"1"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'"1"$'\n'
   wptt_assert_status 0
   _wait_ols_ready
 
   # Dòng vhAliases phải được dọn sạch hoàn toàn, map trở về map DOM_B DOM_B
-  ! grep -qE "^[[:space:]]*vhAliases[[:space:]]" "$vconf_b"
-  ! grep -q "$ALIAS_2" "$OLS_HTTPD_CONF"
+  run ! grep -qE "^[[:space:]]*vhAliases[[:space:]]" "$vconf_b"
+  run ! grep -q "$ALIAS_2" "$OLS_HTTPD_CONF"
   grep -qE "^[[:space:]]*map[[:space:]]+${DOM_B//./\\.}[[:space:]]+${DOM_B//./\\.}[[:space:]]*$" "$OLS_HTTPD_CONF"
 
-  # Edge case: Chạy xóa Alias khi website không còn Alias nào -> exit 1 sạch
-  run _run_close_extra_fds env CI=true bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'
+  # Edge case: Chạy xóa Alias khi website không còn Alias nào -> exit != 0 kèm thông điệp đúng nguyên nhân
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "KHÔNG TÌM THẤY ALIAS DOMAIN"
+  wptt_assert_output_not_contains "syntax error"
 
   # Cả DOM_B và DOM_A vẫn hoạt động HTTP 200 bình thường
   _wait_http_200 "$DOM_B" "/"
@@ -505,31 +595,35 @@ setup() {
   printf '%s' "$new_user_b" > "${STATE_DIR}/new_user_b"
 
   # Guard 1: Hủy 0
-  run _run_close_extra_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
-  # Guard 2: Username chứa ký tự đặc biệt bị chặn
-  run _run_close_extra_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"bad!user@99"$'\n'
+  # Guard 2: Username chứa ký tự đặc biệt bị chặn đúng nguyên nhân
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"bad!user@99"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "không hợp lệ"
+  wptt_assert_output_not_contains "syntax error"
 
-  # Guard 3: Username trùng user đang tồn tại của siteA bị chặn
-  run _run_close_extra_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${user_a}"$'\n'
+  # Guard 3: Username trùng user đang tồn tại của siteA bị chặn đúng nguyên nhân
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${user_a}"$'\n'
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_contains "đã tồn tại trên hệ thống này"
+  wptt_assert_output_not_contains "syntax error"
 
   # Guard 4: Từ chối xác nhận (CI=false, nhập 2) -> giữ nguyên user cũ
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${new_user_b}"$'\n'"2"$'\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${new_user_b}"$'\n'"2"$'\n'
   wptt_assert_status 0
   [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
   id "$orig_user_b" >/dev/null 2>&1
-  ! id "$new_user_b" >/dev/null 2>&1
+  run ! id "$new_user_b"
 
   # Thực thi đổi user thật cho DOM_B
-  run _run_close_extra_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${new_user_b}"$'\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${new_user_b}"$'\n'
   wptt_assert_status 0
   _wait_ols_ready
 
   # Kiểm chứng hệ điều hành & cấu hình
-  ! id "$orig_user_b" >/dev/null 2>&1
+  run ! id "$orig_user_b"
   id "$new_user_b" >/dev/null 2>&1
   [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$new_user_b" ]]
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
@@ -539,10 +633,11 @@ setup() {
   grep -qE "^[[:space:]]*extUser[[:space:]]+${new_user_b}[[:space:]]*$" "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf"
   grep -qE "^[[:space:]]*extGroup[[:space:]]+${new_user_b}[[:space:]]*$" "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf"
 
-  # BẰNG CHỨNG RUNTIME THẬT: Worker LSPHP phục vụ DOM_B đang chạy dưới EUID của new_user_b
+  # BẰNG CHỨNG RUNTIME THẬT: Worker LSPHP phục vụ DOM_B đang chạy dưới EUID tiến trình thật của new_user_b
   _wait_http_200 "$DOM_B" "/wptt-dom-probe.php"
   local probe_b_new
   probe_b_new="$(_curl_http_body "$DOM_B" "/wptt-dom-probe.php")"
+  [[ "$probe_b_new" != *"EUID_UNKNOWN"* ]]
   [[ "$probe_b_new" == *"SITE=${DOM_B}|HOST=${DOM_B}|EUID_USER=${new_user_b}"* ]]
 
   # WordPress thật của cả DOM_B và DOM_A vẫn hoạt động HTTP 200; DOM_A giữ nguyên user_a
@@ -552,11 +647,12 @@ setup() {
   body_b_final="$(_curl_http_body "$DOM_B" "/")"
   probe_a_final="$(_curl_http_body "$DOM_A" "/wptt-dom-probe.php")"
   [[ "$body_b_final" == *"Domain Target Site B"* ]]
+  [[ "$probe_a_final" != *"EUID_UNKNOWN"* ]]
   [[ "$probe_a_final" == *"SITE=${DOM_A}|HOST=${DOM_A}|EUID_USER=${user_a}"* ]]
 }
 
 @test "E2E 6 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót file tạm" {
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
   pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws

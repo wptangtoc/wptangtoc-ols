@@ -360,6 +360,27 @@ if run_root test -s /etc/wptt/core-functions 2>/dev/null; then
   run_root cat /etc/wptt/core-functions >"$CORE_BACKUP" 2>/dev/null || true
 fi
 
+# Đảm bảo WP-CLI sẵn sàng tại /usr/local/bin/wp (mode 755) trước khi chạy Tier 2
+# (tự phục hồi bằng GPG verify nếu Golden Snapshot cũ bị thiếu WP-CLI)
+ensure_wp_cli_ready() {
+  if run_root test -x /usr/local/bin/wp 2>/dev/null; then
+    run_root chmod 755 /usr/local/bin/wp 2>/dev/null || true
+    return 0
+  fi
+  if run_root test -f /etc/wptt/update/wptt-wp-cli 2>/dev/null; then
+    printf '🔧 [preflight] Phát hiện thiếu /usr/local/bin/wp -> tự phục hồi qua wptt-wp-cli (GPG verified)...\n' \
+      | tee -a -- "$LOG_BATS"
+    if run_root env CI=true bash /etc/wptt/update/wptt-wp-cli >>"$LOG_BATS" 2>&1 \
+      && run_root test -x /usr/local/bin/wp 2>/dev/null; then
+      run_root chmod 755 /usr/local/bin/wp 2>/dev/null || true
+      printf '✅ [preflight] Đã tự phục hồi /usr/local/bin/wp thành công.\n' | tee -a -- "$LOG_BATS"
+      return 0
+    fi
+    printf '⚠️  [preflight] Tự phục hồi WP-CLI qua wptt-wp-cli thất bại!\n' | tee -a -- "$LOG_BATS" >&2
+  fi
+}
+ensure_wp_cli_ready
+
 BATS_ARGS=()
 if bats --help 2>&1 | grep -q -- '--timing'; then
   BATS_ARGS+=(--timing)

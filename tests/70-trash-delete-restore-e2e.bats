@@ -25,6 +25,7 @@
 #   7. Hard Delete khi tắt Trash (`off`): xóa vĩnh viễn không tạo rác, sạch DB + DB user + User Linux + OLS, siteA vẫn 200
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
@@ -40,7 +41,7 @@ DOM_A="tr-site-a.test"
 DOM_B="tr-site-b.test"
 TRASH_DIR_ROOT="/usr/local/.wptt_trash"
 CRON_LINK="/etc/cron.d/wptt-trash-cleaner"
-STATE_DIR="/tmp/wptt-trash-e2e-state"
+STATE_DIR="/etc/wptt/tmp/wptt-trash-e2e-state"
 ORIG_WPTT_CONF="${STATE_DIR}/orig-wptt.conf"
 ORIG_CRON_FILE="${STATE_DIR}/orig-trash-cron"
 HAD_CRON="${STATE_DIR}/had-cron"
@@ -49,23 +50,15 @@ HAD_CRON="${STATE_DIR}/had-cron"
 # CÁC HÀM PHỤ TRỢ E2E THẬT
 # ==============================================================================
 
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || true
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
+    else
+      /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1
+    fi
+  ' || true
 }
 
 _decrypt_wptt_value() {
@@ -112,41 +105,104 @@ _get_site_php_bin() {
   return 1
 }
 
+_ensure_wp_cli() {
+  if [[ ! -x /usr/local/bin/wp && -f /etc/wptt/update/wptt-wp-cli ]]; then
+    wptt_run_detached env CI=true bash /etc/wptt/update/wptt-wp-cli || true
+  fi
+  if [[ -f /usr/local/bin/wp ]]; then
+    /bin/chmod 755 -- /usr/local/bin/wp 2>/dev/null || true
+  fi
+}
+
 _wp_site() {
   local domain="$1"
   shift
-  local user="" php_bin="" wp_root="/usr/local/lsws/${domain}/html"
-  user="$(_read_vhost_field "$domain" "User_name_vhost")"
-  php_bin="$(_get_site_php_bin "$domain")"
-  [[ -n "$user" && -x "$php_bin" && -d "$wp_root" ]] || return 1
-  /sbin/runuser -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
+  local user="" php_bin="" runuser_bin="" wp_root="/usr/local/lsws/${domain}/html"
+  user="$(_read_vhost_field "$domain" "User_name_vhost" || true)"
+  php_bin="$(_get_site_php_bin "$domain" || true)"
+  runuser_bin="$(command -v runuser 2>/dev/null || true)"
+  [[ -z "$runuser_bin" && -x /sbin/runuser ]] && runuser_bin="/sbin/runuser"
+  [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]] && runuser_bin="/usr/sbin/runuser"
+  if [[ -z "$user" || ! -x "$php_bin" || ! -x "$runuser_bin" || ! -x /usr/local/bin/wp || ! -d "$wp_root" ]]; then
+    printf '[E2E _wp_site ERROR] domain=%s user=%s php_bin=%s runuser=%s wp_bin=%s wp_root=%s\n' \
+      "$domain" "${user:-MISSING}" "${php_bin:-MISSING}" "${runuser_bin:-MISSING}" \
+      "$(test -x /usr/local/bin/wp && echo OK || echo MISSING)" \
+      "$(test -d "$wp_root" && echo OK || echo MISSING)" >&2
+    return 1
+  fi
+  "$runuser_bin" -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
 }
 
 _mariadb_admin_query() {
   local sql="$1"
   bash -c '
-    . /etc/wptt/core-functions 2>/dev/null
-    wptt_load_main_conf 2>/dev/null
-    p="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || printf "%s" "$database_admin_password")"
+    . /etc/wptt/core-functions 2>/dev/null || exit 1
+    wptt_load_main_conf 2>/dev/null || exit 1
+    p="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || true)"
+    [[ -z "$p" ]] && p="$database_admin_password"
+    p="${p//\\/\\\\}"
+    p="${p//\"/\\\"}"
     cnf="$(umask 077 && mktemp -p /etc/wptt/tmp tr_db_XXXXXX.cnf)"
-    trap "rm -f -- \"$cnf\"" EXIT
-    printf "[client]\nuser=%s\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$p" >"$cnf"
+    trap "/bin/rm -f -- \"$cnf\"" EXIT
+    printf "[client]\nuser=\"%s\"\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$p" >"$cnf"
     mariadb --defaults-extra-file="$cnf" -N -B -e "$1"
   ' _ "$sql"
 }
 
-_db_exists() {
+_assert_db_exists() {
   local db_name="$1"
-  local found=""
-  found="$(_mariadb_admin_query "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${db_name}';")"
-  [[ "$found" == "$db_name" ]]
+  [[ -n "$db_name" && "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB không hợp lệ: "%s"\n' "$db_name" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_mariadb_admin_query "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${db_name}');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "1" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB "%s" tồn tại (1), nhận rc=%s out="%s"\n' "$db_name" "$rc" "$out" >&3
+    return 1
+  fi
 }
 
-_db_user_exists() {
+_assert_db_not_exists() {
+  local db_name="$1"
+  [[ -n "$db_name" && "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB không hợp lệ: "%s"\n' "$db_name" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_mariadb_admin_query "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${db_name}');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "0" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB "%s" đã bị xóa (0), nhận rc=%s out="%s"\n' "$db_name" "$rc" "$out" >&3
+    return 1
+  fi
+}
+
+_assert_db_user_exists() {
   local db_user="$1"
-  local found=""
-  found="$(_mariadb_admin_query "SELECT User FROM mysql.user WHERE User='${db_user}' AND Host='localhost';")"
-  [[ "$found" == "$db_user" ]]
+  [[ -n "$db_user" && "$db_user" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB user không hợp lệ: "%s"\n' "$db_user" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_mariadb_admin_query "SELECT EXISTS(SELECT 1 FROM mysql.user WHERE User='${db_user}' AND Host='localhost');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "1" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB user "%s" tồn tại (1), nhận rc=%s out="%s"\n' "$db_user" "$rc" "$out" >&3
+    return 1
+  fi
+}
+
+_assert_db_user_not_exists() {
+  local db_user="$1"
+  [[ -n "$db_user" && "$db_user" =~ ^[a-zA-Z0-9_]+$ ]] || {
+    printf '\n[LỖI DB ASSERT] Tên DB user không hợp lệ: "%s"\n' "$db_user" >&3
+    return 1
+  }
+  local out="" rc=0
+  out="$(_mariadb_admin_query "SELECT EXISTS(SELECT 1 FROM mysql.user WHERE User='${db_user}' AND Host='localhost');")" || rc=$?
+  if (( rc != 0 )) || [[ "$out" != "0" ]]; then
+    printf '\n[LỖI DB ASSERT] Kỳ vọng DB user "%s" đã bị xóa (0), nhận rc=%s out="%s"\n' "$db_user" "$rc" "$out" >&3
+    return 1
+  fi
 }
 
 _curl_site_http() {
@@ -186,8 +242,14 @@ _find_local_wp_source() {
 _provision_real_wp_site() {
   local domain="$1"
   local site_title="$2"
+  local prov_log="${STATE_DIR}/provision-${domain}.log"
+  : >"$prov_log"
 
-  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$domain" >/dev/null 2>&1
+  if ! wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$domain" >"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wptt-themwebsite thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
   local wp_root="/usr/local/lsws/${domain}/html"
   local user="" db_name="" db_user="" db_enc="" db_plain="" php_bin=""
@@ -219,28 +281,53 @@ _provision_real_wp_site() {
     grp="$(id -gn -- "$user" 2>/dev/null || printf '%s' "$user")"
     /bin/chown -R "${user}:${grp}" -- "$wp_root"
   else
-    _wp_site "$domain" core download --locale=en_US --force >/dev/null 2>&1
+    local dl_ok=0 dl_try=0
+    while ((dl_try < 3)); do
+      ((++dl_try))
+      if _wp_site "$domain" core download --locale=en_US --force >>"$prov_log" 2>&1; then
+        dl_ok=1
+        break
+      fi
+      sleep 2
+    done
+    if ((dl_ok == 0)); then
+      printf '\n[LỖI PROVISION %s: wp core download thất bại sau 3 lần thử]\n' "$domain" >&3
+      cat -- "$prov_log" >&3 || true
+      return 1
+    fi
   fi
 
-  _wp_site "$domain" config create \
+  if ! _wp_site "$domain" config create \
     --dbname="$db_name" \
     --dbuser="$db_user" \
     --dbpass="$db_plain" \
     --dbhost="localhost" \
-    --skip-check >/dev/null 2>&1
+    --skip-check >>"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wp config create thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
   local admin_cred=""
   admin_cred="Adm$(openssl rand -hex 8)!"
-  _wp_site "$domain" core install \
+  if ! _wp_site "$domain" core install \
     --url="http://${domain}" \
     --title="$site_title" \
     --admin_user="wptttr" \
     --admin_password="$admin_cred" \
     --admin_email="admin@${domain}" \
-    --skip-email >/dev/null 2>&1
+    --skip-email >>"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wp core install thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
-  _wp_site "$domain" core is-installed >/dev/null 2>&1
+  _sync_reload_ols
+  if ! _wp_site "$domain" core is-installed >>"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wp core is-installed thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 }
 
 _purge_test_trash_entries() {
@@ -250,7 +337,7 @@ _purge_test_trash_entries() {
   for d in "${TRASH_DIR_ROOT}/${DOM_A}_"* "${TRASH_DIR_ROOT}/${DOM_B}_"*; do
     [[ -d "$d" ]] || continue
     if [[ -f "${d}/.trash_db_name" ]]; then
-      tdb="$(cat "${d}/.trash_db_name" 2>/dev/null | tr -d '\r\n')"
+      tdb="$(tr -d '\r\n' <"${d}/.trash_db_name" 2>/dev/null || true)"
       if [[ -n "$tdb" && "$tdb" =~ ^[a-zA-Z0-9_]+$ ]]; then
         _mariadb_admin_query "DROP DATABASE IF EXISTS \`${tdb}\`;" >/dev/null 2>&1 || true
       fi
@@ -263,8 +350,21 @@ _purge_test_trash_entries() {
 _cleanup_site_hard() {
   local domain="$1"
   if [[ -f "/etc/wptt/vhost/.${domain}.conf" || -d "/usr/local/lsws/${domain}" ]]; then
-    _run_close_extra_fds env CI=true bash "$TRASH_TOGGLE" off >/dev/null 2>&1 || true
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" >/dev/null 2>&1 || true
+    wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$TRASH_TOGGLE" off || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" || true
+  fi
+}
+
+_restore_host_state() {
+  if [[ -f "$ORIG_WPTT_CONF" ]]; then
+    /bin/cp -f -- "$ORIG_WPTT_CONF" /etc/wptt/.wptt.conf
+    /bin/chmod 600 -- /etc/wptt/.wptt.conf
+  fi
+  if [[ -f "$HAD_CRON" && -f "$ORIG_CRON_FILE" ]]; then
+    /bin/cp -f -- "$ORIG_CRON_FILE" "$CRON_LINK"
+    /bin/chmod 644 -- "$CRON_LINK"
+  elif [[ -d "$STATE_DIR" ]]; then
+    /bin/rm -f -- "$CRON_LINK"
   fi
 }
 
@@ -273,9 +373,14 @@ setup_file() {
     return 0
   fi
 
-  /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  # Quy tắc vàng chống mất backup khi lượt trước bị SIGKILL/timeout:
+  # Bắt buộc khôi phục cấu hình gốc TRƯỚC khi xóa $STATE_DIR.
+  if [[ -d "$STATE_DIR" ]]; then
+    _restore_host_state
+    /bin/rm -rf -- "${STATE_DIR:?}"
+  fi
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  _ensure_wp_cli
 
   if [[ -f /etc/wptt/.wptt.conf ]]; then
     (umask 077 && /bin/cp -a -- /etc/wptt/.wptt.conf "$ORIG_WPTT_CONF")
@@ -298,25 +403,15 @@ teardown_file() {
   _cleanup_site_hard "$DOM_A"
   _cleanup_site_hard "$DOM_B"
   _purge_test_trash_entries
-
-  if [[ -f "$ORIG_WPTT_CONF" ]]; then
-    /bin/cp -f -- "$ORIG_WPTT_CONF" /etc/wptt/.wptt.conf
-    /bin/chmod 600 -- /etc/wptt/.wptt.conf
-  fi
-  if [[ -f "$HAD_CRON" && -f "$ORIG_CRON_FILE" ]]; then
-    /bin/cp -f -- "$ORIG_CRON_FILE" "$CRON_LINK"
-    /bin/chmod 644 -- "$CRON_LINK"
-  else
-    /bin/rm -f -- "$CRON_LINK"
-  fi
-
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _restore_host_state
+  _sync_reload_ols
   /bin/rm -rf -- "${STATE_DIR:?}"
 }
 
 setup() {
   wptt_require_live_vps
   export CI="true"
+  export WPTT_RELOAD_SYNC="1"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
 }
@@ -326,13 +421,13 @@ setup() {
 # ==============================================================================
 @test "E2E 1 [Trash Toggle & Provision 2 WP Sites]: Bật Thùng rác + Cronjob idempotent và tạo 2 site WordPress thật" {
   # Bật Trash + kiểm tra idempotency khi chạy on lần 2
-  run _run_close_extra_fds env CI=true bash "$TRASH_TOGGLE" on
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$TRASH_TOGGLE" on
   wptt_assert_status 0
   grep -q '^WPTT_TRASH_ENABLE=1$' /etc/wptt/.wptt.conf
   [[ -f "$CRON_LINK" ]]
   grep -qF "/etc/wptt/trash/wptt-trash-cron" "$CRON_LINK"
 
-  run _run_close_extra_fds env CI=true bash "$TRASH_TOGGLE" on
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$TRASH_TOGGLE" on
   wptt_assert_status 0
   wptt_assert_output_contains "ĐÃ BẬT SẴN"
 
@@ -371,7 +466,13 @@ setup() {
   old_db_user_b="$(_read_vhost_field "$DOM_B" "DB_User_web")"
   old_user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
 
-  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
+  # Khẳng định dương tính tài nguyên DB, DB user và Linux user tồn tại thật TRƯỚC khi xóa
+  [[ -n "$old_db_b" && -n "$old_db_user_b" && -n "$old_user_b" ]]
+  _assert_db_exists "$old_db_b"
+  _assert_db_user_exists "$old_db_user_b"
+  id -u "$old_user_b" >/dev/null 2>&1
+
+  run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   wptt_assert_rundone "Xoá website ${DOM_B} trên hệ thống"
 
@@ -379,10 +480,10 @@ setup() {
   [[ ! -d "/usr/local/lsws/${DOM_B}" ]]
   [[ ! -f "/etc/wptt/vhost/.${DOM_B}.conf" ]]
   [[ ! -d "/usr/local/lsws/conf/vhosts/${DOM_B}" ]]
-  ! grep -qE "virtualhost[[:space:]]+${DOM_B}\b" /usr/local/lsws/conf/httpd_config.conf
-  ! id -u "$old_user_b" >/dev/null 2>&1
-  ! _db_exists "$old_db_b"
-  ! _db_user_exists "$old_db_user_b"
+  run ! grep -qE "virtualhost[[:space:]]+${DOM_B}\b" /usr/local/lsws/conf/httpd_config.conf
+  run ! id -u "$old_user_b"
+  _assert_db_not_exists "$old_db_b"
+  _assert_db_user_not_exists "$old_db_user_b"
 
   # 2. Dữ liệu siteB nằm an toàn trong /usr/local/.wptt_trash (quyền 700) kèm DB *_trash_*
   wptt_assert_file_mode "$TRASH_DIR_ROOT" "700"
@@ -393,11 +494,11 @@ setup() {
   [[ -s "${trash_entry}/.trash_db_name" ]]
 
   local trash_db=""
-  trash_db="$(cat "${trash_entry}/.trash_db_name" | tr -d '\r\n')"
-  _db_exists "$trash_db"
+  trash_db="$(tr -d '\r\n' <"${trash_entry}/.trash_db_name")"
+  _assert_db_exists "$trash_db"
 
   # 3. wptt-trash-list hiển thị đúng domain & trạng thái Code + DB
-  run _run_close_extra_fds env CI=true bash "$TRASH_LIST"
+  run wptt_run_close_fds env CI=true bash "$TRASH_LIST"
   wptt_assert_status 0
   wptt_assert_output_contains "$DOM_B"
   wptt_assert_output_contains "Code + DB"
@@ -415,11 +516,12 @@ setup() {
 # ==============================================================================
 # TEST 3: PHỤC HỒI SITEB TỪ THÙNG RÁC (`wptt-trash-restore`) -> HỒI SINH SQL + FILE + HTTP 200
 # ==============================================================================
-@test "E2E 3 [Trash Restore Full Recovery]: wptt-trash-restore hồi sinh siteB (Vhost + DB + wp-config + HTTP 200), dọn DB rác" {
+@test "E2E 3 [Trash Restore Full Recovery]: wptt-trash-restore hồi sinh siteB (Vhost + DB + wp-config 600 + HTTP 200), dọn DB rác" {
   local trash_entry="" trash_db=""
   trash_entry="$(find "$TRASH_DIR_ROOT" -maxdepth 1 -type d -name "${DOM_B}_*" | head -n 1)"
   [[ -n "$trash_entry" ]]
-  trash_db="$(cat "${trash_entry}/.trash_db_name" | tr -d '\r\n')"
+  trash_db="$(tr -d '\r\n' <"${trash_entry}/.trash_db_name")"
+  _assert_db_exists "$trash_db"
 
   # Tìm đúng số thứ tự của DOM_B trong danh sách thùng rác
   local idx=""
@@ -437,21 +539,22 @@ setup() {
   [[ "$idx" =~ ^[0-9]+$ ]]
 
   # Hủy bằng phím 0 trước -> exit 0 và vẫn giữ nguyên thùng rác
-  run _run_close_extra_fds bash -c 'printf "0\n" | CI=true bash "$1"' _ "$TRASH_RESTORE"
+  run wptt_run_close_fds bash -c 'printf "0\n" | CI=true bash "$1"' _ "$TRASH_RESTORE"
   wptt_assert_status 0
   [[ -d "$trash_entry" ]]
 
   # Chọn đúng số thứ tự để hồi sinh siteB (dùng WPTT_RELOAD_SYNC=1 để nạp Vhost ngay, không kẹt cửa sổ gộp 15s sau E2E 2)
-  run _run_close_extra_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$idx"
+  run wptt_run_close_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$idx"
   wptt_assert_status 0
   wptt_assert_output_contains "WEBSITE ĐÃ HỒI SINH HOÀN TOÀN"
 
   # 1. Thùng rác & DB rác của siteB đã được chuyển đổi và dọn sạch
   [[ ! -d "$trash_entry" ]]
-  ! _db_exists "$trash_db"
+  _assert_db_not_exists "$trash_db"
 
-  # 2. Vhost, .conf (mode 600), file uploads, wp-config.php (owner + php -l) phục hồi nguyên vẹn
+  # 2. Vhost, .conf (mode 600), file uploads, wp-config.php (owner + mode 600 + php -l) phục hồi nguyên vẹn
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/html/wp-config.php" "600"
   [[ "$(cat "/usr/local/lsws/${DOM_B}/html/wp-content/uploads/beta-precious.txt")" == "beta-secret-upload-v1" ]]
 
   local new_user_b="" php_b=""
@@ -481,7 +584,7 @@ setup() {
 # ==============================================================================
 @test "E2E 4 [Collision Guard on Restore]: Tạo lại domain trùng tên trong thùng rác -> wptt-trash-restore từ chối bảo vệ site đang chạy" {
   # Xóa siteB lần 2 vào thùng rác, rồi tạo mới 1 siteB khác đang chạy -> thử restore phải bị chặn!
-  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
   local trash_entry=""
@@ -489,7 +592,7 @@ setup() {
   [[ -n "$trash_entry" ]]
 
   # Tạo siteB mới tinh (đang chạy trên hệ thống)
-  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_B" >/dev/null 2>&1
+  wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_B"
   printf 'brand-new-live-site-b\n' >"/usr/local/lsws/${DOM_B}/html/live-guard.txt"
 
   local idx=""
@@ -505,7 +608,7 @@ setup() {
     exit 1
   ' _ "$DOM_B")"
 
-  run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$TRASH_RESTORE" "$idx"
+  run wptt_run_close_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$TRASH_RESTORE" "$idx"
   wptt_assert_status 1
   wptt_assert_output_contains "hiện đang tồn tại trên hệ thống"
 
@@ -518,12 +621,18 @@ setup() {
 # TEST 5: SET DAYS + CRON DỌN THÙNG RÁC TRONG MÔI TRƯỜNG CROND (PATH TỐI GIẢN, KHÔNG TTY)
 # ==============================================================================
 @test "E2E 5 [Trash Retention & Cron Expiry]: wptt-trash-set-days & wptt-trash-cron chỉ xóa bản quá hạn, giữ bản còn hạn" {
-  # 1. Kiểm chứng wptt-trash-set-days: chặn input sai (99, abc), nhận input hợp lệ (3)
-  run _run_close_extra_fds env CI=true bash "$TRASH_SET_DAYS" "99"
+  # 1. Kiểm chứng wptt-trash-set-days: chặn input sai (99, abc) kèm thông điệp đúng nguyên nhân, nhận input hợp lệ (3)
+  run wptt_run_close_fds env CI=true bash "$TRASH_SET_DAYS" "99"
   wptt_assert_status 1
-  run _run_close_extra_fds env CI=true bash "$TRASH_SET_DAYS" "abc"
+  wptt_assert_output_contains "Vui lòng nhập một số nguyên hợp lệ từ 1 đến 30"
+  wptt_assert_output_not_contains "syntax error"
+
+  run wptt_run_close_fds env CI=true bash "$TRASH_SET_DAYS" "abc"
   wptt_assert_status 1
-  run _run_close_extra_fds env CI=true bash "$TRASH_SET_DAYS" "3"
+  wptt_assert_output_contains "Vui lòng nhập một số nguyên hợp lệ từ 1 đến 30"
+  wptt_assert_output_not_contains "syntax error"
+
+  run wptt_run_close_fds env CI=true bash "$TRASH_SET_DAYS" "3"
   wptt_assert_status 0
   grep -q '^WPTT_TRASH_DAYS=3$' /etc/wptt/.wptt.conf
 
@@ -532,8 +641,8 @@ setup() {
   fresh_entry="$(find "$TRASH_DIR_ROOT" -maxdepth 1 -type d -name "${DOM_B}_*" | head -n 1)"
   [[ -n "$fresh_entry" ]]
   local fresh_db=""
-  fresh_db="$(cat "${fresh_entry}/.trash_db_name" | tr -d '\r\n')"
-  _db_exists "$fresh_db"
+  fresh_db="$(tr -d '\r\n' <"${fresh_entry}/.trash_db_name")"
+  _assert_db_exists "$fresh_db"
 
   local old_ts="" expired_entry="" expired_db="wptt_tr_exp_e2e_db"
   old_ts="$(date -d '10 days ago' '+%Y%m%d_%H%M%S')"
@@ -542,30 +651,30 @@ setup() {
   printf 'expired-content\n' >"${expired_entry}/html/index.php"
   printf '%s\n' "$expired_db" >"${expired_entry}/.trash_db_name"
   _mariadb_admin_query "CREATE DATABASE IF NOT EXISTS \`${expired_db}\`;"
-  _db_exists "$expired_db"
+  _assert_db_exists "$expired_db"
 
   # 3. Chạy wptt-trash-cron trong môi trường crond tối giản (env -i, PATH=/usr/bin:/bin, không TTY)
-  run _run_close_extra_fds env -i HOME=/root PATH=/usr/bin:/bin bash "$TRASH_CRON" </dev/null
+  run wptt_run_close_fds env -i HOME=/root PATH=/usr/bin:/bin bash "$TRASH_CRON" </dev/null
   wptt_assert_status 0
 
   # Bản quá hạn (10 ngày) PHẢI bị tiêu hủy cả thư mục lẫn DB; bản mới PHẢI được giữ nguyên!
   [[ ! -d "$expired_entry" ]]
-  ! _db_exists "$expired_db"
+  _assert_db_not_exists "$expired_db"
   [[ -d "$fresh_entry" ]]
-  _db_exists "$fresh_db"
+  _assert_db_exists "$fresh_db"
 
   # 4. Dọn sạch thùng rác bằng wptt-trash-empty --force -> sạch cả thư mục lẫn DB rác
-  run _run_close_extra_fds env CI=true bash "$TRASH_EMPTY" --force
+  run wptt_run_close_fds env CI=true bash "$TRASH_EMPTY" --force
   wptt_assert_status 0
   [[ ! -d "$fresh_entry" ]]
-  ! _db_exists "$fresh_db"
+  _assert_db_not_exists "$fresh_db"
 }
 
 # ==============================================================================
 # TEST 6: TẮT THÙNG RÁC (HARD DELETE) -> XÓA VĨNH VIỄN KHÔNG TẠO RÁC, SITEA VẪN 200
 # ==============================================================================
 @test "E2E 6 [Hard Delete when Trash OFF]: Tắt Trash -> xóa siteB xóa vĩnh viễn sạch DB/User/Vhost, không tạo rác, siteA vẫn 200" {
-  run _run_close_extra_fds env CI=true bash "$TRASH_TOGGLE" off
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$TRASH_TOGGLE" off
   wptt_assert_status 0
   grep -q '^WPTT_TRASH_ENABLE=0$' /etc/wptt/.wptt.conf
   [[ ! -f "$CRON_LINK" ]]
@@ -575,19 +684,27 @@ setup() {
   db_user_b="$(_read_vhost_field "$DOM_B" "DB_User_web")"
   user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
 
-  # Xóa domain không tồn tại -> exit 1
-  run _run_close_extra_fds env CI=true bash "$XOA_SCRIPT" "khong-ton-tai-tr.test"
+  # Khẳng định dương tính tài nguyên DB, DB user và Linux user tồn tại thật TRƯỚC khi xóa vĩnh viễn
+  [[ -n "$db_b" && -n "$db_user_b" && -n "$user_b" ]]
+  _assert_db_exists "$db_b"
+  _assert_db_user_exists "$db_user_b"
+  id -u "$user_b" >/dev/null 2>&1
+
+  # Xóa domain không tồn tại -> exit 1 kèm thông điệp lỗi chính xác
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "khong-ton-tai-tr.test"
   wptt_assert_status 1
+  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
+  wptt_assert_output_not_contains "syntax error"
 
   # Xóa vĩnh viễn siteB
-  run _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
   [[ ! -d "/usr/local/lsws/${DOM_B}" ]]
   [[ ! -f "/etc/wptt/vhost/.${DOM_B}.conf" ]]
-  ! id -u "$user_b" >/dev/null 2>&1
-  ! _db_exists "$db_b"
-  ! _db_user_exists "$db_user_b"
+  run ! id -u "$user_b"
+  _assert_db_not_exists "$db_b"
+  _assert_db_user_not_exists "$db_user_b"
 
   # Không được tạo thư mục rác mới cho DOM_B khi Trash đang OFF
   local leftover_trash=""
@@ -599,7 +716,7 @@ setup() {
   wptt_assert_status 0
   [[ "$output" == "200" ]]
 
-  run /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"

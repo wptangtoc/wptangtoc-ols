@@ -32,33 +32,40 @@ fi
 # HÀM LÕI: TẢI & XÁC THỰC WP-CLI BẰNG GPG (ZERO TRUST)
 # =========================================================
 function wptt_secure_install_wpcli() {
-    local tmp_dir
-	tmp_dir=$(mktemp -d /etc/wptt/tmp/XXXXXX)
-    
-    # 1. Tải file thực thi và chữ ký GPG vào thư mục tạm (cách ly hoàn toàn)
-    curl --tlsv1.2 -sL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o "$tmp_dir/wp-cli.phar"
-    curl --tlsv1.2 -sL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar.asc -o "$tmp_dir/wp-cli.phar.asc"
+  local tmp_dir=""
+  tmp_dir="$(umask 077 && mktemp -d /etc/wptt/tmp/wpcli_XXXXXX)" || return 1
 
-    # 2. Nhập Public Key của đội ngũ WP-CLI
-    curl --tlsv1.2 -sL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/wp-cli.pgp | gpg --import --quiet >/dev/null 2>&1
+  # 1. Tải file thực thi và chữ ký GPG vào thư mục tạm (cách ly hoàn toàn, có retry chống nhiễu mạng)
+  if ! curl --tlsv1.2 -sLfo "$tmp_dir/wp-cli.phar" --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 \
+    "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar" \
+    || ! curl --tlsv1.2 -sLfo "$tmp_dir/wp-cli.phar.asc" --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \
+      "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar.asc" \
+    || ! curl --tlsv1.2 -sLfo "$tmp_dir/wp-cli.pgp" --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \
+      "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/wp-cli.pgp"; then
+    /bin/rm -rf -- "${tmp_dir:?}"
+    return 1
+  fi
 
-    # 3. Kích hoạt bộ xác thực
-    if gpg --verify "$tmp_dir/wp-cli.phar.asc" "$tmp_dir/wp-cli.phar" >/dev/null 2>&1; then
-        chmod +x "$tmp_dir/wp-cli.phar"
-        mv -f "$tmp_dir/wp-cli.phar" /usr/local/bin/wp
-        
-        # Cưỡng chế ánh xạ Symlink cho Cronjob & AWS
-        ln -sf /usr/local/bin/wp /usr/bin/wp
-        
-        rm -rf "${tmp_dir:?}"
-        return 0
-    else
-        rm -rf "${tmp_dir:?}"
-        return 1
-    fi
+  # 2. Nhập Public Key của đội ngũ WP-CLI (chế độ batch không cần TTY)
+  gpg --batch --import --quiet "$tmp_dir/wp-cli.pgp" >/dev/null 2>&1 || true
+
+  # 3. Kích hoạt bộ xác thực GPG & cài đặt nguyên tử với quyền 755 (user vhost thực thi được)
+  if gpg --batch --verify "$tmp_dir/wp-cli.phar.asc" "$tmp_dir/wp-cli.phar" >/dev/null 2>&1; then
+    /bin/chmod 755 -- "$tmp_dir/wp-cli.phar"
+    /bin/mv -fT -- "$tmp_dir/wp-cli.phar" /usr/local/bin/wp
+
+    # Cưỡng chế ánh xạ Symlink cho Cronjob & AWS
+    /bin/ln -sf /usr/local/bin/wp /usr/bin/wp
+
+    /bin/rm -rf -- "${tmp_dir:?}"
+    return 0
+  else
+    /bin/rm -rf -- "${tmp_dir:?}"
+    return 1
+  fi
 }
 
-if ! command -v wp >/dev/null 2>&1; then
+if [[ ! -x /usr/local/bin/wp ]] || ! command -v wp >/dev/null 2>&1; then
   echo -e "\e[33m[*] Hệ thống chưa có WP-CLI. Đang tiến hành cài đặt mới (Xác thực GPG)...\e[0m"
 
   if wptt_secure_install_wpcli; then

@@ -9,14 +9,12 @@
 
 
 # Cấu hình biến sẵn theo hệ điều hành
-if grep -qi "ubuntu" /etc/*release 2>/dev/null; then
-  OS_FAMILY="ubuntu"
+if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
   FILE_MONITRC="/etc/monit/monitrc"
   DIR_MONIT="/etc/monit/conf.d"
   SOCK_MARIADB="/run/mysqld/mysqld.sock"
   PATH_MEMCACHE_CONF="/etc/memcached.conf"
 else
-  OS_FAMILY="rhel"
   FILE_MONITRC="/etc/monitrc"
   DIR_MONIT="/etc/monit.d"
   SOCK_MARIADB="/var/lib/mysql/mysql.sock"
@@ -138,29 +136,34 @@ for cache_engine in valkey keydb redis; do
 done
 
 ACTIVE_CACHE=""
-if systemctl is-enabled --quiet valkey 2>/dev/null || systemctl is-active --quiet valkey 2>/dev/null; then
-  ACTIVE_CACHE="valkey"
-elif systemctl is-enabled --quiet keydb 2>/dev/null || systemctl is-active --quiet keydb 2>/dev/null; then
-  ACTIVE_CACHE="keydb"
-elif systemctl is-enabled --quiet redis 2>/dev/null || systemctl is-active --quiet redis 2>/dev/null; then ACTIVE_CACHE="redis"; fi
+CACHE_UNIT=""
+for _cache_cand in valkey keydb redis; do
+  for _unit_cand in "${_cache_cand}-server" "${_cache_cand}"; do
+    if systemctl is-enabled --quiet "$_unit_cand" 2>/dev/null || systemctl is-active --quiet "$_unit_cand" 2>/dev/null; then
+      ACTIVE_CACHE="$_cache_cand"
+      CACHE_UNIT="$_unit_cand"
+      break 2
+    fi
+  done
+done
 
 if [[ -n "$ACTIVE_CACHE" ]]; then
-  echo -e "\e[32m[+] Phát hiện $ACTIVE_CACHE. Đang khởi tạo rule giám sát độc quyền...\e[0m"
+  echo -e "\e[32m[+] Phát hiện $ACTIVE_CACHE (unit: $CACHE_UNIT). Đang khởi tạo rule giám sát độc quyền...\e[0m"
 
   [[ "$ACTIVE_CACHE" == "valkey" ]] && PROC_MATCH="valkey-server"
   [[ "$ACTIVE_CACHE" == "keydb" ]] && PROC_MATCH="keydb-server"
   [[ "$ACTIVE_CACHE" == "redis" ]] && PROC_MATCH="redis-server"
 
   if [[ "$TELEGRAM_ACTIVE" == "1" ]]; then
-    CMD_START_CACHE="/bin/bash $SCRIPT_TELEGRAM $ACTIVE_CACHE 'Object Cache ($ACTIVE_CACHE)'"
+    CMD_START_CACHE="/bin/bash $SCRIPT_TELEGRAM $CACHE_UNIT 'Object Cache ($ACTIVE_CACHE)'"
   else
-    CMD_START_CACHE="/usr/bin/systemctl start $ACTIVE_CACHE"
+    CMD_START_CACHE="/usr/bin/systemctl start $CACHE_UNIT"
   fi
 
   cat >"$DIR_MONIT/$ACTIVE_CACHE" <<EOF
 check process $ACTIVE_CACHE matching "$PROC_MATCH"
   start program = "$CMD_START_CACHE"
-  stop program  = "/usr/bin/systemctl stop $ACTIVE_CACHE"
+  stop program  = "/usr/bin/systemctl stop $CACHE_UNIT"
   if failed unixsocket /var/run/$ACTIVE_CACHE/${ACTIVE_CACHE}.sock protocol redis then restart
   if 5 restarts within 5 cycles then timeout
 EOF

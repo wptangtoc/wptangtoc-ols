@@ -124,14 +124,31 @@ _get_site_php_bin() {
   return 1
 }
 
+_ensure_wp_cli() {
+  if [[ ! -x /usr/local/bin/wp && -f /etc/wptt/update/wptt-wp-cli ]]; then
+    wptt_run_detached env CI=true bash /etc/wptt/update/wptt-wp-cli || true
+  fi
+  if [[ -f /usr/local/bin/wp ]]; then
+    /bin/chmod 755 -- /usr/local/bin/wp 2>/dev/null || true
+  fi
+}
+
 _wp_site() {
   local domain="$1"
   shift
   local user="" php_bin="" runuser_bin="" wp_root="/usr/local/lsws/${domain}/html"
-  user="$(_read_vhost_field "$domain" "User_name_vhost")"
-  php_bin="$(_get_site_php_bin "$domain")"
+  user="$(_read_vhost_field "$domain" "User_name_vhost" || true)"
+  php_bin="$(_get_site_php_bin "$domain" || true)"
   runuser_bin="$(command -v runuser 2>/dev/null || true)"
-  [[ -n "$user" && -x "$php_bin" && -n "$runuser_bin" && -x "$runuser_bin" && -d "$wp_root" ]] || return 1
+  [[ -z "$runuser_bin" && -x /sbin/runuser ]] && runuser_bin="/sbin/runuser"
+  [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]] && runuser_bin="/usr/sbin/runuser"
+  if [[ -z "$user" || ! -x "$php_bin" || ! -x "$runuser_bin" || ! -x /usr/local/bin/wp || ! -d "$wp_root" ]]; then
+    printf '[E2E _wp_site ERROR] domain=%s user=%s php_bin=%s runuser=%s wp_bin=%s wp_root=%s\n' \
+      "$domain" "${user:-MISSING}" "${php_bin:-MISSING}" "${runuser_bin:-MISSING}" \
+      "$(test -x /usr/local/bin/wp && echo OK || echo MISSING)" \
+      "$(test -d "$wp_root" && echo OK || echo MISSING)" >&2
+    return 1
+  fi
   "$runuser_bin" -u "$user" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
 }
 
@@ -237,37 +254,94 @@ _provision_real_wp_site() {
     grp="$(id -gn -- "$user" 2>/dev/null || printf '%s' "$user")"
     /bin/chown -R "${user}:${grp}" -- "$wp_root"
   else
-    _wp_site "$domain" core download --locale=en_US --force >/dev/null 2>&1
+    local dl_ok=0 dl_try=0
+    while ((dl_try < 3)); do
+      ((++dl_try))
+      if _wp_site "$domain" core download --locale=en_US --force >>"$prov_log" 2>&1; then
+        dl_ok=1
+        break
+      fi
+      sleep 2
+    done
+    if ((dl_ok == 0)); then
+      printf '\n[LỖI PROVISION %s: wp core download thất bại sau 3 lần thử]\n' "$domain" >&3
+      cat -- "$prov_log" >&3 || true
+      return 1
+    fi
   fi
 
-  _wp_site "$domain" config create \
+  if ! _wp_site "$domain" config create \
     --dbname="$db_name" \
     --dbuser="$db_user" \
     --dbpass="$db_plain" \
     --dbhost="localhost" \
-    --skip-check >/dev/null 2>&1
+    --skip-check >>"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wp config create thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
   local admin_cred=""
   admin_cred="Adm$(openssl rand -hex 8)!"
-  _wp_site "$domain" core install \
+  if ! _wp_site "$domain" core install \
     --url="http://${domain}" \
     --title="$site_title" \
     --admin_user="wpttbk" \
     --admin_password="$admin_cred" \
     --admin_email="admin@${domain}" \
-    --skip-email >/dev/null 2>&1
+    --skip-email >>"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wp core install thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
 
   _sync_reload_ols
-  _wp_site "$domain" core is-installed >/dev/null 2>&1
+  if ! _wp_site "$domain" core is-installed >>"$prov_log" 2>&1; then
+    printf '\n[LỖI PROVISION %s: wp core is-installed thất bại]\n' "$domain" >&3
+    cat -- "$prov_log" >&3 || true
+    return 1
+  fi
+}
+
+_drop_db_as_root() {
+  local db_name="$1"
+  [[ "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || return 0
+  local db_user="" db_pass="" cnf="" decoded=""
+  db_user="$(awk -F'=' '/^[[:space:]]*database_admin_username=/{v=substr($0,index($0,"=")+1); gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/,"",v); out=v} END{print out}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+  db_pass="$(awk -F'=' '/^[[:space:]]*database_admin_password=/{v=substr($0,index($0,"=")+1); gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/,"",v); out=v} END{print out}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+  [[ -n "$db_user" && -n "$db_pass" ]] || return 0
+  decoded="$(_decrypt_wptt_value "$db_pass" 2>/dev/null || true)"
+  [[ -n "$decoded" ]] && db_pass="$decoded"
+  cnf="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_e2e69_drop_XXXXXX.cnf)" || return 0
+  db_pass="${db_pass//\\/\\\\}"
+  db_pass="${db_pass//\"/\\\"}"
+  printf '[client]\nuser="%s"\npassword="%s"\nhost=localhost\n' "$db_user" "$db_pass" >"$cnf"
+  wptt_run_detached mariadb --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${db_name}\`;" || true
+  /bin/rm -f -- "$cnf" 2>/dev/null || true
 }
 
 _cleanup_site_safe() {
   local domain="$1"
   if [[ -f "/etc/wptt/vhost/.${domain}.conf" || -d "/usr/local/lsws/${domain}" ]]; then
     if [[ -f "$XOA_SCRIPT" ]]; then
-      wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$domain" || true
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$domain" <<<$'1\n1\n1' || true
     fi
   fi
+  local trash_dir="" trash_db=""
+  shopt -s nullglob
+  for trash_dir in /usr/local/.wptt_trash/"${domain}"_*; do
+    [[ -d "$trash_dir" ]] || continue
+    if [[ -f "${trash_dir}/.trash_db_name" ]]; then
+      trash_db="$(head -n 1 "${trash_dir}/.trash_db_name" 2>/dev/null | tr -d '[:space:]')"
+      [[ -n "$trash_db" ]] && _drop_db_as_root "$trash_db"
+    fi
+    case "$trash_dir" in
+      /usr/local/.wptt_trash/bk-site-*.test_*)
+        /bin/rm -rf -- "${trash_dir:?}" 2>/dev/null || true
+        ;;
+    esac
+  done
+  shopt -u nullglob
   if [[ -n "$domain" && -d "${BACKUP_ROOT}/${domain}" ]]; then
     /bin/rm -rf -- "${BACKUP_ROOT:?}/${domain:?}"
   fi
@@ -293,6 +367,7 @@ setup_file() {
 
   /bin/rm -rf -- "${STATE_DIR:?}"
   (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  _ensure_wp_cli
 
   # Sao lưu cấu hình gốc để khôi phục 100% ở teardown_file (đảm bảo --idempotent)
   if [[ -f /etc/wptt/.wptt.conf ]]; then
@@ -495,10 +570,11 @@ teardown() {
 
   # Ghi dữ liệu V2 và cấy lại bộ file rác vào siteB (E2E 3 đã restore từ bản .zip sạch rác)
   local html_b="/usr/local/lsws/${DOM_B}/html"
-  local user_b="" grp_b=""
+  local user_b="" grp_b="" v2_post_id=""
   user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
   grp_b="$(id -gn -- "$user_b")"
-  _wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Beta V2 Gzip Post" --post_content="v2-gz-body" >/dev/null
+  v2_post_id="$(_wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Beta V2 Gzip Post" --post_content="v2-gz-body" --porcelain | tr -d '\r\n')"
+  [[ "$v2_post_id" =~ ^[0-9]+$ ]]
   printf 'beta-v2-gzip-file\n' >"${html_b}/wp-content/uploads/beta-v2-gz.txt"
   /bin/chown "${user_b}:${grp_b}" -- "${html_b}/wp-content/uploads/beta-v2-gz.txt"
   _seed_junk_files "$DOM_B"
@@ -530,9 +606,19 @@ teardown() {
   run ! grep -qF -- "wp-content/updraft/old-bk.zip" <<<"$tgz_list"
   run ! grep -qE -- '^(\./)?error_log$' <<<"$tgz_list"
 
-  # Phá dữ liệu V2 rồi khôi phục bằng đúng bản .tar.gz + .sql.gz
+  # Phá hủy thật dữ liệu V2 (xóa file upload, xóa thật bài viết "Beta V2 Gzip Post" khỏi MariaDB và đổi blogname)
+  # và xác nhận trạng thái đã hỏng TRƯỚC khi chạy wptt-khoiphuc (chống xanh giả)
   /bin/rm -f -- "${html_b}/wp-content/uploads/beta-v2-gz.txt"
+  _wp_site "$DOM_B" post delete "$v2_post_id" --force >/dev/null
   _wp_site "$DOM_B" option update blogname "BROKEN BEFORE GZ RESTORE" >/dev/null
+
+  [[ ! -f "${html_b}/wp-content/uploads/beta-v2-gz.txt" ]]
+  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
+  wptt_assert_status 0
+  run ! grep -qF -- "Beta V2 Gzip Post" <<<"$output"
+  run _curl_site_http "$DOM_B" "BROKEN BEFORE GZ RESTORE"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
@@ -561,10 +647,11 @@ teardown() {
   wptt_assert_status 0
 
   local html_b="/usr/local/lsws/${DOM_B}/html"
-  local user_b="" grp_b=""
+  local user_b="" grp_b="" v3_post_id=""
   user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
   grp_b="$(id -gn -- "$user_b")"
-  _wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Beta V3 Zstd Post" --post_content="v3-zst-body" >/dev/null
+  v3_post_id="$(_wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Beta V3 Zstd Post" --post_content="v3-zst-body" --porcelain | tr -d '\r\n')"
+  [[ "$v3_post_id" =~ ^[0-9]+$ ]]
   printf 'beta-v3-zstd-file\n' >"${html_b}/wp-content/uploads/beta-v3-zst.txt"
   /bin/chown "${user_b}:${grp_b}" -- "${html_b}/wp-content/uploads/beta-v3-zst.txt"
   _seed_junk_files "$DOM_B"
@@ -596,9 +683,19 @@ teardown() {
   run ! grep -qF -- "wp-content/updraft/old-bk.zip" <<<"$zst_list"
   run ! grep -qE -- '^(\./)?error_log$' <<<"$zst_list"
 
-  # Phá dữ liệu V3 rồi khôi phục bằng đúng bản .tar.zst + .sql.zst
+  # Phá hủy thật dữ liệu V3 (xóa file upload, xóa thật bài viết "Beta V3 Zstd Post" khỏi MariaDB và đổi blogname)
+  # và xác nhận trạng thái đã hỏng TRƯỚC khi chạy wptt-khoiphuc (chống xanh giả)
   /bin/rm -f -- "${html_b}/wp-content/uploads/beta-v3-zst.txt"
+  _wp_site "$DOM_B" post delete "$v3_post_id" --force >/dev/null
   _wp_site "$DOM_B" option update blogname "BROKEN BEFORE ZST RESTORE" >/dev/null
+
+  [[ ! -f "${html_b}/wp-content/uploads/beta-v3-zst.txt" ]]
+  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
+  wptt_assert_status 0
+  run ! grep -qF -- "Beta V3 Zstd Post" <<<"$output"
+  run _curl_site_http "$DOM_B" "BROKEN BEFORE ZST RESTORE"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
@@ -682,9 +779,10 @@ teardown() {
 # TEST 7: HỦY THAO TÁC (0), DOMAIN KHÔNG TỒN TẠI & KHÓA FLOCK CÔ LẬP TỪNG DOMAIN
 # ==============================================================================
 @test "E2E 7 [Cancel, Invalid Input & Domain-Isolated Flock]: Bấm 0 thoát sạch; domain sai exit 1; lock siteB không chặn backup siteA" {
-  # 1. Domain không tồn tại -> exit 1
+  # 1. Domain không tồn tại -> exit 1 kèm đúng thông điệp báo lỗi
   run wptt_run_close_fds env CI=true bash "$KHOIPHUC_SCRIPT" "khong-ton-tai-bk.test"
   wptt_assert_status 1
+  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
 
   # 2. Bấm 0 hủy ở màn hình chọn file của wptt-khoiphuc -> exit 0, không đụng dữ liệu
   run wptt_run_close_fds bash -c 'printf "0\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
@@ -746,6 +844,7 @@ teardown() {
   run wptt_run_close_fds env -i HOME=/root PATH=/usr/bin:/bin CI=true \
     bash "$SAOLUU_SCRIPT" "Tất cả website" "n" "12345" </dev/null
   wptt_assert_status 0
+  wptt_assert_no_runloi
 
   local dom="" src_f="" db_f=""
   for dom in "$DOM_A" "$DOM_B"; do
@@ -754,6 +853,10 @@ teardown() {
     [[ -s "$src_f" && -s "$db_f" ]]
     wptt_assert_file_mode "$src_f" "600"
     wptt_assert_file_mode "$db_f" "600"
+    run zstd -t "$src_f"
+    wptt_assert_status 0
+    run zstd -t "$db_f"
+    wptt_assert_status 0
   done
 
   run _curl_site_http "$DOM_A" "WPTT Backup Alpha"
