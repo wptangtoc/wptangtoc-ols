@@ -939,6 +939,51 @@ if grep -Eq '^accesslog[[:space:]]+/dev/null([[:space:]]|\{)' /usr/local/lsws/co
   fi
 fi
 
+# Custom Hook Filter: áp dụng lại vhost_conf_content cho từng vhost sau Factory Reset
+# Nếu filter làm hỏng cú pháp OLS của 1 domain -> chỉ rollback riêng file vhost đó và ghi WARN
+if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+  && declare -F _wptt_hooks_ensure_loaded >/dev/null 2>&1 \
+  && _wptt_hooks_ensure_loaded; then
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if declare -F wptt_has_filter >/dev/null 2>&1 && wptt_has_filter "vhost_conf_content"; then
+    _reset_prev_nullglob=0
+    shopt -q nullglob && _reset_prev_nullglob=1
+    shopt -s nullglob
+    for _reset_vconf in /etc/wptt/vhost/.*.conf; do
+      [[ -f "$_reset_vconf" && ! -L "$_reset_vconf" ]] || continue
+      _reset_dom="${_reset_vconf##*/}"
+      _reset_dom="${_reset_dom#.}"
+      _reset_dom="${_reset_dom%.conf}"
+      [[ -n "$_reset_dom" && "$_reset_dom" == *.* && "$_reset_dom" =~ ^[a-zA-Z0-9._-]+$ ]] || continue
+
+      _reset_vhost_file="/usr/local/lsws/conf/vhosts/${_reset_dom}/${_reset_dom}.conf"
+      [[ -f "$_reset_vhost_file" && ! -L "$_reset_vhost_file" ]] || continue
+
+      User_name_vhost=""
+      phien_ban_php_domain=""
+      wptt_load_vhost_conf "$_reset_dom" 2>/dev/null || true
+      _reset_php_ver="${phien_ban_php_domain//[-._]/}"
+
+      _reset_tmp_vh=""
+      _reset_tmp_vh="$(wptt_atomic_begin "$_reset_vhost_file" 2>/dev/null || true)"
+      [[ -n "$_reset_tmp_vh" ]] || continue
+
+      if WPTT_HOOK_DOMAIN="$_reset_dom" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_PHP_VER="${_reset_php_ver:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/${_reset_dom}/html" \
+        wptt_hook_filter "vhost_conf_content" "$_reset_dom" "${User_name_vhost:-}" "$_reset_vhost_file" <"$_reset_vhost_file" >"$_reset_tmp_vh"; then
+        if cmp -s -- "$_reset_vhost_file" "$_reset_tmp_vh"; then
+          /bin/rm -f -- "$_reset_tmp_vh" 2>/dev/null || true
+        elif ! wptt_atomic_commit_with_rollback "$_reset_tmp_vh" "$_reset_vhost_file" wptt_ols_test_syntax_strict; then
+          declare -F wptt_logs >/dev/null 2>&1 \
+            && wptt_logs "WARN" "[hooks] Filter vhost_conf_content tạo cấu hình OLS không hợp lệ cho ${_reset_dom} khi wptt-reset -> đã tự rollback riêng vhost này" 2>/dev/null || true
+        fi
+      else
+        /bin/rm -f -- "$_reset_tmp_vh" 2>/dev/null || true
+      fi
+    done
+    ((_reset_prev_nullglob == 0)) && shopt -u nullglob
+  fi
+fi
+
 if wptt_ols_test_syntax_strict; then
   /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
   pkill -TERM lsphp 2>/dev/null || true

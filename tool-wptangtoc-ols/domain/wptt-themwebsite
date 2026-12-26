@@ -131,6 +131,16 @@ fi
 wptt_check_mariadb "${1:-}"
 wptt_check_lsws "${1:-}"
 
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  hook_rc=0
+  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="$USER" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+    wptt_hook_action "before_add_website" "$NAME" "$USER" || hook_rc=$?
+  if ((hook_rc == 42)); then
+    echo -e "\n${C_YELLOW}Thao tác thêm website ${NAME} đã bị hủy bởi custom hook (before_add_website).${C_RESET}"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+fi
+
 # ==============================================================================
 # TÍNH TOÁN TÀI NGUYÊN (CPU/RAM) VÀ TẠO USER
 # ==============================================================================
@@ -479,9 +489,35 @@ wptt_atomic_commit "$tmp_conf_httpd" "/usr/local/lsws/conf/httpd_config.conf" ||
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 }
 
-# Cài đặt file index mẫu
+# Cài đặt file index mẫu (hỗ trợ filter WordPress-style: default_index_php)
 if [[ ! -f "/usr/local/lsws/$NAME/html/index.php" ]]; then
   cp -f /etc/wptt/index.php "/usr/local/lsws/$NAME/html/"
+  if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+    && declare -F _wptt_hooks_ensure_loaded >/dev/null 2>&1 \
+    && _wptt_hooks_ensure_loaded; then
+    _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+    if declare -F wptt_has_filter >/dev/null 2>&1 && wptt_has_filter "default_index_php"; then
+      _idx_tmp="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_idx_XXXXXX.php 2>/dev/null || true)"
+      if [[ -n "$_idx_tmp" ]]; then
+        if WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="$USER" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+          wptt_hook_filter "default_index_php" "$NAME" "$USER" "/usr/local/lsws/$NAME/html" \
+          <"/usr/local/lsws/$NAME/html/index.php" >"$_idx_tmp" && [[ -s "$_idx_tmp" ]]; then
+          _idx_php_ver="${php_version_check:-${phien_ban_php_mac_dinh:-83}}"
+          _idx_php_ver="${_idx_php_ver//[-._]/}"
+          _idx_php_bin="/usr/local/lsws/lsphp${_idx_php_ver}/bin/php"
+          [[ ! -x "$_idx_php_bin" ]] && _idx_php_bin="$(command -v php 2>/dev/null || true)"
+          if [[ -z "$_idx_php_bin" ]] || "$_idx_php_bin" -l "$_idx_tmp" >/dev/null 2>&1; then
+            /bin/mv -fT -- "$_idx_tmp" "/usr/local/lsws/$NAME/html/index.php"
+          else
+            wptt_logs "WARN" "[hooks] Filter default_index_php cho $NAME lỗi cú pháp PHP -> giữ index.php mặc định"
+            /bin/rm -f -- "$_idx_tmp" 2>/dev/null || true
+          fi
+        else
+          /bin/rm -f -- "$_idx_tmp" 2>/dev/null || true
+        fi
+      fi
+    fi
+  fi
   chown "$USER:$USER" "/usr/local/lsws/$NAME/html/index.php"
   chmod 644 "/usr/local/lsws/$NAME/html/index.php"
 fi
@@ -809,6 +845,36 @@ if [[ -f /etc/wptt/cau-hinh/wptt-auto-tune ]]; then
   /bin/bash /etc/wptt/cau-hinh/wptt-auto-tune --ols-only --no-reload >/dev/null 2>&1 || true
 fi
 
+# Custom Hook Filter: vhost_conf_content (chỉ chạy khi người dùng có /etc/wptt-hook.d và đăng ký filter)
+if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+  && declare -F _wptt_hooks_ensure_loaded >/dev/null 2>&1 \
+  && _wptt_hooks_ensure_loaded; then
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if declare -F wptt_has_filter >/dev/null 2>&1 && wptt_has_filter "vhost_conf_content"; then
+    vhost_conf_hook_target="/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
+    tmp_vhost_hook="$(wptt_atomic_begin "$vhost_conf_hook_target" 2>/dev/null || true)"
+    if [[ -n "$tmp_vhost_hook" ]]; then
+      if WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="$USER" WPTT_HOOK_PHP_VER="${php_ver_chon:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+        wptt_hook_filter "vhost_conf_content" "$NAME" "$USER" "$vhost_conf_hook_target" <"$vhost_conf_hook_target" >"$tmp_vhost_hook"; then
+        if cmp -s -- "$vhost_conf_hook_target" "$tmp_vhost_hook"; then
+          /bin/rm -f -- "$tmp_vhost_hook" 2>/dev/null || true
+        else
+          vhost_validator="/usr/local/lsws/bin/openlitespeed -t"
+          if declare -F wptt_ols_test_syntax_strict >/dev/null 2>&1; then
+            if ! wptt_atomic_commit_with_rollback "$tmp_vhost_hook" "$vhost_conf_hook_target" wptt_ols_test_syntax_strict; then
+              declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Hook filter vhost_conf_content tạo cấu hình OLS không hợp lệ cho $NAME -> đã tự rollback về vhost gốc" 2>/dev/null || true
+            fi
+          elif ! wptt_atomic_commit_with_rollback "$tmp_vhost_hook" "$vhost_conf_hook_target" $vhost_validator; then
+            declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Hook filter vhost_conf_content tạo cấu hình OLS không hợp lệ cho $NAME -> đã tự rollback về vhost gốc" 2>/dev/null || true
+          fi
+        fi
+      else
+        /bin/rm -f -- "$tmp_vhost_hook" 2>/dev/null || true
+      fi
+    fi
+  fi
+fi
+
 # _runing "Đang nạp lại hệ thống OpenLiteSpeed..."
 
 wptt_smart_reload_lsws >/dev/null 2>&1
@@ -878,5 +944,10 @@ if [[ "$checkdns" != "$ip" ]]; then
 fi
 
 wptt_logs "INFO" "Thêm website $NAME"
+
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="$USER" WPTT_HOOK_PHP_VER="${php_ver_chon:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+    wptt_hook_action "after_add_website" "$NAME" "$USER" "/usr/local/lsws/$NAME/html" || true
+fi
 
 wptt_quay_ve_menu "${1:-}" 0 "enter"

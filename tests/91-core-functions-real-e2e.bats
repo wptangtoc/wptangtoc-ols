@@ -343,7 +343,7 @@ setup() {
   _assert_ols_http_healthy
 }
 
-@test "E2E-04 [FD Leak Defense thật với daemon openlitespeed/lscgid]: Chạy mini-bats qua pipe không bị treo timeout 15s" {
+@test "E2E-04 [FD Leak Defense thật với daemon openlitespeed/lscgid]: Chạy mini-bats qua pipe không bị treo timeout 30s" {
   _wait_reload_worker_idle 35
 
   local helper_path="${BATS_TEST_DIRNAME}/helpers/wptt_test_helper.bash"
@@ -359,8 +359,10 @@ setup() {
 load '${helper_path}'
 
 setup_file() {
-  (source '${CORE_LIB}'; wptt_smart_reload_lsws)
+  # Chạy lswsctrl reload trực tiếp trước khi OLS rảnh (tránh đụng độ SIGUSR1 với worker nền),
+  # sau đó mới kích hoạt wptt_smart_reload_lsws async để kiểm định đồng thời cả 2 luồng không rò FD BATS.
   wptt_run_detached /usr/local/lsws/bin/lswsctrl reload </dev/null
+  (source '${CORE_LIB}'; wptt_smart_reload_lsws)
 }
 
 ${at_kw} "fd leak real ols daemon check" {
@@ -368,9 +370,10 @@ ${at_kw} "fd leak real ols daemon check" {
 }
 EOF
 
-  # Bọc timeout -k 2 15 ngoài toàn bộ pipeline `bats | cat` (không dùng --foreground)
-  # để diệt sạch cả process group gồm `cat` và trả exit 124 nếu thực sự xảy ra FD leak
-  run timeout -k 2 15 bash -c 'bats "$1" 2>&1 | cat; exit "${PIPESTATUS[0]}"' _ "$mini_bats"
+  # Bọc timeout -k 2 30 ngoài toàn bộ pipeline `bats | cat` (không dùng --foreground)
+  # để đủ biên cho vòng chờ 17s của lswsctrl trên OLS 1.9.6 khi master PID không đổi,
+  # nhưng vẫn diệt sạch process group và trả exit 124 nếu daemon openlitespeed/lscgid giữ mở FD BATS.
+  run timeout -k 2 30 bash -c 'bats "$1" 2>&1 | cat; exit "${PIPESTATUS[0]}"' _ "$mini_bats"
   wptt_assert_status 0
   wptt_assert_output_contains "ok 1 fd leak real ols daemon check"
 

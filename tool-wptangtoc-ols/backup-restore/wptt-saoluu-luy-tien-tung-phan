@@ -49,7 +49,8 @@ echo -e "${C_CYAN}╰───────────────────�
 MENU_ROUTE="${1:-}"
 LOCK_FILE=""
 thoat_ve_menu() {
-  exec 200>&- 2>/dev/null || true
+  # Tuyệt đối không gắn 2>/dev/null lên lệnh exec (sẽ ghi đè vĩnh viễn FD 2 sang /dev/null)
+  exec 200>&-
   [[ -n "${LOCK_FILE:-}" ]] && /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
   wptt_quay_ve_menu "$MENU_ROUTE" "$@"
 }
@@ -299,7 +300,7 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
     wptt_logs "INFO" "Sao lưu website $NAME luỹ tiến nhưng bị xung đột"
     echo "========================================================================="
 
-    exec 200>&- 2>/dev/null || true
+    exec 200>&-
     wptt_quay_ve_menu "$MENU_ROUTE" 1 "enter"
   fi
 fi
@@ -307,7 +308,11 @@ fi
 # KẾT THÚC CƠ CHẾ LOCKING
 # ==============================================================================
 
-times=$(date +%Hgio\_%d\_%m\_%Y)
+if declare -F wptt_format_backup_timestamp >/dev/null 2>&1; then
+  times="$(wptt_format_backup_timestamp "$NAME" "incremental")"
+else
+  times=$(date +%Hgio\_%d\_%m\_%Y)
+fi
 
 # LỚP KHIÊN BẢO VỆ: Bắt sự kiện Ctrl+C để dọn rác và thoát ngay lập tức
 trap 'echo -e "\n\n${C_RED} Tiến trình sao lưu bị hủy đột ngột bởi người dùng (Ctrl+C)!${C_RESET}"; \
@@ -347,6 +352,17 @@ wptt_load_vhost_conf "$NAME"
 if ! cd "/usr/local/lsws/$NAME/html"; then
   _runloi "Không thể truy cập thư mục mã nguồn /usr/local/lsws/$NAME/html"
   thoat_ve_menu 1 "enter"
+fi
+
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  _wptt_hook_rc=0
+  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+    wptt_hook_action "before_backup" "$NAME" "$pathcheck" || _wptt_hook_rc=$?
+  if ((_wptt_hook_rc == 42)); then
+    echo -e "\n${C_YELLOW}Thao tác sao lưu lũy tiến website ${NAME} đã bị hủy bởi custom hook (before_backup).${C_RESET}"
+    [[ -e /proc/self/fd/200 ]] && flock -u 200 2>/dev/null || true
+    thoat_ve_menu 1
+  fi
 fi
 
 wptt_logs "INFO" "Sao lưu website $NAME luỹ tiến"
@@ -450,17 +466,33 @@ FILE_CORE="${NAME}${times}-wptt-luy-tien-tung-phan-core.zip"
 CORE_ZIP_PATH="/usr/local/backup-website/$NAME/$FILE_CORE"
 [[ -f "$CORE_ZIP_PATH" ]] && rm -f "/usr/local/backup-website/${NAME:?}/${FILE_CORE:?}"
 
+# Xây dựng danh sách loại trừ động (hỗ trợ filter backup_exclude_patterns)
+# Luôn giữ cứng -x "wp-content/uploads/*" ở đầu (bất biến của chế độ sao lưu lũy tiến từng phần)
+ZIP_EXCLUDES=(-x "wp-content/uploads/*")
+if declare -F wptt_get_backup_excludes >/dev/null 2>&1; then
+  while IFS= read -r _ex_pat; do
+    [[ -z "$_ex_pat" ]] && continue
+    ZIP_EXCLUDES+=(-x "$_ex_pat")
+    if [[ "$_ex_pat" != *"*" ]]; then
+      ZIP_EXCLUDES+=(-x "${_ex_pat}/*")
+    fi
+  done < <(wptt_get_backup_excludes "$NAME" "zip")
+else
+  ZIP_EXCLUDES+=(
+    -x "wp-content/ai1wm-backups/*"
+    -x "wp-content/cache/*"
+    -x "wp-content/updraft/*"
+    -x "error_log"
+    -x "wp-content/debug.log"
+    -x "wp-content/uploads/backupbuddy_backups/*"
+    -x "wp-content/backups-dup-pro/*"
+    -x "wp-content/backups-dup-lite/*"
+  )
+fi
+
 # Dùng "-- ." để giữ trọn cả file ẩn như .htaccess (tránh mất cấu hình rewrite khi khôi phục)
 cd /usr/local/lsws/"$NAME"/html && $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup zip -r "$CORE_ZIP_PATH" \
-  -x "wp-content/uploads/*" \
-  -x "wp-content/ai1wm-backups/*" \
-  -x "wp-content/cache/*" \
-  -x "wp-content/updraft/*" \
-  -x "error_log" \
-  -x "wp-content/debug.log" \
-  -x "wp-content/uploads/backupbuddy_backups/*" \
-  -x "wp-content/backups-dup-pro/*" \
-  -x "wp-content/backups-dup-lite/*" -- .
+  "${ZIP_EXCLUDES[@]}" -- .
 src_backup_status=$?
 
 echo -ne "\033[1A\r\033[K"
@@ -856,6 +888,17 @@ fi
 
 
 # 1. Báo cho Kernel mở khóa đồng bộ và chờ xác nhận (Synchronous)
-flock -u 200
-# 2. Đóng File Descriptor
+if [[ -e /proc/self/fd/200 ]]; then
+  flock -u 200 2>/dev/null || true
+  exec 200>&-
+fi
+[[ -n "${LOCK_FILE:-}" ]] && /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
+LOCK_FILE=""
+
+if [[ "${tuanxacnhan:-0}" == "1" && "${tuanxacnhandb:-0}" == "1" ]] && declare -F wptt_hook_action >/dev/null 2>&1; then
+  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+    wptt_hook_action "after_backup" "$NAME" "${CORE_ZIP_PATH:-}" "${DB_OUTPUT:-}" || true
+fi
+
+# 2. Đóng File Descriptor & quay về menu
 thoat_ve_menu 0

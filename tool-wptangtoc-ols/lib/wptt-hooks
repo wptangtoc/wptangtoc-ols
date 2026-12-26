@@ -1,0 +1,901 @@
+#!/bin/bash
+# ==============================================================================
+# WPTangToc OLS - Enterprise Custom Hook & Filter Engine (/etc/wptt-hook.d)
+# ==============================================================================
+# Cung cấp cơ chế mở rộng chuẩn WordPress (add_action / add_filter / priority /
+# remove_* / __return_*) hoàn toàn độc lập với /etc/wptt/, không bị mất code khi
+# nâng cấp (wptt update) hay hoàn nguyên (rollback).
+#
+# Nguyên tắc Enterprise (Side-Effect Free):
+#   - TUYỆT ĐỐI không đặt trap toàn cục, không đổi IFS/set -e của shell cha.
+#   - Zero-Trust Security Gate: chặn symlink, kiểm tra owner root:root (trừ khi
+#     WPTT_HOOK_ALLOW_NONROOT=1 ở Unit Test), cấm g+w/o+w, cache bash -n.
+#   - Fault Isolation: subshell cô lập, đóng sạch FD > 2, unset secret, watchdog
+#     timeout thuần Bash, chống đệ quy vô tận.
+# ==============================================================================
+
+if [[ "${_WPTT_HOOKS_LIB_LOADED:-0}" == "1" ]]; then
+  return 0
+fi
+_WPTT_HOOKS_LIB_LOADED=1
+
+WPTT_HOOK_API_VERSION=1
+WPTT_HOOK_MAX_DEPTH="${WPTT_HOOK_MAX_DEPTH:-3}"
+WPTT_HOOK_TIMEOUT="${WPTT_HOOK_TIMEOUT:-30}"
+
+# Bộ đăng ký callback thuần Bash (mảng song song, giữ nguyên thứ tự đăng ký)
+_WPTT_HOOK_REG_TYPE=()
+_WPTT_HOOK_REG_NAME=()
+_WPTT_HOOK_REG_FN=()
+_WPTT_HOOK_REG_PRIO=()
+_WPTT_HOOK_REG_SRC=()
+
+_WPTT_HOOKS_DIR_LOADED=""
+_WPTT_HOOKS_CURRENT_SRC=""
+
+# ==============================================================================
+# 1. LOGGING & TIỆN ÍCH NỘI BỘ (KHÔNG DÙNG TRAP / KHÔNG SỬA SHELL CHA)
+# ==============================================================================
+_wptt_hooks_log() {
+  local level="${1:-WARN}"
+  local msg="${2:-}"
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "$level" "[hooks] $msg" 2>/dev/null || true
+  fi
+  if [[ "$level" == "WARN" || "$level" == "ERROR" ]]; then
+    printf '[wptt-hooks %s] %s\n' "$level" "$msg" >&2
+  fi
+}
+
+_wptt_hooks_tmp_base() {
+  local cand="${WPTT_HOOK_CACHE_DIR:-/etc/wptt/tmp}"
+  if [[ -d "$cand" && -w "$cand" && ! -L "$cand" ]]; then
+    printf '%s' "$cand"
+    return 0
+  fi
+  cand="${TMPDIR:-/tmp}"
+  printf '%s' "$cand"
+}
+
+_wptt_hooks_valid_hook_name() {
+  local name="${1:-}"
+  [[ -n "$name" && "$name" =~ ^[a-zA-Z0-9_.-]+$ ]]
+}
+
+_wptt_hooks_valid_fn_name() {
+  local fn="${1:-}"
+  [[ -n "$fn" && "$fn" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]
+}
+
+_wptt_hooks_valid_prio() {
+  local p="${1:-10}"
+  [[ "$p" =~ ^-?[0-9]+$ ]]
+}
+
+_wptt_hooks_close_extra_fds() {
+  local _fd_path="" _fd=""
+  local -a _fds_to_close=()
+  for _fd_path in /proc/self/fd/*; do
+    _fd="${_fd_path##*/}"
+    if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
+      _fds_to_close+=("$_fd")
+    fi
+  done
+  for _fd in "${_fds_to_close[@]+"${_fds_to_close[@]}"}"; do
+    # Tuyệt đối không gắn 2>/dev/null lên lệnh exec (sẽ ghi đè vĩnh viễn FD 2 sang /dev/null)
+    if [[ -e "/proc/self/fd/${_fd}" ]]; then
+      exec {_fd}>&-
+    fi
+  done
+}
+
+# Thu thập toàn bộ PID con cháu theo thứ tự pre-order (cha trước, con sau)
+# để tiến trình subshell cha chết trước khi lệnh con (vd: sleep) thoát ra.
+_wptt_hooks_collect_tree() {
+  local root_pid="${1:-}"
+  [[ "$root_pid" =~ ^[0-9]+$ ]] || return 0
+  _WPTT_KILL_PIDS+=("$root_pid")
+
+  local children_file="" line="" child=""
+  for children_file in "/proc/${root_pid}/task"/*/children; do
+    [[ -r "$children_file" ]] || continue
+    line=""
+    IFS= read -r line <"$children_file" 2>/dev/null || true
+    for child in $line; do
+      if [[ "$child" =~ ^[0-9]+$ ]]; then
+        _wptt_hooks_collect_tree "$child"
+      fi
+    done
+  done
+}
+
+# Dừng tiến trình và toàn bộ cây tiến trình con (cha trước, con sau)
+_wptt_hooks_kill_tree() {
+  local root_pid="${1:-}"
+  local sig="${2:-TERM}"
+  [[ "$root_pid" =~ ^[0-9]+$ ]] || return 0
+
+  _WPTT_KILL_PIDS=()
+  _wptt_hooks_collect_tree "$root_pid"
+
+  local p=""
+  for p in "${_WPTT_KILL_PIDS[@]+"${_WPTT_KILL_PIDS[@]}"}"; do
+    kill "-${sig}" "$p" 2>/dev/null || true
+  done
+  if command -v pkill >/dev/null 2>&1; then
+    pkill "-${sig}" -P "$root_pid" 2>/dev/null || true
+  fi
+}
+
+# ==============================================================================
+# 2. API ĐĂNG KÝ HOOK & FILTER (CHUẨN PREFIX wptt_* + ALIAS WORDPRESS)
+# ==============================================================================
+_wptt_hooks_register() {
+  local kind="$1"
+  local hook_name="${2:-}"
+  local fn_name="${3:-}"
+  local prio="${4:-10}"
+
+  if ! _wptt_hooks_valid_hook_name "$hook_name"; then
+    _wptt_hooks_log "WARN" "Tên ${kind} không hợp lệ: '${hook_name}'"
+    return 1
+  fi
+  if ! _wptt_hooks_valid_fn_name "$fn_name"; then
+    _wptt_hooks_log "WARN" "Tên hàm callback không hợp lệ cho '${hook_name}': '${fn_name}'"
+    return 1
+  fi
+  if ! _wptt_hooks_valid_prio "$prio"; then
+    _wptt_hooks_log "WARN" "Độ ưu tiên (priority) không hợp lệ cho '${hook_name}/${fn_name}': '${prio}', dùng mặc định 10"
+    prio=10
+  fi
+
+  # Chống đăng ký trùng lặp cùng (type, hook, fn, prio)
+  local i=0
+  for ((i = 0; i < ${#_WPTT_HOOK_REG_TYPE[@]}; i++)); do
+    if [[ "${_WPTT_HOOK_REG_TYPE[$i]}" == "$kind" \
+      && "${_WPTT_HOOK_REG_NAME[$i]}" == "$hook_name" \
+      && "${_WPTT_HOOK_REG_FN[$i]}" == "$fn_name" \
+      && "${_WPTT_HOOK_REG_PRIO[$i]}" == "$prio" ]]; then
+      return 0
+    fi
+  done
+
+  _WPTT_HOOK_REG_TYPE+=("$kind")
+  _WPTT_HOOK_REG_NAME+=("$hook_name")
+  _WPTT_HOOK_REG_FN+=("$fn_name")
+  _WPTT_HOOK_REG_PRIO+=("$prio")
+  _WPTT_HOOK_REG_SRC+=("${_WPTT_HOOKS_CURRENT_SRC:-inline}")
+  return 0
+}
+
+_wptt_hooks_unregister() {
+  local kind="$1"
+  local hook_name="${2:-}"
+  local fn_name="${3:-}"
+  local prio="${4:-}"
+  local removed=1
+
+  local -a new_type=() new_name=() new_fn=() new_prio=() new_src=()
+  local i=0
+  for ((i = 0; i < ${#_WPTT_HOOK_REG_TYPE[@]}; i++)); do
+    if [[ "${_WPTT_HOOK_REG_TYPE[$i]}" == "$kind" \
+      && "${_WPTT_HOOK_REG_NAME[$i]}" == "$hook_name" \
+      && "${_WPTT_HOOK_REG_FN[$i]}" == "$fn_name" ]] \
+      && { [[ -z "$prio" ]] || [[ "${_WPTT_HOOK_REG_PRIO[$i]}" == "$prio" ]]; }; then
+      removed=0
+      continue
+    fi
+    new_type+=("${_WPTT_HOOK_REG_TYPE[$i]}")
+    new_name+=("${_WPTT_HOOK_REG_NAME[$i]}")
+    new_fn+=("${_WPTT_HOOK_REG_FN[$i]}")
+    new_prio+=("${_WPTT_HOOK_REG_PRIO[$i]}")
+    new_src+=("${_WPTT_HOOK_REG_SRC[$i]}")
+  done
+
+  _WPTT_HOOK_REG_TYPE=("${new_type[@]+"${new_type[@]}"}")
+  _WPTT_HOOK_REG_NAME=("${new_name[@]+"${new_name[@]}"}")
+  _WPTT_HOOK_REG_FN=("${new_fn[@]+"${new_fn[@]}"}")
+  _WPTT_HOOK_REG_PRIO=("${new_prio[@]+"${new_prio[@]}"}")
+  _WPTT_HOOK_REG_SRC=("${new_src[@]+"${new_src[@]}"}")
+  return "$removed"
+}
+
+_wptt_hooks_has() {
+  local kind="$1"
+  local hook_name="${2:-}"
+  local fn_name="${3:-}"
+  local i=0
+  for ((i = 0; i < ${#_WPTT_HOOK_REG_TYPE[@]}; i++)); do
+    if [[ "${_WPTT_HOOK_REG_TYPE[$i]}" == "$kind" \
+      && "${_WPTT_HOOK_REG_NAME[$i]}" == "$hook_name" ]]; then
+      if [[ -z "$fn_name" || "${_WPTT_HOOK_REG_FN[$i]}" == "$fn_name" ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+wptt_add_action() { _wptt_hooks_register "action" "$@"; }
+wptt_remove_action() { _wptt_hooks_unregister "action" "$@"; }
+wptt_has_action() { _wptt_hooks_has "action" "$@"; }
+
+wptt_doing_action() {
+  local target="${1:-}"
+  if [[ -z "$target" ]]; then
+    [[ -n "${WPTT_HOOK_CURRENT:-}" ]]
+    return $?
+  fi
+  [[ ":${WPTT_HOOK_STACK:-}:" == *":${target}:"* ]]
+}
+
+wptt_add_filter() { _wptt_hooks_register "filter" "$@"; }
+wptt_remove_filter() { _wptt_hooks_unregister "filter" "$@"; }
+wptt_has_filter() { _wptt_hooks_has "filter" "$@"; }
+
+# Alias 100% chuẩn WordPress cho snippet trong /etc/wptt-hook.d/
+add_action() { wptt_add_action "$@"; }
+remove_action() { wptt_remove_action "$@"; }
+has_action() { wptt_has_action "$@"; }
+doing_action() { wptt_doing_action "$@"; }
+add_filter() { wptt_add_filter "$@"; }
+remove_filter() { wptt_remove_filter "$@"; }
+has_filter() { wptt_has_filter "$@"; }
+
+# Bộ helper 1 dòng chuẩn WordPress (dùng trực tiếp với add_filter / add_action)
+__return_true() {
+  printf 'true\n'
+  return 0
+}
+__return_false() {
+  printf 'false\n'
+  return 0
+}
+__return_zero() {
+  printf '0\n'
+  return 0
+}
+__return_empty_string() {
+  return 0
+}
+
+# ==============================================================================
+# 3. ZERO-TRUST SECURITY GATE & SYNTAX CACHE (RECOVERY MODE)
+# ==============================================================================
+_wptt_hooks_validate_dir() {
+  local dir="$1"
+  local quiet="${2:-0}"
+
+  if [[ -L "$dir" ]]; then
+    ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối thư mục hook là symlink: $dir"
+    return 1
+  fi
+  if [[ ! -d "$dir" ]]; then
+    return 1
+  fi
+
+  local st="" uid="" gid="" mode=""
+  st="$(stat -c '%u:%g:%a' -- "$dir" 2>/dev/null || true)"
+  if [[ -z "$st" ]]; then
+    ((quiet == 0)) && _wptt_hooks_log "WARN" "Không đọc được metadata thư mục hook: $dir"
+    return 1
+  fi
+  IFS=':' read -r uid gid mode <<<"$st"
+
+  if [[ "${WPTT_HOOK_ALLOW_NONROOT:-0}" != "1" ]]; then
+    if [[ "$uid" != "0" || "$gid" != "0" ]]; then
+      ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối thư mục hook không thuộc root:root (${uid}:${gid}): $dir"
+      return 1
+    fi
+  fi
+
+  if [[ ! "$mode" =~ ^[0-7]+$ ]] || (( (8#$mode & 8#022) != 0 )); then
+    ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối thư mục hook có quyền ghi group/other (mode ${mode}, cần 700): $dir"
+    return 1
+  fi
+
+  return 0
+}
+
+# Trả mã lỗi phân biệt để wptt hooks check & wptt docter báo rõ nguyên nhân:
+#   0 = hợp lệ | 1 = symlink/không phải file thường | 2 = sai owner | 3 = sai quyền g+w/o+w | 4 = lỗi cú pháp bash -n
+_wptt_hooks_check_syntax_cached() {
+  local file="$1"
+  local mtime="$2"
+  local size="$3"
+  local quiet="${4:-0}"
+
+  local cache_base="" safe_key="" cache_file="" cached=""
+  cache_base="$(_wptt_hooks_tmp_base)"
+  safe_key="${file//[^a-zA-Z0-9._-]/_}"
+  cache_file="${cache_base}/wptt_hook_syntax_${safe_key}.cache"
+
+  if [[ -r "$cache_file" && ! -L "$cache_file" ]]; then
+    IFS= read -r cached <"$cache_file" 2>/dev/null || true
+    if [[ "$cached" == "${mtime}:${size}:ok" ]]; then
+      return 0
+    fi
+  fi
+
+  local err_out=""
+  if err_out="$(bash -n "$file" 2>&1)"; then
+    if [[ -d "$cache_base" && -w "$cache_base" && ! -L "$cache_base" ]]; then
+      (
+        umask 077
+        printf '%s:%s:ok\n' "$mtime" "$size" >"$cache_file"
+      ) 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  /bin/rm -f -- "$cache_file" 2>/dev/null || true
+  if ((quiet == 0)); then
+    _wptt_hooks_log "WARN" "Recovery Mode: Bỏ qua file hook lỗi cú pháp '${file}': ${err_out}"
+  fi
+  return 4
+}
+
+_wptt_hooks_validate_file() {
+  local file="$1"
+  local quiet="${2:-0}"
+
+  if [[ -L "$file" ]]; then
+    ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối file hook là symlink: $file"
+    return 1
+  fi
+  if [[ ! -f "$file" ]]; then
+    return 1
+  fi
+
+  local st="" uid="" gid="" mode="" mtime="" size=""
+  st="$(stat -c '%u:%g:%a:%Y:%s' -- "$file" 2>/dev/null || true)"
+  if [[ -z "$st" ]]; then
+    ((quiet == 0)) && _wptt_hooks_log "WARN" "Không đọc được metadata file hook: $file"
+    return 1
+  fi
+  IFS=':' read -r uid gid mode mtime size <<<"$st"
+
+  if [[ "${WPTT_HOOK_ALLOW_NONROOT:-0}" != "1" ]]; then
+    if [[ "$uid" != "0" || "$gid" != "0" ]]; then
+      ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối file hook không thuộc root:root (${uid}:${gid}): $file"
+      return 2
+    fi
+  fi
+
+  if [[ ! "$mode" =~ ^[0-7]+$ ]] || (( (8#$mode & 8#022) != 0 )); then
+    ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối file hook có quyền ghi group/other (mode ${mode}, cần 600): $file"
+    return 3
+  fi
+
+  _wptt_hooks_check_syntax_cached "$file" "$mtime" "$size" "$quiet"
+}
+
+# Thu thập danh sách file *.sh theo chuẩn nạp: functions.sh đầu tiên, sau đó bảng chữ cái LC_ALL=C
+_wptt_hooks_list_candidate_files() {
+  local dir="$1"
+  local -a extra_files=()
+  local f="" base=""
+
+  if [[ -e "${dir}/functions.sh" || -L "${dir}/functions.sh" ]]; then
+    printf '%s\n' "${dir}/functions.sh"
+  fi
+
+  local prev_nullglob=0
+  shopt -q nullglob && prev_nullglob=1
+  shopt -s nullglob
+  for f in "${dir}"/*.sh; do
+    base="${f##*/}"
+    [[ "$base" == "functions.sh" || "$base" == .* ]] && continue
+    extra_files+=("$f")
+  done
+  ((prev_nullglob == 0)) && shopt -u nullglob
+
+  if ((${#extra_files[@]} > 0)); then
+    LC_ALL=C printf '%s\n' "${extra_files[@]}" | LC_ALL=C sort
+  fi
+}
+
+wptt_hooks_reset() {
+  _WPTT_HOOK_REG_TYPE=()
+  _WPTT_HOOK_REG_NAME=()
+  _WPTT_HOOK_REG_FN=()
+  _WPTT_HOOK_REG_PRIO=()
+  _WPTT_HOOK_REG_SRC=()
+  _WPTT_HOOKS_DIR_LOADED=""
+  _WPTT_HOOKS_CURRENT_SRC=""
+}
+
+_wptt_hooks_load_dir() {
+  local dir="${1:-${WPTT_HOOK_DIR:-/etc/wptt-hook.d}}"
+  local force_reload="${2:-0}"
+
+  if ((force_reload == 0)) && [[ "$_WPTT_HOOKS_DIR_LOADED" == "$dir" ]]; then
+    return 0
+  fi
+
+  if ((force_reload == 1)) || [[ -n "$_WPTT_HOOKS_DIR_LOADED" && "$_WPTT_HOOKS_DIR_LOADED" != "$dir" ]]; then
+    wptt_hooks_reset
+  fi
+
+  _WPTT_HOOKS_DIR_LOADED="$dir"
+
+  if ! _wptt_hooks_validate_dir "$dir" 0; then
+    return 0
+  fi
+
+  local -a candidates=()
+  mapfile -t candidates < <(_wptt_hooks_list_candidate_files "$dir")
+
+  local f="" saved_pwd="$PWD"
+  local _had_e=0 _had_u=0 _had_pipefail=0
+  for f in "${candidates[@]+"${candidates[@]}"}"; do
+    [[ -n "$f" ]] || continue
+    if ! _wptt_hooks_validate_file "$f" 0; then
+      continue
+    fi
+    _had_e=0
+    _had_u=0
+    _had_pipefail=0
+    [[ $- == *e* ]] && _had_e=1
+    [[ $- == *u* ]] && _had_u=1
+    shopt -qo pipefail && _had_pipefail=1
+
+    _WPTT_HOOKS_CURRENT_SRC="$f"
+    # Đẩy stdout top-level của snippet sang stderr để không làm bẩn stdout của filter
+    # shellcheck source=/dev/null
+    . "$f" >&2 || _wptt_hooks_log "WARN" "Recovery Mode: File hook '${f}' thoát mã lỗi khi nạp, tiếp tục vận hành bình thường"
+    _WPTT_HOOKS_CURRENT_SRC=""
+
+    # Khôi phục nguyên trạng cờ shell cha (chống snippet đặt set -euo pipefail làm sập menu)
+    if ((_had_e == 1)); then set -e; else set +e; fi
+    if ((_had_u == 1)); then set -u; else set +u; fi
+    if ((_had_pipefail == 1)); then set -o pipefail; else set +o pipefail; fi
+
+    if [[ "$PWD" != "$saved_pwd" ]]; then
+      cd -- "$saved_pwd" 2>/dev/null || true
+    fi
+  done
+
+  return 0
+}
+
+# Khảo sát thư mục hook không nạp thực thi (dùng cho wptt hooks check / list và wptt docter)
+_wptt_hooks_audit_dir() {
+  local dir="${1:-${WPTT_HOOK_DIR:-/etc/wptt-hook.d}}"
+  # shellcheck disable=SC2034 # Biến kết quả công khai cho wptt hooks check và wptt docter
+  WPTT_HOOK_AUDIT_EXISTS=0
+  # shellcheck disable=SC2034 # Biến kết quả công khai cho wptt hooks check và wptt docter
+  WPTT_HOOK_AUDIT_DIR_OK=0
+  WPTT_HOOK_AUDIT_ACTIVE=0
+  WPTT_HOOK_AUDIT_DISABLED=0
+  WPTT_HOOK_AUDIT_INVALID=0
+  WPTT_HOOK_AUDIT_ISSUES=()
+
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    return 0
+  fi
+  # shellcheck disable=SC2034 # Biến kết quả công khai cho wptt hooks check và wptt docter
+  WPTT_HOOK_AUDIT_EXISTS=1
+
+  if _wptt_hooks_validate_dir "$dir" 1; then
+    # shellcheck disable=SC2034 # Biến kết quả công khai cho wptt hooks check và wptt docter
+    WPTT_HOOK_AUDIT_DIR_OK=1
+  else
+    WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
+    if [[ -L "$dir" ]]; then
+      WPTT_HOOK_AUDIT_ISSUES+=("${dir}: là symlink (bị chặn)")
+    else
+      local dst=""
+      dst="$(stat -c '%u:%g mode=%a' -- "$dir" 2>/dev/null || echo 'unknown')"
+      WPTT_HOOK_AUDIT_ISSUES+=("${dir}: quyền/chủ sở hữu không an toàn (${dst}, cần root:root 700)")
+    fi
+  fi
+
+  local prev_nullglob=0 f="" base="" vrc=0
+  shopt -q nullglob && prev_nullglob=1
+  shopt -s nullglob
+
+  for f in "${dir}"/*.sh; do
+    base="${f##*/}"
+    [[ "$base" == .* ]] && continue
+    vrc=0
+    _wptt_hooks_validate_file "$f" 1 || vrc=$?
+    case "$vrc" in
+      0)
+        WPTT_HOOK_AUDIT_ACTIVE=$((WPTT_HOOK_AUDIT_ACTIVE + 1))
+        ;;
+      1)
+        WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
+        WPTT_HOOK_AUDIT_ISSUES+=("${base}: là symlink hoặc không phải file thường")
+        ;;
+      2)
+        WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
+        WPTT_HOOK_AUDIT_ISSUES+=("${base}: không thuộc sở hữu root:root")
+        ;;
+      3)
+        WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
+        WPTT_HOOK_AUDIT_ISSUES+=("${base}: quyền ghi group/other quá rộng (cần chmod 600)")
+        ;;
+      4)
+        WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
+        WPTT_HOOK_AUDIT_ISSUES+=("${base}: lỗi cú pháp Bash (bash -n thất bại)")
+        ;;
+    esac
+  done
+
+  for f in "${dir}"/*.sh.off "${dir}"/*.sh.disabled; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    WPTT_HOOK_AUDIT_DISABLED=$((WPTT_HOOK_AUDIT_DISABLED + 1))
+  done
+
+  ((prev_nullglob == 0)) && shopt -u nullglob
+  return 0
+}
+
+# ==============================================================================
+# 4. SẮP XẾP PRIORITY ỔN ĐỊNH & CÔ LẬP THỰC THI (FD CLEANUP + WATCHDOG TIMEOUT)
+# ==============================================================================
+_wptt_hooks_collect_sorted() {
+  local kind="$1"
+  local hook_name="$2"
+  _WPTT_HOOK_SORTED_IDX=()
+
+  local i=0 j=0 key_idx=0 key_prio=0 cmp_prio=0
+  for ((i = 0; i < ${#_WPTT_HOOK_REG_TYPE[@]}; i++)); do
+    if [[ "${_WPTT_HOOK_REG_TYPE[$i]}" == "$kind" \
+      && "${_WPTT_HOOK_REG_NAME[$i]}" == "$hook_name" ]]; then
+      _WPTT_HOOK_SORTED_IDX+=("$i")
+    fi
+  done
+
+  local count="${#_WPTT_HOOK_SORTED_IDX[@]}"
+  if ((count <= 1)); then
+    return 0
+  fi
+
+  # Insertion sort ổn định: giữ đúng thứ tự đăng ký khi trùng priority
+  for ((i = 1; i < count; i++)); do
+    key_idx="${_WPTT_HOOK_SORTED_IDX[$i]}"
+    key_prio="${_WPTT_HOOK_REG_PRIO[$key_idx]}"
+    j=$((i - 1))
+    while ((j >= 0)); do
+      cmp_prio="${_WPTT_HOOK_REG_PRIO[${_WPTT_HOOK_SORTED_IDX[$j]}]}"
+      if ((cmp_prio > key_prio)); then
+        _WPTT_HOOK_SORTED_IDX[$((j + 1))]="${_WPTT_HOOK_SORTED_IDX[$j]}"
+        j=$((j - 1))
+      else
+        break
+      fi
+    done
+    _WPTT_HOOK_SORTED_IDX[$((j + 1))]="$key_idx"
+  done
+}
+
+# Thực thi 1 callback trong subshell cô lập hoàn toàn:
+#   - Đóng toàn bộ FD > 2 (chống kế thừa flock FD 200 & BATS FD 3/4/10/11)
+#   - Unset secret nhạy cảm trước khi gọi callback
+#   - Watchdog timeout thuần Bash (hỗ trợ trực tiếp Bash function)
+_wptt_hooks_run_isolated() {
+  local hook_name="$1"
+  local fn_name="$2"
+  local in_file="$3"
+  local out_file="$4"
+  local err_file="$5"
+  local timeout_flag="$6"
+  shift 6
+
+  if ! declare -F "$fn_name" >/dev/null 2>&1; then
+    _wptt_hooks_log "WARN" "Callback '${fn_name}' của hook '${hook_name}' chưa được định nghĩa -> bỏ qua"
+    return 127
+  fi
+
+  local timeout_sec="${WPTT_HOOK_TIMEOUT:-30}"
+  [[ "$timeout_sec" =~ ^[1-9][0-9]*$ ]] || timeout_sec=30
+
+  local cur_depth="${WPTT_HOOK_DEPTH:-0}"
+  [[ "$cur_depth" =~ ^[0-9]+$ ]] || cur_depth=0
+  local next_depth=$((cur_depth + 1))
+
+  local next_stack=""
+  if [[ -n "${WPTT_HOOK_STACK:-}" ]]; then
+    next_stack="${WPTT_HOOK_STACK}:${hook_name}"
+  else
+    next_stack="${hook_name}"
+  fi
+
+  /bin/rm -f -- "$timeout_flag" 2>/dev/null || true
+
+  local child_pid="" watchdog_pid="" rc=0
+
+  (
+    _wptt_hooks_close_extra_fds
+    unset MYSQL_PWD DB_Password_web password_database_root_ma_hoa_luu_tru password_database_website_giai_ma REDIS_MASTER_PASS redis_acl_pass redis_acl_pass_luu telegram_api id_bot_telegram chat_id_telegram cloudflare_api_key cloudflare_api_token CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY
+    export WPTT_HOOK_API_VERSION=1
+    export WPTT_HOOK_NAME="$hook_name"
+    export WPTT_HOOK_CURRENT="$hook_name"
+    export WPTT_HOOK_DEPTH="$next_depth"
+    export WPTT_HOOK_STACK="$next_stack"
+    "$fn_name" "$@"
+  ) <"$in_file" >"$out_file" 2>"$err_file" &
+  child_pid=$!
+
+  # Cơ chế hủy watchdog bằng FIFO + read -t (không dùng tín hiệu SIGTERM):
+  # Khi callback xong bình thường, shell cha ghi 1 byte vào FIFO để watchdog tự
+  # thoát mã 0 -> tuyệt đối không phát sinh dòng "Terminated" trên stderr ở mọi
+  # phiên bản Bash (4.4/5.0/5.1/5.2) và không tốn fork lệnh sleep/pkill.
+  local cancel_fifo="${timeout_flag}.fifo"
+  local wfd="" use_fifo=0
+  /bin/rm -f -- "$cancel_fifo" 2>/dev/null || true
+  if mkfifo -m 600 -- "$cancel_fifo" 2>/dev/null && [[ -p "$cancel_fifo" ]]; then
+    # Tuyệt đối không gắn 2>/dev/null lên lệnh exec (sẽ ghi đè vĩnh viễn FD 2)
+    exec {wfd}<>"$cancel_fifo"
+    use_fifo=1
+    /bin/rm -f -- "$cancel_fifo" 2>/dev/null || true
+  fi
+
+  if ((use_fifo == 1)); then
+    (
+      _wptt_hooks_close_extra_fds
+      if ! read -r -t "$timeout_sec" _; then
+        if kill -0 "$child_pid" 2>/dev/null; then
+          : >"$timeout_flag"
+          _wptt_hooks_kill_tree "$child_pid" TERM
+          sleep 0.2
+          _wptt_hooks_kill_tree "$child_pid" KILL
+        fi
+      fi
+    ) <&"${wfd}" >/dev/null 2>&1 &
+    watchdog_pid=$!
+  else
+    (
+      _wptt_hooks_close_extra_fds
+      sleep "$timeout_sec" >/dev/null 2>&1
+      if kill -0 "$child_pid" 2>/dev/null; then
+        : >"$timeout_flag"
+        _wptt_hooks_kill_tree "$child_pid" TERM
+        sleep 0.2
+        _wptt_hooks_kill_tree "$child_pid" KILL
+      fi
+    ) </dev/null >/dev/null 2>&1 &
+    watchdog_pid=$!
+  fi
+
+  rc=0
+  wait "$child_pid" 2>/dev/null || rc=$?
+
+  if ((use_fifo == 1)); then
+    printf '\n' 1>&"${wfd}" 2>/dev/null || true
+    [[ "$wfd" =~ ^[0-9]+$ ]] && exec {wfd}>&-
+    {
+      wait "$watchdog_pid" || true
+    } 2>/dev/null
+  else
+    {
+      _wptt_hooks_kill_tree "$watchdog_pid" TERM
+      wait "$watchdog_pid" || true
+    } 2>/dev/null
+  fi
+
+  if [[ -f "$timeout_flag" ]]; then
+    /bin/rm -f -- "$timeout_flag" 2>/dev/null || true
+    return 124
+  fi
+  return "$rc"
+}
+
+# ==============================================================================
+# 5. DISPATCHER ACTION & FILTER
+# ==============================================================================
+_wptt_hooks_do_action() {
+  local hook_name="${1:-}"
+  shift || true
+  [[ -n "$hook_name" ]] || return 0
+
+  # Chống đệ quy vô tận
+  local cur_depth="${WPTT_HOOK_DEPTH:-0}"
+  [[ "$cur_depth" =~ ^[0-9]+$ ]] || cur_depth=0
+  local max_depth="${WPTT_HOOK_MAX_DEPTH:-3}"
+  [[ "$max_depth" =~ ^[1-9][0-9]*$ ]] || max_depth=3
+
+  if ((cur_depth >= max_depth)); then
+    _wptt_hooks_log "WARN" "Chặn đệ quy hook '${hook_name}': vượt độ sâu tối đa (${max_depth})"
+    return 0
+  fi
+  if [[ ":${WPTT_HOOK_STACK:-}:" == *":${hook_name}:"* ]]; then
+    _wptt_hooks_log "WARN" "Chặn đệ quy vòng lặp trên hook '${hook_name}'"
+    return 0
+  fi
+
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  _wptt_hooks_collect_sorted "action" "$hook_name"
+  if ((${#_WPTT_HOOK_SORTED_IDX[@]} == 0)); then
+    return 0
+  fi
+
+  local tmp_base="" tmp_dir=""
+  tmp_base="$(_wptt_hooks_tmp_base)"
+  tmp_dir="$(umask 077 && mktemp -d "${tmp_base}/wptt_hook_act_XXXXXX")" || return 0
+
+  # Tạm dừng spinner UI nếu đang chạy _runing để output hook không đè dòng
+  local paused_spinner=0 saved_run_msg="" saved_run_sub=""
+  if [[ -n "${WPTT_LAST_RUN_MSG:-}" ]] && declare -F _wptt_pause_spinner >/dev/null 2>&1; then
+    saved_run_msg="$WPTT_LAST_RUN_MSG"
+    saved_run_sub="${WPTT_LAST_RUN_SUB:-}"
+    _wptt_pause_spinner
+    paused_spinner=1
+  fi
+
+  local idx=0 fn_name="" rc=0 final_rc=0
+  local out_f="${tmp_dir}/out" err_f="${tmp_dir}/err" tflag="${tmp_dir}/timeout"
+
+  for idx in "${_WPTT_HOOK_SORTED_IDX[@]}"; do
+    fn_name="${_WPTT_HOOK_REG_FN[$idx]}"
+    : >"$out_f"
+    : >"$err_f"
+    rc=0
+    _wptt_hooks_run_isolated "$hook_name" "$fn_name" "/dev/null" "$out_f" "$err_f" "$tflag" "$@" || rc=$?
+
+    [[ -s "$out_f" ]] && cat -- "$out_f"
+    [[ -s "$err_f" ]] && cat -- "$err_f" >&2
+
+    if ((rc == 0)); then
+      continue
+    elif ((rc == 42)) && [[ "$hook_name" == before_* ]]; then
+      _wptt_hooks_log "INFO" "Hook '${hook_name}' (${fn_name}) chủ động hủy thao tác (veto 42)"
+      final_rc=42
+      break
+    elif ((rc == 124)); then
+      _wptt_hooks_log "WARN" "Hook '${hook_name}' (${fn_name}) quá thời gian chờ (${WPTT_HOOK_TIMEOUT:-30}s) -> bỏ qua"
+    else
+      _wptt_hooks_log "WARN" "Hook '${hook_name}' (${fn_name}) lỗi (mã ${rc}) -> bỏ qua (fail-open)"
+    fi
+  done
+
+  /bin/rm -rf -- "${tmp_dir:?}" 2>/dev/null || true
+
+  if ((paused_spinner == 1)) && declare -F _wptt_resume_spinner >/dev/null 2>&1; then
+    _wptt_resume_spinner "$saved_run_msg" "$saved_run_sub"
+  fi
+
+  return "$final_rc"
+}
+
+_wptt_hooks_apply_filters() {
+  local allow_empty=0
+  if [[ "${1:-}" == "--allow-empty" ]]; then
+    allow_empty=1
+    shift
+  fi
+  local hook_name="${1:-}"
+  shift || true
+
+  if [[ -z "$hook_name" ]]; then
+    cat
+    return 0
+  fi
+
+  # Chống đệ quy vô tận
+  local cur_depth="${WPTT_HOOK_DEPTH:-0}"
+  [[ "$cur_depth" =~ ^[0-9]+$ ]] || cur_depth=0
+  local max_depth="${WPTT_HOOK_MAX_DEPTH:-3}"
+  [[ "$max_depth" =~ ^[1-9][0-9]*$ ]] || max_depth=3
+
+  if ((cur_depth >= max_depth)) || [[ ":${WPTT_HOOK_STACK:-}:" == *":${hook_name}:"* ]]; then
+    _wptt_hooks_log "WARN" "Chặn đệ quy filter '${hook_name}' -> giữ nguyên dữ liệu gốc"
+    cat
+    return 0
+  fi
+
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  _wptt_hooks_collect_sorted "filter" "$hook_name"
+  if ((${#_WPTT_HOOK_SORTED_IDX[@]} == 0)); then
+    cat
+    return 0
+  fi
+
+  local tmp_base="" tmp_dir=""
+  tmp_base="$(_wptt_hooks_tmp_base)"
+  tmp_dir="$(umask 077 && mktemp -d "${tmp_base}/wptt_hook_flt_XXXXXX")" || {
+    cat
+    return 0
+  }
+
+  local cur_f="${tmp_dir}/cur.buf"
+  local next_f="${tmp_dir}/next.buf"
+  local err_f="${tmp_dir}/err.buf"
+  local tflag="${tmp_dir}/timeout"
+
+  # Đọc nguyên vẹn stdin (bảo toàn 100% trailing newline & mọi ký tự đặc biệt)
+  cat >"$cur_f"
+
+  local paused_spinner=0 saved_run_msg="" saved_run_sub=""
+  if [[ -n "${WPTT_LAST_RUN_MSG:-}" ]] && declare -F _wptt_pause_spinner >/dev/null 2>&1; then
+    saved_run_msg="$WPTT_LAST_RUN_MSG"
+    saved_run_sub="${WPTT_LAST_RUN_SUB:-}"
+    _wptt_pause_spinner
+    paused_spinner=1
+  fi
+
+  local idx=0 fn_name="" rc=0
+  for idx in "${_WPTT_HOOK_SORTED_IDX[@]}"; do
+    fn_name="${_WPTT_HOOK_REG_FN[$idx]}"
+    : >"$next_f"
+    : >"$err_f"
+    rc=0
+    _wptt_hooks_run_isolated "$hook_name" "$fn_name" "$cur_f" "$next_f" "$err_f" "$tflag" "$@" || rc=$?
+
+    [[ -s "$err_f" ]] && cat -- "$err_f" >&2
+
+    if ((rc == 124)); then
+      _wptt_hooks_log "WARN" "Filter '${hook_name}' (${fn_name}) quá thời gian chờ (${WPTT_HOOK_TIMEOUT:-30}s) -> giữ nguyên dữ liệu trước đó"
+      continue
+    elif ((rc != 0)); then
+      _wptt_hooks_log "WARN" "Filter '${hook_name}' (${fn_name}) lỗi (mã ${rc}) -> giữ nguyên dữ liệu trước đó"
+      continue
+    elif ((allow_empty == 0)) && [[ ! -s "$next_f" ]]; then
+      _wptt_hooks_log "WARN" "Filter '${hook_name}' (${fn_name}) trả về 0 byte -> giữ nguyên dữ liệu trước đó"
+      continue
+    fi
+
+    /bin/mv -fT -- "$next_f" "$cur_f"
+  done
+
+  if ((paused_spinner == 1)) && declare -F _wptt_resume_spinner >/dev/null 2>&1; then
+    _wptt_resume_spinner "$saved_run_msg" "$saved_run_sub"
+  fi
+
+  cat -- "$cur_f"
+  /bin/rm -rf -- "${tmp_dir:?}" 2>/dev/null || true
+  return 0
+}
+
+# ==============================================================================
+# 6. CƠ CHẾ DEPRECATED CHUẨN WORDPRESS (TƯƠNG THÍCH NGƯỢC v9/v10)
+# ==============================================================================
+_wptt_hooks_do_action_deprecated() {
+  local old_hook="${1:-}"
+  local since_ver="${2:-}"
+  local replacement="${3:-}"
+  shift 3 2>/dev/null || return 0
+  [[ -n "$old_hook" ]] || return 0
+
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if ! wptt_has_action "$old_hook"; then
+    return 0
+  fi
+
+  _wptt_hooks_log "WARN" "Hook '${old_hook}' đã lỗi thời từ phiên bản ${since_ver:-unknown}, hãy chuyển sang '${replacement:-unknown}'"
+  _wptt_hooks_do_action "$old_hook" "$@"
+}
+
+_wptt_hooks_apply_filters_deprecated() {
+  local allow_empty_flag=""
+  if [[ "${1:-}" == "--allow-empty" ]]; then
+    allow_empty_flag="--allow-empty"
+    shift
+  fi
+  local old_filter="${1:-}"
+  local since_ver="${2:-}"
+  local replacement="${3:-}"
+  shift 3 2>/dev/null || {
+    cat
+    return 0
+  }
+  if [[ -z "$old_filter" ]]; then
+    cat
+    return 0
+  fi
+
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if ! wptt_has_filter "$old_filter"; then
+    cat
+    return 0
+  fi
+
+  _wptt_hooks_log "WARN" "Hook '${old_filter}' đã lỗi thời từ phiên bản ${since_ver:-unknown}, hãy chuyển sang '${replacement:-unknown}'"
+  if [[ -n "$allow_empty_flag" ]]; then
+    _wptt_hooks_apply_filters --allow-empty "$old_filter" "$@"
+  else
+    _wptt_hooks_apply_filters "$old_filter" "$@"
+  fi
+}

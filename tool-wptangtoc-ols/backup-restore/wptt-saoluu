@@ -169,7 +169,8 @@ _wptt_saoluu_release_resources() {
 
   if ((WPTT_SAOLUU_LOCK_HELD == 1)); then
     flock -u 200 2>/dev/null || true
-    exec 200>&- 2>/dev/null || true
+    # Tuyệt đối không gắn 2>/dev/null lên lệnh exec (sẽ ghi đè vĩnh viễn FD 2 sang /dev/null)
+    exec 200>&-
     if [[ -n "${LOCK_FILE:-}" ]]; then
       /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
     fi
@@ -451,7 +452,7 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
 
   # 3. Thử lấy khóa (Non-blocking với -n). Nếu thất bại sẽ chui vào vòng if
   if ! flock -n 200; then
-    exec 200>&- 2>/dev/null || true
+    exec 200>&-
     echo ""
     echo "========================================================================="
     _runloi "Lỗi Đụng Độ Tiến Trình"
@@ -468,7 +469,11 @@ fi
 # ==============================================================================
 # KẾT THÚC CƠ CHẾ LOCKING
 # ==============================================================================
-times="$(date +%Hgio_%d_%m_%Y)"
+if declare -F wptt_format_backup_timestamp >/dev/null 2>&1; then
+  times="$(wptt_format_backup_timestamp "$NAME" "full")"
+else
+  times="$(date +%Hgio_%d_%m_%Y)"
+fi
 
 LOW_PRIO_PREFIX=()
 if [[ "${2:-}" = '12345' ]] || [[ "${2:-}" = '1998' ]]; then
@@ -498,6 +503,17 @@ if ! cd "/usr/local/lsws/$NAME/html" 2>/dev/null; then
   echoDo "Không tìm thấy thư mục mã nguồn website /usr/local/lsws/$NAME/html"
   _wptt_saoluu_release_resources
   wptt_quay_ve_menu "${1:-}" 1
+fi
+
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  hook_rc=0
+  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+    wptt_hook_action "before_backup" "$NAME" "$pathcheck" || hook_rc=$?
+  if ((hook_rc == 42)); then
+    echo -e "\n${C_YELLOW}Thao tác sao lưu website ${NAME} đã bị hủy bởi custom hook (before_backup).${C_RESET}"
+    _wptt_saoluu_release_resources
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 fi
 
 #check disk điều kiện xem có đủ năng sao lưu không
@@ -638,6 +654,49 @@ echo ''
 
 src_backup_status=1 # Đặt mặc định là lỗi
 
+# Xây dựng danh sách loại trừ động (hỗ trợ filter WordPress-style: backup_exclude_patterns)
+_bk_fmt_name="zip"
+[[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]] && _bk_fmt_name="zstd"
+[[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]] && _bk_fmt_name="gzip"
+
+TAR_EXCLUDES=()
+ZIP_EXCLUDES=()
+if declare -F wptt_get_backup_excludes >/dev/null 2>&1; then
+  while IFS= read -r _ex_pat; do
+    [[ -z "$_ex_pat" ]] && continue
+    if [[ "$_ex_pat" == *"*"* && "$_ex_pat" != */* ]]; then
+      TAR_EXCLUDES+=(--exclude="$_ex_pat")
+    else
+      TAR_EXCLUDES+=(--exclude="./$_ex_pat")
+    fi
+    ZIP_EXCLUDES+=(-x "$_ex_pat")
+    if [[ "$_ex_pat" != *"*" ]]; then
+      ZIP_EXCLUDES+=(-x "${_ex_pat}/*")
+    fi
+  done < <(wptt_get_backup_excludes "$NAME" "$_bk_fmt_name")
+else
+  TAR_EXCLUDES=(
+    --exclude="./wp-content/ai1wm-backups"
+    --exclude="./wp-content/cache"
+    --exclude="./wp-content/updraft"
+    --exclude="./error_log"
+    --exclude="./wp-content/debug.log"
+    --exclude="./wp-content/uploads/backupbuddy_backups"
+    --exclude="./wp-content/backups-dup-pro"
+    --exclude="./wp-content/backups-dup-lite"
+  )
+  ZIP_EXCLUDES=(
+    -x "wp-content/ai1wm-backups/*"
+    -x "wp-content/cache/*"
+    -x "wp-content/updraft/*"
+    -x "error_log"
+    -x "wp-content/debug.log"
+    -x "wp-content/uploads/backupbuddy_backups/*"
+    -x "wp-content/backups-dup-pro/*"
+    -x "wp-content/backups-dup-lite/*"
+  )
+fi
+
 if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
   FILE_SRC="$NAME$times.tar.zst"
   SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
@@ -646,14 +705,7 @@ if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
   (
     set -o pipefail
     cd "/usr/local/lsws/$NAME/html" && (${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} tar -c \
-      --exclude="./wp-content/ai1wm-backups" \
-      --exclude="./wp-content/cache" \
-      --exclude="./wp-content/updraft" \
-      --exclude="./error_log" \
-      --exclude="./wp-content/debug.log" \
-      --exclude="./wp-content/uploads/backupbuddy_backups" \
-      --exclude="./wp-content/backups-dup-pro" \
-      --exclude="./wp-content/backups-dup-lite" \
+      ${TAR_EXCLUDES[@]+"${TAR_EXCLUDES[@]}"} \
       . || {
       rc=$?
       [[ $rc -eq 1 ]] && exit 0
@@ -673,14 +725,7 @@ elif [[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]]; then #nén mã nguồn gzip
   (
     set -o pipefail
     cd "/usr/local/lsws/$NAME/html" && (${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} tar -c \
-      --exclude="./wp-content/ai1wm-backups" \
-      --exclude="./wp-content/cache" \
-      --exclude="./wp-content/updraft" \
-      --exclude="./error_log" \
-      --exclude="./wp-content/debug.log" \
-      --exclude="./wp-content/uploads/backupbuddy_backups" \
-      --exclude="./wp-content/backups-dup-pro" \
-      --exclude="./wp-content/backups-dup-lite" \
+      ${TAR_EXCLUDES[@]+"${TAR_EXCLUDES[@]}"} \
       . || {
       rc=$?
       [[ $rc -eq 1 ]] && exit 0
@@ -699,14 +744,7 @@ else #nén mã nguồn zip
 
   (
     cd "/usr/local/lsws/$NAME/html" && ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} zip -r "$SRC_OUTPUT" \
-      -x "wp-content/ai1wm-backups/*" \
-      -x "wp-content/cache/*" \
-      -x "wp-content/updraft/*" \
-      -x "error_log" \
-      -x "wp-content/debug.log" \
-      -x "wp-content/uploads/backupbuddy_backups/*" \
-      -x "wp-content/backups-dup-pro/*" \
-      -x "wp-content/backups-dup-lite/*" -- .
+      ${ZIP_EXCLUDES[@]+"${ZIP_EXCLUDES[@]}"} -- .
   ) 200>&- &
   WPTT_SAOLUU_ACTIVE_PID=$!
   wait "$WPTT_SAOLUU_ACTIVE_PID"
@@ -1071,5 +1109,10 @@ if [[ "${uploads:-}" = "y" ]]; then
 fi
 
 _wptt_saoluu_release_resources
+
+if ((final_exit_code == 0)) && declare -F wptt_hook_action >/dev/null 2>&1; then
+  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+    wptt_hook_action "after_backup" "$NAME" "${SRC_OUTPUT:-}" "${DB_OUTPUT:-}" || true
+fi
 
 wptt_quay_ve_menu "${1:-}" "$final_exit_code"

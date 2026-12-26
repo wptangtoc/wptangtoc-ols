@@ -1,0 +1,1319 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# WPTangToc OLS - Tier 1 Hermetic Unit Tests cho Hệ thống Custom Hook & Filter
+# ==============================================================================
+# Kiểm chứng toàn diện tool-wptangtoc-ols/lib/wptt-hooks và wrapper trong
+# tool-wptangtoc-ols/core-functions (không cần root, không chạm /etc/wptt-hook.d).
+# ==============================================================================
+
+bats_require_minimum_version 1.5.0
+load 'helpers/wptt_test_helper'
+
+setup() {
+  wptt_test_init
+  if [[ -d "$REPO_ROOT/tool-wptangtoc-ols" ]]; then
+    export WPTT_CODE_DIR="$REPO_ROOT/tool-wptangtoc-ols"
+  elif [[ -d "/etc/wptt" ]]; then
+    export WPTT_CODE_DIR="/etc/wptt"
+  else
+    export WPTT_CODE_DIR="$REPO_ROOT/tool-wptangtoc-ols"
+  fi
+  export CORE_LIB="$WPTT_CODE_DIR/core-functions"
+  export HOOKS_LIB="$WPTT_CODE_DIR/lib/wptt-hooks"
+  export HOOK_DIR="$TEST_TMP/wptt-hook.d"
+  export CACHE_DIR="$TEST_TMP/cache"
+  mkdir -p -- "$HOOK_DIR" "$CACHE_DIR"
+  chmod 700 -- "$HOOK_DIR" "$CACHE_DIR"
+}
+
+teardown() {
+  wptt_test_cleanup
+}
+
+@test "Hooks 1. [Syntax, ShellCheck, Guard & Zero Trap] lib/wptt-hooks sạch cú pháp, 0 trap toàn cục, không đổi IFS/set -e" {
+  bash -n "$HOOKS_LIB"
+  bash -n "$CORE_LIB"
+
+  if command -v shellcheck >/dev/null 2>&1; then
+    run shellcheck -x -S warning -e SC1091 -e SC1090 -e SC2154 "$HOOKS_LIB"
+    wptt_assert_status 0
+  fi
+
+  # Cấm tuyệt đối lệnh trap ở mọi dòng code (kể cả sau ;, &&, ||) trong lib/wptt-hooks
+  run ! bash -c 'grep -vE "^[[:space:]]*#" "$1" | grep -nE "(^|[;&|[:space:]])trap[[:space:]]"' _ "$HOOKS_LIB"
+
+  # Nạp 2 lần (include guard) + kiểm tra IFS và errexit của shell cha không bị thay đổi
+  run bash -c '
+    orig_ifs="$IFS"
+    orig_opts="$-"
+    . "$1"
+    . "$1"
+    [[ "$IFS" == "$orig_ifs" ]] || { echo "IFS_MUTATED"; exit 10; }
+    [[ "$-" == "$orig_opts" ]] || { echo "OPTS_MUTATED"; exit 11; }
+    [[ "${WPTT_HOOK_API_VERSION:-0}" == "1" ]] || { echo "BAD_API_VER"; exit 12; }
+    echo "GUARD_AND_SIDE_EFFECT_OK"
+  ' _ "$HOOKS_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "GUARD_AND_SIDE_EFFECT_OK"
+}
+
+@test "Hooks 2. [Fast-Path O(1)] WPTT_NO_HOOKS=1 hoặc thiếu thư mục thoát ngay (không lazy-load lib/wptt-hooks)" {
+  # Ca 1: Thư mục hook không tồn tại -> không nạp lib/wptt-hooks
+  run bash -c '
+    export WPTT_HOOK_DIR="$1/does-not-exist"
+    . "$2"
+    wptt_hook_action "after_add_website" "a.test"
+    out="$(printf "hello-orig\n" | wptt_hook_filter "vhost_conf_content" "a.test")"
+    printf "loaded=%s|out=%s\n" "${_WPTT_HOOKS_LIB_LOADED:-0}" "$out"
+  ' _ "$TEST_TMP" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "loaded=0|out=hello-orig"
+
+  # Ca 2: Có thư mục & snippet hợp lệ nhưng bật Safe Mode WPTT_NO_HOOKS=1
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+my_act() { echo "SHOULD_NOT_RUN"; }
+my_flt() { echo "MUTATED"; }
+add_action "after_add_website" "my_act"
+add_filter "vhost_conf_content" "my_flt"
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_NO_HOOKS=1
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "after_add_website" "a.test"
+    out="$(printf "untouched\n" | wptt_hook_filter "vhost_conf_content" "a.test")"
+    printf "loaded=%s|out=%s\n" "${_WPTT_HOOKS_LIB_LOADED:-0}" "$out"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "loaded=0|out=untouched"
+  wptt_assert_output_not_contains "SHOULD_NOT_RUN"
+}
+
+@test "Hooks 3. [Load Order, Priority, Remove & WordPress Helpers] functions.sh nạp đầu tiên, priority ổn định, bỏ qua .off/.hidden, __return_*" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+fn_func_p10() { printf 'func_p10:%s:%s:%s\n' "$1" "${WPTT_HOOK_NAME:-}" "$(doing_action demo_hook && echo YES || echo NO)"; }
+fn_func_p20() { printf 'func_p20\n'; }
+fn_to_remove() { printf 'SHOULD_BE_REMOVED\n'; }
+add_action "demo_hook" "fn_func_p20" 20
+add_action "demo_hook" "fn_func_p10" 10
+add_action "demo_hook" "fn_to_remove" 15
+EOF
+  cat >"$HOOK_DIR/10-first.sh" <<'EOF'
+fn_10_p10() { printf '10_p10\n'; }
+fn_10_p5() { printf '10_p5\n'; }
+add_action "demo_hook" "fn_10_p10" 10
+add_action "demo_hook" "fn_10_p5" 5
+remove_action "demo_hook" "fn_to_remove" 15
+EOF
+  cat >"$HOOK_DIR/20-off.sh.off" <<'EOF'
+fn_off() { printf 'OFF_RAN\n'; }
+add_action "demo_hook" "fn_off" 1
+EOF
+  cat >"$HOOK_DIR/.hidden.sh" <<'EOF'
+fn_hid() { printf 'HIDDEN_RAN\n'; }
+add_action "demo_hook" "fn_hid" 1
+EOF
+  cat >"$HOOK_DIR/30-helpers.sh" <<'EOF'
+flt_remove_me() { printf 'REMOVED_FLT\n'; }
+add_filter "f_false" "__return_false" 10
+add_filter "f_true" "__return_true" 10
+add_filter "f_zero" "__return_zero" 10
+add_filter "f_empty" "__return_empty_string" 10
+add_filter "f_rem" "flt_remove_me" 10
+remove_filter "f_rem" "flt_remove_me"
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh" "$HOOK_DIR/10-first.sh" "$HOOK_DIR/20-off.sh.off" "$HOOK_DIR/.hidden.sh" "$HOOK_DIR/30-helpers.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "demo_hook" "site.test"
+    printf "HAS_YES=%d HAS_REMOVED=%d\n" "$(has_action demo_hook fn_10_p5; echo $?)" "$(has_action demo_hook fn_to_remove; echo $?)"
+    printf "F_FALSE=%s\n" "$(printf "orig\n" | wptt_hook_filter "f_false")"
+    printf "F_TRUE=%s\n" "$(printf "orig\n" | wptt_hook_filter "f_true")"
+    printf "F_ZERO=%s\n" "$(printf "orig\n" | wptt_hook_filter "f_zero")"
+    printf "F_EMPTY=[%s]\n" "$(printf "orig\n" | wptt_hook_filter --allow-empty "f_empty")"
+    printf "F_REM=%s\n" "$(printf "keep_me\n" | wptt_hook_filter "f_rem")"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_not_contains "SHOULD_BE_REMOVED"
+  wptt_assert_output_not_contains "OFF_RAN"
+  wptt_assert_output_not_contains "HIDDEN_RAN"
+  wptt_assert_output_contains "HAS_YES=0 HAS_REMOVED=1"
+  wptt_assert_output_contains "F_FALSE=false"
+  wptt_assert_output_contains "F_TRUE=true"
+  wptt_assert_output_contains "F_ZERO=0"
+  wptt_assert_output_contains "F_EMPTY=[]"
+  wptt_assert_output_contains "F_REM=keep_me"
+
+  # Khẳng định thứ tự chính xác: prio 5 -> functions.sh prio 10 -> 10-first.sh prio 10 -> prio 20
+  local order=""
+  order="$(printf '%s\n' "$output" | grep -E '^(10_p5|func_p10:|10_p10|func_p20)' | paste -sd ',' -)"
+  [[ "$order" == "10_p5,func_p10:site.test:demo_hook:YES,10_p10,func_p20" ]]
+}
+
+@test "Hooks 4. [Fault Isolation] Callback exit 1 / cd / trap / đè biến KHÔNG làm hỏng shell cha hay chặn callback sau" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+bad_cb() {
+  PARENT_SECRET="CLOBBERED"
+  cd /tmp || true
+  trap 'echo CHILD_TRAP_SHOULD_NOT_LEAK' EXIT
+  exit 1
+}
+good_cb() {
+  printf 'GOOD_CB_RAN:%s\n' "$1"
+}
+add_action "after_add_website" "bad_cb" 5
+add_action "after_add_website" "good_cb" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    PARENT_SECRET="INTACT"
+    ORIG_PWD="$PWD"
+    trap "echo PARENT_TRAP_OK" EXIT
+    . "$3"
+    wptt_hook_action "after_add_website" "iso.test"
+    rc=$?
+    printf "RC=%d|VAR=%s|PWD_SAME=%d\n" "$rc" "$PARENT_SECRET" "$([[ "$PWD" == "$ORIG_PWD" ]] && echo 1 || echo 0)"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "GOOD_CB_RAN:iso.test"
+  wptt_assert_output_contains "RC=0|VAR=INTACT|PWD_SAME=1"
+  wptt_assert_output_contains "PARENT_TRAP_OK"
+}
+
+@test "Hooks 5. [FD > 2 Cleanup & Secret Hygiene] Subshell đóng sạch FD 200/FD 7 và unset toàn bộ biến bí mật" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+inspect_env_and_fds() {
+  local extra="" fdp="" fd=""
+  for fdp in /proc/self/fd/*; do
+    fd="${fdp##*/}"
+    # Bỏ qua FD tạm đã đóng sau khi kết thúc opendir("/proc/self/fd") của glob
+    [[ -e "$fdp" ]] || continue
+    if [[ "$fd" =~ ^[0-9]+$ ]] && ((fd > 2)); then
+      extra+="${fd},"
+    fi
+  done
+  printf 'FD200=%d|FD7=%d|EXTRA_FDS=[%s]|SECRETS=[%s|%s|%s|%s|%s|%s|%s|%s|%s|%s]\n' \
+    "$([[ -e /proc/self/fd/200 ]] && echo 1 || echo 0)" \
+    "$([[ -e /proc/self/fd/7 ]] && echo 1 || echo 0)" \
+    "$extra" \
+    "${MYSQL_PWD:-UNSET}" \
+    "${DB_Password_web:-UNSET}" \
+    "${password_database_root_ma_hoa_luu_tru:-UNSET}" \
+    "${password_database_website_giai_ma:-UNSET}" \
+    "${REDIS_MASTER_PASS:-UNSET}" \
+    "${redis_acl_pass:-UNSET}" \
+    "${redis_acl_pass_luu:-UNSET}" \
+    "${telegram_api:-UNSET}" \
+    "${cloudflare_api_token:-UNSET}" \
+    "${CLOUDFLARE_API_TOKEN:-UNSET}"
+}
+add_action "after_backup" "inspect_env_and_fds" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export MYSQL_PWD="secret_mysql"
+    export DB_Password_web="secret_db_web"
+    export password_database_root_ma_hoa_luu_tru="secret_root_enc"
+    export password_database_website_giai_ma="secret_web_plain"
+    export REDIS_MASTER_PASS="secret_redis_master"
+    export redis_acl_pass="secret_redis_acl"
+    export redis_acl_pass_luu="secret_redis_acl_saved"
+    export telegram_api="secret_tg_token"
+    export cloudflare_api_token="secret_cf_tok"
+    export CLOUDFLARE_API_TOKEN="secret_CF_TOK"
+    . "$3"
+    exec 200>"$4/test.lock"
+    exec 7>"$4/extra.fd"
+    wptt_hook_action "after_backup" "sec.test"
+    # Shell cha vẫn giữ nguyên FD 200 & biến của riêng mình
+    [[ -e /proc/self/fd/200 ]] && echo "PARENT_FD200_ALIVE"
+    exec 200>&-
+    exec 7>&-
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$TEST_TMP"
+  wptt_assert_status 0
+  wptt_assert_output_contains "FD200=0|FD7=0|EXTRA_FDS=[]"
+  wptt_assert_output_contains "SECRETS=[UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET]"
+  wptt_assert_output_contains "PARENT_FD200_ALIVE"
+}
+
+@test "Hooks 6. [Re-entrancy Guard] Chặn đệ quy vòng lặp cùng tên hook và chặn vượt độ sâu tối đa (depth=3)" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+loop_self() {
+  printf 'SELF_ENTER:%s\n' "$WPTT_HOOK_DEPTH"
+  wptt_hook_action "self_loop"
+}
+h1_cb() { printf 'D1\n'; wptt_hook_action "chain_2"; }
+h2_cb() { printf 'D2\n'; wptt_hook_action "chain_3"; }
+h3_cb() { printf 'D3\n'; wptt_hook_action "chain_4"; }
+h4_cb() { printf 'D4_MUST_NOT_RUN\n'; }
+add_action "self_loop" "loop_self"
+add_action "chain_1" "h1_cb"
+add_action "chain_2" "h2_cb"
+add_action "chain_3" "h3_cb"
+add_action "chain_4" "h4_cb"
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "self_loop"
+    wptt_hook_action "chain_1"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "SELF_ENTER:1"
+  wptt_assert_output_contains "Chặn đệ quy vòng lặp"
+  wptt_assert_output_contains "D1"
+  wptt_assert_output_contains "D2"
+  wptt_assert_output_contains "D3"
+  wptt_assert_output_contains "vượt độ sâu tối đa"
+  wptt_assert_output_not_contains "D4_MUST_NOT_RUN"
+}
+
+@test "Hooks 7. [Veto 42 vs Fail-Open 1] before_* chỉ hủy khi trả 42; crash 1 fail-open; after_* không veto" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+veto_cb() { echo "VETO_TRIGGERED"; return 42; }
+after_veto_cb() { echo "AFTER_VETO_SHOULD_NOT_RUN"; }
+crash_cb() { echo "CRASH_CB"; return 1; }
+survive_cb() { echo "SURVIVE_CB"; }
+after_42_cb() { echo "AFTER_HOOK_42"; return 42; }
+after_next_cb() { echo "AFTER_HOOK_NEXT"; }
+
+add_action "before_delete_website" "veto_cb" 5
+add_action "before_delete_website" "after_veto_cb" 10
+add_action "before_add_website" "crash_cb" 5
+add_action "before_add_website" "survive_cb" 10
+add_action "after_delete_website" "after_42_cb" 5
+add_action "after_delete_website" "after_next_cb" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    rc_del=0; wptt_hook_action "before_delete_website" "vip.com" || rc_del=$?
+    rc_add=0; wptt_hook_action "before_add_website" "new.com" || rc_add=$?
+    rc_aft=0; wptt_hook_action "after_delete_website" "old.com" || rc_aft=$?
+    printf "RC_DEL=%d|RC_ADD=%d|RC_AFT=%d\n" "$rc_del" "$rc_add" "$rc_aft"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "RC_DEL=42|RC_ADD=0|RC_AFT=0"
+  wptt_assert_output_contains "VETO_TRIGGERED"
+  wptt_assert_output_not_contains "AFTER_VETO_SHOULD_NOT_RUN"
+  wptt_assert_output_contains "SURVIVE_CB"
+  wptt_assert_output_contains "AFTER_HOOK_NEXT"
+}
+
+@test "Hooks 8. [Pure-Bash Timeout] Ngắt Bash function bị treo (sleep 15) sau WPTT_HOOK_TIMEOUT=1s mà không treo BATS" {
+  local sleep_pid_file="$TEST_TMP/hanging_sleep.pid"
+
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+hanging_fn() {
+  echo "HANG_START"
+  sleep 15 &
+  local spid=$!
+  printf '%s\n' "$spid" >"$SLEEP_PID_FILE"
+  wait "$spid"
+  echo "HANG_FINISHED_BAD"
+}
+fast_fn() {
+  echo "FAST_AFTER_TIMEOUT"
+}
+add_action "after_ssl_issue" "hanging_fn" 5
+add_action "after_ssl_issue" "fast_fn" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  local t0=$SECONDS
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_TIMEOUT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export SLEEP_PID_FILE="$4"
+    . "$3"
+    wptt_hook_action "after_ssl_issue" "ssl.test"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$sleep_pid_file"
+  local elapsed=$((SECONDS - t0))
+
+  wptt_assert_status 0
+  wptt_assert_output_contains "quá thời gian chờ"
+  wptt_assert_output_contains "FAST_AFTER_TIMEOUT"
+  wptt_assert_output_not_contains "HANG_FINISHED_BAD"
+  ((elapsed < 6))
+
+  # Xác minh tiến trình cháu sleep 15 thực sự đã bị tiêu diệt (không còn sống ở trạng thái R/S/D/T;
+  # trong container/sandbox mà PID 1 không reap zombie reparent, tiến trình đã chết sẽ ở trạng thái Z/X)
+  [[ -s "$sleep_pid_file" ]]
+  local spid="" spid_stat="" spid_state=""
+  IFS= read -r spid <"$sleep_pid_file"
+  [[ "$spid" =~ ^[0-9]+$ ]]
+  if kill -0 "$spid" 2>/dev/null; then
+    [[ -r "/proc/${spid}/stat" ]]
+    IFS= read -r spid_stat <"/proc/${spid}/stat"
+    spid_state="${spid_stat##*) }"
+    spid_state="${spid_state%% *}"
+    [[ "$spid_state" == "Z" || "$spid_state" == "X" ]]
+  fi
+}
+
+@test "Hooks 9. [Filter Pipeline stdin->stdout] Bảo toàn newline, ký tự đặc biệt, tách stderr, fallback khi lỗi/timeout/rỗng" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+flt_append_header() {
+  local dom="$1"
+  echo "DEBUG_STDERR_NOISE" >&2
+  cat
+  printf 'X-Custom-Domain %s\n\n' "$dom"
+}
+flt_fail_crash() {
+  printf 'CORRUPTED_PARTIAL'
+  return 1
+}
+flt_empty() {
+  return 0
+}
+flt_timeout() {
+  sleep 10
+  printf 'TOO_LATE\n'
+}
+flt_final() {
+  cat
+  printf 'END_MARKER\n'
+}
+add_filter "vhost_conf_content" "flt_append_header" 10
+add_filter "vhost_conf_content" "flt_fail_crash" 20
+add_filter "vhost_conf_content" "flt_empty" 30
+add_filter "vhost_conf_content" "flt_timeout" 35
+add_filter "vhost_conf_content" "flt_final" 40
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  local in_file="$TEST_TMP/filter.in"
+  local out_file="$TEST_TMP/filter.out"
+  local err_file="$TEST_TMP/filter.err"
+  cat >"$in_file" <<'EOF'
+line1
+line2
+
+accesslog $VH_ROOT/logs/access.log 'single' "double" %s \
+EOF
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_TIMEOUT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export VH_ROOT="SHOULD_NOT_EXPAND"
+    . "$3"
+    wptt_hook_filter "vhost_conf_content" "demo.vn" <"$4" >"$5" 2>"$6"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$in_file" "$out_file" "$err_file"
+  wptt_assert_status 0
+
+  # stdout phải sạch 100% (giữ nguyên từng byte: blank lines, $VH_ROOT, nháy đơn/kép, %s, \)
+  local in_raw="" expected="" actual=""
+  in_raw="$(cat -- "$in_file"; printf 'X')"
+  expected="${in_raw%X}"$'X-Custom-Domain demo.vn\n\nEND_MARKER\n'
+  actual="$(cat -- "$out_file"; printf 'X')"
+  [[ "${actual%X}" == "$expected" ]]
+  [[ "${actual%X}" == *'accesslog $VH_ROOT/logs/access.log '\''single'\'' "double" %s \'* ]]
+
+  # stderr có ghi cảnh báo lỗi/rỗng/timeout và dòng debug riêng
+  local err_txt=""
+  err_txt="$(cat -- "$err_file")"
+  [[ "$err_txt" == *"DEBUG_STDERR_NOISE"* ]]
+  [[ "$err_txt" == *"lỗi (mã 1)"* ]]
+  [[ "$err_txt" == *"trả về 0 byte"* ]]
+  [[ "$err_txt" == *"quá thời gian chờ"* ]]
+}
+
+@test "Hooks 10. [Security Gate, Recovery Mode & Syntax Cache] Chặn symlink/777 dir, chặn 660/602/666, vô hiệu cache lỗi cú pháp, chặn non-root" {
+  # File hợp lệ
+  cat >"$HOOK_DIR/10-valid.sh" <<'EOF'
+valid_cb() { echo "VALID_SURVIVED"; }
+add_action "sec_test" "valid_cb"
+EOF
+  chmod 600 -- "$HOOK_DIR/10-valid.sh"
+
+  # File lỗi cú pháp -> Recovery Mode phải bỏ qua, không sập
+  cat >"$HOOK_DIR/20-broken.sh" <<'EOF'
+if [[ "broken" ; then
+  echo "missing fi"
+EOF
+  chmod 600 -- "$HOOK_DIR/20-broken.sh"
+
+  # Các file sai quyền: 660, 602, 666
+  local bad_mode=""
+  for bad_mode in 660 602 666; do
+    cat >"$HOOK_DIR/30-mode-${bad_mode}.sh" <<EOF
+mode_${bad_mode}_cb() { echo "BAD_MODE_${bad_mode}_RAN"; }
+add_action "sec_test" "mode_${bad_mode}_cb"
+EOF
+    chmod "$bad_mode" -- "$HOOK_DIR/30-mode-${bad_mode}.sh"
+  done
+
+  # Symlink trỏ ra ngoài
+  cat >"$TEST_TMP/outside.sh" <<'EOF'
+sym_cb() { echo "SYMLINK_RAN"; }
+add_action "sec_test" "sym_cb"
+EOF
+  chmod 600 -- "$TEST_TMP/outside.sh"
+  ln -s "$TEST_TMP/outside.sh" "$HOOK_DIR/40-symlink.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "sec_test"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "VALID_SURVIVED"
+  wptt_assert_output_not_contains "BAD_MODE_660_RAN"
+  wptt_assert_output_not_contains "BAD_MODE_602_RAN"
+  wptt_assert_output_not_contains "BAD_MODE_666_RAN"
+  wptt_assert_output_not_contains "SYMLINK_RAN"
+  wptt_assert_output_contains "Recovery Mode"
+  wptt_assert_output_contains "symlink"
+
+  # Xác minh cache cú pháp bash -n được tạo quyền 600 và chứa hậu tố :ok
+  local cache_f=""
+  cache_f="$(find "$CACHE_DIR" -maxdepth 1 -name 'wptt_hook_syntax_*10-valid.sh.cache' | head -n 1)"
+  [[ -f "$cache_f" ]]
+  wptt_assert_file_mode "$cache_f" "600"
+  grep -qE '^[0-9]+:[0-9]+:ok$' "$cache_f"
+
+  # Cache invalidation: ghi đè 10-valid.sh bằng cú pháp lỗi (đổi nội dung & kích thước) -> phải chặn & xóa cache cũ
+  cat >"$HOOK_DIR/10-valid.sh" <<'EOF'
+if [[ "broken_after_cache_invalidation" ; then
+  valid_cb() { echo "VALID_SURVIVED"; }
+  add_action "sec_test" "valid_cb"
+EOF
+  chmod 600 -- "$HOOK_DIR/10-valid.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "sec_test"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_not_contains "VALID_SURVIVED"
+  wptt_assert_output_contains "Recovery Mode"
+  [[ ! -e "$cache_f" ]]
+
+  # Validate thư mục hook: từ chối thư mục quyền 777 và từ chối thư mục là symlink
+  local bad_dir="$TEST_TMP/bad-dir-777"
+  mkdir -p -- "$bad_dir"
+  cat >"$bad_dir/10-ok.sh" <<'EOF'
+bad_dir_cb() { echo "BAD_DIR_777_RAN"; }
+add_action "sec_dir_test" "bad_dir_cb"
+EOF
+  chmod 600 -- "$bad_dir/10-ok.sh"
+  chmod 777 -- "$bad_dir"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "sec_dir_test"
+  ' _ "$bad_dir" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_not_contains "BAD_DIR_777_RAN"
+  wptt_assert_output_contains "quyền ghi group/other"
+
+  local real_dir="$TEST_TMP/real-dir-700"
+  local sym_dir="$TEST_TMP/sym-dir-link"
+  mkdir -p -- "$real_dir"
+  chmod 700 -- "$real_dir"
+  cat >"$real_dir/10-ok.sh" <<'EOF'
+sym_dir_cb() { echo "SYM_DIR_RAN"; }
+add_action "sec_dir_test" "sym_dir_cb"
+EOF
+  chmod 600 -- "$real_dir/10-ok.sh"
+  ln -s "$real_dir" "$sym_dir"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "sec_dir_test"
+  ' _ "$sym_dir" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_not_contains "SYM_DIR_RAN"
+  wptt_assert_output_contains "symlink"
+
+  # Khôi phục 10-valid.sh hợp lệ rồi kiểm chứng cổng chặn non-root (cho cả non-root lẫn CI chạy bằng root)
+  cat >"$HOOK_DIR/10-valid.sh" <<'EOF'
+valid_cb() { echo "VALID_SURVIVED"; }
+add_action "sec_test" "valid_cb"
+EOF
+  chmod 600 -- "$HOOK_DIR/10-valid.sh"
+
+  if [[ "$(id -u)" -ne 0 ]]; then
+    run bash -c '
+      export WPTT_HOOK_ALLOW_NONROOT=0
+      export WPTT_HOOK_DIR="$1"
+      export WPTT_HOOK_CACHE_DIR="$2"
+      . "$3"
+      wptt_hook_action "sec_test"
+    ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+    wptt_assert_status 0
+    wptt_assert_output_not_contains "VALID_SURVIVED"
+    wptt_assert_output_contains "không thuộc root:root"
+  else
+    local root_dir="$TEST_TMP/root-owned-hooks"
+    mkdir -p -- "$root_dir"
+    chown 0:0 -- "$root_dir"
+    chmod 700 -- "$root_dir"
+    cat >"$root_dir/10-nonroot.sh" <<'EOF'
+nonroot_cb() { echo "NONROOT_FILE_RAN"; }
+add_action "sec_nonroot_test" "nonroot_cb"
+EOF
+    chown 65534:65534 -- "$root_dir/10-nonroot.sh"
+    chmod 600 -- "$root_dir/10-nonroot.sh"
+
+    run bash -c '
+      export WPTT_HOOK_ALLOW_NONROOT=0
+      export WPTT_HOOK_DIR="$1"
+      export WPTT_HOOK_CACHE_DIR="$2"
+      . "$3"
+      wptt_hook_action "sec_nonroot_test"
+    ' _ "$root_dir" "$CACHE_DIR" "$CORE_LIB"
+    wptt_assert_status 0
+    wptt_assert_output_not_contains "NONROOT_FILE_RAN"
+    wptt_assert_output_contains "không thuộc root:root"
+  fi
+}
+
+@test "Hooks 11. [Spinner Pause/Resume] Tự động tạm dừng và khôi phục spinner khi WPTT_LAST_RUN_MSG đang chạy" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+sp_cb() { echo "HOOK_BODY"; }
+add_action "spinner_hook" "sp_cb"
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    WPTT_LAST_RUN_MSG="Tác vụ mẫu"
+    WPTT_LAST_RUN_SUB="demo.test"
+    _wptt_pause_spinner() { echo "SPINNER_PAUSED"; }
+    _wptt_resume_spinner() { printf "SPINNER_RESUMED:%s:%s\n" "$1" "$2"; }
+    wptt_hook_action "spinner_hook"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+
+  local seq=""
+  seq="$(printf '%s\n' "$output" | paste -sd '|' -)"
+  [[ "$seq" == "SPINNER_PAUSED|HOOK_BODY|SPINNER_RESUMED:Tác vụ mẫu:demo.test" ]]
+}
+
+@test "Hooks 12. [Tuning Filters] ols_tuning_params & php_ini_tuning_params áp dụng whitelist, chặn giá trị sai và giữ bất biến WaitQ/OPcache" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+tune_ols() {
+  cat
+  printf 'WPTT_LSPHP_MAX_CONNS=10\n'
+  printf 'WPTT_LSPHP_BACKLOG=80\n'
+  printf 'WPTT_LSPHP_BACKLOG=9999\n'
+  printf 'WPTT_HTTPD_WORKERS=99\n'
+  printf 'EVIL_VAR=pwned\n'
+}
+tune_php() {
+  cat
+  printf 'WPTT_OPCACHE_MEM=512\n'
+  printf 'WPTT_OPCACHE_STRINGS=64\n'
+  printf 'WPTT_PHP_MEM_LIMIT=768M\n'
+  printf 'WPTT_PHP_MAX_INPUT_VARS=not_a_number\n'
+}
+add_filter "ols_tuning_params" "tune_ols" 10
+add_filter "php_ini_tuning_params" "tune_php" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_calc_ols_tuning 1 1950 2
+    wptt_calc_php_ini_tuning
+    printf "WORKERS=%s|CONNS=%s|CHILDREN=%s|BACKLOG=%s|EVIL=%s|OPMEM=%s|OPSTR=%s|PHPMEM=%s|MAXVARS=%s\n" \
+      "$WPTT_HTTPD_WORKERS" "$WPTT_LSPHP_MAX_CONNS" "$WPTT_LSPHP_CHILDREN" "$WPTT_LSPHP_BACKLOG" "${EVIL_VAR:-UNSET}" \
+      "$WPTT_OPCACHE_MEM" "$WPTT_OPCACHE_STRINGS" "$WPTT_PHP_MEM_LIMIT" "$WPTT_PHP_MAX_INPUT_VARS"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  # WORKERS=2 giữ nguyên (99 bị chặn), CONNS=10 -> CHILDREN tự tính lại = 2*10 = 20, BACKLOG=80 (9999 bị chặn), EVIL_VAR bị chặn
+  wptt_assert_output_contains "WORKERS=2|CONNS=10|CHILDREN=20|BACKLOG=80|EVIL=UNSET|OPMEM=512|OPSTR=64|PHPMEM=768M|MAXVARS=5000"
+
+  # Sub-case bất biến Zend OPcache (WPTT_OPCACHE_STRINGS >= WPTT_OPCACHE_MEM): phải tự hồi nguyên cả 2 biến về mặc định của (1 1950 2)
+  local base_op=""
+  base_op="$(bash -c '
+    export WPTT_NO_HOOKS=1
+    . "$1"
+    wptt_calc_ols_tuning 1 1950 2
+    wptt_calc_php_ini_tuning
+    printf "OPMEM=%s|OPSTR=%s" "$WPTT_OPCACHE_MEM" "$WPTT_OPCACHE_STRINGS"
+  ' _ "$CORE_LIB")"
+  [[ "$base_op" == "OPMEM=128|OPSTR=24" ]]
+
+  # Ca vi phạm 1: MEM=128, STRINGS=256 -> hồi nguyên về mặc định (128/24), không nhận 256
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+bad_opcache_1() {
+  cat
+  printf 'WPTT_OPCACHE_MEM=128\n'
+  printf 'WPTT_OPCACHE_STRINGS=256\n'
+}
+add_filter "php_ini_tuning_params" "bad_opcache_1" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_calc_ols_tuning 1 1950 2
+    wptt_calc_php_ini_tuning
+    printf "OPMEM=%s|OPSTR=%s\n" "$WPTT_OPCACHE_MEM" "$WPTT_OPCACHE_STRINGS"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "$base_op"
+  wptt_assert_output_not_contains "OPSTR=256"
+
+  # Ca vi phạm 2: MEM=64, STRINGS=128 -> khẳng định cả MEM (64->128) và STRINGS (128->24) đều hồi nguyên
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+bad_opcache_2() {
+  cat
+  printf 'WPTT_OPCACHE_MEM=64\n'
+  printf 'WPTT_OPCACHE_STRINGS=128\n'
+}
+add_filter "php_ini_tuning_params" "bad_opcache_2" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_calc_ols_tuning 1 1950 2
+    wptt_calc_php_ini_tuning
+    printf "OPMEM=%s|OPSTR=%s\n" "$WPTT_OPCACHE_MEM" "$WPTT_OPCACHE_STRINGS"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "$base_op"
+  wptt_assert_output_not_contains "OPMEM=64"
+  wptt_assert_output_not_contains "OPSTR=128"
+}
+
+@test "Hooks 13. [CLI wptt hooks] init (idempotent)/edit/new/list/disable/enable/check/test/--help và chặn path traversal" {
+  local cli_bin="$WPTT_CODE_DIR/wptt"
+  local cli_hook_dir="$TEST_TMP/cli-hooks"
+
+  # --help an toàn qua Auto-Help
+  run bash "$cli_bin" hooks --help
+  wptt_assert_status 0
+  wptt_assert_output_contains "HƯỚNG DẪN LỆNH: wptt hooks"
+  wptt_assert_output_contains "init"
+
+  # init tạo thư mục 700, functions.sh 600 và README.txt 600
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks init
+  wptt_assert_status 0
+  wptt_assert_file_mode "$cli_hook_dir" "700"
+  wptt_assert_file_mode "$cli_hook_dir/functions.sh" "600"
+  wptt_assert_file_mode "$cli_hook_dir/README.txt" "600"
+  grep -q "before_delete_website" "$cli_hook_dir/README.txt"
+
+  # Kiểm chứng tính lũy đẳng (idempotency) của init: chạy lần 2 không ghi đè functions.sh hiện có
+  printf '# USER_MARKER_KEEP\n' >>"$cli_hook_dir/functions.sh"
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks init
+  wptt_assert_status 0
+  grep -qxF '# USER_MARKER_KEEP' "$cli_hook_dir/functions.sh"
+
+  # edit ca hợp lệ: EDITOR=true -> exit 0 & xác nhận bash -n thành công
+  run env VISUAL="" EDITOR="true" WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 \
+    bash "$cli_bin" hooks edit functions
+  wptt_assert_status 0
+  wptt_assert_output_contains "bash -n thành công"
+
+  # Chặn path traversal trên new/disable/enable
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks new "../evil"
+  [[ "$status" -ne 0 ]]
+
+  # new tạo snippet mới 600, bổ sung hook thật -> edit lỗi cú pháp, khôi phục, check, list, test, disable, enable
+  run env CI=true WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks new "10-demo"
+  wptt_assert_status 0
+  wptt_assert_file_mode "$cli_hook_dir/10-demo.sh" "600"
+
+  # edit ca lỗi cú pháp: mock editor ghi cú pháp hỏng -> exit 1 & cảnh báo Recovery Mode
+  local mock_ed="$TEST_TMP/mock-broken-editor.sh"
+  cat >"$mock_ed" <<'EOF'
+#!/bin/bash
+printf 'if [[ broken ; then\n' >"$1"
+EOF
+  chmod 755 -- "$mock_ed"
+
+  run env VISUAL="" EDITOR="$mock_ed" WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 \
+    bash "$cli_bin" hooks edit 10-demo
+  wptt_assert_status 1
+  wptt_assert_output_contains "Recovery Mode"
+
+  cat >"$cli_hook_dir/10-demo.sh" <<'EOF'
+demo_veto() { echo "BLOCKED:$1"; return 42; }
+demo_flt() { cat; printf 'ADDED_BY_CLI_TEST\n'; }
+add_action "before_delete_website" "demo_veto" 5
+add_filter "vhost_conf_content" "demo_flt" 10
+EOF
+  chmod 600 -- "$cli_hook_dir/10-demo.sh"
+
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks check
+  wptt_assert_status 0
+
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks list
+  wptt_assert_status 0
+  wptt_assert_output_contains "10-demo.sh"
+  wptt_assert_output_contains "before_delete_website"
+  wptt_assert_output_contains "demo_veto"
+
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks test before_delete_website "vip.vn"
+  wptt_assert_status 42
+  wptt_assert_output_contains "BLOCKED:vip.vn"
+  wptt_assert_output_contains "VETO"
+
+  run bash -c 'printf "base\n" | env WPTT_HOOK_DIR="$1" WPTT_HOOK_CACHE_DIR="$2" WPTT_HOOK_ALLOW_NONROOT=1 bash "$3" hooks test vhost_conf_content "vip.vn"' \
+    _ "$cli_hook_dir" "$CACHE_DIR" "$cli_bin"
+  wptt_assert_status 0
+  wptt_assert_output_contains "ADDED_BY_CLI_TEST"
+
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks disable 10-demo
+  wptt_assert_status 0
+  [[ -f "$cli_hook_dir/10-demo.sh.off" && ! -f "$cli_hook_dir/10-demo.sh" ]]
+
+  run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks enable 10-demo
+  wptt_assert_status 0
+  [[ -f "$cli_hook_dir/10-demo.sh" && ! -f "$cli_hook_dir/10-demo.sh.off" ]]
+}
+
+@test "Hooks 14. [wptt-docter Integration] Báo cáo trạng thái Custom Hooks (bật/tắt/lỗi) và gợi ý Safe Mode WPTT_NO_HOOKS=1" {
+  local doc_lib="$WPTT_CODE_DIR/lib/wptt-docter"
+
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+ok_cb() { :; }
+add_action "after_add_website" "ok_cb"
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+  printf '# disabled\n' >"$HOOK_DIR/20-tg.sh.off"
+  chmod 600 -- "$HOOK_DIR/20-tg.sh.off"
+
+  run bash -c '
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    . "$3"
+    DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
+    DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
+    _wptt_doc_check_wptt_internal
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$doc_lib"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Custom Hooks"
+  wptt_assert_output_contains "1 bật, 1 tắt"
+  wptt_assert_output_contains "WPTT_NO_HOOKS=1"
+
+  # Thêm 1 file lỗi cú pháp -> wptt docter phải phát hiện & báo cảnh báo WARN
+  printf 'if [[ broken ; then\n' >"$HOOK_DIR/99-bad.sh"
+  chmod 600 -- "$HOOK_DIR/99-bad.sh"
+
+  run bash -c '
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    . "$3"
+    DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
+    DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
+    _wptt_doc_check_wptt_internal
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$doc_lib"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Lỗi: 1"
+  wptt_assert_output_contains "wptt hooks check"
+}
+
+@test "Hooks 15. [Backup Timestamp Filter] Đổi timestamp backup sang ISO 8601, chặn Path Traversal/ký tự lạ và tự fallback mặc định" {
+  # Ca 1: Filter trả định dạng ISO 8601 hợp lệ
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+iso_ts() {
+  local dom="$1" mode="$2"
+  printf '_2026-12-26_15-30-00_%s\n' "$mode"
+}
+add_filter "backup_timestamp" "iso_ts" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    ts_full="$(wptt_format_backup_timestamp "demo.vn" "full")"
+    ts_inc="$(wptt_format_backup_timestamp "demo.vn" "incremental")"
+    printf "FULL=%s|INC=%s\n" "$ts_full" "$ts_inc"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "FULL=_2026-12-26_15-30-00_full|INC=_2026-12-26_15-30-00_incremental"
+
+  # Ca 2: Filter trả payload độc hại (Path Traversal ../, khoảng trắng, dấu chấm) -> phải tự fallback về HHgio_DD_MM_YYYY
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+evil_ts() {
+  printf '../../etc/passwd\n'
+}
+add_filter "backup_timestamp" "evil_ts" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_format_backup_timestamp "demo.vn" "full"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$output" =~ ^[0-9]{2}gio_[0-9]{2}_[0-9]{2}_[0-9]{4}$ ]]
+
+  # Ca 3: CLI wptt hooks test backup_timestamp hoạt động trực tiếp
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+iso_only() { printf '_2026-12-26T15-30-00\n'; }
+add_filter "backup_timestamp" "iso_only" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$WPTT_CODE_DIR/wptt" hooks test backup_timestamp "demo.vn" "full"
+  wptt_assert_status 0
+  wptt_assert_output_contains "_2026-12-26T15-30-00"
+}
+
+@test "Hooks 16. [Author Name Filter] Cho phép add_filter author_name tùy biến tác giả, lọc ANSI, chặn chuỗi >52 ký tự & hỗ trợ CLI test" {
+  # Ca 1: Fast-Path WPTT_NO_HOOKS=1 giữ nguyên mặc định "Gia Tuấn"
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+brand_author() {
+  local ctx="$1"
+  if [[ "$ctx" == "telegram" ]]; then
+    printf 'ABC Cloud Ops\n'
+  else
+    printf 'ABC Hosting Team\n'
+  fi
+}
+add_filter "author_name" "brand_author" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_NO_HOOKS=1
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_get_author_name "menu"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$output" == "Gia Tuấn" ]]
+
+  # Ca 2: Filter hoạt động theo từng ngữ cảnh (menu vs telegram)
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    printf "MENU=%s|TG=%s\n" "$(wptt_get_author_name "menu")" "$(wptt_get_author_name "telegram")"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "MENU=ABC Hosting Team|TG=ABC Cloud Ops"
+
+  # Ca 3: Tự động tước mã màu ANSI / khoảng trắng thừa để không vỡ khung 78 cột
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+ansi_author() {
+  printf '  \033[1;31mClean Agency\033[0m  \n'
+}
+add_filter "author_name" "ansi_author" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_get_author_name "header"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$output" == "Clean Agency" ]]
+
+  # Ca 4: Quá dài (>52 ký tự) hoặc rỗng -> tự fallback về "Gia Tuấn"
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+too_long_author() {
+  printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\n'
+}
+add_filter "author_name" "too_long_author" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_get_author_name "status"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$output" == "Gia Tuấn" ]]
+
+  # Ca 5: CLI wptt hooks test author_name hoạt động trực tiếp
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+my_brand() { printf 'Vietnam Cloud Team\n'; }
+add_filter "author_name" "my_brand" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$WPTT_CODE_DIR/wptt" hooks test author_name "menu"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Vietnam Cloud Team"
+}
+
+@test "Hooks 17. [White-Label app_title & Backup Exclude Patterns] Tùy biến app_title, chặn mẫu backup độc hại và hỗ trợ CLI dry-run" {
+  # Ca 1: app_title tùy biến + lọc ANSI + chặn chuỗi >40 ký tự + Fast-Path WPTT_NO_HOOKS=1
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+brand_title() {
+  local ctx="$1"
+  if [[ "$ctx" == "long" ]]; then
+    printf 'THIS_APP_TITLE_IS_WAY_TOO_LONG_FOR_78_COLUMN_HEADER_BOX\n'
+  else
+    printf '  \033[1;32mABC CLOUD PANEL\033[0m  \n'
+  fi
+}
+add_filter "app_title" "brand_title" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    t_ok="$(wptt_get_app_title "menu" "WPTANGTOC OLS")"
+    t_long="$(wptt_get_app_title "long" "WPTANGTOC OLS")"
+    t_safe="$(WPTT_NO_HOOKS=1 wptt_get_app_title "menu" "WPTANGTOC OLS")"
+    printf "OK=%s|LONG=%s|SAFE=%s\n" "$t_ok" "$t_long" "$t_safe"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "OK=ABC CLOUD PANEL|LONG=WPTANGTOC OLS|SAFE=WPTANGTOC OLS"
+
+  # Ca 2: backup_exclude_patterns thêm mẫu hợp lệ, bỏ mẫu cũ và CHẶN mẫu độc hại (/, .., -option)
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+custom_excludes() {
+  grep -v '^wp-content/updraft$'
+  printf 'wp-content/uploads/videos/\n'
+  printf '*.mp4\n'
+  printf '/etc/shadow\n'
+  printf '../escape\n'
+  printf -- '--checkpoint=1\n'
+}
+add_filter "backup_exclude_patterns" "custom_excludes" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_get_backup_excludes "demo.vn" "zstd"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  local ex_out="$output"
+  wptt_assert_output_contains "wp-content/cache"
+  wptt_assert_output_contains "wp-content/uploads/videos"
+  wptt_assert_output_contains "*.mp4"
+  run ! grep -qxF "wp-content/updraft" <<<"$ex_out"
+  run ! grep -qF "/etc/shadow" <<<"$ex_out"
+  run ! grep -qF "../escape" <<<"$ex_out"
+  run ! grep -qF -- "--checkpoint=1" <<<"$ex_out"
+
+  # Ca 3: CLI wptt hooks test hỗ trợ đầy đủ các filter mới (wp_robots_txt, wp_config_extra, default_index_php)
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+add_sitemap() { cat; printf 'Sitemap: https://%s/sitemap.xml\n' "$1"; }
+add_revisions() { cat; printf "define( 'WP_POST_REVISIONS', 5 );\n"; }
+custom_index_php() { cat; printf '<!-- CUSTOM_INDEX_%s_%s -->\n' "$1" "$2"; }
+add_filter "wp_robots_txt" "add_sitemap" 10
+add_filter "wp_config_extra" "add_revisions" 10
+add_filter "default_index_php" "custom_index_php" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$WPTT_CODE_DIR/wptt" hooks test wp_robots_txt "shop.vn" "/var/www"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Disallow: /wp-admin/"
+  wptt_assert_output_contains "Sitemap: https://shop.vn/sitemap.xml"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$WPTT_CODE_DIR/wptt" hooks test wp_config_extra "shop.vn" "shopuser" "/var/www"
+  wptt_assert_status 0
+  wptt_assert_output_contains "WP_DEBUG_LOG"
+  wptt_assert_output_contains "WP_POST_REVISIONS"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$WPTT_CODE_DIR/wptt" hooks test default_index_php "shop.vn" "shopuser" "/var/www"
+  wptt_assert_status 0
+  wptt_assert_output_contains "WPTangToc OLS"
+  wptt_assert_output_contains "<!-- CUSTOM_INDEX_shop.vn_shopuser -->"
+}
+
+@test "Hooks 18. [Zero Watchdog Terminated Noise] Chạy lặp nhanh filter/action không rò thông báo Terminated/Killed ra stderr và không rò FD" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+wptt_iso_backup_timestamp() {
+  date '+_%Y-%m-%d_%H-%M-%S'
+}
+fast_after_restore() {
+  printf '[after_restore] ok:%s\n' "$1"
+}
+add_filter "backup_timestamp" "wptt_iso_backup_timestamp" 10
+add_action "after_restore" "fast_after_restore" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  local err_file="$TEST_TMP/watchdog_noise.err"
+  run bash -c '
+    {
+      export WPTT_HOOK_ALLOW_NONROOT=1
+      export WPTT_HOOK_DIR="$1"
+      export WPTT_HOOK_CACHE_DIR="$2"
+      . "$3"
+      _count_open_fds() {
+        local c=0 fdp=""
+        for fdp in /proc/self/fd/*; do
+          [[ -e "$fdp" ]] || continue
+          c=$((c + 1))
+        done
+        printf "%d" "$c"
+      }
+      local_fd_before="$(_count_open_fds)"
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        ts="$(wptt_format_backup_timestamp "demo.vn" "full")"
+        [[ "$ts" =~ ^_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}$ ]] || exit 21
+        wptt_hook_action "after_restore" "demo.vn" "/tmp/src.tar.zst" "/tmp/db.sql.zst" >/dev/null
+      done
+      local_fd_after="$(_count_open_fds)"
+      printf "FD_BEFORE=%s|FD_AFTER=%s\n" "$local_fd_before" "$local_fd_after"
+    } 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_file"
+  wptt_assert_status 0
+
+  # stderr thật phải rỗng hoàn toàn (không có Terminated / Killed / lỗi FD)
+  [[ -f "$err_file" && ! -s "$err_file" ]]
+  # Không rò file descriptor sau 20 lần chạy liên tiếp
+  local before_fd="" after_fd=""
+  before_fd="$(printf '%s\n' "$output" | sed -n 's/.*FD_BEFORE=\([0-9]\+\).*/\1/p')"
+  after_fd="$(printf '%s\n' "$output" | sed -n 's/.*FD_AFTER=\([0-9]\+\).*/\1/p')"
+  [[ -n "$before_fd" && "$before_fd" == "$after_fd" ]]
+}
+
+@test "Hooks 19. [Top-Level Source Isolation] Snippet có set -euo pipefail và echo top-level KHÔNG làm lây cờ shell cha hay bẩn stdout filter" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+set -euo pipefail
+echo "TOP_LEVEL_NOISE"
+
+iso_ts_clean() {
+  printf '_2026-12-26_18-00-00\n'
+}
+brand_author_clean() {
+  printf 'Clean Agency\n'
+}
+add_filter "backup_timestamp" "iso_ts_clean" 10
+add_filter "author_name" "brand_author_clean" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  local out_file="$TEST_TMP/src_iso.out"
+  local err_file="$TEST_TMP/src_iso.err"
+
+  run bash -c '
+    {
+      set +e +u
+      set +o pipefail
+      export WPTT_HOOK_ALLOW_NONROOT=1
+      export WPTT_HOOK_DIR="$1"
+      export WPTT_HOOK_CACHE_DIR="$2"
+      . "$3"
+
+      _wptt_hooks_ensure_loaded
+      _wptt_hooks_load_dir "$1" 0
+
+      has_e=0; [[ $- == *e* ]] && has_e=1
+      has_u=0; [[ $- == *u* ]] && has_u=1
+      has_pf=0; shopt -qo pipefail && has_pf=1
+
+      ts="$(wptt_format_backup_timestamp "demo.vn" "full")"
+      author="$(wptt_get_author_name "menu")"
+      printf "FLAGS=%d%d%d|TS=%s|AUTHOR=%s\n" "$has_e" "$has_u" "$has_pf" "$ts" "$author"
+    } >"$4" 2>"$5"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$out_file" "$err_file"
+  wptt_assert_status 0
+
+  local out_txt="" err_txt=""
+  out_txt="$(cat -- "$out_file")"
+  err_txt="$(cat -- "$err_file")"
+
+  # Cờ -e/-u/pipefail của shell cha không bị bật lây; stdout tuyệt đối sạch TOP_LEVEL_NOISE
+  [[ "$out_txt" == "FLAGS=000|TS=_2026-12-26_18-00-00|AUTHOR=Clean Agency" ]]
+  [[ "$out_txt" != *"TOP_LEVEL_NOISE"* ]]
+  # TOP_LEVEL_NOISE được chuyển sang stderr
+  [[ "$err_txt" == *"TOP_LEVEL_NOISE"* ]]
+}
+
+@test "Hooks 20. [Zero Re-Load Fast-Path] Gọi liên tiếp app_title/author_name/backup_timestamp khi chưa đăng ký filter chỉ nạp functions.sh đúng 1 lần" {
+  local count_file="$TEST_TMP/load_count.txt"
+  printf '0\n' >"$count_file"
+
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+_cnt=0
+[[ -r "$LOAD_COUNT_FILE" ]] && IFS= read -r _cnt <"$LOAD_COUNT_FILE"
+printf '%d\n' "$((_cnt + 1))" >"$LOAD_COUNT_FILE"
+unrelated_cb() { :; }
+add_action "after_purge_cache" "unrelated_cb" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export LOAD_COUNT_FILE="$4"
+    . "$3"
+
+    # Gọi trực tiếp liên tiếp ở shell cha: lần 1 nạp functions.sh, các lần sau O(1) không nạp lại
+    t1="$(wptt_get_app_title "menu" "WPTANGTOC OLS")"
+    # Pre-load ở shell cha như wptangtoc / wptt-header-menu / lib/wptt-status-engine đã làm
+    wptt_get_app_title "menu" "WPTANGTOC OLS" >/dev/null
+    wptt_get_author_name "menu" >/dev/null
+    wptt_format_backup_timestamp "demo.vn" "full" >/dev/null
+    wptt_get_backup_excludes "demo.vn" "zstd" >/dev/null
+
+    # Kiểm chứng lại kết quả mặc định khi gọi trong subshell sau khi shell cha đã nạp
+    t2="$(wptt_get_app_title "header" "WPTANGTOC OLS")"
+    a2="$(wptt_get_author_name "header")"
+    ts2="$(wptt_format_backup_timestamp "demo.vn" "full")"
+    printf "T1=%s|T2=%s|A2=%s|TS2=%s\n" "$t1" "$t2" "$a2" "$ts2"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$count_file"
+  wptt_assert_status 0
+  wptt_assert_output_contains "T2=WPTANGTOC OLS|A2=Gia Tuấn"
+
+  # Đầu tiên wptt_get_app_title trong $(...) nạp 1 lần ở subshell, sau đó shell cha nạp 1 lần;
+  # thử chuẩn nhất: reset bộ đếm về 0 và chạy chuỗi gọi trực tiếp + subshell sau khi nạp ở shell cha -> đúng 1 lần!
+  printf '0\n' >"$count_file"
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export LOAD_COUNT_FILE="$4"
+    . "$3"
+
+    wptt_get_app_title "menu" "WPTANGTOC OLS" >/dev/null
+    wptt_get_author_name "menu" >/dev/null
+    wptt_format_backup_timestamp "demo.vn" "full" >/dev/null
+    wptt_get_backup_excludes "demo.vn" "zstd" >/dev/null
+    # Sau khi shell cha đã nạp, kể cả gọi qua $(...) cũng KHÔNG nạp lại functions.sh
+    _a="$(wptt_get_author_name "status")"
+    _t="$(wptt_get_app_title "status" "WPTANGTOC OLS")"
+    _ts="$(wptt_format_backup_timestamp "demo.vn" "incremental")"
+    printf "OK:%s:%s:%s\n" "$_t" "$_a" "$_ts"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$count_file"
+  wptt_assert_status 0
+  wptt_assert_output_contains "OK:WPTANGTOC OLS:Gia Tuấn:"
+
+  local loads=""
+  IFS= read -r loads <"$count_file"
+  [[ "$loads" == "1" ]]
+}
+
+@test "Hooks 21. [Deprecated API] wptt_hook_action_deprecated & wptt_hook_filter_deprecated im lặng khi trống và cảnh báo WARN khi có callback" {
+  local err_empty="$TEST_TMP/dep_empty.err"
+  local err_used="$TEST_TMP/dep_used.err"
+
+  # Ca 1: Có functions.sh nhưng KHÔNG ai đăng ký tên hook/filter cũ -> không in WARN, filter giữ nguyên stdin
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+other_cb() { :; }
+add_action "after_add_website" "other_cb" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    {
+      export WPTT_HOOK_ALLOW_NONROOT=1
+      export WPTT_HOOK_DIR="$1"
+      export WPTT_HOOK_CACHE_DIR="$2"
+      . "$3"
+      wptt_hook_action_deprecated "legacy_before_ssl" "9.0.0" "before_ssl_issue" "demo.vn"
+      out="$(printf "untouched-body\n" | wptt_hook_filter_deprecated "legacy_vhost_filter" "9.0.0" "vhost_conf_content" "demo.vn")"
+      printf "OUT=%s\n" "$out"
+    } 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_empty"
+  wptt_assert_status 0
+  wptt_assert_output_contains "OUT=untouched-body"
+  [[ -f "$err_empty" && ! -s "$err_empty" ]]
+
+  # Ca 2: Có callback đăng ký tên cũ -> chạy đúng callback + ghi cảnh báo WARN chứa tên cũ, phiên bản và tên thay thế
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+old_act_cb() { printf 'OLD_ACT_RAN:%s\n' "$1"; }
+old_flt_cb() { cat; printf 'OLD_FLT_APPENDED:%s\n' "$1"; }
+add_action "legacy_before_ssl" "old_act_cb" 10
+add_filter "legacy_vhost_filter" "old_flt_cb" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    {
+      export WPTT_HOOK_ALLOW_NONROOT=1
+      export WPTT_HOOK_DIR="$1"
+      export WPTT_HOOK_CACHE_DIR="$2"
+      . "$3"
+      wptt_hook_action_deprecated "legacy_before_ssl" "9.0.0" "before_ssl_issue" "demo.vn"
+      out="$(printf "base-body\n" | wptt_hook_filter_deprecated "legacy_vhost_filter" "9.0.0" "vhost_conf_content" "demo.vn")"
+      printf "OUT=%s\n" "$out"
+    } 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_used"
+  wptt_assert_status 0
+  wptt_assert_output_contains "OLD_ACT_RAN:demo.vn"
+  wptt_assert_output_contains "base-body"
+  wptt_assert_output_contains "OLD_FLT_APPENDED:demo.vn"
+
+  local dep_err=""
+  dep_err="$(cat -- "$err_used")"
+  [[ "$dep_err" == *"legacy_before_ssl"* && "$dep_err" == *"9.0.0"* && "$dep_err" == *"before_ssl_issue"* ]]
+  [[ "$dep_err" == *"legacy_vhost_filter"* && "$dep_err" == *"vhost_conf_content"* ]]
+}

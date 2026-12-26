@@ -453,10 +453,16 @@ wptt_smart_reload_lsws() {
   # ========================================================
   (
     local _wptt_fd_path="" _wptt_fd=""
+    local -a _wptt_fds_to_close=()
     for _wptt_fd_path in /proc/self/fd/*; do
       _wptt_fd="${_wptt_fd_path##*/}"
       if [[ "$_wptt_fd" =~ ^[0-9]+$ ]] && ((_wptt_fd > 2 && _wptt_fd != 9)); then
-        exec {_wptt_fd}>&- 2>/dev/null || true
+        _wptt_fds_to_close+=("$_wptt_fd")
+      fi
+    done
+    for _wptt_fd in "${_wptt_fds_to_close[@]+"${_wptt_fds_to_close[@]}"}"; do
+      if [[ -e "/proc/self/fd/${_wptt_fd}" ]]; then
+        exec {_wptt_fd}>&- || true
       fi
     done
     flock -n 9 || exit 0
@@ -519,7 +525,6 @@ wptt_smart_reload_lsws() {
       fi
       # Dự phòng khi vhost mặc định chặn IP (drop 444/000): kiểm tra kết nối TCP tới cổng 80 hoặc 443
       if (exec 3<>/dev/tcp/127.0.0.1/80) 2>/dev/null || (exec 3<>/dev/tcp/127.0.0.1/443) 2>/dev/null; then
-        exec 3>&- 2>/dev/null || true
         return 0
       fi
       return 1
@@ -1204,8 +1209,9 @@ wptt_quay_ve_menu() {
       read -rp "$prompt_str" _ || true
     fi
 
-    # 5. Khôi phục terminal echo (tránh bị tắt echo khi không dùng nhánh "enter") và dọn trap trước khi exec
+    # 5. Khôi phục terminal echo, tự chữa lành FD 2 nếu bị hỏng và dọn trap trước khi exec
     if [[ -t 0 ]]; then stty echo 2>/dev/null; fi
+    if [[ -t 0 && -t 1 && ! -t 2 ]]; then exec 2>&1; fi
     trap - EXIT INT TERM HUP ERR
 
     exec "$target_menu" 1
@@ -2216,6 +2222,106 @@ wptt_calc_ols_tuning() {
   WPTT_TOTAL_IN_MEM="$total_in_mem"
   WPTT_MAX_MMAP_FILE="$max_mmap_file"
   WPTT_TOTAL_MMAP="$total_mmap"
+
+  # Custom Hook Filter: ols_tuning_params (Fast-Path O(1) khi không có /etc/wptt-hook.d)
+  if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+    && _wptt_hooks_ensure_loaded; then
+    _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+    if declare -F wptt_has_filter >/dev/null 2>&1 && wptt_has_filter "ols_tuning_params"; then
+      local _ols_filtered="" _ols_line="" _ok="" _ov="" _recalc_children=0
+      _ols_filtered="$(
+        printf '%s\n' \
+          "WPTT_HTTPD_WORKERS=${WPTT_HTTPD_WORKERS}" \
+          "WPTT_LSPHP_MAX_CONNS=${WPTT_LSPHP_MAX_CONNS}" \
+          "WPTT_LSPHP_CHILDREN=${WPTT_LSPHP_CHILDREN}" \
+          "WPTT_SRV_LSPHP_MAX_CONNS=${WPTT_SRV_LSPHP_MAX_CONNS}" \
+          "WPTT_SRV_LSPHP_CHILDREN=${WPTT_SRV_LSPHP_CHILDREN}" \
+          "WPTT_LSAPI_AVOID_FORK=${WPTT_LSAPI_AVOID_FORK}" \
+          "WPTT_LSPHP_MAX_REQS=${WPTT_LSPHP_MAX_REQS}" \
+          "WPTT_EXT_MAX_IDLE=${WPTT_EXT_MAX_IDLE}" \
+          "WPTT_PGRP_MAX_IDLE=${WPTT_PGRP_MAX_IDLE}" \
+          "WPTT_NEED_IDLE_MODE=${WPTT_NEED_IDLE_MODE}" \
+          "WPTT_KA_TIMEOUT=${WPTT_KA_TIMEOUT}" \
+          "WPTT_KA_REQS=${WPTT_KA_REQS}" \
+          "WPTT_MAX_CONN=${WPTT_MAX_CONN}" \
+          "WPTT_MAX_SSL_CONN=${WPTT_MAX_SSL_CONN}" \
+          "WPTT_LSPHP_MEM_LIMIT=${WPTT_LSPHP_MEM_LIMIT}" \
+          "WPTT_LSPHP_BACKLOG=${WPTT_LSPHP_BACKLOG}" \
+          "WPTT_IN_MEM_BUF=${WPTT_IN_MEM_BUF}" \
+          "WPTT_MAX_CACHED_FILE=${WPTT_MAX_CACHED_FILE}" \
+          "WPTT_TOTAL_IN_MEM=${WPTT_TOTAL_IN_MEM}" \
+          "WPTT_MAX_MMAP_FILE=${WPTT_MAX_MMAP_FILE}" \
+          "WPTT_TOTAL_MMAP=${WPTT_TOTAL_MMAP}" \
+          | wptt_hook_filter "ols_tuning_params" "$ram_mb" "$cpu_threads" "$active_webs"
+      )"
+      while IFS= read -r _ols_line; do
+        [[ "$_ols_line" == *=* ]] || continue
+        _ok="${_ols_line%%=*}"
+        _ov="${_ols_line#*=}"
+        case "$_ok" in
+          WPTT_HTTPD_WORKERS)
+            if [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && ((_ov >= 1 && _ov <= 16)); then
+              [[ "$_ov" != "$WPTT_HTTPD_WORKERS" ]] && _recalc_children=1
+              WPTT_HTTPD_WORKERS="$_ov"
+            fi
+            ;;
+          WPTT_LSPHP_MAX_CONNS)
+            if [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && ((_ov >= 1 && _ov <= 256)); then
+              [[ "$_ov" != "$WPTT_LSPHP_MAX_CONNS" ]] && _recalc_children=1
+              WPTT_LSPHP_MAX_CONNS="$_ov"
+            fi
+            ;;
+          WPTT_SRV_LSPHP_MAX_CONNS)
+            if [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && ((_ov >= 1 && _ov <= 256)); then
+              [[ "$_ov" != "$WPTT_SRV_LSPHP_MAX_CONNS" ]] && _recalc_children=1
+              WPTT_SRV_LSPHP_MAX_CONNS="$_ov"
+            fi
+            ;;
+          WPTT_LSPHP_CHILDREN)
+            [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && ((_ov <= 2048)) && WPTT_LSPHP_CHILDREN="$_ov"
+            ;;
+          WPTT_SRV_LSPHP_CHILDREN)
+            [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && ((_ov <= 2048)) && WPTT_SRV_LSPHP_CHILDREN="$_ov"
+            ;;
+          WPTT_LSAPI_AVOID_FORK)
+            [[ "$_ov" =~ ^(0|1|[1-9][0-9]*[KMGT]?)$ ]] && WPTT_LSAPI_AVOID_FORK="$_ov"
+            ;;
+          WPTT_LSPHP_MAX_REQS)
+            [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && WPTT_LSPHP_MAX_REQS="$_ov"
+            ;;
+          WPTT_EXT_MAX_IDLE)
+            [[ "$_ov" =~ ^[0-9]+$ ]] && WPTT_EXT_MAX_IDLE="$_ov"
+            ;;
+          WPTT_PGRP_MAX_IDLE)
+            [[ -z "$_ov" || "$_ov" =~ ^[0-9]+$ ]] && WPTT_PGRP_MAX_IDLE="$_ov"
+            ;;
+          WPTT_NEED_IDLE_MODE)
+            [[ "$_ov" == "0" || "$_ov" == "1" ]] && WPTT_NEED_IDLE_MODE="$_ov"
+            ;;
+          WPTT_KA_TIMEOUT | WPTT_KA_REQS | WPTT_MAX_CONN | WPTT_MAX_SSL_CONN)
+            if [[ "$_ov" =~ ^[1-9][0-9]*$ ]]; then
+              printf -v "$_ok" '%s' "$_ov"
+            fi
+            ;;
+          WPTT_LSPHP_BACKLOG)
+            [[ "$_ov" =~ ^[1-9][0-9]*$ ]] && ((_ov >= 1 && _ov <= 100)) && WPTT_LSPHP_BACKLOG="$_ov"
+            ;;
+          WPTT_MAX_CACHED_FILE)
+            [[ "$_ov" =~ ^[0-9]+$ ]] && ((_ov >= 0 && _ov <= 16384)) && WPTT_MAX_CACHED_FILE="$_ov"
+            ;;
+          WPTT_LSPHP_MEM_LIMIT | WPTT_IN_MEM_BUF | WPTT_TOTAL_IN_MEM | WPTT_MAX_MMAP_FILE | WPTT_TOTAL_MMAP)
+            if [[ "$_ov" =~ ^[1-9][0-9]*[KMG]$ ]]; then
+              printf -v "$_ok" '%s' "$_ov"
+            fi
+            ;;
+        esac
+      done <<<"$_ols_filtered"
+      if ((_recalc_children == 1)); then
+        WPTT_LSPHP_CHILDREN=$((WPTT_HTTPD_WORKERS * WPTT_LSPHP_MAX_CONNS))
+        WPTT_SRV_LSPHP_CHILDREN=$((WPTT_HTTPD_WORKERS * WPTT_SRV_LSPHP_MAX_CONNS))
+      fi
+    fi
+  fi
   return 0
 }
 
@@ -2343,6 +2449,64 @@ wptt_calc_php_ini_tuning() {
   WPTT_OPCACHE_REVAL="$op_reval"
   WPTT_REALPATH_SIZE="$rp_size"
   WPTT_REALPATH_TTL="$rp_ttl"
+
+  # Custom Hook Filter: php_ini_tuning_params (Fast-Path O(1) khi không có /etc/wptt-hook.d; 0 trap)
+  if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+    && _wptt_hooks_ensure_loaded; then
+    _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+    if declare -F wptt_has_filter >/dev/null 2>&1 && wptt_has_filter "php_ini_tuning_params"; then
+      local _php_filtered="" _php_line="" _pk="" _pv=""
+      local _orig_op_mem="$WPTT_OPCACHE_MEM" _orig_op_str="$WPTT_OPCACHE_STRINGS"
+      _php_filtered="$(
+        printf '%s\n' \
+          "WPTT_PHP_MEM_LIMIT=${WPTT_PHP_MEM_LIMIT}" \
+          "WPTT_PHP_MAX_INPUT_VARS=${WPTT_PHP_MAX_INPUT_VARS}" \
+          "WPTT_OPCACHE_MEM=${WPTT_OPCACHE_MEM}" \
+          "WPTT_OPCACHE_STRINGS=${WPTT_OPCACHE_STRINGS}" \
+          "WPTT_OPCACHE_FILES=${WPTT_OPCACHE_FILES}" \
+          "WPTT_OPCACHE_REVAL=${WPTT_OPCACHE_REVAL}" \
+          "WPTT_REALPATH_SIZE=${WPTT_REALPATH_SIZE}" \
+          "WPTT_REALPATH_TTL=${WPTT_REALPATH_TTL}" \
+          | wptt_hook_filter "php_ini_tuning_params" "$ram_mb" "$webs"
+      )"
+      while IFS= read -r _php_line; do
+        [[ "$_php_line" == *=* ]] || continue
+        _pk="${_php_line%%=*}"
+        _pv="${_php_line#*=}"
+        case "$_pk" in
+          WPTT_PHP_MEM_LIMIT)
+            [[ "$_pv" =~ ^(-1|[1-9][0-9]*[KMG])$ ]] && WPTT_PHP_MEM_LIMIT="$_pv"
+            ;;
+          WPTT_PHP_MAX_INPUT_VARS)
+            [[ "$_pv" =~ ^[1-9][0-9]*$ ]] && ((_pv >= 1000 && _pv <= 100000)) && WPTT_PHP_MAX_INPUT_VARS="$_pv"
+            ;;
+          WPTT_OPCACHE_MEM)
+            [[ "$_pv" =~ ^[1-9][0-9]*$ ]] && ((_pv >= 16 && _pv <= 4096)) && WPTT_OPCACHE_MEM="$_pv"
+            ;;
+          WPTT_OPCACHE_STRINGS)
+            [[ "$_pv" =~ ^[1-9][0-9]*$ ]] && ((_pv >= 4 && _pv <= 512)) && WPTT_OPCACHE_STRINGS="$_pv"
+            ;;
+          WPTT_OPCACHE_FILES)
+            [[ "$_pv" =~ ^[1-9][0-9]*$ ]] && ((_pv >= 2000 && _pv <= 1000000)) && WPTT_OPCACHE_FILES="$_pv"
+            ;;
+          WPTT_OPCACHE_REVAL)
+            [[ "$_pv" =~ ^[0-9]+$ ]] && ((_pv >= 0 && _pv <= 86400)) && WPTT_OPCACHE_REVAL="$_pv"
+            ;;
+          WPTT_REALPATH_SIZE)
+            [[ "$_pv" =~ ^[1-9][0-9]*[KMG]$ ]] && WPTT_REALPATH_SIZE="$_pv"
+            ;;
+          WPTT_REALPATH_TTL)
+            [[ "$_pv" =~ ^[0-9]+$ ]] && ((_pv >= 0 && _pv <= 86400)) && WPTT_REALPATH_TTL="$_pv"
+            ;;
+        esac
+      done <<<"$_php_filtered"
+      # Bảo toàn bất biến an toàn Zend OPcache: interned_strings_buffer luôn < opcache.memory_consumption
+      if ((WPTT_OPCACHE_STRINGS >= WPTT_OPCACHE_MEM)); then
+        WPTT_OPCACHE_MEM="$_orig_op_mem"
+        WPTT_OPCACHE_STRINGS="$_orig_op_str"
+      fi
+    fi
+  fi
   return 0
 }
 
@@ -2835,10 +2999,16 @@ wptt_purge_ols_cache_dir() {
     wptt_ensure_ols_cache_dir "$cache_dir" || true
     (
       local _fd_path="" _fd=""
+      local -a _fds_to_close=()
       for _fd_path in /proc/self/fd/*; do
         _fd="${_fd_path##*/}"
         if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-          exec {_fd}>&- 2>/dev/null || true
+          _fds_to_close+=("$_fd")
+        fi
+      done
+      for _fd in "${_fds_to_close[@]+"${_fds_to_close[@]}"}"; do
+        if [[ -e "/proc/self/fd/${_fd}" ]]; then
+          exec {_fd}>&- || true
         fi
       done
       exec </dev/null >/dev/null 2>&1
@@ -3045,5 +3215,246 @@ EOF_MINIMAL
     return 1
   fi
   WPTT_OLS_ACCESSLOG_OFF_MODE="minimal"
+  return 0
+}
+
+# ==============================================================================
+# HỆ THỐNG CUSTOM HOOK & FILTER (/etc/wptt-hook.d) — LAZY-LOAD & FAST-PATH O(1)
+# Khi WPTT_NO_HOOKS=1 hoặc chưa tồn tại thư mục hook -> thoát tức thì (0 subshell)
+# ==============================================================================
+_wptt_hooks_ensure_loaded() {
+  [[ "${WPTT_NO_HOOKS:-0}" == "1" ]] && return 1
+  [[ -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] || return 1
+  if [[ "${_WPTT_HOOKS_LIB_LOADED:-0}" == "1" ]]; then
+    return 0
+  fi
+  local _src="${BASH_SOURCE[0]}"
+  local _base="."
+  [[ "$_src" == */* ]] && _base="${_src%/*}"
+  local _lib="${_base}/lib/wptt-hooks"
+  [[ -r "$_lib" ]] || _lib="/etc/wptt/lib/wptt-hooks"
+  [[ -r "$_lib" ]] || return 1
+  # shellcheck source=/dev/null
+  . "$_lib" || return 1
+  return 0
+}
+
+wptt_hooks_preload_once() {
+  [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] && return 1
+  _wptt_hooks_ensure_loaded || return 1
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  return 0
+}
+
+wptt_hook_action() {
+  [[ "${WPTT_NO_HOOKS:-0}" == "1" ]] && return 0
+  [[ -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] || return 0
+  _wptt_hooks_ensure_loaded || return 0
+  _wptt_hooks_do_action "$@"
+}
+
+wptt_hook_filter() {
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" ]] || [[ ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    cat
+    return 0
+  fi
+  if ! _wptt_hooks_ensure_loaded; then
+    cat
+    return 0
+  fi
+  _wptt_hooks_apply_filters "$@"
+}
+
+wptt_hook_action_deprecated() {
+  [[ "${WPTT_NO_HOOKS:-0}" == "1" ]] && return 0
+  [[ -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] || return 0
+  _wptt_hooks_ensure_loaded || return 0
+  _wptt_hooks_do_action_deprecated "$@"
+}
+
+wptt_hook_filter_deprecated() {
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" ]] || [[ ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    cat
+    return 0
+  fi
+  if ! _wptt_hooks_ensure_loaded; then
+    cat
+    return 0
+  fi
+  _wptt_hooks_apply_filters_deprecated "$@"
+}
+
+# Tạo chuỗi timestamp đặt tên file backup (hỗ trợ filter WordPress-style: backup_timestamp)
+# Mặc định: HHgio_DD_MM_YYYY. Người dùng có thể đổi sang ISO 8601 (vd: _2026-12-26_15-30-00).
+# Ràng buộc an toàn tên file: chỉ [a-zA-Z0-9_-], dài 1..64 (cấm dấu chấm, dấu /, khoảng trắng).
+wptt_format_backup_timestamp() {
+  local domain="${1:-}"
+  local mode="${2:-full}"
+  local default_ts=""
+  default_ts="$(date +%Hgio_%d_%m_%Y)"
+
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    printf '%s' "$default_ts"
+    return 0
+  fi
+  if ! _wptt_hooks_ensure_loaded; then
+    printf '%s' "$default_ts"
+    return 0
+  fi
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "backup_timestamp"; then
+    printf '%s' "$default_ts"
+    return 0
+  fi
+
+  local filtered="" custom_ts=""
+  filtered="$(
+    printf '%s\n' "$default_ts" \
+      | WPTT_HOOK_DOMAIN="$domain" wptt_hook_filter "backup_timestamp" "$domain" "$mode"
+  )"
+  IFS= read -r custom_ts <<<"$filtered"
+  custom_ts="${custom_ts//$'\r'/}"
+
+  if [[ -n "$custom_ts" && "${#custom_ts}" -le 64 && "$custom_ts" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    printf '%s' "$custom_ts"
+    return 0
+  fi
+
+  if [[ -n "$custom_ts" && "$custom_ts" != "$default_ts" ]]; then
+    declare -F wptt_logs >/dev/null 2>&1 \
+      && wptt_logs "WARN" "[hooks] Filter backup_timestamp trả giá trị không hợp lệ ('${custom_ts}') -> dùng mặc định ${default_ts}" 2>/dev/null || true
+  fi
+  printf '%s' "$default_ts"
+  return 0
+}
+
+# Lấy tên tác giả hiển thị trên giao diện/thông báo (hỗ trợ filter WordPress-style: author_name)
+# Mặc định: "Gia Tuấn". Người dùng/Agency có thể tùy biến (white-label) qua add_filter "author_name".
+# Tự lọc mã điều khiển/ANSI và giới hạn độ dài <=52 ký tự để không làm vỡ khung giao diện 78 cột.
+wptt_get_author_name() {
+  local context="${1:-ui}"
+  local default_author="Gia Tuấn"
+
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    printf '%s' "$default_author"
+    return 0
+  fi
+  if ! _wptt_hooks_ensure_loaded; then
+    printf '%s' "$default_author"
+    return 0
+  fi
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "author_name"; then
+    printf '%s' "$default_author"
+    return 0
+  fi
+
+  local filtered="" custom_author=""
+  filtered="$(
+    printf '%s\n' "$default_author" \
+      | wptt_hook_filter "author_name" "$context"
+  )"
+  IFS= read -r custom_author <<<"$filtered"
+  custom_author="${custom_author//$'\r'/}"
+  custom_author="$(printf '%s' "$custom_author" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g; s/[[:cntrl:]]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+
+  if [[ -n "$custom_author" && "${#custom_author}" -le 52 ]]; then
+    printf '%s' "$custom_author"
+    return 0
+  fi
+
+  if [[ -n "$custom_author" && "$custom_author" != "$default_author" ]]; then
+    declare -F wptt_logs >/dev/null 2>&1 \
+      && wptt_logs "WARN" "[hooks] Filter author_name trả giá trị không hợp lệ (rỗng hoặc >52 ký tự) -> dùng mặc định ${default_author}" 2>/dev/null || true
+  fi
+  printf '%s' "$default_author"
+  return 0
+}
+
+# Lấy tên thương hiệu phần mềm hiển thị (hỗ trợ filter WordPress-style: app_title)
+# Mặc định: "WPTANGTOC OLS" (hoặc $2). Giới hạn <=40 ký tự, tự lọc ANSI/ký tự điều khiển.
+wptt_get_app_title() {
+  local context="${1:-ui}"
+  local default_title="${2:-WPTANGTOC OLS}"
+
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    printf '%s' "$default_title"
+    return 0
+  fi
+  if ! _wptt_hooks_ensure_loaded; then
+    printf '%s' "$default_title"
+    return 0
+  fi
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "app_title"; then
+    printf '%s' "$default_title"
+    return 0
+  fi
+
+  local filtered="" custom_title=""
+  filtered="$(
+    printf '%s\n' "$default_title" \
+      | wptt_hook_filter "app_title" "$context"
+  )"
+  IFS= read -r custom_title <<<"$filtered"
+  custom_title="${custom_title//$'\r'/}"
+  custom_title="$(printf '%s' "$custom_title" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g; s/[[:cntrl:]]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+
+  if [[ -n "$custom_title" && "${#custom_title}" -le 40 ]]; then
+    printf '%s' "$custom_title"
+    return 0
+  fi
+
+  if [[ -n "$custom_title" && "$custom_title" != "$default_title" ]]; then
+    declare -F wptt_logs >/dev/null 2>&1 \
+      && wptt_logs "WARN" "[hooks] Filter app_title trả giá trị không hợp lệ (rỗng hoặc >40 ký tự) -> dùng mặc định ${default_title}" 2>/dev/null || true
+  fi
+  printf '%s' "$default_title"
+  return 0
+}
+
+# Lấy danh sách mẫu loại trừ khi sao lưu mã nguồn (hỗ trợ filter WordPress-style: backup_exclude_patterns)
+# Mỗi dòng là 1 đường dẫn/mẫu tương đối (không bắt đầu bằng / hoặc -, không chứa .. hay ký tự điều khiển).
+wptt_get_backup_excludes() {
+  local domain="${1:-}"
+  local fmt="${2:-zip}"
+  local default_excludes=""
+  default_excludes=$'wp-content/ai1wm-backups\nwp-content/cache\nwp-content/updraft\nerror_log\nwp-content/debug.log\nwp-content/uploads/backupbuddy_backups\nwp-content/backups-dup-pro\nwp-content/backups-dup-lite'
+
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    printf '%s\n' "$default_excludes"
+    return 0
+  fi
+  if ! _wptt_hooks_ensure_loaded; then
+    printf '%s\n' "$default_excludes"
+    return 0
+  fi
+  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
+  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "backup_exclude_patterns"; then
+    printf '%s\n' "$default_excludes"
+    return 0
+  fi
+
+  local filtered="" line=""
+  filtered="$(
+    printf '%s\n' "$default_excludes" \
+      | WPTT_HOOK_DOMAIN="$domain" wptt_hook_filter --allow-empty "backup_exclude_patterns" "$domain" "$fmt"
+  )"
+
+  while IFS= read -r line; do
+    line="${line//$'\r'/}"
+    line="${line#./}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    line="${line%/}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    # Chặn đường dẫn tuyệt đối, option injection (-...), path traversal (..), ký tự điều khiển
+    if [[ "$line" == /* || "$line" == -* || "$line" == *".."* || "$line" == *$'\n'* || "$line" == *$'\t'* ]]; then
+      declare -F wptt_logs >/dev/null 2>&1 \
+        && wptt_logs "WARN" "[hooks] Bỏ qua mẫu backup_exclude_patterns không an toàn: '${line}'" 2>/dev/null || true
+      continue
+    fi
+    printf '%s\n' "$line"
+  done <<<"$filtered"
   return 0
 }

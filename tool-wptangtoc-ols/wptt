@@ -2320,6 +2320,566 @@ function ssl-tra-phi-config() {
   fi
   bash /etc/wptt/ssl/wptt-config-ssl-tra-phi "$target_domain"
 }
+
+_wptt_hooks_cli_load_lib() {
+  local cli_dir="."
+  [[ "${BASH_SOURCE[0]}" == */* ]] && cli_dir="${BASH_SOURCE[0]%/*}"
+  local lib_path="${cli_dir}/lib/wptt-hooks"
+  [[ -r "$lib_path" ]] || lib_path="/etc/wptt/lib/wptt-hooks"
+  if [[ ! -r "$lib_path" ]]; then
+    printf '%bLỗi: Không tìm thấy thư viện hook (%s).%b\n' "${C_RED:-}" "$lib_path" "${C_RESET:-}" >&2
+    return 1
+  fi
+  # shellcheck source=/dev/null
+  . "$lib_path"
+}
+
+_wptt_hooks_cli_normalize_name() {
+  local raw="${1:-}"
+  raw="${raw%.off}"
+  raw="${raw%.disabled}"
+  raw="${raw%.sh}"
+  if [[ -z "$raw" || "$raw" == .* || "$raw" == -* || "$raw" == *"/"* || "$raw" == *".."* || ! "$raw" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    return 1
+  fi
+  printf '%s' "$raw"
+}
+
+_wptt_hooks_cli_write_readme() {
+  local readme_file="$1"
+  (
+    umask 077
+    cat >"$readme_file" <<'EOF_HOOK_README'
+================================================================================
+  WPTangToc OLS - Custom Hook & Filter Quick Reference (/etc/wptt-hook.d)
+================================================================================
+Thư mục này nằm hoàn toàn bên ngoài /etc/wptt/ nên KHÔNG BAO GIỜ bị mất code
+khi bạn chạy `wptt update`, chuyển nhánh hay `rollback`.
+
+1. QUY TẮC NẠP FILE
+   - functions.sh      : Luôn nạp ĐẦU TIÊN (giống functions.php của WordPress).
+   - 10-ten-file.sh    : Tự động nạp theo thứ tự bảng chữ cái (giống mu-plugins).
+   - *.sh.off          : Đổi đuôi sang .off để tắt tạm mà không cần xóa code.
+   - Yêu cầu bảo mật   : File thường (không symlink), chủ sở hữu root:root,
+                         quyền 600 (cấm quyền ghi group/other), qua `bash -n`.
+
+2. API CHUẨN WORDPRESS (có sẵn khi nạp snippet)
+   - add_action <hook> <ten_ham> [priority=10]
+   - remove_action <hook> <ten_ham> [priority]
+   - has_action <hook> [ten_ham]   |   doing_action [hook]
+   - add_filter <filter> <ten_ham> [priority=10]
+   - remove_filter <filter> <ten_ham> [priority]
+   - has_filter <filter> [ten_ham]
+   - Helper 1 dòng: __return_true | __return_false | __return_zero | __return_empty_string
+   - Hủy thao tác (Veto): Trong hook `before_*`, trả `return 42` để chủ động hủy.
+   - Chuẩn Filter: Nhận dữ liệu qua `stdin`, xuất kết quả qua `stdout` (stderr tách riêng).
+
+3. DANH SÁCH 27 HOOK & FILTER CHÍNH THỨC
+   [Website & VHost]
+   - before_add_website      (Action, Veto 42) : $1=domain $2=user
+   - vhost_conf_content      (Filter stdin->out): $1=domain $2=user $3=vhost_conf_path
+   - default_index_php       (Filter stdin->out): $1=domain $2=user $3=docroot
+   - after_add_website       (Action)          : $1=domain $2=user $3=docroot
+   - before_delete_website   (Action, Veto 42) : $1=domain $2=user
+   - after_delete_website    (Action)          : $1=domain $2=trash_enabled(0|1)
+
+   [WordPress & Clone]
+   - before_install_wordpress(Action, Veto 42) : $1=domain $2=user $3=has_existing(0|1)
+   - wp_config_extra         (Filter stdin->out): $1=domain $2=user $3=docroot
+   - wp_robots_txt           (Filter stdin->out): $1=domain $2=docroot
+   - after_install_wordpress (Action)          : $1=domain $2=user $3=docroot $4=url
+   - after_clone_website     (Action)          : $1=source_domain $2=target_domain $3=target_docroot
+
+   [SSL & Bảo mật]
+   - after_ssl_issue         (Action)          : $1=domain $2=provider(letsencrypt|zerossl|gts|paid) $3=cert_dir
+   - after_ssl_renew         (Action)          : $1=domain $2=cert_dir
+   - after_malware_scan      (Action)          : $1=domain $2=hits_count $3=scan_path
+
+   [Backup & Restore]
+   - backup_timestamp        (Filter stdin->out): $1=domain $2=mode(full|incremental)
+   - backup_exclude_patterns (Filter stdin->out): $1=domain $2=format(zstd|gzip|zip)
+   - before_backup           (Action, Veto 42) : $1=domain $2=backup_dir
+   - after_backup            (Action)          : $1=domain $2=src_archive $3=db_archive
+   - before_restore          (Action, Veto 42) : $1=domain $2=src_archive $3=db_archive
+   - after_restore           (Action)          : $1=domain $2=src_archive $3=db_archive
+
+   [Cache, PHP, Giao diện & Tuning]
+   - after_purge_cache       (Action)          : $1=domain $2=docroot
+   - after_change_php        (Action)          : $1=domain $2=new_php_ver $3=old_php_ver
+   - app_title               (Filter stdin->out): $1=context(menu|header|status|update_check|telegram|init)
+   - author_name             (Filter stdin->out): $1=context(menu|header|status|update_check|telegram|init|lscache)
+   - after_wptt_update       (Action)          : $1=new_version $2=old_version $3=branch
+   - ols_tuning_params       (Filter KEY=VAL)  : $1=ram_mb $2=cpu_threads $3=active_webs
+   - php_ini_tuning_params   (Filter KEY=VAL)  : $1=ram_mb $2=active_webs
+
+   Biến ngữ cảnh luôn có sẵn: WPTT_HOOK_API_VERSION=1, WPTT_HOOK_NAME,
+   WPTT_HOOK_DOMAIN, WPTT_HOOK_USER, WPTT_HOOK_PHP_VER, WPTT_HOOK_DOCROOT.
+
+4. LỆNH QUẢN TRỊ NHANH & SAFE MODE
+   - wptt hooks init / list / check / edit [tên] / new <tên>
+   - wptt hooks enable <tên> / disable <tên> / test <tên_hook> [args...]
+   - Chế độ An toàn (bỏ qua mọi hook tạm thời): WPTT_NO_HOOKS=1 <lệnh>
+   - Tài liệu đầy đủ: docs/HOOKS.md
+================================================================================
+EOF_HOOK_README
+  )
+  /bin/chmod 600 -- "$readme_file"
+  [[ "$(id -u)" == "0" ]] && /bin/chown root:root -- "$readme_file" 2>/dev/null || true
+}
+
+_wptt_hooks_cli_pick_editor() {
+  local ed="${VISUAL:-${EDITOR:-}}"
+  if [[ -n "$ed" ]] && command -v "$ed" >/dev/null 2>&1; then
+    printf '%s' "$ed"
+    return 0
+  fi
+  for ed in nano vim vi; do
+    if command -v "$ed" >/dev/null 2>&1; then
+      printf '%s' "$ed"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# @cmd: hooks
+# @group: system
+# @usage: <init|edit|new|list|enable|disable|check|test> [tham-số...]
+# @desc: Quản lý hệ thống Custom Hook & Filter chuẩn WordPress tại /etc/wptt-hook.d
+# @opts:
+#   init                    Khởi tạo /etc/wptt-hook.d (700), functions.sh (600) và README.txt
+#   edit [tên]              Mở trình soạn thảo (mặc định functions.sh) và tự kiểm tra bash -n
+#   new <tên>               Tạo snippet mới <tên>.sh (mode 600) có khung mẫu rồi mở sửa
+#   list                    Liệt kê file đang Bật/Tắt và bảng hook/filter đã đăng ký
+#   enable <tên>            Bật snippet đang tắt (<tên>.sh.off -> <tên>.sh)
+#   disable <tên>           Tắt tạm snippet (<tên>.sh -> <tên>.sh.off)
+#   check                   Kiểm tra quyền, owner root:root, symlink và cú pháp bash -n
+#   test <tên_hook> [args]  Chạy thử (dry-run) 1 hook/filter ngay trên terminal để debug
+# @example: wptt hooks init
+# @example: wptt hooks list
+# @example: wptt hooks check
+# @example: wptt hooks test after_add_website demo.com demo_user /usr/local/lsws/demo.com/html
+function hooks() {
+  local subcmd="${1:-}"
+  shift || true
+
+  if [[ -z "$subcmd" ]]; then
+    _wptt_auto_help "cmd" "hooks"
+    return 0
+  fi
+
+  local hook_dir="${WPTT_HOOK_DIR:-/etc/wptt-hook.d}"
+
+  case "$subcmd" in
+    init)
+      if [[ -L "$hook_dir" ]]; then
+        printf '%bLỗi bảo mật: %s là symlink, từ chối khởi tạo!%b\n' "${C_RED:-}" "$hook_dir" "${C_RESET:-}" >&2
+        return 1
+      fi
+      (umask 077 && /bin/mkdir -p -- "$hook_dir")
+      /bin/chmod 700 -- "$hook_dir"
+      [[ "$(id -u)" == "0" ]] && /bin/chown root:root -- "$hook_dir" 2>/dev/null || true
+
+      local fn_file="${hook_dir}/functions.sh"
+      if [[ ! -e "$fn_file" && ! -L "$fn_file" ]]; then
+        (
+          umask 077
+          cat >"$fn_file" <<'EOF_HOOK_FUNCTIONS'
+#!/bin/bash
+# ==============================================================================
+# WPTangToc OLS - functions.sh (Tự động nạp ĐẦU TIÊN từ /etc/wptt-hook.d/)
+# ==============================================================================
+# Bỏ dấu '#' ở các ví dụ bên dưới hoặc viết hàm tùy biến của riêng bạn.
+# Kiểm tra cú pháp: wptt hooks check  |  Chạy thử: wptt hooks test <tên_hook>
+# ==============================================================================
+
+# --- Ví dụ 1: Bảo vệ domain VIP không cho xóa nhầm (Veto 42) ---
+# my_protect_vip_domain() {
+#   local domain="$1"
+#   if [[ "$domain" == "vip-client.com" ]]; then
+#     echo "CHẶN XÓA: $domain nằm trong danh sách bảo vệ VIP!" >&2
+#     return 42
+#   fi
+# }
+# add_action "before_delete_website" "my_protect_vip_domain" 5
+
+# --- Ví dụ 2: Tự chèn Security Headers vào vhost.conf chuẩn OLS (không tạo trùng block context /) ---
+# my_vhost_security_header() {
+#   awk '
+#     /^[[:space:]]*extraHeaders[[:space:]]+<<<END_extraHeaders/ {
+#       print
+#       print "    X-Frame-Options SAMEORIGIN"
+#       print "    X-Content-Type-Options nosniff"
+#       injected = 1
+#       next
+#     }
+#     { print }
+#     END {
+#       if (!injected) {
+#         print ""
+#         print "# Custom Security Headers (/etc/wptt-hook.d/functions.sh)"
+#         print "context /custom-headers/ {"
+#         print "  allowBrowse             1"
+#         print "  extraHeaders            <<<END_extraHeaders"
+#         print "    X-Frame-Options SAMEORIGIN"
+#         print "    X-Content-Type-Options nosniff"
+#         print "  END_extraHeaders"
+#         print "}"
+#       }
+#     }
+#   '
+# }
+# add_filter "vhost_conf_content" "my_vhost_security_header" 10
+
+# --- Ví dụ 3: Ghi nhật ký hoặc gọi Webhook sau khi cài đặt WordPress xong ---
+# my_after_wp_install() {
+#   local domain="$1" user="$2" docroot="$3"
+#   printf '[custom] Đã cài WordPress cho %s (%s) tại %s\n' "$domain" "$user" "$docroot"
+# }
+# add_action "after_install_wordpress" "my_after_wp_install" 10
+EOF_HOOK_FUNCTIONS
+        )
+        /bin/chmod 600 -- "$fn_file"
+        [[ "$(id -u)" == "0" ]] && /bin/chown root:root -- "$fn_file" 2>/dev/null || true
+        printf '%b[✔] Đã tạo file mẫu: %s (mode 600)%b\n' "${C_GREEN:-}" "$fn_file" "${C_RESET:-}"
+      else
+        printf '%b[i] Giữ nguyên file hiện có: %s%b\n' "${C_CYAN:-}" "$fn_file" "${C_RESET:-}"
+      fi
+
+      _wptt_hooks_cli_write_readme "${hook_dir}/README.txt"
+      printf '%b[✔] Đã khởi tạo hệ thống Custom Hooks tại %s (mode 700) và README.txt%b\n' \
+        "${C_GREEN:-}" "$hook_dir" "${C_RESET:-}"
+      printf 'Gợi ý: chạy %bwptt hooks edit%b để thêm hook đầu tiên hoặc %bwptt hooks list%b để xem.\n' \
+        "${C_CYAN:-}" "${C_RESET:-}" "${C_CYAN:-}" "${C_RESET:-}"
+      return 0
+      ;;
+
+    edit)
+      local raw_name="${1:-functions}"
+      local base=""
+      if ! base="$(_wptt_hooks_cli_normalize_name "$raw_name")"; then
+        printf '%bLỗi: Tên snippet không hợp lệ: %s%b\n' "${C_RED:-}" "$raw_name" "${C_RESET:-}" >&2
+        return 1
+      fi
+      local target="${hook_dir}/${base}.sh"
+      if [[ -L "$target" ]]; then
+        printf '%bLỗi bảo mật: Từ chối mở symlink %s%b\n' "${C_RED:-}" "$target" "${C_RESET:-}" >&2
+        return 1
+      fi
+      if [[ ! -f "$target" ]]; then
+        printf '%bLỗi: Không tìm thấy file %s%b\n' "${C_RED:-}" "$target" "${C_RESET:-}" >&2
+        printf 'Gợi ý: chạy %bwptt hooks init%b hoặc %bwptt hooks new %s%b\n' \
+          "${C_CYAN:-}" "${C_RESET:-}" "${C_CYAN:-}" "$base" "${C_RESET:-}" >&2
+        return 1
+      fi
+      local editor=""
+      if ! editor="$(_wptt_hooks_cli_pick_editor)"; then
+        printf '%bLỗi: Không tìm thấy trình soạn thảo (nano/vim/vi). Hãy đặt biến EDITOR.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+        return 1
+      fi
+      "$editor" "$target"
+      /bin/chmod 600 -- "$target" 2>/dev/null || true
+      local syntax_err=""
+      if syntax_err="$(bash -n "$target" 2>&1)"; then
+        printf '%b[✔] Kiểm tra cú pháp bash -n thành công: %s%b\n' "${C_GREEN:-}" "$target" "${C_RESET:-}"
+        return 0
+      else
+        printf '%b[✖] Phát hiện lỗi cú pháp trong %s:%b\n%s\n' "${C_RED:-}" "$target" "${C_RESET:-}" "$syntax_err" >&2
+        printf '%b↳ File này sẽ tự động bị bỏ qua (Recovery Mode) cho đến khi bạn sửa đúng cú pháp.%b\n' "${C_YELLOW:-}" "${C_RESET:-}" >&2
+        return 1
+      fi
+      ;;
+
+    new)
+      local raw_name="${1:-}"
+      local base=""
+      if [[ -z "$raw_name" ]] || ! base="$(_wptt_hooks_cli_normalize_name "$raw_name")"; then
+        printf '%bLỗi: Vui lòng cung cấp tên snippet hợp lệ (chỉ gồm a-z, 0-9, ., _, -). Ví dụ: wptt hooks new 10-agency-wp%b\n' \
+          "${C_RED:-}" "${C_RESET:-}" >&2
+        return 1
+      fi
+      if [[ -L "$hook_dir" ]]; then
+        printf '%bLỗi bảo mật: %s là symlink!%b\n' "${C_RED:-}" "$hook_dir" "${C_RESET:-}" >&2
+        return 1
+      fi
+      [[ -d "$hook_dir" ]] || (umask 077 && /bin/mkdir -p -- "$hook_dir" && /bin/chmod 700 -- "$hook_dir")
+
+      local target="${hook_dir}/${base}.sh"
+      if [[ -e "$target" || -L "$target" || -e "${target}.off" ]]; then
+        printf '%bLỗi: Snippet %s đã tồn tại tại %s%b\n' "${C_RED:-}" "$base" "$hook_dir" "${C_RESET:-}" >&2
+        return 1
+      fi
+
+      local fn_slug="${base//[^a-zA-Z0-9_]/_}"
+      [[ "$fn_slug" =~ ^[0-9] ]] && fn_slug="hook_${fn_slug}"
+
+      (
+        umask 077
+        cat >"$target" <<EOF_SNIPPET
+#!/bin/bash
+# Snippet: ${base}.sh — WPTangToc OLS Custom Hook
+# Tắt tạm thời: wptt hooks disable ${base}
+
+${fn_slug}_handler() {
+  local domain="\${1:-}"
+  printf '[${base}] Đang xử lý hook %s cho %s\n' "\${WPTT_HOOK_NAME:-unknown}" "\$domain"
+}
+
+# Bỏ dấu '#' dòng dưới để kích hoạt:
+# add_action "after_add_website" "${fn_slug}_handler" 10
+EOF_SNIPPET
+      )
+      /bin/chmod 600 -- "$target"
+      [[ "$(id -u)" == "0" ]] && /bin/chown root:root -- "$target" 2>/dev/null || true
+      printf '%b[✔] Đã tạo snippet mới: %s (mode 600)%b\n' "${C_GREEN:-}" "$target" "${C_RESET:-}"
+
+      if [[ -t 0 && -t 1 && "${CI:-}" != "true" ]]; then
+        local editor=""
+        if editor="$(_wptt_hooks_cli_pick_editor)"; then
+          "$editor" "$target"
+          if ! bash -n "$target" 2>&1; then
+            printf '%b[⚠] Cảnh báo: %s đang có lỗi cú pháp (sẽ bị bỏ qua trong Recovery Mode).%b\n' "${C_YELLOW:-}" "$target" "${C_RESET:-}" >&2
+            return 1
+          fi
+        fi
+      fi
+      return 0
+      ;;
+
+    enable)
+      local raw_name="${1:-}"
+      local base=""
+      if [[ -z "$raw_name" ]] || ! base="$(_wptt_hooks_cli_normalize_name "$raw_name")"; then
+        printf '%bLỗi: Tên snippet không hợp lệ: %s%b\n' "${C_RED:-}" "$raw_name" "${C_RESET:-}" >&2
+        return 1
+      fi
+      local dst="${hook_dir}/${base}.sh"
+      local src=""
+      if [[ -f "${dst}.off" && ! -L "${dst}.off" ]]; then
+        src="${dst}.off"
+      elif [[ -f "${dst}.disabled" && ! -L "${dst}.disabled" ]]; then
+        src="${dst}.disabled"
+      elif [[ -f "$dst" && ! -L "$dst" ]]; then
+        printf '%b[i] Snippet %s.sh hiện đang BẬT sẵn.%b\n' "${C_CYAN:-}" "$base" "${C_RESET:-}"
+        return 0
+      else
+        printf '%bLỗi: Không tìm thấy snippet đang tắt (%s.sh.off) trong %s%b\n' "${C_RED:-}" "$base" "$hook_dir" "${C_RESET:-}" >&2
+        return 1
+      fi
+      /bin/mv -fT -- "$src" "$dst"
+      /bin/chmod 600 -- "$dst"
+      printf '%b[✔] Đã BẬT snippet: %s%b\n' "${C_GREEN:-}" "$dst" "${C_RESET:-}"
+      if ! bash -n "$dst" 2>&1; then
+        printf '%b[⚠] Cảnh báo: %s có lỗi cú pháp, hãy chạy wptt hooks edit %s để sửa.%b\n' "${C_YELLOW:-}" "$dst" "$base" "${C_RESET:-}" >&2
+        return 1
+      fi
+      return 0
+      ;;
+
+    disable)
+      local raw_name="${1:-}"
+      local base=""
+      if [[ -z "$raw_name" ]] || ! base="$(_wptt_hooks_cli_normalize_name "$raw_name")"; then
+        printf '%bLỗi: Tên snippet không hợp lệ: %s%b\n' "${C_RED:-}" "$raw_name" "${C_RESET:-}" >&2
+        return 1
+      fi
+      local src="${hook_dir}/${base}.sh"
+      local dst="${src}.off"
+      if [[ -L "$src" ]]; then
+        printf '%bLỗi bảo mật: Từ chối thao tác trên symlink %s%b\n' "${C_RED:-}" "$src" "${C_RESET:-}" >&2
+        return 1
+      fi
+      if [[ ! -f "$src" ]]; then
+        if [[ -f "$dst" ]]; then
+          printf '%b[i] Snippet %s.sh hiện đã TẮT sẵn (%s.sh.off).%b\n' "${C_CYAN:-}" "$base" "$base" "${C_RESET:-}"
+          return 0
+        fi
+        printf '%bLỗi: Không tìm thấy snippet đang bật: %s%b\n' "${C_RED:-}" "$src" "${C_RESET:-}" >&2
+        return 1
+      fi
+      /bin/mv -fT -- "$src" "$dst"
+      printf '%b[✔] Đã TẮT tạm snippet: %s -> %s%b\n' "${C_YELLOW:-}" "${base}.sh" "${base}.sh.off" "${C_RESET:-}"
+      return 0
+      ;;
+
+    check)
+      _wptt_hooks_cli_load_lib || return 1
+      _wptt_hooks_audit_dir "$hook_dir"
+      if ((WPTT_HOOK_AUDIT_EXISTS == 0)); then
+        printf '%b[i] Chưa khởi tạo %s. Chạy: wptt hooks init%b\n' "${C_CYAN:-}" "$hook_dir" "${C_RESET:-}"
+        return 0
+      fi
+      printf 'Kiểm tra thư mục Custom Hooks: %s\n' "$hook_dir"
+      printf '  - Đang bật hợp lệ : %d\n' "$WPTT_HOOK_AUDIT_ACTIVE"
+      printf '  - Đang tắt (.off) : %d\n' "$WPTT_HOOK_AUDIT_DISABLED"
+      printf '  - File/Thư mục lỗi: %d\n' "$WPTT_HOOK_AUDIT_INVALID"
+      if ((WPTT_HOOK_AUDIT_INVALID > 0)); then
+        local issue=""
+        for issue in "${WPTT_HOOK_AUDIT_ISSUES[@]+"${WPTT_HOOK_AUDIT_ISSUES[@]}"}"; do
+          printf '  %b[✖]%b %s\n' "${C_RED:-}" "${C_RESET:-}" "$issue" >&2
+        done
+        return 1
+      fi
+      printf '%b[✔] Toàn bộ Custom Hooks đạt chuẩn bảo mật & cú pháp!%b\n' "${C_GREEN:-}" "${C_RESET:-}"
+      return 0
+      ;;
+
+    list)
+      _wptt_hooks_cli_load_lib || return 1
+      if [[ ! -d "$hook_dir" || -L "$hook_dir" ]]; then
+        printf '%b[i] Chưa khởi tạo %s. Chạy: wptt hooks init%b\n' "${C_CYAN:-}" "$hook_dir" "${C_RESET:-}"
+        return 0
+      fi
+      _wptt_hooks_audit_dir "$hook_dir"
+      printf '%b=== DANH SÁCH SNIPPET TẠI %s ===%b\n' "${C_CYAN:-}" "$hook_dir" "${C_RESET:-}"
+      local f="" base="" prev_ng=0
+      shopt -q nullglob && prev_ng=1
+      shopt -s nullglob
+      for f in "${hook_dir}"/*.sh; do
+        base="${f##*/}"
+        [[ "$base" == .* ]] && continue
+        if _wptt_hooks_validate_file "$f" 1; then
+          printf '  %b[BẬT]%b  %s\n' "${C_GREEN:-}" "${C_RESET:-}" "$base"
+        else
+          printf '  %b[LỖI]%b  %s (bị bỏ qua bởi Security/Recovery Gate)\n' "${C_RED:-}" "${C_RESET:-}" "$base"
+        fi
+      done
+      for f in "${hook_dir}"/*.sh.off "${hook_dir}"/*.sh.disabled; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        printf '  %b[TẮT]%b  %s\n' "${C_YELLOW:-}" "${C_RESET:-}" "${f##*/}"
+      done
+      ((prev_ng == 0)) && shopt -u nullglob
+
+      _wptt_hooks_load_dir "$hook_dir" 1
+      printf '\n%b=== CÁC HOOK & FILTER ĐÃ ĐĂNG KÝ (%d) ===%b\n' \
+        "${C_CYAN:-}" "${#_WPTT_HOOK_REG_TYPE[@]}" "${C_RESET:-}"
+      if ((${#_WPTT_HOOK_REG_TYPE[@]} == 0)); then
+        printf '  (Chưa có hook/filter nào được kích hoạt)\n'
+      else
+        local i=0 src_base=""
+        for ((i = 0; i < ${#_WPTT_HOOK_REG_TYPE[@]}; i++)); do
+          src_base="${_WPTT_HOOK_REG_SRC[$i]##*/}"
+          printf '  %-7s | %-25s | %-28s | prio=%-4s | %s\n' \
+            "${_WPTT_HOOK_REG_TYPE[$i]}" \
+            "${_WPTT_HOOK_REG_NAME[$i]}" \
+            "${_WPTT_HOOK_REG_FN[$i]}" \
+            "${_WPTT_HOOK_REG_PRIO[$i]}" \
+            "$src_base"
+        done
+      fi
+      return 0
+      ;;
+
+    test)
+      local hook_name="${1:-}"
+      shift || true
+      if [[ -z "$hook_name" ]]; then
+        printf '%bLỗi: Vui lòng chỉ định tên hook cần test. Ví dụ: wptt hooks test after_add_website demo.com%b\n' \
+          "${C_RED:-}" "${C_RESET:-}" >&2
+        return 1
+      fi
+      _wptt_hooks_cli_load_lib || return 1
+      if ! _wptt_hooks_valid_hook_name "$hook_name"; then
+        printf '%bLỗi: Tên hook không hợp lệ: %s%b\n' "${C_RED:-}" "$hook_name" "${C_RESET:-}" >&2
+        return 1
+      fi
+      if [[ ! -d "$hook_dir" ]]; then
+        printf '%b[i] Thư mục %s chưa tồn tại (chạy: wptt hooks init).%b\n' "${C_CYAN:-}" "$hook_dir" "${C_RESET:-}"
+        return 0
+      fi
+
+      _wptt_hooks_load_dir "$hook_dir" 1
+      local has_act=0 has_flt=0
+      wptt_has_action "$hook_name" && has_act=1
+      wptt_has_filter "$hook_name" && has_flt=1
+
+      if ((has_act == 0 && has_flt == 0)); then
+        printf '%b[i] Chưa có callback nào đăng ký cho "%s" trong %s.%b\n' \
+          "${C_YELLOW:-}" "$hook_name" "$hook_dir" "${C_RESET:-}"
+        return 0
+      fi
+
+      local rc=0
+      if ((has_act == 1)); then
+        printf '%b[DRY-RUN ACTION]%b %s %s\n' "${C_CYAN:-}" "${C_RESET:-}" "$hook_name" "$*"
+        WPTT_HOOK_DOMAIN="${1:-demo.test}" WPTT_HOOK_USER="${2:-demouser}" WPTT_HOOK_DOCROOT="${3:-/usr/local/lsws/demo.test/html}" \
+          _wptt_hooks_do_action "$hook_name" "$@" || rc=$?
+        if ((rc == 42)); then
+          printf '%b[KẾT QUẢ] Action trả mã 42 (VETO — chủ động hủy thao tác).%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+        else
+          printf '%b[KẾT QUẢ] Action hoàn tất (exit %d).%b\n' "${C_GREEN:-}" "$rc" "${C_RESET:-}"
+        fi
+      fi
+
+      if ((has_flt == 1)); then
+        printf '%b[DRY-RUN FILTER]%b %s %s\n' "${C_CYAN:-}" "${C_RESET:-}" "$hook_name" "$*"
+        local piped_in_file=""
+        if [[ ! -t 0 ]]; then
+          local _tmp_base=""
+          _tmp_base="$(_wptt_hooks_tmp_base)"
+          piped_in_file="$(umask 077 && mktemp "${_tmp_base}/wptt_hook_dry_XXXXXX" 2>/dev/null || true)"
+          if [[ -n "$piped_in_file" ]]; then
+            cat >"$piped_in_file" 2>/dev/null || true
+          fi
+        fi
+
+        if [[ -n "$piped_in_file" && -s "$piped_in_file" ]]; then
+          WPTT_HOOK_DOMAIN="${1:-demo.test}" WPTT_HOOK_USER="${2:-demouser}" \
+            _wptt_hooks_apply_filters "$hook_name" "$@" <"$piped_in_file"
+          /bin/rm -f -- "$piped_in_file" 2>/dev/null || true
+        else
+          [[ -n "$piped_in_file" ]] && /bin/rm -f -- "$piped_in_file" 2>/dev/null || true
+          local sample_in=""
+          case "$hook_name" in
+            ols_tuning_params)
+              sample_in=$'WPTT_HTTPD_WORKERS=2\nWPTT_LSPHP_MAX_CONNS=6\nWPTT_LSPHP_CHILDREN=12\n'
+              ;;
+            php_ini_tuning_params)
+              sample_in=$'WPTT_PHP_MEM_LIMIT=256M\nWPTT_OPCACHE_MEM=128\nWPTT_OPCACHE_STRINGS=24\n'
+              ;;
+            vhost_conf_content)
+              sample_in=$'docRoot $VH_ROOT/html/\n'
+              ;;
+            backup_timestamp)
+              sample_in="$(date +%Hgio_%d_%m_%Y)"$'\n'
+              ;;
+            backup_exclude_patterns)
+              sample_in=$'wp-content/ai1wm-backups\nwp-content/cache\nwp-content/updraft\nerror_log\nwp-content/debug.log\n'
+              ;;
+            default_index_php)
+              sample_in=$'<?php echo "WPTangToc OLS"; ?>\n'
+              ;;
+            wp_config_extra)
+              sample_in=$'define( \x27WP_DEBUG_LOG\x27, false );\ndefine( \x27WP_DEBUG_DISPLAY\x27, false );\n'
+              ;;
+            wp_robots_txt)
+              sample_in=$'User-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\n'
+              ;;
+            app_title)
+              sample_in=$'WPTANGTOC OLS\n'
+              ;;
+            author_name)
+              sample_in=$'Gia Tuấn\n'
+              ;;
+            *)
+              sample_in=$'sample-filter-input\n'
+              ;;
+          esac
+          printf '%s' "$sample_in" \
+            | WPTT_HOOK_DOMAIN="${1:-demo.test}" WPTT_HOOK_USER="${2:-demouser}" \
+              _wptt_hooks_apply_filters "$hook_name" "$@"
+        fi
+      fi
+      return "$rc"
+      ;;
+
+    *)
+      printf '%bLỗi: Lệnh con không hợp lệ: wptt hooks %s%b\n' "${C_RED:-}" "$subcmd" "${C_RESET:-}" >&2
+      printf 'Dùng: wptt hooks <init|edit|new|list|enable|disable|check|test> (hoặc wptt hooks --help)\n' >&2
+      return 1
+      ;;
+  esac
+}
 # ==============================================================================
 # BỘ XỬ LÝ LỆNH TRUNG TÂM (SMART DISPATCHER, AUTO-HELP & TYPO SUGGESTION)
 # ==============================================================================
