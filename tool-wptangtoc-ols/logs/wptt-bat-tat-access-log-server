@@ -22,9 +22,11 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UI Xác nhận
 wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 
 clear
@@ -40,15 +42,17 @@ LOG_FILE="/usr/local/lsws/logs/access.log"
 # ==============================================================================
 trang_thai="0"
 
-if grep -q 'accesslog ' "$CONF_FILE" 2>/dev/null; then
+if wptt_ols_server_accesslog_is_enabled "$CONF_FILE"; then
   trang_thai="1"
 fi
 
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 if [[ "$trang_thai" == "1" ]]; then
   left_text "Trạng thái Log : ${C_GREEN}ĐANG BẬT (Active)${C_RESET}" 2
+elif grep -qxF '# wptt-server-accesslog:minimal-off' "$CONF_FILE" 2>/dev/null; then
+  left_text "Trạng thái Log : ${C_YELLOW}ĐANG TẮT (Chế độ tối giản tương thích OLS/Container)${C_RESET}" 2
 else
-  left_text "Trạng thái Log : ${C_YELLOW}ĐANG TẮT (Inactive)${C_RESET}" 2
+  left_text "Trạng thái Log : ${C_YELLOW}ĐANG TẮT (Inactive - /dev/null)${C_RESET}" 2
 fi
 left_text "File lưu trữ   : ${C_YELLOW}$LOG_FILE${C_RESET}" 2
 echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
@@ -68,20 +72,34 @@ if [[ "$trang_thai" == "1" ]]; then
     echo ""
     _runing "Tắt tính năng ghi Access Log trên Server"
 
-    # Xóa block cấu hình accesslog
-    sed -i -e '/^accesslog /,/^}$/d' "$CONF_FILE"
+    # OpenLiteSpeed bắt buộc httpd_config.conf có block accesslog hợp lệ (xóa trắng -> RC=2).
+    # Thử dùng /dev/null (0 byte I/O đĩa) kèm openlitespeed -t nghiêm ngặt; nếu môi trường
+    # (Container unprivileged có /dev/null uid!=0 hoặc OLS cũ) từ chối /dev/null thì tự động
+    # fallback sang chế độ tối giản (1M / 1 ngày / tắt Referer+UA+Headers) an toàn 100%.
+    if ! wptt_ols_set_server_accesslog_off "$CONF_FILE"; then
+      _runloi "Tắt tính năng ghi Access Log trên Server"
+      wptt_quay_ve_menu "${1:-}" 1
+    fi
+
+    # Nạp lại OLS TRƯỚC khi truncate để worker cũ xả nốt buffer và đóng file logs/access.log
+    wptt_smart_reload_lsws >/dev/null 2>&1
 
     _rundone "Tắt tính năng ghi Access Log trên Server"
 
     _runing "Xả rỗng (truncate) file Log để giải phóng dung lượng đĩa"
-    # Làm rỗng file log để giải phóng dung lượng ngay lập tức
+    # Làm rỗng file log để giải phóng dung lượng ngay lập tức (sau khi OLS đã chuyển cấu hình)
     if [[ -f "$LOG_FILE" ]]; then
       truncate -s 0 "$LOG_FILE" >/dev/null 2>&1
     fi
     _rundone "Xả rỗng (truncate) file Log để giải phóng dung lượng đĩa"
 
-    wptt_logs "INFO" "Tắt Access Log Server"
-    action_msg="Đã TẮT Access Log Server (Tối ưu I/O)."
+    if [[ "${WPTT_OLS_ACCESSLOG_OFF_MODE:-}" == "minimal" ]]; then
+      wptt_logs "INFO" "Tắt Access Log Server (fallback chế độ tối giản do OLS/Container từ chối /dev/null)"
+      action_msg="Đã chuyển Access Log Server sang chế độ Tối giản (1M/1 ngày - tương thích OLS/Container)."
+    else
+      wptt_logs "INFO" "Tắt Access Log Server"
+      action_msg="Đã TẮT Access Log Server (Tối ưu I/O - /dev/null)."
+    fi
     action_color="${C_YELLOW}"
 
   else
@@ -95,8 +113,15 @@ else
     echo ""
     _runing "Kích hoạt tính năng ghi Access Log trên Server"
 
-    # Tiêm cấu hình vào file config tổng của OLS
-    cat <<EOF >>"$CONF_FILE"
+    tmp_conf="$(wptt_atomic_begin "$CONF_FILE")"
+    if [[ -z "$tmp_conf" || ! -f "$tmp_conf" ]]; then
+      _runloi "Kích hoạt tính năng ghi Access Log trên Server"
+      wptt_quay_ve_menu "${1:-}" 1
+    fi
+
+    # Xóa block accesslog cũ (kể cả accesslog /dev/null hoặc minimal-off) trước khi ghi block mới để tránh nhân bản
+    sed -i -e '/^# wptt-server-accesslog:minimal-off$/d' -e '/^accesslog /,/^}$/d' "$tmp_conf"
+    cat <<'EOF' >>"$tmp_conf"
 accesslog logs/access.log {
   rollingSize             10M
   keepDays                30
@@ -104,18 +129,29 @@ accesslog logs/access.log {
 }
 EOF
 
-    # Xác định nhóm tương thích
+    if ! wptt_atomic_commit_with_rollback "$tmp_conf" "$CONF_FILE" wptt_ols_test_syntax_strict; then
+      _runloi "Kích hoạt tính năng ghi Access Log trên Server"
+      wptt_quay_ve_menu "${1:-}" 1
+    fi
+
+    # Xác định user & nhóm tương thích đa nền tảng (Ubuntu/Debian vs RHEL/Alma/Rocky)
     tuong_thich_nhom_litespeed="nobody"
-    if cat /etc/*release 2>/dev/null | grep -qi "ubuntu"; then
+    if grep -qiE 'ubuntu|debian' /etc/os-release 2>/dev/null; then
       tuong_thich_nhom_litespeed="nogroup"
+    fi
+    ols_worker_user="nobody"
+    if declare -F wptt_ols_worker_user >/dev/null 2>&1; then
+      ols_worker_user="$(wptt_ols_worker_user)"
     fi
 
     # Đảm bảo file tồn tại và đúng quyền
     if [[ ! -f "$LOG_FILE" ]]; then
-      touch "$LOG_FILE"
-      chown "nobody:$tuong_thich_nhom_litespeed" "$LOG_FILE"
-      chmod 644 "$LOG_FILE"
+      touch -- "$LOG_FILE"
     fi
+    chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" -- "$LOG_FILE" 2>/dev/null || true
+    chmod 644 -- "$LOG_FILE" 2>/dev/null || true
+
+    wptt_smart_reload_lsws >/dev/null 2>&1
 
     wptt_logs "INFO" "Bật Access Log Server"
     action_msg="Đã BẬT Access Log Server."
@@ -127,8 +163,6 @@ EOF
     wptt_quay_ve_menu "${1:-}" 0
   fi
 fi
-
-wptt_smart_reload_lsws >/dev/null 2>&1
 
 # BẢNG BÁO CÁO THÀNH CÔNG
 echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"

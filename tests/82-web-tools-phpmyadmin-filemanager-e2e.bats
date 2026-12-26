@@ -5,7 +5,7 @@
 # Kiểm thử thực chiến 100% Zero-Mock trên VPS thật:
 #   - E2E 1: Preflight, bash -n toàn bộ script, GPG Supply Chain Guard (valid + tampered),
 #            khởi tạo 2 site thật cô lập wt-tools-a.test & wt-tools-b.test trả HTTP 200.
-#   - E2E 2: phpMyAdmin — Kích hoạt thật, kiểm chứng openlitespeed -t, quyền 600/400/770,
+#   - E2E 2: phpMyAdmin — Kích hoạt thật, kiểm chứng openlitespeed -t, quyền 600/440/770,
 #            không rò secret ra /var/log/wptangtoc-ols.log (log slicing), HTTP 401 khi
 #            thiếu/sai Basic Auth và HTTP 200 (form phpMyAdmin thật) khi đúng Basic Auth,
 #            cô lập chéo với wt-tools-a.test (404).
@@ -200,13 +200,40 @@ _cleanup_domain_safe() {
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" || -d "/usr/local/lsws/conf/vhosts/${dom}" ]]; then
     wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$dom" <<<$'y\ny' || true
   fi
-  # Dọn rác thùng rác ảo của domain test (nếu Trash đang bật)
+  # Dọn rác thùng rác ảo của domain test (nếu Trash đang bật) + DROP DB trong .trash_db_name
   shopt -s nullglob
-  local tdir=""
+  local tdir="" trash_db=""
   for tdir in /usr/local/.wptt_trash/"${dom}"_*; do
-    if [[ -d "$tdir" ]]; then
-      /bin/rm -rf -- "${tdir:?}" 2>/dev/null || true
+    [[ -d "$tdir" ]] || continue
+    if [[ -f "${tdir}/.trash_db_name" ]]; then
+      IFS= read -r trash_db <"${tdir}/.trash_db_name" || true
+      if [[ -n "$trash_db" && "$trash_db" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        wptt_run_detached bash -c '
+          set -euo pipefail
+          trash_db="$1"
+          . /etc/wptt/core-functions 2>/dev/null
+          wptt_load_main_conf 2>/dev/null
+          db_bin=""
+          if command -v mariadb >/dev/null 2>&1; then
+            db_bin="mariadb"
+          elif command -v mysql >/dev/null 2>&1; then
+            db_bin="mysql"
+          else
+            exit 0
+          fi
+          p="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || printf "%s" "${database_admin_password:-}")"
+          p_esc="${p//\\/\\\\}"
+          p_esc="${p_esc//\"/\\\"}"
+          u_esc="${database_admin_username//\\/\\\\}"
+          u_esc="${u_esc//\"/\\\"}"
+          cnf="$(umask 077 && mktemp -p /etc/wptt/tmp cleanup_trash_db_XXXXXX.cnf)"
+          trap '\''/bin/rm -f -- "${cnf:-}"'\'' EXIT
+          printf "[client]\nuser=\"%s\"\npassword=\"%s\"\n" "$u_esc" "$p_esc" >"$cnf"
+          "$db_bin" --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${trash_db}\`;" >/dev/null 2>&1 || true
+        ' _ "$trash_db" || true
+      fi
     fi
+    /bin/rm -rf -- "${tdir:?}" 2>/dev/null || true
   done
   shopt -u nullglob
 }
@@ -220,6 +247,10 @@ _restore_backup_from_state() {
   if [[ -f "${STATE_DIR}/wptt.conf.bak" ]]; then
     /bin/cp -fp -- "${STATE_DIR}/wptt.conf.bak" /etc/wptt/.wptt.conf 2>/dev/null || true
     /bin/chmod 600 -- /etc/wptt/.wptt.conf 2>/dev/null || true
+  fi
+  if [[ -n "$orig_primary" && -f "${STATE_DIR}/primary_wptt_vhost.conf.bak" ]]; then
+    /bin/cp -fp -- "${STATE_DIR}/primary_wptt_vhost.conf.bak" "/etc/wptt/vhost/.${orig_primary}.conf" 2>/dev/null || true
+    /bin/chmod 600 -- "/etc/wptt/vhost/.${orig_primary}.conf" 2>/dev/null || true
   fi
   if [[ -n "$orig_primary" && -f "${STATE_DIR}/primary_vhost.conf.bak" ]]; then
     local pvconf="/usr/local/lsws/conf/vhosts/${orig_primary}/${orig_primary}.conf"
@@ -246,11 +277,15 @@ setup_file() {
     watcher_was_active=1
   fi
 
-  # Tạm dừng wptt-htaccess-watcher trong suốt bộ test để tránh race condition ghi đè vhost.conf
-  # và tránh kích hoạt async reload nền sinh cờ lsws-reload.pending/processing mồ côi.
-  if systemctl is-active --quiet wptt-htaccess 2>/dev/null; then
+  # Tạm dừng wptt-htaccess-watcher (kể cả khi đang activating/auto-restart) trong suốt bộ test để tránh race condition
+  # ghi đè vhost.conf và tránh kích hoạt async reload nền sinh cờ lsws-reload.pending/processing mồ côi.
+  local watcher_state=""
+  watcher_state="$(systemctl show -p ActiveState --value wptt-htaccess.service 2>/dev/null || true)"
+  if [[ "$watcher_state" == "active" || "$watcher_state" == "activating" || "$watcher_state" == "reloading" ]]; then
     watcher_was_active=1
-    wptt_run_detached systemctl stop wptt-htaccess || true
+  fi
+  if systemctl list-unit-files wptt-htaccess.service 2>/dev/null | grep -q '^wptt-htaccess\.service'; then
+    wptt_run_detached systemctl stop wptt-htaccess.service || true
   fi
 
   # Nếu lượt trước bị SIGKILL/timeout còn sót bản backup cấu hình gốc -> khôi phục TRƯỚC khi xóa STATE_DIR
@@ -271,6 +306,9 @@ setup_file() {
 
   if [[ -f /etc/wptt/.wptt.conf ]]; then
     /bin/cp -fp -- /etc/wptt/.wptt.conf "${STATE_DIR}/wptt.conf.bak"
+  fi
+  if [[ -n "$primary_dom" && -f "/etc/wptt/vhost/.${primary_dom}.conf" ]]; then
+    /bin/cp -fp -- "/etc/wptt/vhost/.${primary_dom}.conf" "${STATE_DIR}/primary_wptt_vhost.conf.bak"
   fi
   if [[ -n "$primary_dom" && -f "/usr/local/lsws/conf/vhosts/${primary_dom}/${primary_dom}.conf" ]]; then
     /bin/cp -fp -- "/usr/local/lsws/conf/vhosts/${primary_dom}/${primary_dom}.conf" "${STATE_DIR}/primary_vhost.conf.bak"
@@ -430,17 +468,19 @@ teardown() {
   [[ "$(_wait_http_code "$primary_dom" "/khong-ton-tai-404" "404")" == "404" ]]
 }
 
-@test "E2E 2 [phpMyAdmin — Enable, Real HTTP Runtime & Hardening]: Bật thật, Basic Auth chặn 401 & cho 200 thật, quyền 600/400/770, không rò secret ra log" {
-  local primary_dom=""
+@test "E2E 2 [phpMyAdmin — Enable, Real HTTP Runtime & Hardening]: Bật thật, Basic Auth chặn 401 & cho 200 thật, quyền 600/440/770, không rò secret ra log" {
+  local primary_dom="" pma_ver=""
   primary_dom="$(_main_conf_val "Website_chinh")"
   [[ -n "$primary_dom" ]]
+  pma_ver="$(awk -F'"' '/^phpmyadmin_version="/ {print $2; exit}' "$PMA_ENABLE")"
+  [[ -n "$pma_ver" ]]
 
   local log_before=""
   log_before="$(_log_line_count)"
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PMA_ENABLE"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải và xác thực GPG PhpMyadmin 5.2.3"
+  wptt_assert_rundone "Tải và xác thực GPG PhpMyadmin ${pma_ver}"
   wptt_assert_rundone "Nạp lại cấu hình OpenLiteSpeed"
   wptt_assert_no_runloi
 
@@ -614,6 +654,8 @@ teardown() {
 
   printf '%s' "$fm_l1_user" >"${STATE_DIR}/fm_old_l1_user.txt"
   printf '%s' "$fm_l1_pass" >"${STATE_DIR}/fm_old_l1_pass.txt"
+  printf '%s' "$fm_l2_user" >"${STATE_DIR}/fm_old_l2_user.txt"
+  printf '%s' "$fm_l2_pass" >"${STATE_DIR}/fm_old_l2_pass.txt"
 
   # Script xem lại thông tin phải pass cross-check .user-giatuan.json và hiển thị đủ 2 lớp
   run wptt_run_close_fds env CI=true bash "$FM_INFO" "$DOM_B"
@@ -649,7 +691,21 @@ teardown() {
   grep -qF -- "fm_pwd" "$fm_body"
   _assert_not_in_file_ere 'Fatal error|Parse error|bạn chưa thiết lập tài khoản' "$fm_body"
 
-  # 4) Đăng nhập thật Lớp 2 (POST fm_usr & fm_pwd kèm cookie jar) -> vào giao diện quản lý file thật
+  # 4a) Ca âm tính Lớp 2: POST sai mật khẩu Lớp 2 -> vẫn bị giữ ở form đăng nhập (có name="fm_pwd", KHÔNG có logout=1)
+  local bad_cookie_jar="${STATE_DIR}/per_test_fm_bad_cookies.txt"
+  local fm_bad_logged="${STATE_DIR}/per_test_fm_bad_logged.html"
+  local code_l2_bad=""
+  code_l2_bad="$(curl -sS -L -c "$bad_cookie_jar" -b "$bad_cookie_jar" -o "$fm_bad_logged" -w '%{http_code}' --max-time 20 \
+    --resolve "${DOM_B}:80:127.0.0.1" \
+    -u "${fm_l1_user}:${fm_l1_pass}" \
+    --data-urlencode "fm_usr=${fm_l2_user}" \
+    --data-urlencode "fm_pwd=WrongLayer2Password82!" \
+    "http://${DOM_B}/quan-ly-files/index.php" 2>/dev/null || printf '000')"
+  [[ "$code_l2_bad" == "200" ]]
+  grep -qF -- 'name="fm_pwd"' "$fm_bad_logged"
+  _assert_not_in_file_fixed 'logout=1' "$fm_bad_logged"
+
+  # 4b) Ca dương tính Lớp 2: Đăng nhập thật Lớp 2 (POST fm_usr & fm_pwd kèm cookie jar) -> vào giao diện quản lý file thật
   local cookie_jar="${STATE_DIR}/per_test_fm_cookies.txt"
   local fm_logged="${STATE_DIR}/per_test_fm_logged.html"
   local code_l2=""
@@ -661,6 +717,8 @@ teardown() {
     "http://${DOM_B}/quan-ly-files/index.php" 2>/dev/null || printf '000')"
   [[ "$code_l2" == "200" ]]
   _assert_not_in_file_fixed 'name="fm_pwd"' "$fm_logged"
+  grep -qF -- 'logout=1' "$fm_logged"
+  grep -qE 'quan-ly-files|index\.php|\?p=' "$fm_logged"
   _assert_not_in_file_ere 'Fatal error|Parse error' "$fm_logged"
 
   # 5) Cô lập chéo: wt-tools-a.test vẫn HTTP 200 và KHÔNG có /quan-ly-files/
@@ -684,10 +742,12 @@ teardown() {
   [[ "$realm_cnt" -eq 1 ]]
   [[ "$ctx_cnt" -eq 1 ]]
 
-  # 2) Xoay vòng tài khoản & mật khẩu thật
-  local old_l1_u="" old_l1_p=""
+  # 2) Xoay vòng tài khoản & mật khẩu thật (cả Lớp 1 & Lớp 2)
+  local old_l1_u="" old_l1_p="" old_l2_u="" old_l2_p=""
   old_l1_u="$(<"${STATE_DIR}/fm_old_l1_user.txt")"
   old_l1_p="$(<"${STATE_DIR}/fm_old_l1_pass.txt")"
+  old_l2_u="$(<"${STATE_DIR}/fm_old_l2_user.txt")"
+  old_l2_p="$(<"${STATE_DIR}/fm_old_l2_pass.txt")"
 
   local log_before=""
   log_before="$(_log_line_count)"
@@ -699,22 +759,56 @@ teardown() {
   wptt_assert_no_runloi
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/passwd/.files" "440"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/passwd/.password-giatuan.json" "400"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/passwd/.user-giatuan.json" "400"
+  [[ ! -e "/usr/local/lsws/${DOM_B}/html/quan-ly-files/ma-hoa-wptangtoc.php" ]]
 
-  local new_l1_u="" new_l1_p=""
+  local new_l1_u="" new_l1_p="" new_l2_u="" new_l2_p=""
   new_l1_u="$(_decrypt_val "$(_vhost_conf_val "$DOM_B" "id_dang_nhap_quan_ly_file_cap_2")")"
   new_l1_p="$(_decrypt_val "$(_vhost_conf_val "$DOM_B" "password_dang_nhap_quan_ly_file_cap_2")")"
-  [[ -n "$new_l1_u" && -n "$new_l1_p" ]]
+  new_l2_u="$(_decrypt_val "$(_vhost_conf_val "$DOM_B" "id_quan_ly_files")")"
+  new_l2_p="$(_decrypt_val "$(_vhost_conf_val "$DOM_B" "password_quan_ly_file")")"
+  [[ -n "$new_l1_u" && -n "$new_l1_p" && -n "$new_l2_u" && -n "$new_l2_p" ]]
   [[ "$new_l1_p" != "$old_l1_p" ]]
+  [[ "$new_l2_p" != "$old_l2_p" ]]
 
   local rot_logs=""
   rot_logs="$(_log_slice_since "$log_before")"
   _assert_not_in_text "$new_l1_p" "$rot_logs"
+  _assert_not_in_text "$new_l2_p" "$rot_logs"
 
   local code_old="" code_new=""
   code_old="$(_wait_http_code "$DOM_B" "/quan-ly-files/" "401" -u "${old_l1_u}:${old_l1_p}")"
   [[ "$code_old" == "401" ]]
   code_new="$(_wait_http_code "$DOM_B" "/quan-ly-files/" "200" -L -u "${new_l1_u}:${new_l1_p}")"
   [[ "$code_new" == "200" ]]
+
+  # Kiểm chứng xoay mật khẩu Lớp 2 thật: pass Lớp 2 cũ thất bại, pass Lớp 2 mới vào được giao diện quản trị
+  local rot_old_jar="${STATE_DIR}/per_test_fm_rot_old.cookies"
+  local rot_old_body="${STATE_DIR}/per_test_fm_rot_old.html"
+  local code_l2_old=""
+  code_l2_old="$(curl -sS -L -c "$rot_old_jar" -b "$rot_old_jar" -o "$rot_old_body" -w '%{http_code}' --max-time 20 \
+    --resolve "${DOM_B}:80:127.0.0.1" \
+    -u "${new_l1_u}:${new_l1_p}" \
+    --data-urlencode "fm_usr=${old_l2_u}" \
+    --data-urlencode "fm_pwd=${old_l2_p}" \
+    "http://${DOM_B}/quan-ly-files/index.php" 2>/dev/null || printf '000')"
+  [[ "$code_l2_old" == "200" ]]
+  grep -qF -- 'name="fm_pwd"' "$rot_old_body"
+  _assert_not_in_file_fixed 'logout=1' "$rot_old_body"
+
+  local rot_new_jar="${STATE_DIR}/per_test_fm_rot_new.cookies"
+  local rot_new_body="${STATE_DIR}/per_test_fm_rot_new.html"
+  local code_l2_new=""
+  code_l2_new="$(curl -sS -L -c "$rot_new_jar" -b "$rot_new_jar" -o "$rot_new_body" -w '%{http_code}' --max-time 20 \
+    --resolve "${DOM_B}:80:127.0.0.1" \
+    -u "${new_l1_u}:${new_l1_p}" \
+    --data-urlencode "fm_usr=${new_l2_u}" \
+    --data-urlencode "fm_pwd=${new_l2_p}" \
+    "http://${DOM_B}/quan-ly-files/index.php" 2>/dev/null || printf '000')"
+  [[ "$code_l2_new" == "200" ]]
+  _assert_not_in_file_fixed 'name="fm_pwd"' "$rot_new_body"
+  grep -qF -- 'logout=1' "$rot_new_body"
 
   # 3) Tắt / gỡ bỏ File Manager thật
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FM_DISABLE" "$DOM_B"

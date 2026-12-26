@@ -31,6 +31,7 @@
 #       và cô lập tuyệt đối đa website!
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
@@ -43,13 +44,14 @@ PAID_DEPLOY_HOOK="/etc/wptt/ssl/wptt-paid-ssl-deploy-hook.sh"
 DOM_A="paid-ssl-a.test"
 DOM_B="paid-ssl-b.test"
 
-STATE_DIR="/tmp/wptt-paid-ssl-e2e-state"
+STATE_DIR="/etc/wptt/tmp/wptt-paid-ssl-e2e-state"
 CA_DIR="${STATE_DIR}/ca"
 SHIM_BIN="/root/.local/bin"
 SHIM_BACKUP_DIR="${STATE_DIR}/orig-local-bin"
 SHIM_NAMES=(ip host nslookup curl ss certbot)
 ORIG_CRONTAB_BAK="${STATE_DIR}/orig-crontab.txt"
 HAD_ORIG_CRONTAB="${STATE_DIR}/had-orig-crontab"
+NO_ORIG_CRONTAB="${STATE_DIR}/no-orig-crontab"
 HAD_SYSTEMD_TIMER="${STATE_DIR}/had-systemd-timer"
 DNS_STATE="${STATE_DIR}/dns.env"
 PORT80_FAULT="${STATE_DIR}/port80-fault"
@@ -60,23 +62,60 @@ CA_ANCHOR_PATH_FILE="${STATE_DIR}/ca-anchor.path"
 # CÁC HÀM PHỤ TRỢ E2E
 # ==============================================================================
 
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && ((_fd > 2)); then
-        _extra_fds+=("$_fd")
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || true
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
+    fi
+  ' || true
+}
+
+_assert_no_bash_runtime_error() {
+  local raw="${output:-}"
+  if grep -qiE 'syntax error|unbound variable|command not found|bad substitution' <<<"$raw"; then
+    printf '\n[LỖI ASSERT] Phát hiện lỗi runtime/cú pháp Bash trong output!\n%s\n' "$raw" >&3
+    return 1
+  fi
+}
+
+_cleanup_trash_for_domain() {
+  local dom="$1"
+  local trash_dir="" trash_db=""
+  shopt -s nullglob
+  for trash_dir in "/usr/local/.wptt_trash/${dom}_"*; do
+    [[ -d "$trash_dir" ]] || continue
+    if [[ -f "${trash_dir}/.trash_db_name" ]]; then
+      IFS= read -r trash_db <"${trash_dir}/.trash_db_name" || true
+      if [[ -n "$trash_db" && "$trash_db" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        wptt_run_detached bash -c '
+          set -euo pipefail
+          trash_db="$1"
+          . /etc/wptt/core-functions 2>/dev/null
+          wptt_load_main_conf 2>/dev/null
+          db_bin=""
+          if command -v mariadb >/dev/null 2>&1; then
+            db_bin="mariadb"
+          elif command -v mysql >/dev/null 2>&1; then
+            db_bin="mysql"
+          else
+            exit 0
+          fi
+          p="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || printf "%s" "${database_admin_password:-}")"
+          p_esc="${p//\\/\\\\}"
+          p_esc="${p_esc//\"/\\\"}"
+          u_esc="${database_admin_username//\\/\\\\}"
+          u_esc="${u_esc//\"/\\\"}"
+          cnf="$(umask 077 && mktemp -p /etc/wptt/tmp cleanup_trash_db_XXXXXX.cnf)"
+          trap '\''/bin/rm -f -- "${cnf:-}"'\'' EXIT
+          printf "[client]\nuser=\"%s\"\npassword=\"%s\"\n" "$u_esc" "$p_esc" >"$cnf"
+          "$db_bin" --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${trash_db}\`;" >/dev/null 2>&1 || true
+        ' _ "$trash_db" || true
       fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
+    fi
+    /bin/rm -rf -- "${trash_dir:?}" 2>/dev/null || true
+  done
+  shopt -u nullglob
 }
 
 _detect_vps_ipv4() {
@@ -255,12 +294,13 @@ _install_shims() {
     fi
   done
 
+  local sys_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   local real_ip real_curl real_ss real_host real_nslookup
-  real_ip="$(command -v ip 2>/dev/null || echo /sbin/ip)"
-  real_curl="$(command -v curl 2>/dev/null || echo /usr/bin/curl)"
-  real_ss="$(command -v ss 2>/dev/null || echo /sbin/ss)"
-  real_host="$(command -v host 2>/dev/null || true)"
-  real_nslookup="$(command -v nslookup 2>/dev/null || true)"
+  real_ip="$(PATH="$sys_path" command -v ip 2>/dev/null || echo /sbin/ip)"
+  real_curl="$(PATH="$sys_path" command -v curl 2>/dev/null || echo /usr/bin/curl)"
+  real_ss="$(PATH="$sys_path" command -v ss 2>/dev/null || echo /sbin/ss)"
+  real_host="$(PATH="$sys_path" command -v host 2>/dev/null || true)"
+  real_nslookup="$(PATH="$sys_path" command -v nslookup 2>/dev/null || true)"
 
   # 1. Shim `ip`
   cat > "${SHIM_BIN}/ip" <<EOF_SHIM
@@ -581,24 +621,45 @@ _wait_live_tls_fingerprint_only() {
 _cleanup_domain() {
   local dom="$1"
   if [[ -f "/usr/local/lsws/conf/vhosts/${dom}/${dom}.conf.bkwptt" ]]; then
-    CI=true _run_close_extra_fds bash "$BAT_TAT_SCRIPT" "$dom" on >/dev/null 2>&1 || true
+    wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "$dom" on || true
   fi
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$dom" || true
   fi
-  rm -rf -- \
+  _cleanup_trash_for_domain "$dom"
+  /bin/rm -rf -- \
     "/etc/letsencrypt/live/${dom}" "/etc/letsencrypt/archive/${dom}" "/etc/letsencrypt/renewal/${dom}.conf" \
     "/etc/letsencrypt/live/${dom}-paid" "/etc/letsencrypt/archive/${dom}-paid" "/etc/letsencrypt/renewal/${dom}-paid.conf" \
     "/etc/wptt-ssl-tu-ky/${dom}" 2>/dev/null || true
+}
+
+_restore_prev_state_if_aborted() {
+  [[ -d "$STATE_DIR" ]] || return 0
+  _remove_shims
+  _teardown_ephemeral_test_ca
+  if [[ -f "$HAD_ORIG_CRONTAB" && -f "$ORIG_CRONTAB_BAK" ]]; then
+    crontab "$ORIG_CRONTAB_BAK" 2>/dev/null || true
+  elif [[ -f "$NO_ORIG_CRONTAB" ]]; then
+    crontab -r 2>/dev/null || true
+  fi
+  if [[ ! -f "$HAD_SYSTEMD_TIMER" && -f /etc/systemd/system/wptt-certbot.timer ]]; then
+    wptt_run_detached systemctl disable --now wptt-certbot.timer || true
+    /bin/rm -f -- /etc/systemd/system/wptt-certbot.timer /etc/systemd/system/wptt-certbot.service
+    wptt_run_detached systemctl daemon-reload || true
+  fi
 }
 
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
-  rm -rf -- "${STATE_DIR:?}"
-  mkdir -p -- "$STATE_DIR"
-  chmod 700 -- "$STATE_DIR"
+
+  # Quy tắc vàng chống mất backup/shim đệ quy khi SIGKILL/timeout: khôi phục TRƯỚC khi xóa STATE_DIR
+  if [[ -d "$STATE_DIR" ]]; then
+    _restore_prev_state_if_aborted
+    /bin/rm -rf -- "${STATE_DIR:?}"
+  fi
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
 
   VPS_IPV4="$(_detect_vps_ipv4)"
   printf '%s' "$VPS_IPV4" > "${STATE_DIR}/vps_ipv4"
@@ -606,6 +667,8 @@ setup_file() {
   # Lưu trạng thái crontab & systemd timer ban đầu để teardown_file() hoàn nguyên sạch
   if crontab -l > "$ORIG_CRONTAB_BAK" 2>/dev/null; then
     : > "$HAD_ORIG_CRONTAB"
+  else
+    : > "$NO_ORIG_CRONTAB"
   fi
   if [[ -f /etc/systemd/system/wptt-certbot.timer ]]; then
     : > "$HAD_SYSTEMD_TIMER"
@@ -613,7 +676,7 @@ setup_file() {
 
   _cleanup_domain "$DOM_A"
   _cleanup_domain "$DOM_B"
-  rm -rf -- /etc/letsencrypt/accounts/dv.acme-v02.api.pki.goog/directory/e2e_acct \
+  /bin/rm -rf -- /etc/letsencrypt/accounts/dv.acme-v02.api.pki.goog/directory/e2e_acct \
     /etc/letsencrypt/accounts/acme.zerossl.com/v2/DV90/e2e_acct 2>/dev/null || true
 
   _setup_ephemeral_test_ca
@@ -628,41 +691,42 @@ teardown_file() {
   _remove_shims
   _cleanup_domain "$DOM_B"
   _cleanup_domain "$DOM_A"
-  rm -rf -- /etc/letsencrypt/accounts/dv.acme-v02.api.pki.goog/directory/e2e_acct \
+  /bin/rm -rf -- /etc/letsencrypt/accounts/dv.acme-v02.api.pki.goog/directory/e2e_acct \
     /etc/letsencrypt/accounts/acme.zerossl.com/v2/DV90/e2e_acct 2>/dev/null || true
   _teardown_ephemeral_test_ca
 
   if [[ -f "$HAD_ORIG_CRONTAB" ]]; then
     crontab "$ORIG_CRONTAB_BAK" 2>/dev/null || true
-  else
+  elif [[ -f "$NO_ORIG_CRONTAB" ]]; then
     crontab -r 2>/dev/null || true
   fi
   if [[ ! -f "$HAD_SYSTEMD_TIMER" && -f /etc/systemd/system/wptt-certbot.timer ]]; then
-    systemctl disable --now wptt-certbot.timer >/dev/null 2>&1 || true
-    rm -f -- /etc/systemd/system/wptt-certbot.timer /etc/systemd/system/wptt-certbot.service
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    wptt_run_detached systemctl disable --now wptt-certbot.timer || true
+    /bin/rm -f -- /etc/systemd/system/wptt-certbot.timer /etc/systemd/system/wptt-certbot.service
+    wptt_run_detached systemctl daemon-reload || true
   fi
 
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
-  rm -rf -- "${STATE_DIR:?}"
+  _sync_reload_ols
+  /bin/rm -rf -- "${STATE_DIR:?}"
 }
 
 setup() {
   wptt_require_live_vps
   export CI="true"
+  export WPTT_RELOAD_SYNC="1"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
   export PATH="${SHIM_BIN}:${PATH}"
   VPS_IPV4="$(cat "${STATE_DIR}/vps_ipv4" 2>/dev/null || _detect_vps_ipv4)"
-  rm -f -- "$PORT80_FAULT"
+  /bin/rm -f -- "$PORT80_FAULT"
   _set_dns_state "$VPS_IPV4" "" ""
   : > "$CERTBOT_TRACE"
 }
 
 teardown() {
-  rm -f -- "$PORT80_FAULT"
+  /bin/rm -f -- "$PORT80_FAULT"
   if [[ -f "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf.bkwptt" ]]; then
-    CI=true _run_close_extra_fds bash "$BAT_TAT_SCRIPT" "$DOM_A" on >/dev/null 2>&1 || true
+    wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "$DOM_A" on || true
   fi
 }
 
@@ -670,34 +734,34 @@ teardown() {
 # TEST 1: KHỞI TẠO 2 WEBSITE THẬT & CÁC CHỐT CHẶN ĐẦU VÀO
 # ==============================================================================
 @test "E2E 1 [Provision & Input Guards]: Tạo 2 site thật; chặn hủy 0, domain không tồn tại, site đang khóa & xóa khi chưa có SSL Paid" {
-  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$DOM_A" >/dev/null 2>&1
-  _run_close_extra_fds env CI=true bash "$THEM_SCRIPT" "$DOM_B" >/dev/null 2>&1
+  wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_A"
+  wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_B"
   [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" && -f "/etc/wptt/vhost/.${DOM_B}.conf" ]]
 
   printf '<html><body>WPTT_PAID_SITE_A_83</body></html>\n' > "/usr/local/lsws/${DOM_A}/html/index.php"
   printf '<html><body>WPTT_PAID_SITE_B_83</body></html>\n' > "/usr/local/lsws/${DOM_B}/html/index.php"
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 
   # Guards trên wptt-caissl-traphi
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "0"
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "0"
   wptt_assert_status 0
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "paid-nonexistent-999.test"
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "paid-nonexistent-999.test"
   [[ "$status" -ne 0 ]]
 
   # Website đang bị tạm khóa (.bkwptt) không được cài SSL trả phí
-  run _run_close_extra_fds env CI=true bash "$BAT_TAT_SCRIPT" "$DOM_A" off
+  run wptt_run_close_fds env CI=true bash "$BAT_TAT_SCRIPT" "$DOM_A" off
   wptt_assert_status 0
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n'
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n'
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$BAT_TAT_SCRIPT" "$DOM_A" on
+  run wptt_run_close_fds env CI=true bash "$BAT_TAT_SCRIPT" "$DOM_A" on
   wptt_assert_status 0
 
   # Guards trên wptt-caissl-traphi-xoa
-  run _run_close_extra_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "0"
+  run wptt_run_close_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "0"
   wptt_assert_status 0
-  run _run_close_extra_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "paid-nonexistent-999.test"
+  run wptt_run_close_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "paid-nonexistent-999.test"
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "$DOM_A"
+  run wptt_run_close_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "$DOM_A"
   [[ "$status" -ne 0 ]]
 }
 
@@ -707,7 +771,7 @@ teardown() {
 @test "E2E 2 [ZeroSSL 1-Click ACME EAB]: Tự lấy EAB, register qua file 0600 (xóa sạch), HTTP-01 thật, HTTPS không -k & cô lập DOM_B" {
   [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n'
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n'
   wptt_assert_status 0
 
   # Kiểm chứng đăng ký EAB bằng file 0600 tạm (không lộ khóa trên lệnh) và không rò file .ini
@@ -749,7 +813,7 @@ teardown() {
   dyn_hmac="$(openssl rand -base64 24 | tr -d '=+/\n' | head -c 24)"
 
   # Lần 1 (DOM_A): Chọn [2] GTS, nhập chuỗi copy từ Cloud Shell dính tiền tố keyId:/b64MacKey: & dấu nháy
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< "$(printf '2\nkeyId: "e2e-gts-kid-83"\nb64MacKey: "%s"\n' "$dyn_hmac")"
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< "$(printf '2\nkeyId: "e2e-gts-kid-83"\nb64MacKey: "%s"\n' "$dyn_hmac")"
   wptt_assert_status 0
 
   grep -q 'REGISTER_CFG mode=600 server=https://dv.acme-v02.api.pki.goog/directory' "$CERTBOT_TRACE"
@@ -760,11 +824,13 @@ teardown() {
   printf '%s' "$fp_v2" > "${STATE_DIR}/fp_v2"
   _wait_https_trusted_fingerprint "$DOM_A" "$fp_v2" "WPTT_PAID_SITE_A_83"
 
-  # Lần 2 (DOM_B): Đã có tài khoản GTS trên VPS -> cấp 1-Chạm KHÔNG cần nhập EAB!
+  # Lần 2 (DOM_B): Đã có tài khoản GTS trên VPS -> cấp 1-Chạm KHÔNG cần nhập EAB & KHÔNG gọi lại certbot register!
   : > "$CERTBOT_TRACE"
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_B" <<< $'2\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PAID_INSTALL_SCRIPT" "$DOM_B" <<< $'2\n'
   wptt_assert_status 0
   [[ "$output" == *"PHÁT HIỆN VPS ĐÃ KẾT NỐI SẴN TÀI KHOẢN GOOGLE TRUST SERVICES"* ]]
+  run ! grep -q '^CERTBOT_CALL subcmd=register' "$CERTBOT_TRACE"
+  grep -q '^CERTBOT_CALL subcmd=certonly' "$CERTBOT_TRACE"
   grep -q 'dv.acme-v02.api.pki.goog' "/etc/letsencrypt/renewal/${DOM_B}-paid.conf"
 
   fp_b="$(_cert_sha256 "/usr/local/lsws/${DOM_B}/ssl/cert.crt")"
@@ -780,33 +846,42 @@ teardown() {
 @test "E2E 4 [Preflight Fault Guards]: Chặn xung đột Port 80, sai DNS A, bẫy IPv6 AAAA & Custom ACME URL http:// mà không gọi certbot" {
   [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
-  # 1. Xung đột Port 80 (nginx chiếm port 80) -> thoát 1, không gọi certbot
+  # 1. Xung đột Port 80 (nginx chiếm port 80) -> thoát 1, khớp đúng thông báo xung đột, không gọi certbot
   : > "$CERTBOT_TRACE"
   printf 'nginx' > "$PORT80_FAULT"
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n'
   [[ "$status" -ne 0 ]]
+  _assert_no_bash_runtime_error
+  wptt_assert_output_contains "XUNG ĐỘT PORT 80"
+  wptt_assert_output_contains "nginx"
   [[ ! -s "$CERTBOT_TRACE" ]]
-  rm -f -- "$PORT80_FAULT"
+  /bin/rm -f -- "$PORT80_FAULT"
 
-  # 2. Sai bản ghi DNS IPv4 (A) + người dùng từ chối ép chạy (CI=false, nhập 2) -> thoát 1
+  # 2. Sai bản ghi DNS IPv4 (A) + người dùng từ chối ép chạy (CI=false, nhập 2) -> thoát 1, khớp đúng thông báo DNS A
   : > "$CERTBOT_TRACE"
   _set_dns_state "203.0.113.99" "" ""
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n2\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false WPTT_RELOAD_SYNC=1 bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n2\n'
   [[ "$status" -ne 0 ]]
+  _assert_no_bash_runtime_error
+  wptt_assert_output_contains "TÊN MIỀN CHƯA ĐƯỢC TRỎ BẢN GHI IPV4 (A) VỀ MÁY CHỦ"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
-  # 3. IPv4 đúng nhưng dính bẫy IPv6 (AAAA) + người dùng từ chối bỏ qua (CI=false, nhập 2) -> thoát 1
+  # 3. IPv4 đúng nhưng dính bẫy IPv6 (AAAA) + người dùng từ chối bỏ qua (CI=false, nhập 2) -> thoát 1, khớp đúng cảnh báo AAAA
   : > "$CERTBOT_TRACE"
   _set_dns_state "$VPS_IPV4" "2001:db8::9999" ""
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n2\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false WPTT_RELOAD_SYNC=1 bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'1\n2\n'
   [[ "$status" -ne 0 ]]
+  _assert_no_bash_runtime_error
+  wptt_assert_output_contains "TÊN MIỀN ĐANG TRỎ SAI BẢN GHI IPV6 (AAAA)"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
-  # 4. Custom ACME URL không dùng https:// (chế độ 3 -> 7) -> bị từ chối exit 1
+  # 4. Custom ACME URL không dùng https:// (chế độ 3 -> 7) -> bị từ chối exit 1, khớp đúng thông báo validate URL
   : > "$CERTBOT_TRACE"
   _set_dns_state "$VPS_IPV4" "" ""
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'3\n7\nhttp://insecure-ca.test/dir\nkid1\nhmac1\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'3\n7\nhttp://insecure-ca.test/dir\nkid1\nhmac1\n'
   [[ "$status" -ne 0 ]]
+  _assert_no_bash_runtime_error
+  wptt_assert_output_contains "Đường dẫn ACME Server phải bắt đầu bằng https://"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
   # Cả DOM_A và DOM_B vẫn HTTPS bình thường sau toàn bộ ca lỗi
@@ -825,7 +900,7 @@ teardown() {
   fp_before="$(_cert_sha256 "${ssl_dir}/cert.crt")"
 
   # 1. Chọn [4] Thủ công -> [1] Có tạo CSR -> [3] ECDSA P-384 -> [2] Chưa dán cert ngay
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'4\n1\n3\n2\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<< $'4\n1\n3\n2\n'
   wptt_assert_status 0
   [[ -s "${ssl_dir}/${DOM_A}.key" && -s "${ssl_dir}/${DOM_A}.csr" ]]
   wptt_assert_file_mode "${ssl_dir}/${DOM_A}.key" "600"
@@ -838,7 +913,7 @@ teardown() {
   _mint_signed_pair "$DOM_A" "ecdsa" "$wrong_dir"
   local wrong_paste_input
   wrong_paste_input="$(printf '4\n2\n1\n%s\n\n\n' "$(cat "${wrong_dir}/cert.crt")")"
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<<"$wrong_paste_input"
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<<"$wrong_paste_input"
   [[ "$output" == *"KHÔNG KHỚP với Private Key"* ]]
   [[ "$(_cert_sha256 "${ssl_dir}/cert.crt")" == "$fp_before" ]]
 
@@ -851,7 +926,7 @@ teardown() {
 
   local valid_paste_input
   valid_paste_input="$(printf '4\n2\n1\n%s\n%s\n\n\n' "$(cat "$signed_v3")" "$(cat "${CA_DIR}/interCA.crt")")"
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<<"$valid_paste_input"
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_INSTALL_SCRIPT" "$DOM_A" <<<"$valid_paste_input"
   wptt_assert_status 0
   [[ "$output" == *"KÍCH HOẠT SSL TRẢ PHÍ THÀNH CÔNG"* ]]
 
@@ -872,12 +947,15 @@ teardown() {
   local fp_v3
   fp_v3="$(cat "${STATE_DIR}/fp_v3")"
 
-  # 1. Đặt cert lệch key -> chạy CLI no_key phải trả exit 1
+  # 1. Đặt cert lệch key -> chạy CLI no_key phải trả exit 1 kèm đúng thông báo lệch cặp key/cert (không lỗi Bash)
   local wrong_dir="${STATE_DIR}/wrong_cli"
   _mint_signed_pair "$DOM_A" "ecdsa" "$wrong_dir"
   /bin/cp -f -- "${wrong_dir}/cert.crt" "${ssl_dir}/cert.crt"
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" "no_key"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PAID_INSTALL_SCRIPT" "$DOM_A" "no_key"
   [[ "$status" -ne 0 ]]
+  _assert_no_bash_runtime_error
+  wptt_assert_runloi "Thiết lập cấu hình SSL trả phí Vhost (${DOM_A})"
+  wptt_assert_output_contains "không khớp nhau"
 
   # 2. Đặt bộ RSA 4096 khớp nhau vào ssl_dir -> chạy CLI no_key nạp sống V4
   local v4_dir="${STATE_DIR}/v4_rsa"
@@ -888,7 +966,7 @@ teardown() {
   chmod 600 -- "${ssl_dir}/${DOM_A}.key"
   chmod 644 -- "${ssl_dir}/cert.crt" "${ssl_dir}/ca_bundle.crt"
 
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" "no_key"
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" "no_key"
   wptt_assert_status 0
   local fp_v4
   fp_v4="$(_cert_sha256 "${ssl_dir}/cert.crt")"
@@ -905,7 +983,7 @@ teardown() {
   /bin/cp -f -- "${v5_dir}/ca_bundle.crt" "${live_paid}/chain.pem"
   /bin/cp -f -- "${v5_dir}/fullchain.pem" "${live_paid}/fullchain.pem"
 
-  run _run_close_extra_fds env RENEWED_LINEAGE="$live_paid" bash "$PAID_DEPLOY_HOOK"
+  run wptt_run_close_fds env RENEWED_LINEAGE="$live_paid" bash "$PAID_DEPLOY_HOOK"
   wptt_assert_status 0
 
   wptt_assert_file_mode "${ssl_dir}/${DOM_A}.key" "600"
@@ -942,13 +1020,13 @@ teardown() {
   [[ -n "$fp_le" && "$fp_le" != "$fp_v5" ]]
 
   # Guard: Từ chối xác nhận (CI=false, nhập 2) -> giữ nguyên SSL trả phí V5
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_REMOVE_SCRIPT" "$DOM_A" <<< $'2\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_REMOVE_SCRIPT" "$DOM_A" <<< $'2\n'
   wptt_assert_status 0
   [[ -d "/usr/local/lsws/${DOM_A}/ssl" ]]
   _wait_https_trusted_fingerprint "$DOM_A" "$fp_v5" "WPTT_PAID_SITE_A_83"
 
   # Thực thi xóa SSL trả phí cho DOM_A -> phải xóa ${DOM_A}-paid & /ssl, Fallback về LE V6 còn hạn!
-  run _run_close_extra_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "$DOM_A"
+  run wptt_run_close_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "$DOM_A"
   wptt_assert_status 0
 
   [[ ! -d "/usr/local/lsws/${DOM_A}/ssl" ]]
@@ -982,7 +1060,7 @@ teardown() {
   chmod 600 -- "${ssl_dir}/${DOM_A}.key"
   chmod 644 -- "${ssl_dir}/cert.crt" "${ssl_dir}/ca_bundle.crt"
 
-  run _run_close_extra_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" "no_key"
+  run wptt_run_close_fds env CI=true bash "$PAID_INSTALL_SCRIPT" "$DOM_A" "no_key"
   wptt_assert_status 0
 
   local ht_a="/usr/local/lsws/${DOM_A}/html/.htaccess"
@@ -999,12 +1077,12 @@ EOF_HT
 
   # 2. Thay chứng chỉ Let's Encrypt miễn phí bằng chứng chỉ ĐÃ HẾT HẠN THẬT (2020)
   _mint_expired_le_cert "$DOM_A" "/etc/letsencrypt/live/${DOM_A}"
-  ! openssl x509 -checkend 0 -noout -in "/etc/letsencrypt/live/${DOM_A}/cert.pem" >/dev/null 2>&1
+  run ! openssl x509 -checkend 0 -noout -in "/etc/letsencrypt/live/${DOM_A}/cert.pem"
 
   # Xóa bỏ tự ký cũ để kiểm chứng wptt-caissl-traphi-xoa tự tái sinh Self-Signed ECDSA P-384 mới quyền 600
   rm -rf -- "/etc/wptt-ssl-tu-ky/${DOM_A}"
 
-  run _run_close_extra_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "$DOM_A"
+  run wptt_run_close_fds env CI=true bash "$PAID_REMOVE_SCRIPT" "$DOM_A"
   wptt_assert_status 0
 
   # PHẢI từ chối LE hết hạn và Fallback sang Self-Signed ECDSA P-384 10 năm
@@ -1015,7 +1093,7 @@ EOF_HT
   grep -q "/etc/wptt-ssl-tu-ky/${DOM_A}/cert.crt" "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf"
 
   # Block redirect HTTP->HTTPS phải bị gỡ sạch, giữ lại # BEGIN WordPress -> HTTP thường trả 200 (không kẹt vòng lặp SSL tự ký!)
-  ! grep -q 'begin-chuyen-huong-http-to-https-wptangtoc-ols' "$ht_a"
+  run ! grep -q 'begin-chuyen-huong-http-to-https-wptangtoc-ols' "$ht_a"
   grep -q '# BEGIN WordPress' "$ht_a"
 
   local fp_self
@@ -1026,14 +1104,14 @@ EOF_HT
   [[ "$http_code_a" == "200" ]]
 
   # 3. Kiểm chứng Menu tương tác & Badge nhận diện nhà cung cấp [Auto: Google Trust (GTS)] trên DOM_B
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_REMOVE_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_REMOVE_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
   [[ "$output" == *"$DOM_B"* ]]
   [[ "$output" == *"Google Trust (GTS)"* ]]
   [[ -d "/usr/local/lsws/${DOM_B}/ssl" ]]
 
   # Gỡ DOM_B qua Menu tương tác (chọn theo tên miền DOM_B + nhập 1 Đồng ý)
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_REMOVE_SCRIPT" <<< "$(printf '%s\n1\n' "$DOM_B")"
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PAID_REMOVE_SCRIPT" <<< "$(printf '%s\n1\n' "$DOM_B")"
   wptt_assert_status 0
   [[ ! -d "/usr/local/lsws/${DOM_B}/ssl" ]]
   [[ ! -f "/etc/letsencrypt/renewal/${DOM_B}-paid.conf" ]]
@@ -1043,7 +1121,7 @@ EOF_HT
 # TEST 9: TOÀN VẸN HỆ THỐNG & KHÔNG RÒ RỈ FILE TẠM
 # ==============================================================================
 @test "E2E 9 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót file tạm SSL" {
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
   pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws

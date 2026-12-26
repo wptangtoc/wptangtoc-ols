@@ -167,6 +167,13 @@ wptt_disable_ols_container_isolation() {
   local strip_worker=0
   local fix_ns=0
   local fix_vault=0
+  local fix_accesslog=0
+  local dev_null_path="${WPTT_DEV_NULL_PATH:-/dev/null}"
+  local dev_null_uid=""
+
+  if [[ -e "$dev_null_path" ]]; then
+    dev_null_uid="$(stat -c '%u' "$dev_null_path" 2>/dev/null || true)"
+  fi
 
   if wptt_has_lswrkr_support; then
     # Có lswrkr: giữ nguyên trên KVM/Dedicated (gồm LXD/Incus VM), chỉ hạ workerVault -> 0 & namespace -> 1 trên Container/CI
@@ -190,8 +197,17 @@ wptt_disable_ols_container_isolation() {
     fi
   fi
 
+  # Template đóng trên KVM có thể dùng `accesslog /dev/null`, nhưng khi nhân bản sang Container
+  # (LXC/LXD/Proxmox CT/OpenVZ) hoặc nơi /dev/null không thuộc uid=0 thì OLS ls_odc_openat từ chối
+  # với lỗi [config:accesslog] failed to set up access log! -> tự động chuyển sang minimal-off an toàn.
+  if grep -Eq '^[[:space:]]*accesslog[[:space:]]+/dev/null([[:space:]]|\{)' -- "$conf_file"; then
+    if wptt_is_partial_virt || [[ "$dev_null_uid" != "0" ]]; then
+      fix_accesslog=1
+    fi
+  fi
+
   # Đã đúng cấu hình -> thoát ngay (idempotent)
-  if (( strip_worker == 0 && fix_ns == 0 && fix_vault == 0 )); then
+  if (( strip_worker == 0 && fix_ns == 0 && fix_vault == 0 && fix_accesslog == 0 )); then
     return 0
   fi
 
@@ -212,13 +228,37 @@ wptt_disable_ols_container_isolation() {
   if ! LC_ALL=C awk \
     -v strip_worker="$strip_worker" \
     -v fix_ns="$fix_ns" \
-    -v fix_vault="$fix_vault" '
+    -v fix_vault="$fix_vault" \
+    -v fix_accesslog="$fix_accesslog" '
     {
+      if (in_devnull_log == 1) {
+        if ($0 ~ /^[ \t]*\}[ \t]*$/) {
+          in_devnull_log = 0
+        }
+        next
+      }
+
       if ($0 ~ /^[ \t]*#/) { print; next }
 
       match($0, /^[ \t]*/)
       indent = substr($0, RSTART, RLENGTH)
       low = tolower($0)
+
+      if (fix_accesslog == 1 && $0 ~ /^[ \t]*accesslog[ \t]+\/dev\/null([ \t]|\{)/) {
+        print "# wptt-server-accesslog:minimal-off"
+        print "accesslog logs/access.log {"
+        print "  rollingSize             1M"
+        print "  keepDays                1"
+        print "  compressArchive         0"
+        print "  logReferer              0"
+        print "  logUserAgent            0"
+        print "  logHeaders              0"
+        print "}"
+        if ($0 !~ /\}[ \t]*$/) {
+          in_devnull_log = 1
+        }
+        next
+      }
 
       if (strip_worker == 1 && low ~ /^[ \t]*(workeruser|workervault)([ \t]+|$)/) {
         next

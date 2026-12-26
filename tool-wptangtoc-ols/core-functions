@@ -398,8 +398,8 @@ wptt_smart_reload_lsws() {
       fi
       # Đóng FD 9 (9>&-) để tiến trình OLS con không kế thừa khóa flock
       "$lswsctrl" reload >/dev/null 2>&1 9>&- || return $?
-      # Xóa pending cũ vì vừa nạp cấu hình mới nhất thành công, tránh worker nền reload trùng ngay sau đó
-      /bin/rm -f -- "$pending_file" 2>/dev/null || true
+      # Xóa pending/processing mồ côi (nếu có) vì đang giữ độc quyền flock và vừa nạp cấu hình mới nhất
+      /bin/rm -f -- "$pending_file" "$processing_file" 2>/dev/null || true
       # Chờ OLS thật hoàn tất tách worker mới (tránh caller gọi curl ngay vào worker cũ chưa nạp .htaccess)
       if ((wait_real == 1)); then
         while ((i < 32)); do
@@ -465,6 +465,12 @@ wptt_smart_reload_lsws() {
     _worker_cleanup() {
       /bin/rm -f -- "$worker_pid_file" "$processing_file" 2>/dev/null || true
     }
+    _worker_register_traps() {
+      trap _worker_cleanup EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM HUP
+    }
+    _worker_register_traps
 
     # --- HELPER FUNCTIONS (Tối ưu Built-in, Zero-Subshell) ---
     _now_epoch() {
@@ -2958,4 +2964,86 @@ wptt_ols_worker_user() {
   else
     printf 'nobody'
   fi
+}
+
+# Kiểm định cú pháp OpenLiteSpeed nghiêm ngặt (đồng bộ với wptt-sua-websever:
+# chặn cả exit code != 0 lẫn các dòng [ERROR]/FATAL/failed to dù OLS có trả mã 0)
+wptt_ols_test_syntax_strict() {
+  local ols_bin="/usr/local/lsws/bin/openlitespeed"
+  [[ -x "$ols_bin" ]] || return 1
+  /bin/rm -f -- /tmp/lshttpd/testconf /usr/local/lsws/conf/httpd_config.conf.txt 2>/dev/null || true
+  local out="" rc=0 filtered=""
+  out="$("$ols_bin" -t 2>&1)" || rc=$?
+  filtered="$(grep -vE 'smaller than minimum requirement|vhost:Example' <<<"$out" || true)"
+  if ((rc != 0)) || grep -qiE '\[ERROR\]|FATAL|invalid value|syntax error|failed to' <<<"$filtered"; then
+    return 1
+  fi
+  return 0
+}
+
+# Kiểm tra trạng thái Access Log Server: trả 0 nếu đang BẬT đầy đủ, trả 1 nếu đang TẮT (/dev/null hoặc minimal-off)
+wptt_ols_server_accesslog_is_enabled() {
+  local conf="${1:-/usr/local/lsws/conf/httpd_config.conf}"
+  [[ -r "$conf" ]] || return 1
+  grep -Eq '^accesslog[[:space:]]+[^[:space:]{]+' "$conf" 2>/dev/null || return 1
+  if grep -Eq '^accesslog[[:space:]]+/dev/null([[:space:]]|\{)' "$conf" 2>/dev/null; then
+    return 1
+  fi
+  if grep -qxF '# wptt-server-accesslog:minimal-off' "$conf" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
+# Tắt Access Log Server an toàn trên mọi VPS/Container/phiên bản OLS:
+# - Thử `accesslog /dev/null` (0 byte I/O đĩa) khi /dev/null thuộc root (uid=0) và vượt qua openlitespeed -t nghiêm ngặt.
+# - Nếu OLS từ chối /dev/null (unprivileged LXC/LXD/OpenVZ container hoặc OLS cũ không cho phép non-regular file
+#   trong ls_odc_openat -> [config:accesslog] failed to set up access log!), tự động fallback sang block file thường
+#   tối giản (# wptt-server-accesslog:minimal-off) đảm bảo openlitespeed -t PASS 100%.
+wptt_ols_set_server_accesslog_off() {
+  local conf="${1:-/usr/local/lsws/conf/httpd_config.conf}"
+  WPTT_OLS_ACCESSLOG_OFF_MODE=""
+  [[ -f "$conf" ]] || return 1
+
+  local tmp_conf="" devnull_uid=""
+  if [[ -c /dev/null ]]; then
+    devnull_uid="$(stat -c '%u' /dev/null 2>/dev/null || true)"
+  fi
+
+  if [[ "${WPTT_FORCE_ACCESSLOG_MINIMAL_FALLBACK:-0}" != "1" && "$devnull_uid" == "0" ]]; then
+    tmp_conf="$(wptt_atomic_begin "$conf")" || return 1
+    sed -i -e '/^# wptt-server-accesslog:minimal-off$/d' -e '/^accesslog /,/^}$/d' "$tmp_conf"
+    cat <<'EOF_DEVNULL' >>"$tmp_conf"
+accesslog /dev/null {
+  useServer               0
+  rollingSize             0
+  logReferer              0
+  logUserAgent            0
+  logHeaders              0
+}
+EOF_DEVNULL
+    if wptt_atomic_commit_with_rollback "$tmp_conf" "$conf" wptt_ols_test_syntax_strict; then
+      WPTT_OLS_ACCESSLOG_OFF_MODE="devnull"
+      return 0
+    fi
+  fi
+
+  tmp_conf="$(wptt_atomic_begin "$conf")" || return 1
+  sed -i -e '/^# wptt-server-accesslog:minimal-off$/d' -e '/^accesslog /,/^}$/d' "$tmp_conf"
+  cat <<'EOF_MINIMAL' >>"$tmp_conf"
+# wptt-server-accesslog:minimal-off
+accesslog logs/access.log {
+  rollingSize             1M
+  keepDays                1
+  compressArchive         0
+  logReferer              0
+  logUserAgent            0
+  logHeaders              0
+}
+EOF_MINIMAL
+  if ! wptt_atomic_commit_with_rollback "$tmp_conf" "$conf" wptt_ols_test_syntax_strict; then
+    return 1
+  fi
+  WPTT_OLS_ACCESSLOG_OFF_MODE="minimal"
+  return 0
 }

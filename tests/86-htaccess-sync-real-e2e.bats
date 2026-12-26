@@ -17,6 +17,7 @@
 #   - Cô lập 100% trên 2 domain tạm và hoàn nguyên trạng thái máy chủ trong teardown.
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 SYNC_SCRIPT="/etc/wptt/wptt-htaccess-sync"
@@ -34,23 +35,52 @@ DOM_A="htsync-a-86.test"
 DOM_B="htsync-b-86.test"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-htaccess-sync"
 
-# Đóng toàn bộ FD > 2 để tiến trình reload OLS ngầm / systemd không giữ TAP pipe của BATS
-_run_close_extra_fds() {
-  (
-    local _fd_path _fd
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
-      if (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || true
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
+    fi
+  ' || true
+}
+
+_cleanup_trash_for_domain() {
+  local dom="$1"
+  local trash_dir="" trash_db=""
+  shopt -s nullglob
+  for trash_dir in "/usr/local/.wptt_trash/${dom}_"*; do
+    [[ -d "$trash_dir" ]] || continue
+    if [[ -f "${trash_dir}/.trash_db_name" ]]; then
+      IFS= read -r trash_db <"${trash_dir}/.trash_db_name" || true
+      if [[ -n "$trash_db" && "$trash_db" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        wptt_run_detached bash -c '
+          set -euo pipefail
+          trash_db="$1"
+          . /etc/wptt/core-functions 2>/dev/null
+          wptt_load_main_conf 2>/dev/null
+          db_bin=""
+          if command -v mariadb >/dev/null 2>&1; then
+            db_bin="mariadb"
+          elif command -v mysql >/dev/null 2>&1; then
+            db_bin="mysql"
+          else
+            exit 0
+          fi
+          p="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || printf "%s" "${database_admin_password:-}")"
+          p_esc="${p//\\/\\\\}"
+          p_esc="${p_esc//\"/\\\"}"
+          u_esc="${database_admin_username//\\/\\\\}"
+          u_esc="${u_esc//\"/\\\"}"
+          cnf="$(umask 077 && mktemp -p /etc/wptt/tmp cleanup_trash_db_XXXXXX.cnf)"
+          trap '\''/bin/rm -f -- "${cnf:-}"'\'' EXIT
+          printf "[client]\nuser=\"%s\"\npassword=\"%s\"\n" "$u_esc" "$p_esc" >"$cnf"
+          "$db_bin" --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${trash_db}\`;" >/dev/null 2>&1 || true
+        ' _ "$trash_db" || true
       fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      [[ -e "/proc/self/fd/${_fd}" ]] && exec {_fd}>&-
-    done
-    exec "$@"
-  )
+    fi
+    /bin/rm -rf -- "${trash_dir:?}" 2>/dev/null || true
+  done
+  shopt -u nullglob
 }
 
 _vhost_conf_path() {
@@ -102,7 +132,7 @@ _wait_ols_reload_idle() {
 # Gọi wptt-htaccess-sync với reload đồng bộ (WPTT_RELOAD_SYNC=1) để kiểm chứng
 # tức thì từng chỉ thị không bị trễ bởi khoảng debounce 15s của wptt_smart_reload_lsws
 _sync_now() {
-  _run_close_extra_fds env WPTT_RELOAD_SYNC=1 bash "$SYNC_SCRIPT" "$@"
+  wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$SYNC_SCRIPT" "$@"
 }
 
 _curl_status() {
@@ -219,7 +249,7 @@ _provision_test_site() {
   local dom="$1"
   local marker="$2"
   _cleanup_domain "$dom"
-  CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_WEB_SCRIPT" "$dom"
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
   [[ -f "$(_vhost_conf_path "$dom")" ]]
 
@@ -287,17 +317,26 @@ foreach ($env_keys as $k) {
 _cleanup_domain() {
   local dom="$1"
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" || true
   fi
+  _cleanup_trash_for_domain "$dom"
   /bin/rm -f -- \
     "${SYNC_STATE_DIR}/${dom}.headers" \
     "${SYNC_STATE_DIR}/${dom}.rewrite_extra" \
-    "${SYNC_STATE_DIR}/${dom}.php_override" 2>/dev/null || true
+    "${SYNC_STATE_DIR}/${dom}.php_override" \
+    "${SYNC_STATE_DIR}/${dom}.access_control_orig" 2>/dev/null || true
+}
+
+_watcher_is_running_or_restarting() {
+  local state=""
+  state="$(systemctl show -p ActiveState --value wptt-htaccess.service 2>/dev/null || true)"
+  [[ "$state" == "active" || "$state" == "activating" || "$state" == "reloading" ]]
 }
 
 _pause_watcher_for_deterministic_tests() {
-  if systemctl is-active --quiet wptt-htaccess.service 2>/dev/null; then
-    _run_close_extra_fds systemctl stop wptt-htaccess.service >/dev/null 2>&1 || true
+  if systemctl list-unit-files wptt-htaccess.service 2>/dev/null | grep -q '^wptt-htaccess\.service'; then
+    # Luôn stop vô điều kiện để hủy cả trạng thái activating (auto-restart) của RestartSec=5
+    wptt_run_detached systemctl stop wptt-htaccess.service || true
   fi
 }
 
@@ -305,17 +344,34 @@ setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
-  /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
 
-  # Lưu trạng thái ban đầu của wptt-htaccess.service & htaccess-cache-active để hoàn nguyên
-  if systemctl is-active --quiet wptt-htaccess.service 2>/dev/null; then
+  # Quy tắc vàng chống mất trạng thái gốc khi SIGKILL/retry: đọc cờ & khôi phục TRƯỚC khi xóa STATE_DIR
+  local prev_watcher="" prev_cache_active=""
+  if [[ -d "$STATE_DIR" ]]; then
+    [[ -f "${STATE_DIR}/watcher_was_active" ]] && prev_watcher="$(cat "${STATE_DIR}/watcher_was_active" 2>/dev/null || true)"
+    [[ -f "${STATE_DIR}/cache_active_existed" ]] && prev_cache_active="$(cat "${STATE_DIR}/cache_active_existed" 2>/dev/null || true)"
+    if [[ -f "${STATE_DIR}/dom_a_clean.conf" && -d "/usr/local/lsws/conf/vhosts/${DOM_A}" ]]; then
+      /bin/cp -a -- "${STATE_DIR}/dom_a_clean.conf" "$(_vhost_conf_path "$DOM_A")" 2>/dev/null || true
+    fi
+    if [[ "$prev_cache_active" == "0" ]]; then
+      if ! grep -qs '^vhost_chuyen_htaccess=1' /etc/wptt/vhost/.*.conf 2>/dev/null; then
+        /bin/rm -f -- /etc/wptt/cau-hinh/htaccess-cache-active 2>/dev/null || true
+      fi
+    fi
+    /bin/rm -rf -- "${STATE_DIR:?}"
+  fi
+
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+
+  # Bảo toàn trạng thái gốc của wptt-htaccess.service & htaccess-cache-active ngay cả sau SIGKILL/retry
+  if [[ "$prev_watcher" == "1" ]] || _watcher_is_running_or_restarting; then
     printf '1\n' > "${STATE_DIR}/watcher_was_active"
   else
     printf '0\n' > "${STATE_DIR}/watcher_was_active"
   fi
-  if [[ -f /etc/wptt/cau-hinh/htaccess-cache-active ]]; then
+  if [[ -n "$prev_cache_active" ]]; then
+    printf '%s\n' "$prev_cache_active" > "${STATE_DIR}/cache_active_existed"
+  elif [[ -f /etc/wptt/cau-hinh/htaccess-cache-active ]]; then
     printf '1\n' > "${STATE_DIR}/cache_active_existed"
   else
     printf '0\n' > "${STATE_DIR}/cache_active_existed"
@@ -343,10 +399,10 @@ teardown_file() {
     fi
   fi
 
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 
   if [[ -f "${STATE_DIR}/watcher_was_active" ]] && [[ "$(cat "${STATE_DIR}/watcher_was_active")" == "1" ]]; then
-    _run_close_extra_fds systemctl start wptt-htaccess.service >/dev/null 2>&1 || true
+    wptt_run_detached systemctl start wptt-htaccess.service || true
   fi
 
   /bin/rm -rf -- "${STATE_DIR:?}"
@@ -355,6 +411,7 @@ teardown_file() {
 setup() {
   wptt_require_live_vps
   export CI="true"
+  export WPTT_RELOAD_SYNC="1"
   export TERM="${TERM:-xterm}"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
@@ -400,7 +457,7 @@ teardown() {
   _wait_header_match "$DOM_A" "/probe.php" "^X-Php-Emit:[[:space:]]*from-php-86"
 
   # Input guards: tên miền độc hại / không tồn tại phải bị bỏ qua an toàn với --debug
-  run _run_close_extra_fds bash "$SYNC_SCRIPT" --debug --no-reload "-evil.test" "a..b.test" "bad/path.test" "nonexistent-86.test"
+  run wptt_run_close_fds bash "$SYNC_SCRIPT" --debug --no-reload "-evil.test" "a..b.test" "bad/path.test" "nonexistent-86.test"
   wptt_assert_status 0
   wptt_assert_output_contains "Tên miền không hợp lệ: -evil.test"
   wptt_assert_output_contains "Tên miền không hợp lệ: a..b.test"
@@ -463,7 +520,7 @@ EOF
   wptt_assert_output_contains "error_log không an toàn"
   wptt_assert_output_contains "Bỏ qua chỉ thị PHP ngoài danh sách cho phép"
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -475,13 +532,13 @@ EOF
   grep -Fq "php_value max_input_vars 4321" "$vconf_a"
   grep -Fq "php_value date.timezone Asia/Ho_Chi_Minh" "$vconf_a"
   grep -Fq "php_value error_log /usr/local/lsws/${DOM_A}/logs/php-e2e.log" "$vconf_a"
-  ! grep -Fq "open_basedir none" "$vconf_a"
-  ! grep -Fq "disable_functions" "$vconf_a"
-  ! grep -Fq "allow_url_include" "$vconf_a"
-  ! grep -Fq "auto_prepend_file" "$vconf_a"
-  ! grep -Fq "/tmp/outside-domain.log" "$vconf_a"
-  ! grep -Fq "../escape.log" "$vconf_a"
-  ! grep -Fq "wptt_unknown_ini_86" "$vconf_a"
+  run ! grep -Fq "open_basedir none" "$vconf_a"
+  run ! grep -Fq "disable_functions" "$vconf_a"
+  run ! grep -Fq "allow_url_include" "$vconf_a"
+  run ! grep -Fq "auto_prepend_file" "$vconf_a"
+  run ! grep -Fq "/tmp/outside-domain.log" "$vconf_a"
+  run ! grep -Fq "../escape.log" "$vconf_a"
+  run ! grep -Fq "wptt_unknown_ini_86" "$vconf_a"
 
   [[ -f "${SYNC_STATE_DIR}/${DOM_A}.php_override" ]]
   wptt_assert_file_mode "${SYNC_STATE_DIR}/${DOM_A}.php_override" "600"
@@ -501,8 +558,8 @@ EOF
   _wait_ols_reload_idle
 
   grep -Fq "php_admin_value open_basedir ${native_ob}" "$vconf_a"
-  ! grep -Fq "php_value max_input_vars 4321" "$vconf_a"
-  ! grep -Fq "php_value max_execution_time 123" "$vconf_a"
+  run ! grep -Fq "php_value max_input_vars 4321" "$vconf_a"
+  run ! grep -Fq "php_value max_execution_time 123" "$vconf_a"
 
   local body_after="" tries=0
   while (( tries < 15 )); do
@@ -542,7 +599,7 @@ EOF
   wptt_assert_status 0
   wptt_assert_output_contains "OLS extraHeaders không hỗ trợ điều kiện biến môi trường"
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -600,7 +657,7 @@ EOF
   run _sync_now "$DOM_A"
   wptt_assert_status 0
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -624,7 +681,7 @@ EOF
   run _sync_now "$DOM_A"
   wptt_assert_status 0
   grep -q 'enableExpires[[:space:]]\+0' "$vconf_a"
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_header_absent "$DOM_A" "/style.css" "^Cache-Control:.*max-age=604800"
@@ -658,7 +715,7 @@ EOF
   run _sync_now "$DOM_A"
   wptt_assert_status 0
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -721,7 +778,7 @@ EOF
   run _sync_now "$DOM_A"
   wptt_assert_status 0
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -802,13 +859,13 @@ EOF
   run _sync_now "$DOM_A"
   wptt_assert_status 0
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
   # Mã ErrorDocument không hợp lệ (999) và URL ngoài (evil.example) KHÔNG được ghi vào vhost
-  ! grep -Fq '/invalid.html' "$vconf_a"
-  ! grep -Fq 'evil.example' "$vconf_a"
+  run ! grep -Fq '/invalid.html' "$vconf_a"
+  run ! grep -Fq 'evil.example' "$vconf_a"
 
   # 1. Các file bị khóa bởi <Files>, <FilesMatch>, <Files ~> đều trả 403 kèm nội dung custom-403.html
   _wait_http_status "$DOM_A" "/secret.txt" "403"
@@ -862,7 +919,7 @@ EOF
 
   run _sync_now "$DOM_A"
   wptt_assert_status 0
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -896,33 +953,25 @@ EOF
   subdir_code="$(_curl_status "$DOM_A" "/subdir/")"
   [[ "$subdir_code" == "403" || "$subdir_code" == "404" ]]
 
-  # 3. Khi vhost đã có sẵn khối accessControl ngoài vùng sync -> phát cảnh báo khối trùng
-  _write_site_file "$DOM_A" ".htaccess" $'Deny from 203.0.113.55\n'
-  run _sync_now "$DOM_A"
-  wptt_assert_status 0
-  wptt_assert_output_contains 'CẢNH BÁO'
-  wptt_assert_output_contains 'accessControl'
-  grep -Fq 'deny                    203.0.113.55' "$vconf_a"
+  # 3. Kiểm chứng THẬT accessControl trực tiếp trên vhost NGUYÊN BẢN từ wptt-themwebsite
+  #    (KHÔNG dùng awk xóa tay khối accessControl mặc định: wptt-htaccess-sync phải tự sao lưu
+  #     & thay thế khối accessControl mặc định rồi hoàn nguyên sạch khi xóa rule IP khỏi .htaccess)
+  local ac_orig_state="${SYNC_STATE_DIR}/${DOM_A}.access_control_orig"
+  grep -qE '^accessControl[[:space:]]*\{' "$vconf_a"
 
-  # 4. Kiểm chứng THẬT accessControl trên OLS (gỡ khối accessControl mặc định ở vhost để OLS chỉ dùng khối đồng bộ từ .htaccess)
-  : > "${STATE_DIR}/dom_a_dirty"
-  awk '
-    /^accessControl[ \t]*\{[ \t]*$/ { skip = 1; next }
-    skip && /^\}[ \t]*$/            { skip = 0; next }
-    skip { next }
-    { print }
-  ' "${STATE_DIR}/dom_a_clean.conf" > "$vconf_a"
-
-  # 4a. Require all denied -> 127.0.0.1 phải bị chặn 403 thật
+  # 3a. Require all denied -> 127.0.0.1 phải bị chặn 403 thật ngay trên vhost gốc!
   _write_site_file "$DOM_A" ".htaccess" $'Require all denied\n'
   run _sync_now "$DOM_A"
   wptt_assert_status 0
-  run _run_close_extra_fds "$OLS_BIN" -t
+  [[ "$(grep -cE '^accessControl[[:space:]]*\{' "$vconf_a")" -eq 1 ]]
+  [[ -s "$ac_orig_state" ]]
+  wptt_assert_file_mode "$ac_orig_state" "600"
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_http_status "$DOM_A" "/" "403"
 
-  # 4b. Order deny,allow + Deny from all + Allow from 127.0.0.1 -> 127.0.0.1 được phép 200 thật
+  # 3b. Order deny,allow + Deny from all + Allow from 127.0.0.1 -> 127.0.0.1 được phép 200 thật
   _write_site_file "$DOM_A" ".htaccess" "$(cat <<'EOF'
 Order deny,allow
 Deny from all
@@ -931,12 +980,13 @@ EOF
 )"
   run _sync_now "$DOM_A"
   wptt_assert_status 0
-  run _run_close_extra_fds "$OLS_BIN" -t
+  [[ "$(grep -cE '^accessControl[[:space:]]*\{' "$vconf_a")" -eq 1 ]]
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_http_status "$DOM_A" "/" "200"
 
-  # 4c. Apache 2.4 Require ip 127.0.0.1 + Require not ip 198.51.100.7 -> ghi đúng deny 198.51.100.7 và 127.0.0.1 vẫn 200 thật
+  # 3c. Apache 2.4 Require ip 127.0.0.1 + Require not ip 198.51.100.7 -> ghi đúng deny 198.51.100.7 và 127.0.0.1 vẫn 200 thật
   _write_site_file "$DOM_A" ".htaccess" "$(cat <<'EOF'
 Require ip 127.0.0.1
 Require not ip 198.51.100.7
@@ -945,28 +995,32 @@ EOF
   run _sync_now "$DOM_A"
   wptt_assert_status 0
   grep -qE '^[[:space:]]*deny[[:space:]]+.*198\.51\.100\.7' "$vconf_a"
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_http_status "$DOM_A" "/" "200"
 
-  # 4d. Apache 2.4 Require not ip 127.0.0.1 -> chặn đúng 127.0.0.1 bằng HTTP 403 thật
+  # 3d. Apache 2.4 Require not ip 127.0.0.1 -> chặn đúng 127.0.0.1 bằng HTTP 403 thật
   _write_site_file "$DOM_A" ".htaccess" $'Require not ip 127.0.0.1\n'
   run _sync_now "$DOM_A"
   wptt_assert_status 0
   grep -qE '^[[:space:]]*deny[[:space:]]+.*127\.0\.0\.1' "$vconf_a"
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_http_status "$DOM_A" "/" "403"
 
-  # Khôi phục vhost sạch cho DOM_A trước các test kế tiếp và gỡ cờ dirty
-  /bin/cp -a -- "${STATE_DIR}/dom_a_clean.conf" "$vconf_a"
+  # 3e. Xóa rule IP khỏi .htaccess -> tự động hoàn nguyên khối accessControl gốc (allow *), xóa file state và trả lại HTTP 200!
   _write_site_file "$DOM_A" ".htaccess" ""
   run _sync_now "$DOM_A"
   wptt_assert_status 0
+  [[ "$(grep -cE '^accessControl[[:space:]]*\{' "$vconf_a")" -eq 1 ]]
+  run ! grep -Fq "# BEGIN WPTT_HTACCESS_SYNC" "$vconf_a"
+  [[ ! -e "$ac_orig_state" ]]
+  run wptt_run_close_fds "$OLS_BIN" -t
+  wptt_assert_status 0
   _wait_ols_reload_idle
-  /bin/rm -f -- "${STATE_DIR}/dom_a_dirty"
+  _wait_http_status "$DOM_A" "/" "200"
 }
 
 # ==============================================================================
@@ -1014,20 +1068,20 @@ php_value memory_limit 160M${cr}
 
   [[ -f "$WPTT_LOG_FILE" ]]
   tail -n "+$((log_lines_before + 1))" "$WPTT_LOG_FILE" | grep -Fq "SECURITY-CRITICAL"
-  ! grep -Fq "hacked86" "$vconf_a"
-  ! grep -Fq "extProcessor hacked86" "$vconf_a"
+  run ! grep -Fq "hacked86" "$vconf_a"
+  run ! grep -Fq "extProcessor hacked86" "$vconf_a"
   [[ -f "${vconf_a}.wptt_sync.bak" ]]
   # Xác nhận ghi đè nguyên tử giữ nguyên owner (lsadm) và mode (750) của file vhost
   [[ "$(stat -c '%U' -- "$vconf_a")" == "lsadm" ]]
   wptt_assert_file_mode "$vconf_a" "750"
 
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_header_match "$DOM_A" "/" "^X-Clean-86:[[:space:]]*safe-val-86"
 
   # 2. Cờ --quiet ẩn hoàn toàn cảnh báo [WPTT-HTACCESS] trên stderr
-  run _run_close_extra_fds bash "$SYNC_SCRIPT" --quiet --no-reload "$DOM_A"
+  run wptt_run_close_fds bash "$SYNC_SCRIPT" --quiet --no-reload "$DOM_A"
   wptt_assert_status 0
   wptt_assert_output_not_contains "[WPTT-HTACCESS]"
 
@@ -1037,7 +1091,7 @@ php_value memory_limit 160M${cr}
   mtime_before="$(stat -c '%Y' "$vconf_a")"
   sleep 1
 
-  run _run_close_extra_fds bash "$SYNC_SCRIPT" --debug --quiet "$DOM_A"
+  run wptt_run_close_fds bash "$SYNC_SCRIPT" --debug --quiet "$DOM_A"
   wptt_assert_status 0
   wptt_assert_output_contains "đã đồng bộ sẵn, không cần ghi lại"
 
@@ -1048,7 +1102,7 @@ php_value memory_limit 160M${cr}
   [[ "$(grep -c '^# BEGIN WPTT_HTACCESS_SYNC$' "$vconf_a")" -eq 1 ]]
 
   # 4. Cô lập đa site & kiểm chứng --all và --no-reload trên DOM_B
-  ! grep -Fq "X-Clean-86" "$vconf_b"
+  run ! grep -Fq "X-Clean-86" "$vconf_b"
   _write_site_file "$DOM_B" ".htaccess" $'Header set X-DomB-All-86 "sync-all-ok"\n'
 
   run _sync_now --all --quiet
@@ -1058,14 +1112,14 @@ php_value memory_limit 160M${cr}
 
   # --no-reload cập nhật file vhost ngay trên đĩa nhưng KHÔNG xếp hàng reload & chưa áp dụng ra HTTP
   _write_site_file "$DOM_B" ".htaccess" $'Header set X-DomB-NoReload-86 "on-disk"\n'
-  run _run_close_extra_fds bash "$SYNC_SCRIPT" --no-reload --quiet "$DOM_B"
+  run wptt_run_close_fds bash "$SYNC_SCRIPT" --no-reload --quiet "$DOM_B"
   wptt_assert_status 0
   grep -Fq "X-DomB-NoReload-86: on-disk" "$vconf_b"
   [[ ! -f /etc/wptt/tmp/run/lsws-reload.pending ]]
   local noreload_hdrs=""
   noreload_hdrs="$(_curl_headers "$DOM_B" "/")"
   [[ -n "$noreload_hdrs" ]]
-  ! printf '%s\n' "$noreload_hdrs" | grep -qiE "^X-DomB-NoReload-86:"
+  run ! grep -qiE "^X-DomB-NoReload-86:" <<<"$noreload_hdrs"
 
   # 5. Clean Removal: xóa sạch .htaccess của DOM_A -> gỡ sạch block sync & header đã đồng bộ
   _write_site_file "$DOM_A" ".htaccess" ""
@@ -1073,9 +1127,9 @@ php_value memory_limit 160M${cr}
   wptt_assert_status 0
   _wait_ols_reload_idle
 
-  ! grep -Fq "# BEGIN WPTT_HTACCESS_SYNC" "$vconf_a"
-  ! grep -Fq "# BEGIN_WPTT_SYNC_RW" "$vconf_a"
-  ! grep -Fq "X-Clean-86" "$vconf_a"
+  run ! grep -Fq "# BEGIN WPTT_HTACCESS_SYNC" "$vconf_a"
+  run ! grep -Fq "# BEGIN_WPTT_SYNC_RW" "$vconf_a"
+  run ! grep -Fq "X-Clean-86" "$vconf_a"
   _wait_header_absent "$DOM_A" "/" "^X-Clean-86:"
   _wait_header_match "$DOM_A" "/" "^X-Content-Type-Options:[[:space:]]*nosniff"
 }
@@ -1101,14 +1155,14 @@ EOF
 )"
 
   # 1. Chuyển .htaccess sang Vhost (autoLoadHtaccess 0) -> tự gọi wptt-htaccess-sync
-  run _run_close_extra_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_VHOST_SCRIPT" "$DOM_A"
+  run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_VHOST_SCRIPT" "$DOM_A"
   wptt_assert_status 0
   wptt_assert_rundone "Thiết lập chuyển htaccess sang vhosts"
   wptt_assert_no_runloi
 
   grep -q 'autoLoadHtaccess[[:space:]]\+0' "$vconf_a"
   grep -q '^vhost_chuyen_htaccess=1$' "/etc/wptt/vhost/.${DOM_A}.conf"
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -1121,14 +1175,14 @@ EOF
   _wait_body_contains "$DOM_A" "/probe.php" "INI:max_input_vars=3210"
 
   # 2. Khôi phục Vhost về .htaccess (autoLoadHtaccess 1) -> tự gọi lại wptt-htaccess-sync
-  run _run_close_extra_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_HTACCESS_SCRIPT" "$DOM_A"
+  run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_HTACCESS_SCRIPT" "$DOM_A"
   wptt_assert_status 0
   wptt_assert_rundone "Thiết lập chuyển vhost về .htaccess"
   wptt_assert_no_runloi
 
   grep -q 'autoLoadHtaccess[[:space:]]\+1' "$vconf_a"
-  ! grep -q '^vhost_chuyen_htaccess=' "/etc/wptt/vhost/.${DOM_A}.conf"
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run ! grep -q '^vhost_chuyen_htaccess=' "/etc/wptt/vhost/.${DOM_A}.conf"
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   _wait_ols_reload_idle
 
@@ -1139,7 +1193,7 @@ EOF
   _wait_body_contains "$DOM_A" "/probe.php" "INI:max_input_vars=3210"
 
   # Toàn vẹn hệ thống & quyền thư mục state (chạy độc lập với bài test Watcher)
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
   wptt_assert_file_mode "$SYNC_STATE_DIR" "700"
@@ -1161,7 +1215,7 @@ EOF
   # Thiếu unit service phải fail rõ ràng, KHÔNG bỏ qua im lặng
   systemctl list-unit-files 2>/dev/null | grep -q '^wptt-htaccess\.service'
 
-  _run_close_extra_fds systemctl restart wptt-htaccess.service
+  wptt_run_detached systemctl restart wptt-htaccess.service
   local w_tries=0
   while (( w_tries < 15 )); do
     if systemctl is-active --quiet wptt-htaccess.service && pgrep -f "inotifywait.*${DOM_A}/html" >/dev/null 2>&1; then
@@ -1171,6 +1225,8 @@ EOF
     ((++w_tries))
   done
   systemctl is-active --quiet wptt-htaccess.service
+  # Chờ ngắn để inotifywait hoàn tất inotify_add_watch() trên toàn bộ thư mục trước khi ghi .htaccess
+  sleep 1
 
   # Ghi trực tiếp file .htaccess (KHÔNG gọi wptt-htaccess-sync) -> kích hoạt sự kiện close_write của kernel inotify
   _write_site_file "$DOM_A" ".htaccess" $'Header set X-Watcher-Live-86 "realtime-ok"\n'
@@ -1189,7 +1245,7 @@ EOF
   _wait_header_absent "$DOM_A" "/" "^X-Vhost-Mode-86:"
 
   # Toàn vẹn hệ thống & quyền thư mục state
-  run _run_close_extra_fds "$OLS_BIN" -t
+  run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
   pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
   wptt_assert_file_mode "$SYNC_STATE_DIR" "700"

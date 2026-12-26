@@ -26,24 +26,45 @@ DOM_A="sec-canary-a.test"
 DOM_B="sec-target-b.test"
 DOM_NOWP="sec-nowp.test"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-security-hardening"
-HTACCESS_WATCHER_FLAG="/tmp/wptt-bats-78-htaccess-watcher.flag"
+HTACCESS_WATCHER_FLAG="${STATE_DIR}/htaccess_watcher_was_active"
 
-_run_close_extra_fds() {
-  (
-    local _fd_path _fd
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
-      if (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
+_cleanup_trash_for_domain() {
+  local dom="$1"
+  local trash_dir="" trash_db=""
+  shopt -s nullglob
+  for trash_dir in "/usr/local/.wptt_trash/${dom}_"*; do
+    [[ -d "$trash_dir" ]] || continue
+    if [[ -f "${trash_dir}/.trash_db_name" ]]; then
+      IFS= read -r trash_db <"${trash_dir}/.trash_db_name" || true
+      if [[ -n "$trash_db" && "$trash_db" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        wptt_run_detached bash -c '
+          set -euo pipefail
+          trash_db="$1"
+          . /etc/wptt/core-functions 2>/dev/null
+          wptt_load_main_conf 2>/dev/null
+          db_bin=""
+          if command -v mariadb >/dev/null 2>&1; then
+            db_bin="mariadb"
+          elif command -v mysql >/dev/null 2>&1; then
+            db_bin="mysql"
+          else
+            exit 0
+          fi
+          p="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || printf "%s" "${database_admin_password:-}")"
+          p_esc="${p//\\/\\\\}"
+          p_esc="${p_esc//\"/\\\"}"
+          u_esc="${database_admin_username//\\/\\\\}"
+          u_esc="${u_esc//\"/\\\"}"
+          cnf="$(umask 077 && mktemp -p /etc/wptt/tmp cleanup_trash_db_XXXXXX.cnf)"
+          trap '\''/bin/rm -f -- "${cnf:-}"'\'' EXIT
+          printf "[client]\nuser=\"%s\"\npassword=\"%s\"\n" "$u_esc" "$p_esc" >"$cnf"
+          "$db_bin" --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${trash_db}\`;" >/dev/null 2>&1 || true
+        ' _ "$trash_db" || true
       fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      [[ -e "/proc/self/fd/${_fd}" ]] && exec {_fd}>&-
-    done
-    exec "$@"
-  )
+    fi
+    /bin/rm -rf -- "${trash_dir:?}" 2>/dev/null || true
+  done
+  shopt -u nullglob
 }
 
 _vhost_conf_val() {
@@ -62,12 +83,10 @@ _vhost_conf_val() {
 }
 
 _sync_reload_ols() {
-  _run_close_extra_fds bash -c '
+  wptt_run_detached bash -c '
     . /etc/wptt/core-functions 2>/dev/null || true
     if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
       WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
-    else
-      /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1
     fi
   ' || true
 }
@@ -188,7 +207,7 @@ _provision_wp_site() {
   local title="$2"
 
   _cleanup_domain "$dom"
-  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash "$THEM_WEB_SCRIPT" "$dom"
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
 
   local db_name db_user db_enc db_plain user_vhost grp wp_root="/usr/local/lsws/${dom}/html"
@@ -243,28 +262,45 @@ _provision_wp_site() {
 _cleanup_domain() {
   local dom="$1"
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]; then
-    WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$LOCKDOWN_SCRIPT" "$dom" off >/dev/null 2>&1 || true
+    wptt_run_detached env WPTT_RELOAD_SYNC=1 CI=true bash "$LOCKDOWN_SCRIPT" "$dom" off || true
   fi
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | WPTT_RELOAD_SYNC=1 CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | WPTT_RELOAD_SYNC=1 CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" || true
   fi
+  _cleanup_trash_for_domain "$dom"
 }
 
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
-  # Tạm dừng wptt-htaccess-watcher để tránh race condition (attrib từ wptt-phanquyen hoặc
-  # RestartSec=5 sau khi tạo vhost kích hoạt wptt-htaccess-sync ghi đè vhost.conf song song
-  # với wptt-bao-mat-uploads / wptt-firewall-7g).
-  if systemctl is-active --quiet wptt-htaccess 2>/dev/null; then
-    : >"$HTACCESS_WATCHER_FLAG"
-    systemctl stop wptt-htaccess >/dev/null 2>&1 || true
+
+  # Quy tắc vàng chống mất backup/trạng thái watcher khi SIGKILL/timeout:
+  # đọc cờ watcher & khôi phục httpd_config.conf.orig TRƯỚC khi xóa STATE_DIR.
+  local watcher_was_active=0
+  if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
+    watcher_was_active=1
+  fi
+  if [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
+    /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
+    _sync_reload_ols
+  fi
+
+  # Tạm dừng wptt-htaccess-watcher (kể cả khi đang ở trạng thái activating/auto-restart) để tránh race condition
+  local watcher_state=""
+  watcher_state="$(systemctl show -p ActiveState --value wptt-htaccess.service 2>/dev/null || true)"
+  if [[ "$watcher_state" == "active" || "$watcher_state" == "activating" || "$watcher_state" == "reloading" ]]; then
+    watcher_was_active=1
+  fi
+  if systemctl list-unit-files wptt-htaccess.service 2>/dev/null | grep -q '^wptt-htaccess\.service'; then
+    wptt_run_detached systemctl stop wptt-htaccess.service || true
   fi
   _wait_ols_ready
   /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  if (( watcher_was_active == 1 )); then
+    : >"$HTACCESS_WATCHER_FLAG"
+  fi
   _cleanup_domain "$DOM_NOWP"
   _cleanup_domain "$DOM_B"
   _cleanup_domain "$DOM_A"
@@ -273,6 +309,10 @@ setup_file() {
 teardown_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
+  fi
+  local watcher_was_active=0
+  if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
+    watcher_was_active=1
   fi
   if [[ -f "${STATE_DIR}/httpd_config.conf.orig" ]]; then
     /bin/cp -a -- "${STATE_DIR}/httpd_config.conf.orig" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true
@@ -283,9 +323,8 @@ teardown_file() {
   _cleanup_domain "$DOM_A"
   /bin/rm -rf -- "${STATE_DIR:?}"
   _sync_reload_ols
-  if [[ -f "$HTACCESS_WATCHER_FLAG" ]]; then
-    /bin/rm -f -- "$HTACCESS_WATCHER_FLAG"
-    systemctl start wptt-htaccess >/dev/null 2>&1 || true
+  if (( watcher_was_active == 1 )); then
+    wptt_run_detached systemctl start wptt-htaccess || true
   fi
 }
 
@@ -301,7 +340,7 @@ setup() {
 @test "E2E 1 [Provision Multi-Site & Guards]: Tạo 2 site WP thật + 1 vhost không WP; chặn domain không tồn tại" {
   _provision_wp_site "$DOM_A" "Security Canary Site A"
   _provision_wp_site "$DOM_B" "Security Target Site B"
-  WPTT_RELOAD_SYNC=1 CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$DOM_NOWP" >/dev/null 2>&1
+  WPTT_RELOAD_SYNC=1 CI=true wptt_run_close_fds bash "$THEM_WEB_SCRIPT" "$DOM_NOWP" >/dev/null 2>&1
 
   _wait_ols_ready
   _wait_http_code "$DOM_A" "/" "200"
@@ -311,13 +350,13 @@ setup() {
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
 
   # Guards domain không tồn tại trên cả 4 script bảo mật
-  run _run_close_extra_fds env CI=true bash "$PHANQUYEN_SCRIPT" "sec-nonexistent-999.test"
+  run wptt_run_close_fds env CI=true bash "$PHANQUYEN_SCRIPT" "sec-nonexistent-999.test"
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$UPLOADS_SEC_SCRIPT" "sec-nonexistent-999.test"
+  run wptt_run_close_fds env CI=true bash "$UPLOADS_SEC_SCRIPT" "sec-nonexistent-999.test"
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$FW8G_SCRIPT" "sec-nonexistent-999.test" on
+  run wptt_run_close_fds env CI=true bash "$FW8G_SCRIPT" "sec-nonexistent-999.test" on
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$LOCKDOWN_SCRIPT" "sec-nonexistent-999.test" on
+  run wptt_run_close_fds env CI=true bash "$LOCKDOWN_SCRIPT" "sec-nonexistent-999.test" on
   [[ "$status" -ne 0 ]]
 }
 
@@ -345,7 +384,7 @@ setup() {
   printf 'canary_a' > "${root_a}/canary_perm_78.txt"
   chmod 777 "${root_a}/canary_perm_78.txt"
 
-  run _run_close_extra_fds env CI=true bash "$PHANQUYEN_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true bash "$PHANQUYEN_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
   # Kiểm chứng phục hồi chủ sở hữu, quyền chuẩn 644/755, gỡ bit setuid (4xxx -> 644) & wp-config.php 600
@@ -378,7 +417,7 @@ setup() {
   user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
 
   # Guard: Vhost chưa cài WordPress (DOM_NOWP) phải bị từ chối với mã lỗi khác 0
-  run _run_close_extra_fds env CI=true bash "$UPLOADS_SEC_SCRIPT" "$DOM_NOWP"
+  run wptt_run_close_fds env CI=true bash "$UPLOADS_SEC_SCRIPT" "$DOM_NOWP"
   [[ "$status" -ne 0 ]]
 
   # Cấy webshell thử nghiệm + file media hợp lệ vào wp-content/uploads của cả 2 site
@@ -393,10 +432,10 @@ setup() {
   _wait_http_expect_body "$DOM_B" "/wp-content/uploads/evil-shell.php" "200" "contains" "UPLOAD_EXEC_78_B"
 
   # Kích hoạt Whitelist Uploads cho RIÊNG DOM_B
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   # Idempotency: Chạy lần 2 phải thoát 0 an toàn, không nhân bản block WHITELIST
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   [[ "$(grep -c 'WHITELIST' "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf")" -eq 1 ]]
 
@@ -422,11 +461,11 @@ setup() {
   local ht_b="/usr/local/lsws/${DOM_B}/html/.htaccess"
 
   # Guard: Hủy 0 ở menu tương tác
-  run _run_close_extra_fds env CI=true bash "$FW8G_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=true bash "$FW8G_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
   # Bật Tường lửa 8G cho RIÊNG DOM_B
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_B" on
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_B" on
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -446,7 +485,7 @@ setup() {
   _wait_http_code "$DOM_A" "/" "200"
 
   # Tắt Tường lửa 8G trên DOM_B -> gỡ sạch block & khôi phục
-  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_B" off
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
   _wait_ols_ready
 
@@ -463,7 +502,7 @@ setup() {
   user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
 
   # Bật Lockdown cho RIÊNG DOM_B
-  run _run_close_extra_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" on
+  run wptt_run_close_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" on
   wptt_assert_status 0
 
   [[ "$(_vhost_conf_val "$DOM_B" "lock_down")" == "1" ]]
@@ -482,7 +521,7 @@ setup() {
   [[ -z "$(_vhost_conf_val "$DOM_A" "lock_down" || true)" ]]
 
   # Tắt Lockdown cho DOM_B -> mở khóa sạch về chuẩn 600/644/755
-  run _run_close_extra_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" off
+  run wptt_run_close_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
 
   [[ -z "$(_vhost_conf_val "$DOM_B" "lock_down" || true)" ]]
@@ -493,7 +532,7 @@ setup() {
 }
 
 @test "E2E 6 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót file tạm" {
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
   pgrep -x openlitespeed >/dev/null 2>&1 || pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
@@ -602,7 +641,7 @@ setup() {
   fi
 
   # 1. Xác thực cú pháp binary OLS thật với namespace 2 + workerVault 1
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
   # 2. Nạp cấu hình OLS thật và kiểm tra dịch vụ sống + HTTP 200 (không 503)

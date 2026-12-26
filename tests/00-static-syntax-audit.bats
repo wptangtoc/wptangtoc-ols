@@ -554,13 +554,13 @@ teardown_file() {
         sub(/^[ \t]+/, "", line)
         if (line ~ /^#/ || line == "") next
 
-        if (line ~ /^(function[ \t]+)?[a-zA-Z0-9_]+[ \t]*\(\)[ \t]*\{?/) {
+        if ($0 ~ /^(function[ \t]+)?[a-zA-Z0-9_]+[ \t]*\(\)[ \t]*\{?/) {
           in_func = 1
         }
         if (!in_func && line ~ /^trap[ \t]+.*(EXIT|INT|TERM|ERR)/) {
           printf "%s:%d: Thư viện đặt trap toàn cục gây ghi đè trap của script cha -> %s\n", FILENAME, FNR, line
         }
-        if (in_func && line ~ /^\}/) {
+        if (in_func && $0 ~ /^\}[ \t]*$/) {
           in_func = 0
         }
       }

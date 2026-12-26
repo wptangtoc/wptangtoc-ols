@@ -15,7 +15,9 @@ QUIET_WARN=0
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
-  [[ -n "${tmp_dir:-}" && -d "$tmp_dir" ]] && /bin/rm -rf -- "${tmp_dir:?}" 2>/dev/null || true
+  if [[ -n "${tmp_dir:-}" && -d "$tmp_dir" ]]; then
+    /bin/rm -rf -- "${tmp_dir:?}" 2>/dev/null || true
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -1183,6 +1185,86 @@ _apply_metadata_to_vhost() {
   done <"$meta_file"
 }
 
+_reconcile_native_access_control() {
+  local candidate_conf="$1"
+  local block_file="$2"
+  local ac_state="$3"
+  local ac_pending_out="$4"
+  local ac_action_out="$5"
+
+  : >"$ac_pending_out"
+  printf 'keep' >"$ac_action_out"
+
+  # Trường hợp 1: .htaccess có chỉ thị chặn/mở IP -> sao lưu & tạm gỡ khối accessControl
+  # gốc ở cấp vhost (cột 0) để OLS thực thi đúng accessControl từ .htaccess thay vì ưu tiên
+  # khối mặc định "allow *" ở đầu file (giữ nguyên các khối accessControl thụt lề trong context).
+  if [[ -s "$block_file" ]] && grep -qE '^accessControl[[:space:]]*\{' "$block_file" 2>/dev/null; then
+    if grep -qE '^accessControl[[:space:]]*\{' "$candidate_conf" 2>/dev/null; then
+      local stripped_tmp="${candidate_conf}.ac_strip"
+      awk -v out_orig="$ac_pending_out" '
+        BEGIN { in_ac = 0; captured = 0 }
+        !in_ac && /^accessControl[ \t]*\{[ \t]*$/ {
+          in_ac = 1
+          if (!captured) {
+            print $0 > out_orig
+          }
+          next
+        }
+        in_ac {
+          if (!captured) {
+            print $0 > out_orig
+          }
+          if ($0 ~ /^\}[ \t]*$/) {
+            in_ac = 0
+            captured = 1
+          }
+          next
+        }
+        { print }
+        END { close(out_orig) }
+      ' "$candidate_conf" >"$stripped_tmp"
+      /bin/mv -fT -- "$stripped_tmp" "$candidate_conf"
+      if [[ -s "$ac_pending_out" ]]; then
+        printf 'save' >"$ac_action_out"
+      fi
+    fi
+    return 0
+  fi
+
+  # Trường hợp 2: .htaccess KHÔNG còn chỉ thị IP -> hoàn nguyên nguyên bản khối accessControl
+  # gốc đã sao lưu (nếu vhost chưa có lại khối accessControl cấp vhost).
+  if ! grep -qE '^accessControl[[:space:]]*\{' "$candidate_conf" 2>/dev/null && [[ -s "$ac_state" ]]; then
+    local restored_tmp="${candidate_conf}.ac_restore"
+    awk -v orig_file="$ac_state" '
+      BEGIN {
+        orig_n = 0
+        while ((getline l < orig_file) > 0) {
+          orig[++orig_n] = l
+        }
+        close(orig_file)
+        in_sh = 0
+        inserted = 0
+      }
+      /^scripthandler[ \t]*\{[ \t]*$/ { in_sh = 1 }
+      { print }
+      in_sh && /^\}[ \t]*$/ {
+        in_sh = 0
+        if (!inserted && orig_n > 0) {
+          for (i = 1; i <= orig_n; i++) print orig[i]
+          inserted = 1
+        }
+      }
+      END {
+        if (!inserted && orig_n > 0) {
+          for (i = 1; i <= orig_n; i++) print orig[i]
+        }
+      }
+    ' "$candidate_conf" >"$restored_tmp"
+    /bin/mv -fT -- "$restored_tmp" "$candidate_conf"
+    printf 'clear' >"$ac_action_out"
+  fi
+}
+
 _warn_duplicate_blocks() {
   local base_conf="$1" block_file="$2" domain="$3" key="" pat=""
   [[ -s "$block_file" ]] || return 0
@@ -1200,9 +1282,29 @@ _warn_duplicate_blocks() {
 
 _persist_sync_state() {
   local applied_hdr="$1" hdr_state="$2" rw_src="$3" rw_state="$4" php_src="$5" php_state="$6"
-  /bin/cat -- "$applied_hdr" >"$hdr_state" 2>/dev/null && /bin/chmod 600 "$hdr_state" 2>/dev/null || true
-  /bin/cat -- "$rw_src" >"$rw_state" 2>/dev/null && /bin/chmod 600 "$rw_state" 2>/dev/null || true
-  /bin/cat -- "$php_src" >"$php_state" 2>/dev/null && /bin/chmod 600 "$php_state" 2>/dev/null || true
+  local ac_action="${7:-keep}" ac_pending="${8:-}" ac_state="${9:-}"
+  if /bin/cat -- "$applied_hdr" >"$hdr_state" 2>/dev/null; then
+    /bin/chmod 600 "$hdr_state" 2>/dev/null || true
+  fi
+  if /bin/cat -- "$rw_src" >"$rw_state" 2>/dev/null; then
+    /bin/chmod 600 "$rw_state" 2>/dev/null || true
+  fi
+  if /bin/cat -- "$php_src" >"$php_state" 2>/dev/null; then
+    /bin/chmod 600 "$php_state" 2>/dev/null || true
+  fi
+  if [[ -n "$ac_state" ]]; then
+    case "$ac_action" in
+      save)
+        if [[ -s "$ac_pending" ]]; then
+          (umask 077 && /bin/cat -- "$ac_pending" >"$ac_state") 2>/dev/null || true
+          /bin/chmod 600 -- "$ac_state" 2>/dev/null || true
+        fi
+        ;;
+      clear)
+        /bin/rm -f -- "$ac_state" 2>/dev/null || true
+        ;;
+    esac
+  fi
 }
 
 # ==============================================================================
@@ -1239,6 +1341,10 @@ _sync_single_domain() {
   local hdr_state="${state_dir}/${domain}.headers"
   local rw_state="${state_dir}/${domain}.rewrite_extra"
   local php_state="${state_dir}/${domain}.php_override"
+  local ac_state="${state_dir}/${domain}.access_control_orig"
+  local ac_pending="${tmp_dir}/${domain}.ac_pending"
+  local ac_action_file="${tmp_dir}/${domain}.ac_action"
+  local ac_action="keep"
   local hdr_new="${tmp_dir}/${domain}.hdr_new"
   local hdr_applied="${tmp_dir}/${domain}.hdr_applied"
   local rw_new="${tmp_dir}/${domain}.rw_new"
@@ -1294,6 +1400,8 @@ _sync_single_domain() {
 
   : >"$hdr_applied"
   _merge_headers_and_rewrites_into_root_context "$candidate_conf" "$hdr_new" "$hdr_old_src" "$hdr_applied" "$rw_new" "$domain"
+  _reconcile_native_access_control "$candidate_conf" "$block_file" "$ac_state" "$ac_pending" "$ac_action_file"
+  ac_action="$(<"$ac_action_file")"
   _warn_duplicate_blocks "$candidate_conf" "$block_file" "$domain"
 
   _apply_metadata_to_vhost "$candidate_conf" "$meta_new"
@@ -1305,19 +1413,16 @@ _sync_single_domain() {
 
   if cmp -s "$vhost_conf" "$candidate_conf" 2>/dev/null; then
     _debug_log "File Vhost của $domain đã đồng bộ sẵn, không cần ghi lại."
-    _persist_sync_state "$hdr_applied" "$hdr_state" "$rw_new" "$rw_state" "$php_new" "$php_state"
+    _persist_sync_state "$hdr_applied" "$hdr_state" "$rw_new" "$rw_state" "$php_new" "$php_state" "$ac_action" "$ac_pending" "$ac_state"
     return 2
   fi
 
   /bin/cp -fp -- "$vhost_conf" "${vhost_conf}.wptt_sync.bak" 2>/dev/null || true
   /bin/cp -fp -- "$vhost_conf" "$atomic_stage" 2>/dev/null || true
   /bin/cat -- "$candidate_conf" >"$atomic_stage"
-  if command -v restorecon >/dev/null 2>&1; then
-    restorecon -F "$atomic_stage" >/dev/null 2>&1 || true
-  fi
   /bin/mv -fT -- "$atomic_stage" "$vhost_conf"
   _debug_log "Đã cập nhật thành công Vhost: $vhost_conf"
-  _persist_sync_state "$hdr_applied" "$hdr_state" "$rw_new" "$rw_state" "$php_new" "$php_state"
+  _persist_sync_state "$hdr_applied" "$hdr_state" "$rw_new" "$rw_state" "$php_new" "$php_state" "$ac_action" "$ac_pending" "$ac_state"
 
   return 0
 }
@@ -1331,7 +1436,9 @@ main() {
   local arg=""
 
   # shellcheck source=/dev/null
-  [[ -f /etc/wptt/core-functions ]] && . /etc/wptt/core-functions 2>/dev/null || true
+  if [[ -f /etc/wptt/core-functions ]]; then
+    . /etc/wptt/core-functions 2>/dev/null || true
+  fi
 
   for arg in "$@"; do
     case "$arg" in

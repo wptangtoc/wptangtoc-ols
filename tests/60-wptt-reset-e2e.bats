@@ -432,10 +432,15 @@ teardown() {
   grep -qE "^[[:space:]]*maxConnections[[:space:]]+${WPTT_MAX_CONN}$" "$httpd_conf"
   grep -qF "address                 ${expected_sock}" "$httpd_conf"
 
-  # 2. Zstd bật khi OLS >= 1.9.5
+  # 2. Zstd bật khi OLS >= 1.9.5 và Server Access Log tắt mặc định (/dev/null trên KVM hoặc minimal-off trên container)
   if wptt_ols_is_at_least "1.9.5"; then
     grep -qE '^[[:space:]]*enableZstdCompress[[:space:]]+1$' "$httpd_conf"
   fi
+  run ! wptt_ols_server_accesslog_is_enabled "$httpd_conf"
+  grep -qE '^[[:space:]]*logReferer[[:space:]]+0$' "$httpd_conf"
+  grep -qE '^[[:space:]]*logUserAgent[[:space:]]+0$' "$httpd_conf"
+  grep -qE '^[[:space:]]*logHeaders[[:space:]]+0$' "$httpd_conf"
+  wptt_ols_test_syntax_strict
 
   # 3. Vhost config có extUser đúng user vhost, namespace 1 trên container/CI và đủ errorlog/accesslog
   User_name_vhost=""
@@ -557,7 +562,9 @@ teardown() {
 
   # Tạo bản sao wptt-reset chỉ giả lập bước kiểm định openlitespeed -t thất bại (không đụng binary thật)
   local fault_reset="${TEST_TMP}/wptt-reset-fault-inject"
-  sed 's|if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then|if false; then|' "$RESET_SCRIPT" >"$fault_reset"
+  sed -e 's|if wptt_ols_test_syntax_strict; then|if false; then|' \
+    -e 's|if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then|if false; then|' \
+    "$RESET_SCRIPT" >"$fault_reset"
   chmod 700 -- "$fault_reset"
 
   run wptt_run_close_fds env CI=true bash "$fault_reset" </dev/null

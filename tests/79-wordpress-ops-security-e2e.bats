@@ -10,6 +10,7 @@
 #   - wordpress/wp-cron-job       (Tách WP-Cron ra /etc/cron.d/ + DISABLE_WP_CRON)
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 MAINT_SCRIPT="/etc/wptt/wordpress/bao-tri-wordpress"
@@ -24,22 +25,72 @@ DOM_A="wpops-canary.test"
 DOM_B="wpops-target.test"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-wp-ops"
 
-_run_close_extra_fds() {
-  (
-    local _fd_path _fd
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
-      if (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
+_sync_reload_ols() {
+  wptt_run_detached bash -c '
+    . /etc/wptt/core-functions 2>/dev/null || true
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws --sync >/dev/null 2>&1
+    fi
+  ' || true
+}
+
+_is_ubuntu() {
+  grep -qi 'ubuntu' /etc/os-release 2>/dev/null || grep -qi 'ubuntu' /etc/*release 2>/dev/null
+}
+
+_extract_wp_define_val() {
+  local cfg_file="$1"
+  local const_name="$2"
+  local php_bin="$3"
+  "$php_bin" -r '
+    $content = @file_get_contents($argv[1]);
+    if ($content === false) { exit(1); }
+    $pat = "/define\s*\(\s*[\x27\"]" . preg_quote($argv[2], "/") . "[\x27\"]\s*,\s*([\x27\"])((?:\\\\.|(?!\\1).)*)\\1\s*\)/";
+    if (preg_match($pat, $content, $m)) {
+      echo $m[2];
+      exit(0);
+    }
+    exit(1);
+  ' "$cfg_file" "$const_name"
+}
+
+_cleanup_trash_for_domain() {
+  local dom="$1"
+  local trash_dir="" trash_db=""
+  shopt -s nullglob
+  for trash_dir in "/usr/local/.wptt_trash/${dom}_"*; do
+    [[ -d "$trash_dir" ]] || continue
+    if [[ -f "${trash_dir}/.trash_db_name" ]]; then
+      IFS= read -r trash_db <"${trash_dir}/.trash_db_name" || true
+      if [[ -n "$trash_db" && "$trash_db" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        wptt_run_detached bash -c '
+          set -euo pipefail
+          trash_db="$1"
+          . /etc/wptt/core-functions 2>/dev/null
+          wptt_load_main_conf 2>/dev/null
+          db_bin=""
+          if command -v mariadb >/dev/null 2>&1; then
+            db_bin="mariadb"
+          elif command -v mysql >/dev/null 2>&1; then
+            db_bin="mysql"
+          else
+            exit 0
+          fi
+          p="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || printf "%s" "${database_admin_password:-}")"
+          p_esc="${p//\\/\\\\}"
+          p_esc="${p_esc//\"/\\\"}"
+          u_esc="${database_admin_username//\\/\\\\}"
+          u_esc="${u_esc//\"/\\\"}"
+          cnf="$(umask 077 && mktemp -p /etc/wptt/tmp cleanup_trash_db_XXXXXX.cnf)"
+          trap '\''/bin/rm -f -- "${cnf:-}"'\'' EXIT
+          printf "[client]\nuser=\"%s\"\npassword=\"%s\"\n" "$u_esc" "$p_esc" >"$cnf"
+          "$db_bin" --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${trash_db}\`;" >/dev/null 2>&1 || true
+        ' _ "$trash_db" || true
       fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      [[ -e "/proc/self/fd/${_fd}" ]] && exec {_fd}>&-
-    done
-    exec "$@"
-  )
+    fi
+    /bin/rm -rf -- "${trash_dir:?}" 2>/dev/null || true
+  done
+  shopt -u nullglob
 }
 
 _vhost_conf_val() {
@@ -170,7 +221,7 @@ _provision_wp_site() {
   local post_title="$3"
 
   _cleanup_domain "$dom"
-  CI=true _run_close_extra_fds bash "$THEM_WEB_SCRIPT" "$dom" >/dev/null 2>&1
+  wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_WEB_SCRIPT" "$dom"
   [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]
 
   local db_name db_user db_enc db_plain user_vhost grp wp_root="/usr/local/lsws/${dom}/html"
@@ -225,24 +276,28 @@ _provision_wp_site() {
     --post_status=publish \
     --post_title="$post_title" \
     --post_content="Bai viet kiem chung WP Ops cho ${dom}" >/dev/null 2>&1
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 }
 
 _cleanup_domain() {
   local dom="$1"
-  rm -f -- "/etc/cron.d/wp-cron-job-${dom}.cron" "/etc/cron.d/wp-cron-job-${dom//./_}_cron" 2>/dev/null || true
+  /bin/rm -f -- "/etc/cron.d/wp-cron-job-${dom}.cron" "/etc/cron.d/wp-cron-job-${dom//./_}_cron" 2>/dev/null || true
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" || true
   fi
+  _cleanup_trash_for_domain "$dom"
 }
 
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
-  /bin/rm -rf -- "${STATE_DIR:?}"
-  /bin/mkdir -p -- "$STATE_DIR"
-  /bin/chmod 700 -- "$STATE_DIR"
+  if [[ -d "$STATE_DIR" ]]; then
+    _cleanup_domain "$DOM_B"
+    _cleanup_domain "$DOM_A"
+    /bin/rm -rf -- "${STATE_DIR:?}"
+  fi
+  (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
   _cleanup_domain "$DOM_B"
   _cleanup_domain "$DOM_A"
 }
@@ -254,13 +309,14 @@ teardown_file() {
   _cleanup_domain "$DOM_B"
   _cleanup_domain "$DOM_A"
   /bin/rm -rf -- "${STATE_DIR:?}"
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  _sync_reload_ols
 }
 
 setup() {
   wptt_require_live_vps
   [[ -x /usr/local/bin/wp ]] || skip "Chưa cài WP-CLI tại /usr/local/bin/wp"
   export CI="true"
+  export WPTT_RELOAD_SYNC="1"
   export LC_ALL="C.UTF-8"
   export LANG="C.UTF-8"
 }
@@ -273,13 +329,13 @@ setup() {
   _wait_http_code "$DOM_B" "/" "200"
 
   # Guards
-  run _run_close_extra_fds env CI=true bash "$MAINT_SCRIPT" "wpops-nonexistent-999.test" on
+  run wptt_run_close_fds env CI=true bash "$MAINT_SCRIPT" "wpops-nonexistent-999.test" on
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$MAINT_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=true bash "$MAINT_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
   # Bật bảo trì cho RIÊNG DOM_B -> HTTP 503, DOM_A vẫn HTTP 200
-  run _run_close_extra_fds env CI=true bash "$MAINT_SCRIPT" "$DOM_B" on
+  run wptt_run_close_fds env CI=true bash "$MAINT_SCRIPT" "$DOM_B" on
   wptt_assert_status 0
   [[ -f "/usr/local/lsws/${DOM_B}/html/.maintenance" ]]
   [[ ! -f "/usr/local/lsws/${DOM_A}/html/.maintenance" ]]
@@ -289,7 +345,7 @@ setup() {
   [[ "$(_curl_http_body "$DOM_A" "/")" == *"WP Ops Canary A 79"* ]]
 
   # Tắt bảo trì DOM_B -> HTTP 200 trở lại
-  run _run_close_extra_fds env CI=true bash "$MAINT_SCRIPT" "$DOM_B" off
+  run wptt_run_close_fds env CI=true bash "$MAINT_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
   [[ ! -f "/usr/local/lsws/${DOM_B}/html/.maintenance" ]]
 
@@ -306,25 +362,25 @@ setup() {
   php_bin="$(_get_site_php_bin "$DOM_B")"
 
   # Guards
-  run _run_close_extra_fds env CI=true bash "$DEBUG_SCRIPT" "wpops-nonexistent-999.test" on
+  run wptt_run_close_fds env CI=true bash "$DEBUG_SCRIPT" "wpops-nonexistent-999.test" on
   [[ "$status" -ne 0 ]]
-  run _run_close_extra_fds env CI=true bash "$DEBUG_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=true bash "$DEBUG_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
   # Bật WP_DEBUG cho DOM_B
-  run _run_close_extra_fds env CI=true bash "$DEBUG_SCRIPT" "$DOM_B" on
+  run wptt_run_close_fds env CI=true bash "$DEBUG_SCRIPT" "$DOM_B" on
   wptt_assert_status 0
 
   grep -iqE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG['\"][[:space:]]*,[[:space:]]*true" "$cfg_b"
   grep -iqE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG_LOG['\"][[:space:]]*,[[:space:]]*true" "$cfg_b"
   "$php_bin" -l "$cfg_b" >/dev/null
   # DOM_A vẫn tắt WP_DEBUG
-  ! grep -iqE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG['\"][[:space:]]*,[[:space:]]*true" "$cfg_a"
+  run ! grep -iqE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG['\"][[:space:]]*,[[:space:]]*true" "$cfg_a"
 
   # Tạo file debug.log giả lập để kiểm chứng tự dọn sạch khi tắt WP_DEBUG
   printf '[E2E] test debug line\n' > "/usr/local/lsws/${DOM_B}/html/wp-content/debug.log"
 
-  run _run_close_extra_fds env CI=true bash "$DEBUG_SCRIPT" "$DOM_B" off
+  run wptt_run_close_fds env CI=true bash "$DEBUG_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
 
   grep -iqE "define[[:space:]]*\([[:space:]]*['\"]WP_DEBUG['\"][[:space:]]*,[[:space:]]*false" "$cfg_b"
@@ -343,22 +399,45 @@ setup() {
   php_bin="$(_get_site_php_bin "$DOM_B")"
 
   # Guard domain không tồn tại
-  run _run_close_extra_fds env CI=true bash "$SALT_SCRIPT" "wpops-nonexistent-999.test"
+  run wptt_run_close_fds env CI=true bash "$SALT_SCRIPT" "wpops-nonexistent-999.test"
   [[ "$status" -ne 0 ]]
 
-  local sha_a_before sha_b_before
-  sha_a_before="$(grep -E "define\( '(AUTH|SECURE_AUTH|LOGGED_IN|NONCE)_(KEY|SALT)'" "$cfg_a" | sha256sum | awk '{print $1}')"
-  sha_b_before="$(grep -E "define\( '(AUTH|SECURE_AUTH|LOGGED_IN|NONCE)_(KEY|SALT)'" "$cfg_b" | sha256sum | awk '{print $1}')"
+  local -a salt_keys=(
+    AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY
+    AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT
+  )
+  local -A a_before=() b_before=()
+  local k="" val="" count_a_before=0 count_b_before=0
+  for k in "${salt_keys[@]}"; do
+    val="$(_extract_wp_define_val "$cfg_a" "$k" "$php_bin")"
+    [[ -n "$val" ]]
+    a_before["$k"]="$val"
+    ((++count_a_before))
 
-  run _run_close_extra_fds env CI=true bash "$SALT_SCRIPT" "$DOM_B"
+    val="$(_extract_wp_define_val "$cfg_b" "$k" "$php_bin")"
+    [[ -n "$val" ]]
+    b_before["$k"]="$val"
+    ((++count_b_before))
+  done
+  [[ "$count_a_before" -eq 8 && "$count_b_before" -eq 8 ]]
+
+  run wptt_run_close_fds env CI=true bash "$SALT_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
-  local sha_a_after sha_b_after
-  sha_a_after="$(grep -E "define\( '(AUTH|SECURE_AUTH|LOGGED_IN|NONCE)_(KEY|SALT)'" "$cfg_a" | sha256sum | awk '{print $1}')"
-  sha_b_after="$(grep -E "define\( '(AUTH|SECURE_AUTH|LOGGED_IN|NONCE)_(KEY|SALT)'" "$cfg_b" | sha256sum | awk '{print $1}')"
+  local count_a_after=0 count_b_after=0 after_a="" after_b=""
+  for k in "${salt_keys[@]}"; do
+    after_a="$(_extract_wp_define_val "$cfg_a" "$k" "$php_bin")"
+    [[ -n "$after_a" ]]
+    [[ "$after_a" == "${a_before[$k]}" ]]
+    ((++count_a_after))
 
-  [[ "$sha_b_after" != "$sha_b_before" ]]
-  [[ "$sha_a_after" == "$sha_a_before" ]]
+    after_b="$(_extract_wp_define_val "$cfg_b" "$k" "$php_bin")"
+    [[ -n "$after_b" ]]
+    [[ "$after_b" != "${b_before[$k]}" ]]
+    ((++count_b_after))
+  done
+  [[ "$count_a_after" -eq 8 && "$count_b_after" -eq 8 ]]
+
   grep -q "WP_CACHE_KEY_SALT" "$cfg_b"
   [[ "$(stat -c '%U:%G' "$cfg_b")" == "${user_b}:${user_b}" ]]
   "$php_bin" -l "$cfg_b" >/dev/null
@@ -381,16 +460,16 @@ setup() {
   [[ "$old_prefix_a" == "wp_" && "$old_prefix_b" == "wp_" ]]
 
   # Guard 1: Hủy 0
-  run _run_close_extra_fds env CI=true bash "$PREFIX_SCRIPT" <<< $'0\n'
+  run wptt_run_close_fds env CI=true bash "$PREFIX_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
   # Guard 2: Từ chối xác nhận (CI=false, nhập 2) -> giữ nguyên tiền tố wp_
-  run _run_close_extra_fds env CI=false GITHUB_ACTIONS=false bash "$PREFIX_SCRIPT" <<< "${idx_b}"$'\n'"2"$'\n'
+  run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$PREFIX_SCRIPT" <<< "${idx_b}"$'\n'"2"$'\n'
   wptt_assert_status 0
   [[ "$(_wp_as_site "$DOM_B" db prefix)" == "wp_" ]]
 
   # Thực thi đổi tiền tố MariaDB thật trên DOM_B
-  run _run_close_extra_fds env CI=true bash "$PREFIX_SCRIPT" <<< "${idx_b}"$'\n'
+  run wptt_run_close_fds env CI=true bash "$PREFIX_SCRIPT" <<< "${idx_b}"$'\n'
   wptt_assert_status 0
 
   # Kiểm chứng wp-config.php giữ nguyên quyền 600 + chủ sở hữu user_b (không bị sed -i đổi về root:root!)
@@ -401,7 +480,7 @@ setup() {
   new_prefix_b="$(_wp_as_site "$DOM_B" db prefix)"
   [[ -n "$new_prefix_b" && "$new_prefix_b" != "wp_" ]]
 
-  # Kiểm chứng trong MariaDB thật: không còn bảng wp_*, các bảng mới & options/usermeta đã đổi tên chuẩn
+  # Kiểm chứng trong MariaDB thật: không còn bảng wp_*, các bảng mới & dữ liệu options/usermeta đã đổi tên chuẩn
   local old_tables new_tables
   old_tables="$(_wp_as_site "$DOM_B" db query "SHOW TABLES LIKE 'wp\\_%';" --skip-column-names)"
   new_tables="$(_wp_as_site "$DOM_B" db query "SHOW TABLES LIKE '${new_prefix_b//_/\\_}%';" --skip-column-names)"
@@ -409,6 +488,17 @@ setup() {
   [[ "$new_tables" == *"${new_prefix_b}posts"* ]]
   [[ "$new_tables" == *"${new_prefix_b}options"* ]]
   [[ "$new_tables" == *"${new_prefix_b}usermeta"* ]]
+
+  # Kiểm chứng sâu dữ liệu bên trong bảng options & usermeta (chống lỗi chỉ đổi tên bảng mà quên user_roles/capabilities)
+  local opt_new_roles="" opt_old_roles="" um_new_caps="" um_old_wp=""
+  opt_new_roles="$(_wp_as_site "$DOM_B" db query "SELECT COUNT(*) FROM \`${new_prefix_b}options\` WHERE option_name = '${new_prefix_b}user_roles';" --skip-column-names | tr -d '[:space:]')"
+  opt_old_roles="$(_wp_as_site "$DOM_B" db query "SELECT COUNT(*) FROM \`${new_prefix_b}options\` WHERE option_name = 'wp_user_roles';" --skip-column-names | tr -d '[:space:]')"
+  um_new_caps="$(_wp_as_site "$DOM_B" db query "SELECT COUNT(*) FROM \`${new_prefix_b}usermeta\` WHERE meta_key = '${new_prefix_b}capabilities';" --skip-column-names | tr -d '[:space:]')"
+  um_old_wp="$(_wp_as_site "$DOM_B" db query "SELECT COUNT(*) FROM \`${new_prefix_b}usermeta\` WHERE meta_key LIKE 'wp\\_%';" --skip-column-names | tr -d '[:space:]')"
+  [[ "$opt_new_roles" -ge 1 ]]
+  [[ "$opt_old_roles" -eq 0 ]]
+  [[ "$um_new_caps" -ge 1 ]]
+  [[ "$um_old_wp" -eq 0 ]]
 
   # Website WordPress DOM_B vẫn truy vấn DB tiền tố mới trả HTTP 200 đúng bài viết!
   _wait_http_code "$DOM_B" "/" "200"
@@ -427,36 +517,54 @@ setup() {
 
   local user_b cfg_a="/usr/local/lsws/${DOM_A}/html/wp-config.php" cfg_b="/usr/local/lsws/${DOM_B}/html/wp-config.php"
   local cron_b="/etc/cron.d/wp-cron-job-${DOM_B}.cron"
+  local ubuntu_cron_b="/etc/cron.d/wp-cron-job-${DOM_B//./_}_cron"
   user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
 
   # Bật tối ưu WP-Cron chu kỳ 5 phút cho DOM_B
-  run _run_close_extra_fds env CI=true bash "$CRON_SCRIPT" "$DOM_B" on 5
+  run wptt_run_close_fds env CI=true bash "$CRON_SCRIPT" "$DOM_B" on 5
   wptt_assert_status 0
 
   grep -qiE "define[[:space:]]*\([[:space:]]*['\"]DISABLE_WP_CRON['\"][[:space:]]*,[[:space:]]*true" "$cfg_b"
-  ! grep -qiE "define[[:space:]]*\([[:space:]]*['\"]DISABLE_WP_CRON['\"][[:space:]]*,[[:space:]]*true" "$cfg_a"
+  run ! grep -qiE "define[[:space:]]*\([[:space:]]*['\"]DISABLE_WP_CRON['\"][[:space:]]*,[[:space:]]*true" "$cfg_a"
   [[ -f "$cron_b" ]]
   grep -qF "$user_b" "$cron_b"
   grep -qF "wp cron event run --due-now" "$cron_b"
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/wptt_tmp" "700"
   [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}/wptt_tmp")" == "${user_b}:${user_b}" ]]
 
-  # Thực thi thử lệnh wp cron event run --due-now dưới đúng user non-root (kiểm chứng cron hoạt động thật!)
-  run _wp_as_site "$DOM_B" cron event run --due-now
-  wptt_assert_status 0
+  if _is_ubuntu; then
+    [[ -L "$ubuntu_cron_b" ]]
+    [[ "$(readlink -f -- "$ubuntu_cron_b")" == "$cron_b" ]]
+  fi
 
-  # Hủy tối ưu WP-Cron cho DOM_B -> dọn sạch file cron & DISABLE_WP_CRON
-  run _run_close_extra_fds env CI=true bash "$CRON_SCRIPT" "$DOM_B" off
+  # Trích xuất đúng dòng lệnh thật trong /etc/cron.d/wp-cron-job-${DOM_B}.cron và chạy trực tiếp dưới user non-root
+  local raw_cron_cmd="" exec_cron_cmd=""
+  raw_cron_cmd="$(awk -v u="$user_b" '$6 == u { for (i = 7; i <= NF; i++) printf "%s%s", $i, (i < NF ? " " : ""); print ""; exit }' "$cron_b")"
+  [[ -n "$raw_cron_cmd" ]]
+  [[ "$raw_cron_cmd" == *"/usr/bin/flock -n /usr/local/lsws/${DOM_B}/wptt_tmp/.wptt_cron.lock"* ]]
+  [[ "$raw_cron_cmd" == *"wp cron event run --due-now"* ]]
+
+  # Lược bỏ phần /usr/bin/sleep <random> && để thực thi tức thì đúng lệnh flock + lsphp + wp cron thật
+  exec_cron_cmd="$(sed -E 's|^/usr/bin/sleep[[:space:]]+[0-9]+[[:space:]]*&&[[:space:]]*||' <<<"$raw_cron_cmd")"
+  run wptt_run_close_fds /sbin/runuser -u "$user_b" -- /bin/bash -c "$exec_cron_cmd"
+  wptt_assert_status 0
+  [[ -f "/usr/local/lsws/${DOM_B}/wptt_tmp/.wptt_cron.lock" ]]
+
+  # Hủy tối ưu WP-Cron cho DOM_B -> dọn sạch file cron (+ symlink Ubuntu) & DISABLE_WP_CRON
+  run wptt_run_close_fds env CI=true bash "$CRON_SCRIPT" "$DOM_B" off
   wptt_assert_status 0
 
   [[ ! -f "$cron_b" ]]
-  ! grep -qiE "define[[:space:]]*\([[:space:]]*['\"]DISABLE_WP_CRON['\"][[:space:]]*,[[:space:]]*true" "$cfg_b"
+  if _is_ubuntu; then
+    [[ ! -e "$ubuntu_cron_b" && ! -L "$ubuntu_cron_b" ]]
+  fi
+  run ! grep -qiE "define[[:space:]]*\([[:space:]]*['\"]DISABLE_WP_CRON['\"][[:space:]]*,[[:space:]]*true" "$cfg_b"
   _wait_http_code "$DOM_B" "/" "200"
   _wait_http_code "$DOM_A" "/" "200"
 }
 
 @test "E2E 6 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót cron/tmp" {
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
+  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
   pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws

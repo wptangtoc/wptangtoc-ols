@@ -308,3 +308,70 @@ _mock_detect_virt() {
   ' _ "$SANDBOX_SCRIPT"
   wptt_assert_status 0
 }
+
+@test "Virt 8. [Template Cross-Virt AccessLog Safety] Giữ accesslog /dev/null trên KVM (uid=0), tự chuyển minimal-off trên Container & lũy đẳng" {
+  _write_sample_httpd_conf
+  cat >>"$WPTT_OLS_CONF_FILE" <<'EOF'
+accesslog /dev/null {
+  useServer               0
+  rollingSize             0
+  logReferer              0
+  logUserAgent            0
+  logHeaders              0
+}
+EOF
+
+  # 1. Trên KVM VM với /dev/null uid=0 -> GIỮ NGUYÊN accesslog /dev/null (0-write)
+  _mock_detect_virt kvm
+  export WPTT_DEV_NULL_PATH="$TEST_TMP/dev/mock_null"
+  : >"$WPTT_DEV_NULL_PATH"
+  wptt_mock_bin "stat" '
+    if [[ "$1" == "-c" && "$2" == "%u" && "$3" == "$WPTT_DEV_NULL_PATH" ]]; then
+      echo "${MOCK_DEVNULL_UID:-0}"
+      exit 0
+    fi
+    exec /usr/bin/stat "$@"
+  '
+  export MOCK_DEVNULL_UID="0"
+  local inode_before=""
+  inode_before="$(/usr/bin/stat -c '%i' "$WPTT_OLS_CONF_FILE")"
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  [[ "$(/usr/bin/stat -c '%i' "$WPTT_OLS_CONF_FILE")" == "$inode_before" ]]
+  grep -q '^accesslog /dev/null {' "$WPTT_OLS_CONF_FILE"
+
+  # 2. Khi nhân bản template sang Container LXC -> tự chuyển accesslog /dev/null thành minimal-off an toàn
+  _mock_detect_virt container-lxc
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  grep -qxF '# wptt-server-accesslog:minimal-off' "$WPTT_OLS_CONF_FILE"
+  grep -q '^accesslog logs/access.log {' "$WPTT_OLS_CONF_FILE"
+  grep -qE '^[[:space:]]*rollingSize[[:space:]]+1M$' "$WPTT_OLS_CONF_FILE"
+  grep -qE '^[[:space:]]*keepDays[[:space:]]+1$' "$WPTT_OLS_CONF_FILE"
+  if grep -q '^accesslog /dev/null {' "$WPTT_OLS_CONF_FILE"; then
+    return 1
+  fi
+
+  # 3. Lũy đẳng ở lần chạy thứ 2 (0-write, không nhân bản block)
+  local inode_after=""
+  inode_after="$(/usr/bin/stat -c '%i' "$WPTT_OLS_CONF_FILE")"
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  [[ "$(/usr/bin/stat -c '%i' "$WPTT_OLS_CONF_FILE")" == "$inode_after" ]]
+  [[ "$(grep -c '^accesslog ' "$WPTT_OLS_CONF_FILE")" -eq 1 ]]
+
+  # 4. Kể cả trên KVM nhưng /dev/null mang uid=65534 (unprivileged userns) -> cũng tự chuyển minimal-off
+  _write_sample_httpd_conf
+  cat >>"$WPTT_OLS_CONF_FILE" <<'EOF'
+accesslog /dev/null {
+  useServer               0
+  rollingSize             0
+}
+EOF
+  _mock_detect_virt kvm
+  export MOCK_DEVNULL_UID="65534"
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 0
+  grep -qxF '# wptt-server-accesslog:minimal-off' "$WPTT_OLS_CONF_FILE"
+  grep -q '^accesslog logs/access.log {' "$WPTT_OLS_CONF_FILE"
+}

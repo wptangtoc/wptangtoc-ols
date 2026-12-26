@@ -12,8 +12,42 @@ function huong_dan() {
 EOF
 }
 
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
+
+TEMP_CNF=""
+SAFE_DUMP_FILE=""
+SAFE_DUMP_FILE_SUB=""
+SAFE_TXT_ALL=""
+SAFE_SUB_TXT=""
+TMP_PROXY=""
+
+_wptt_rsync_all_cleanup() {
+  /bin/rm -f -- \
+    "${TEMP_CNF:-}" \
+    "${SAFE_DUMP_FILE:-}" \
+    "${SAFE_DUMP_FILE_SUB:-}" \
+    "${SAFE_TXT_ALL:-}" \
+    "${SAFE_SUB_TXT:-}" \
+    "${TMP_PROXY:-}" 2>/dev/null || true
+}
+trap '_wptt_rsync_all_cleanup' EXIT INT TERM HUP
+
+_wptt_cnf_escape() {
+  local val="$1"
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  printf '%s' "$val"
+}
+
+_wptt_is_valid_ip() {
+  local ip="$1"
+  local re_v4='^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$'
+  local re_v6='^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:))$'
+  [[ "$ip" =~ $re_v4 || "$ip" =~ $re_v6 ]]
+}
 
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_YELLOW}CHUYỂN WEBSITE ➜ Đóng gói & Rsync sang Server mới${C_RESET}"
@@ -29,11 +63,8 @@ while true; do
   # Clean IP
   IP="${IP//[[:space:]]/}"
 
-  # Regex kiểm tra IPv4 & IPv6
-  is_ipv4=$(echo "$IP" | grep -E -o '^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$')
-  is_ipv6=$(echo "$IP" | grep -oE '\b([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b|\b([0-9a-fA-F]{1,4}:){1,7}:\b|::1')
-
-  if [[ -n "$is_ipv4" || -n "$is_ipv6" ]]; then
+  # Regex kiểm tra IPv4 & IPv6 có neo đầu-cuối (chống nhập chuỗi lẫn metacharacter)
+  if _wptt_is_valid_ip "$IP"; then
     break
   else
     echo -e "${C_RED}Lỗi: Định dạng IP không hợp lệ! Vui lòng nhập lại.${C_RESET}"
@@ -49,9 +80,9 @@ fi
 echo -en "${C_CYAN}Nhập Port SSH Server mới [Mặc định: 22]: ${C_RESET}"
 read -r Port
 Port=${Port:-22}
-if ! [[ "$Port" =~ ^[0-9]+$ ]]; then
-  echo -e "${C_RED}Lỗi: Port phải là số!${C_RESET}"
-   wptt_quay_ve_menu "${1:-}" 1 "enter"
+if ! [[ "$Port" =~ ^[0-9]+$ ]] || ((10#$Port < 1 || 10#$Port > 65535)); then
+  echo -e "${C_RED}Lỗi: Port phải là số trong khoảng 1-65535!${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 wptt_load_main_conf
@@ -83,7 +114,6 @@ if [[ -d /etc/wptt/vhost ]]; then
     fi
 
     path="/usr/local/lsws/$domain/html"
-    i=1
     if [[ -d "$path" ]]; then
       if [[ -f $path/wp-config.php ]]; then
         _runing "Sao lưu database website $domain"
@@ -108,12 +138,13 @@ if [[ -d /etc/wptt/vhost ]]; then
         password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
         [[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="$DB_Password_web"
 
-        TEMP_CNF=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-        chmod 600 "$TEMP_CNF"
+        TEMP_CNF=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
+        db_user_esc="$(_wptt_cnf_escape "$DB_User_web")"
+        db_pass_esc="$(_wptt_cnf_escape "$password_database_website_giai_ma")"
         cat >"$TEMP_CNF" <<EOF
 [client]
-user="${DB_User_web}"
-password="${password_database_website_giai_ma}"
+user="${db_user_esc}"
+password="${db_pass_esc}"
 host=localhost
 max_allowed_packet=1G
 default-character-set=utf8mb4
@@ -124,21 +155,23 @@ quote-names
 max_allowed_packet=1G
 single-transaction
 EOF
-        trap "rm -f ${TEMP_CNF}" EXIT
 
         # ==============================================================================
         # [BẢO MẬT & TỐI ƯU]: DUMP VÀO KÉT SẮT VÀ BẮT LỖI BẰNG EXIT CODE
         # ==============================================================================
         SAFE_DUMP_FILE="/etc/wptt/tmp/${domain}_giatuan_wptangtoc.sql"
-        rm -f "$SAFE_DUMP_FILE"
+        rm -f -- "$SAFE_DUMP_FILE"
 
         if ! mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" >"$SAFE_DUMP_FILE"; then
           _runloi "Sao lưu database website $domain"
           echo -e "${C_RED:-}Sao lưu database website $domain (Lỗi thực thi lệnh)${C_RESET:-}"
-          rm -f "$SAFE_DUMP_FILE" "${TEMP_CNF:?}"
+          rm -f -- "$SAFE_DUMP_FILE" "${TEMP_CNF:?}"
+          TEMP_CNF=""
+          SAFE_DUMP_FILE=""
           continue
         fi
-        rm -f "${TEMP_CNF:?}"
+        rm -f -- "${TEMP_CNF:?}"
+        TEMP_CNF=""
 
         if [[ ! -s "$SAFE_DUMP_FILE" ]]; then
           _runloi "Sao lưu database website $domain"
@@ -264,13 +297,14 @@ for filepath in /etc/wptt/vhost/.*.conf; do
         continue
       fi
 
-      TEMP_CNF=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-      chmod 600 "$TEMP_CNF"
+      TEMP_CNF=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
+      db_user_esc="$(_wptt_cnf_escape "$DB_User_web")"
+      db_pass_esc="$(_wptt_cnf_escape "$DB_Password_web")"
 
       cat >"$TEMP_CNF" <<EOF
 [client]
-user="${DB_User_web}"
-password="${DB_Password_web}"
+user="${db_user_esc}"
+password="${db_pass_esc}"
 host=localhost
 max_allowed_packet=1G
 default-character-set=utf8mb4
@@ -281,16 +315,18 @@ quote-names
 max_allowed_packet=1G
 single-transaction
 EOF
-      trap "rm -f ${TEMP_CNF}" EXIT
 
       SAFE_DUMP_FILE_SUB="/etc/wptt/tmp/sub_${thumuc}_giatuan_wptangtoc.sql"
-      rm -f "$SAFE_DUMP_FILE_SUB"
+      rm -f -- "$SAFE_DUMP_FILE_SUB"
 
       if ! mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" >"$SAFE_DUMP_FILE_SUB"; then
-        rm -f "$SAFE_DUMP_FILE_SUB" "${TEMP_CNF:?}"
+        rm -f -- "$SAFE_DUMP_FILE_SUB" "${TEMP_CNF:?}"
+        TEMP_CNF=""
+        SAFE_DUMP_FILE_SUB=""
         continue
       fi
-      rm -f "${TEMP_CNF:?}"
+      rm -f -- "${TEMP_CNF:?}"
+      TEMP_CNF=""
 
       if [[ ! -s "$SAFE_DUMP_FILE_SUB" ]]; then
         rm -f "$SAFE_DUMP_FILE_SUB"
@@ -314,15 +350,24 @@ EOF
   fi
 done
 
+if ((${#RSYNC_domain_all[@]} == 0)); then
+  _runloi "Không tìm thấy website nào để đồng bộ Rsync"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
 missing_tools='rsync'
 if ! command -v "$missing_tools" &>/dev/null; then
   if [ -f /etc/redhat-release ]; then
-    dnf install -y epel-release
-    dnf install -y "${missing_tools}"
+    dnf install -y "${missing_tools}" || { dnf install -y epel-release && dnf install -y "${missing_tools}"; }
   elif [ -f /etc/debian_version ]; then
-    apt-get update
-    apt-get install -y "${missing_tools}"
+    DEBIAN_FRONTEND=noninteractive apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_tools}"
   fi
+fi
+
+if ! command -v "$missing_tools" &>/dev/null; then
+  _runloi "Không thể cài đặt công cụ rsync trên máy chủ"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 if command -v csf >/dev/null 2>&1; then
@@ -344,15 +389,12 @@ echo -e "${C_CYAN}Vui lòng nhập mật khẩu SSH của Server đích khi đư
 # sẽ bị quét sạch khỏi Server Mới. Đảm bảo dung lượng tối ưu và không bỏ sót file thừa.
 # Rất hữu ích cho kịch bản khách hàng trỏ DNS sau, web vừa chạy vừa chuyển dữ liệu.
 # ==============================================================================
-rsync -avzh --delete-delay "${RSYNC_EXCLUDES[@]}" -e "ssh -p $Port -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null" "${RSYNC_domain_all[@]}" "root@${IP_BRACKETED}:/usr/local/lsws"
-
-# [BẢN VÁ] Bẫy lỗi Rsync nếu sai pass hoặc rớt mạng
-if [[ $? -ne 0 ]]; then
+if ! rsync -avzh --delete-delay "${RSYNC_EXCLUDES[@]}" -e "ssh -p $Port -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null" "${RSYNC_domain_all[@]}" "root@${IP_BRACKETED}:/usr/local/lsws"; then
   echo -e "\n${C_RED}LỖI NGHIÊM TRỌNG: Quá trình truyền tải Rsync thất bại!${C_RESET}"
   echo -e "${C_YELLOW}Nguyên nhân có thể do: Sai mật khẩu SSH, Port $Port bị chặn, hoặc rớt mạng.${C_RESET}"
   echo -e "Vui lòng kiểm tra lại thông tin Server đích và chạy lại lệnh.\n"
 
-  rm -f /usr/local/lsws/"${Website_chinh:-}"/html/danh-sach-website-wptangtoc-ols.txt 2>/dev/null
+  rm -f -- /usr/local/lsws/"${Website_chinh:-}"/html/danh-sach-website-wptangtoc-ols.txt 2>/dev/null
   for d in "${RSYNC_domain_all[@]}"; do
     find "$d/html" -name "giatuan-wptangtoc.sql" -type f -delete 2>/dev/null
     find "$d/html" -name "subfolder-wptt.txt" -type f -delete 2>/dev/null
@@ -406,15 +448,15 @@ if wptt_xac_nhan "Server MỚI đã nhận TẤT CẢ dữ liệu xong chưa? B�
 
   _runing "Nạp chứng chỉ và thiết lập Động cơ Bóng ma (Port 443) cho TOÀN BỘ WEBSITE"
 
-  if grep -q -i "ubuntu\|debian" /etc/*release 2>/dev/null; then #tương thích với ubuntu
+  if grep -qiE 'ubuntu|debian' /etc/os-release 2>/dev/null; then #tương thích với ubuntu
     TRUST_DIR="/usr/local/share/ca-certificates"
     UPDATE_CMD="update-ca-certificates"
-  else #chuyển biệt cho redhat
+  else #chuyên biệt cho redhat
     TRUST_DIR="/etc/pki/ca-trust/source/anchors"
     UPDATE_CMD="update-ca-trust"
   fi
 
-  mkdir -p "$TRUST_DIR"
+  mkdir -p -- "$TRUST_DIR"
 
   proxy_success_count=0
 
@@ -428,19 +470,20 @@ if wptt_xac_nhan "Server MỚI đã nhận TẤT CẢ dữ liệu xong chưa? B�
       continue
     fi
 
-    if ! echo -n | openssl s_client -connect "${IP_BRACKETED}:443" -servername "$domain" -showcerts 2>/dev/null | openssl x509 -outform PEM >"$TRUST_DIR/${domain}_wptt_proxy.crt" 2>/dev/null; then
+    if ! timeout 15 openssl s_client -connect "${IP_BRACKETED}:443" -servername "$domain" -showcerts </dev/null 2>/dev/null | openssl x509 -outform PEM >"$TRUST_DIR/${domain}_wptt_proxy.crt" 2>/dev/null || [[ ! -s "$TRUST_DIR/${domain}_wptt_proxy.crt" ]]; then
       echo -e "${C_YELLOW}CẢNH BÁO: Lấy chứng chỉ TLS cho $domain thất bại! (Port 443 bị chặn hoặc chưa sẵn sàng). Bỏ qua Proxy cho tên miền này.${C_RESET}"
-      rm -f "$TRUST_DIR/${domain}_wptt_proxy.crt"
+      rm -f -- "$TRUST_DIR/${domain}_wptt_proxy.crt"
       continue
     fi
 
     ols_conf="/usr/local/lsws/conf/httpd_config.conf"
     tmp_ols=$(wptt_atomic_begin "$ols_conf") || {
-      _runloi "Nạp chứng chỉ và thiết lập Động cơ Bóng ma (Port 443) cho TOÀN BỘ WEBSITE"
-      echo -e "${C_RED:-}Không thể khởi tạo file nháp OpenLiteSpeed${C_RESET:-}"
+      echo -e "${C_RED:-}Không thể khởi tạo file nháp OpenLiteSpeed cho $domain${C_RESET:-}"
+      rm -f -- "$TRUST_DIR/${domain}_wptt_proxy.crt"
       continue
     }
-    sed -i -e "/^extprocessor ${domain}proxy {/,/^}$/d" "${tmp_ols:?}"
+    domain_re="${domain//./\\.}"
+    sed -i -e "/^extprocessor ${domain_re}proxy {/,/^}$/d" "${tmp_ols:?}"
 
     echo "
 extprocessor ${domain}proxy {
@@ -453,16 +496,20 @@ extprocessor ${domain}proxy {
   secure                  1
 }
 " >>"${tmp_ols:?}"
-    wptt_atomic_commit "$tmp_ols" "$ols_conf"
+    if ! wptt_atomic_commit_with_rollback "$tmp_ols" "$ols_conf" /usr/local/lsws/bin/openlitespeed -t; then
+      echo -e "${C_RED:-}CẢNH BÁO: Cấu hình Proxy cho $domain không vượt qua openlitespeed -t, đã rollback.${C_RESET:-}"
+      rm -f -- "$TRUST_DIR/${domain}_wptt_proxy.crt"
+      continue
+    fi
 
     HTACCESS_FILE="/usr/local/lsws/$domain/html/.htaccess"
     if [[ -d "/usr/local/lsws/$domain/html" ]]; then
-      if [[ -L "$HTACCESS_FILE" ]]; then rm -f "$HTACCESS_FILE"; fi
+      if [[ -L "$HTACCESS_FILE" ]]; then rm -f -- "$HTACCESS_FILE"; fi
 
       touch "$HTACCESS_FILE"
       sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$HTACCESS_FILE"
 
-      TMP_PROXY=$(mktemp)
+      TMP_PROXY=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_proxy_XXXXXX)
       cat <<EOF >"$TMP_PROXY"
 #begin-proxy-wptangtoc
 RewriteCond %{REQUEST_URI} !.*well-known.*\$ [NC]
@@ -472,7 +519,8 @@ EOF
 
       cat "$HTACCESS_FILE" >>"$TMP_PROXY"
       cat "$TMP_PROXY" >"$HTACCESS_FILE"
-      rm -f "$TMP_PROXY"
+      rm -f -- "$TMP_PROXY"
+      TMP_PROXY=""
 
       owner_group=$(stat -c '%U:%G' "/usr/local/lsws/$domain/html" 2>/dev/null)
       chown "$owner_group" "$HTACCESS_FILE" 2>/dev/null
@@ -483,6 +531,7 @@ EOF
   if [[ $proxy_success_count -gt 0 ]]; then
 
     $UPDATE_CMD >/dev/null 2>&1
+    _rundone "Nạp chứng chỉ và thiết lập Động cơ Bóng ma (Port 443) cho TOÀN BỘ WEBSITE"
 
     _runing "Khởi động lại dịch vụ OpenLiteSpeed"
     wptt_smart_reload_lsws >/dev/null 2>&1
@@ -495,6 +544,7 @@ EOF
     echo -e "${C_RED}LƯU Ý QUAN TRỌNG: KHÔNG ĐƯỢC xóa các website ở máy chủ cũ ngay bây giờ!${C_RESET}"
     echo -e "${C_RED}Hãy chờ an toàn ít nhất 24h để DNS thế giới cập nhật hết sang IP mới rồi mới tiến hành xóa.${C_RESET}\n"
   else
+    _runloi "Nạp chứng chỉ và thiết lập Động cơ Bóng ma (Port 443) cho TOÀN BỘ WEBSITE"
     echo -e "\n${C_RED}LỖI: Không thể thiết lập Proxy cho bất kỳ website nào do lỗi kết nối hoặc chứng chỉ!${C_RESET}"
     echo -e "${C_YELLOW}Toàn bộ website ở máy chủ cũ vẫn hoạt động độc lập bình thường.${C_RESET}\n"
   fi
