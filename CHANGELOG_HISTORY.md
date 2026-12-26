@@ -1,3 +1,19 @@
+## 🚀 Phiên bản 8.5.2.0
+
+## WPTangToc OLS v8.5.2.0
+
+### 🚀 Tính năng mới
+- **Hệ thống Custom Hook & Filter chuẩn WordPress (`/etc/wptt-hook.d/`)**: Cho phép quản trị viên mở rộng và tùy biến hành vi của WPTangToc OLS thông qua cơ chế Action & Filter mà không cần chỉnh sửa trực tiếp mã nguồn lõi, đảm bảo toàn bộ đoạn mã tùy biến không bị ghi đè hay mất mát khi cập nhật hệ thống, chuyển nhánh hoặc rollback.
+- **Bộ công cụ quản lý & kiểm thử an toàn (`wptt hooks`)**: Hỗ trợ khởi tạo, bật/tắt nhanh từng đoạn mã tùy biến (`.sh` / `.sh.off`), kiểm tra cú pháp tự động và chạy thử (dry-run) ngay trên terminal giúp gỡ lỗi thuận tiện.
+- **Cơ chế bảo vệ hệ thống (Fail-open & Safe Mode)**: Tự động bỏ qua các đoạn mã lỗi cú pháp để tránh làm gián đoạn bảng điều khiển, hỗ trợ hủy chủ động ở các tác vụ tiền xử lý (`before_*`), tích hợp kiểm tra trạng thái trong `wptt doctor` và không phát sinh chi phí hiệu năng khi không sử dụng.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2
 
 ## WPTangToc OLS v8.5.2
