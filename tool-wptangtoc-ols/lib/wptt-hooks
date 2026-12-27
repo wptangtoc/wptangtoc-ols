@@ -609,7 +609,7 @@ _wptt_hooks_run_isolated() {
 
   (
     _wptt_hooks_close_extra_fds
-    unset MYSQL_PWD DB_Password_web password_database_root_ma_hoa_luu_tru password_database_website_giai_ma REDIS_MASTER_PASS redis_acl_pass redis_acl_pass_luu telegram_api telegram_id id_bot_telegram chat_id_telegram cloudflare_api_key cloudflare_api_token CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY
+    unset MYSQL_PWD DB_Password_web password_database_root_ma_hoa_luu_tru password_database_website_giai_ma REDIS_MASTER_PASS redis_acl_pass redis_acl_pass_luu telegram_api telegram_id id_bot_telegram chat_id_telegram BOT_TOKEN CHAT_ID cloudflare_api_key cloudflare_api_token CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY dns_cloudflare_api_key decrypted_key WPTT_STAGING_CF_API_TOKEN WPTT_STAGING_CF_API_KEY WPTT_STAGING_CF_EMAIL
     export WPTT_HOOK_API_VERSION=1
     export WPTT_HOOK_NAME="$hook_name"
     export WPTT_HOOK_CURRENT="$hook_name"
@@ -898,4 +898,207 @@ _wptt_hooks_apply_filters_deprecated() {
   else
     _wptt_hooks_apply_filters "$old_filter" "$@"
   fi
+}
+
+# ==============================================================================
+# 7. GENERIC FILTER HELPERS (TẦNG 2 — DÙNG CHUNG CHO MỌI FILTER ĐƠN/KV/LINES)
+# ==============================================================================
+# Lưu ý Dynamic Scoping: mọi biến local dùng tiền tố __wptt_fv_ / __wptt_kv_
+# để không bao giờ che khuất biến của caller khi gán bằng printf -v.
+
+_wptt_hooks_apply_value() {
+  local __wptt_fv_out="${1:-}"
+  local __wptt_fv_hook="${2:-}"
+  local __wptt_fv_def="${3:-}"
+  shift 3 2>/dev/null || return 1
+
+  if [[ ! "$__wptt_fv_out" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    return 1
+  fi
+
+  local __wptt_fv_strip_ansi=0
+  local __wptt_fv_max=0
+  local __wptt_fv_regex=""
+  local __wptt_fv_lower=0
+
+  while (($# > 0)); do
+    case "$1" in
+      --strip-ansi)
+        __wptt_fv_strip_ansi=1
+        shift
+        ;;
+      --max)
+        if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+          __wptt_fv_max="$2"
+        fi
+        shift 2 2>/dev/null || break
+        ;;
+      --regex)
+        __wptt_fv_regex="${2:-}"
+        shift 2 2>/dev/null || break
+        ;;
+      --lower)
+        __wptt_fv_lower=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  local __wptt_fv_filtered="" __wptt_fv_val=""
+  __wptt_fv_filtered="$(
+    printf '%s\n' "$__wptt_fv_def" \
+      | _wptt_hooks_apply_filters "$__wptt_fv_hook" "$@"
+  )"
+  IFS= read -r __wptt_fv_val <<<"$__wptt_fv_filtered"
+  __wptt_fv_val="${__wptt_fv_val//$'\r'/}"
+
+  if ((__wptt_fv_strip_ansi == 1)); then
+    __wptt_fv_val="$(printf '%s' "$__wptt_fv_val" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g; s/[[:cntrl:]]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+  fi
+  if ((__wptt_fv_lower == 1)); then
+    __wptt_fv_val="${__wptt_fv_val,,}"
+  fi
+
+  local __wptt_fv_ok=1
+  if [[ -z "$__wptt_fv_val" ]]; then
+    __wptt_fv_ok=0
+  elif ((__wptt_fv_max > 0 && ${#__wptt_fv_val} > __wptt_fv_max)); then
+    __wptt_fv_ok=0
+  elif [[ -n "$__wptt_fv_regex" ]] && [[ ! "$__wptt_fv_val" =~ $__wptt_fv_regex ]]; then
+    __wptt_fv_ok=0
+  fi
+
+  if ((__wptt_fv_ok == 1)); then
+    printf -v "$__wptt_fv_out" '%s' "$__wptt_fv_val"
+    return 0
+  fi
+
+  if [[ "$__wptt_fv_val" != "$__wptt_fv_def" ]]; then
+    _wptt_hooks_log "WARN" "Filter '${__wptt_fv_hook}' trả giá trị không hợp lệ ('${__wptt_fv_val}') -> dùng mặc định '${__wptt_fv_def}'"
+  fi
+  printf -v "$__wptt_fv_out" '%s' "$__wptt_fv_def"
+  return 0
+}
+
+_wptt_hooks_apply_kv() {
+  local __wptt_kv_hook="${1:-}"
+  local __wptt_kv_spec="${2:-}"
+  shift 2 2>/dev/null || return 1
+  [[ "${1:-}" == "--" ]] && shift
+
+  local -A __wptt_kv_map=()
+  local -a __wptt_kv_order=()
+  local -a __wptt_kv_tokens=()
+  local __wptt_kv_item="" __wptt_kv_k="" __wptt_kv_t=""
+
+  # Phân tách spec_list theo khoảng trắng/xuống dòng an toàn (không dùng word-splitting toàn cục)
+  while IFS= read -r __wptt_kv_item; do
+    [[ -n "$__wptt_kv_item" ]] && __wptt_kv_tokens+=("$__wptt_kv_item")
+  done < <(printf '%s\n' "$__wptt_kv_spec" | tr ' \t\r' '\n')
+
+  for __wptt_kv_item in "${__wptt_kv_tokens[@]+"${__wptt_kv_tokens[@]}"}"; do
+    if [[ "$__wptt_kv_item" == *:* ]]; then
+      __wptt_kv_k="${__wptt_kv_item%%:*}"
+      __wptt_kv_t="${__wptt_kv_item#*:}"
+    else
+      __wptt_kv_k="$__wptt_kv_item"
+      __wptt_kv_t="$__wptt_kv_item"
+    fi
+    if [[ "$__wptt_kv_k" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && "$__wptt_kv_t" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+      if [[ -z "${__wptt_kv_map[$__wptt_kv_k]+x}" ]]; then
+        __wptt_kv_order+=("$__wptt_kv_k")
+      fi
+      __wptt_kv_map["$__wptt_kv_k"]="$__wptt_kv_t"
+    fi
+  done
+
+  if ((${#__wptt_kv_order[@]} == 0)); then
+    return 0
+  fi
+
+  local __wptt_kv_in=""
+  for __wptt_kv_k in "${__wptt_kv_order[@]}"; do
+    __wptt_kv_t="${__wptt_kv_map[$__wptt_kv_k]}"
+    __wptt_kv_in+="${__wptt_kv_k}=${!__wptt_kv_t-}"$'\n'
+  done
+
+  local __wptt_kv_filtered="" __wptt_kv_line="" __wptt_kv_val=""
+  __wptt_kv_filtered="$(
+    printf '%s' "$__wptt_kv_in" \
+      | _wptt_hooks_apply_filters "$__wptt_kv_hook" "$@"
+  )"
+
+  while IFS= read -r __wptt_kv_line; do
+    __wptt_kv_line="${__wptt_kv_line//$'\r'/}"
+    [[ -z "$__wptt_kv_line" || "$__wptt_kv_line" == \#* || "$__wptt_kv_line" != *=* ]] && continue
+    __wptt_kv_k="${__wptt_kv_line%%=*}"
+    __wptt_kv_val="${__wptt_kv_line#*=}"
+    __wptt_kv_k="${__wptt_kv_k#"${__wptt_kv_k%%[![:space:]]*}"}"
+    __wptt_kv_k="${__wptt_kv_k%"${__wptt_kv_k##*[![:space:]]}"}"
+    __wptt_kv_val="${__wptt_kv_val#"${__wptt_kv_val%%[![:space:]]*}"}"
+    __wptt_kv_val="${__wptt_kv_val%"${__wptt_kv_val##*[![:space:]]}"}"
+    if [[ ( "$__wptt_kv_val" == \"*\" && "$__wptt_kv_val" == *\" ) || ( "$__wptt_kv_val" == \'*\' && "$__wptt_kv_val" == *\' ) ]]; then
+      __wptt_kv_val="${__wptt_kv_val:1:${#__wptt_kv_val}-2}"
+    fi
+    if [[ -n "$__wptt_kv_k" && -n "${__wptt_kv_map[$__wptt_kv_k]+x}" ]]; then
+      __wptt_kv_t="${__wptt_kv_map[$__wptt_kv_k]}"
+      printf -v "$__wptt_kv_t" '%s' "$__wptt_kv_val"
+    fi
+  done <<<"$__wptt_kv_filtered"
+  return 0
+}
+
+_wptt_hooks_apply_lines() {
+  local __wptt_ln_hook="${1:-}"
+  shift 1 2>/dev/null || {
+    cat
+    return 0
+  }
+
+  local __wptt_ln_safe_rel=0
+  while (($# > 0)); do
+    case "$1" in
+      --safe-relpath)
+        __wptt_ln_safe_rel=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  local __wptt_ln_filtered="" __wptt_ln_line=""
+  __wptt_ln_filtered="$(_wptt_hooks_apply_filters --allow-empty "$__wptt_ln_hook" "$@")"
+
+  if ((__wptt_ln_safe_rel == 0)); then
+    [[ -n "$__wptt_ln_filtered" ]] && printf '%s\n' "$__wptt_ln_filtered"
+    return 0
+  fi
+
+  while IFS= read -r __wptt_ln_line; do
+    __wptt_ln_line="${__wptt_ln_line//$'\r'/}"
+    __wptt_ln_line="${__wptt_ln_line#./}"
+    __wptt_ln_line="${__wptt_ln_line#"${__wptt_ln_line%%[![:space:]]*}"}"
+    __wptt_ln_line="${__wptt_ln_line%"${__wptt_ln_line##*[![:space:]]}"}"
+    __wptt_ln_line="${__wptt_ln_line%/}"
+    [[ -z "$__wptt_ln_line" || "$__wptt_ln_line" == \#* ]] && continue
+    if [[ "$__wptt_ln_line" == /* || "$__wptt_ln_line" == -* || "$__wptt_ln_line" == *".."* || "$__wptt_ln_line" =~ [[:cntrl:]] ]]; then
+      _wptt_hooks_log "WARN" "Bỏ qua dòng không an toàn từ filter '${__wptt_ln_hook}': '${__wptt_ln_line}'"
+      continue
+    fi
+    printf '%s\n' "$__wptt_ln_line"
+  done <<<"$__wptt_ln_filtered"
+  return 0
 }
