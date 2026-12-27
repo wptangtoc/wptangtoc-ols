@@ -402,3 +402,18 @@ PY
   wptt_assert_status 0
   wptt_assert_output_contains "DOCTOR_BOX_80_OK"
 }
+
+@test "Doctor 13. [MariaDB Version Parser] Nhận diện đúng phiên bản MariaDB 11.x (không bắt nhầm client 15.2), MariaDB 10.x và MySQL 8.x" {
+  run bash -c '
+    . "$1"
+    v1="$(_wptt_doc_parse_db_version "mariadb from 11.4.4-MariaDB, client 15.2 for Linux (x86_64) using readline 5.1")"
+    v2="$(_wptt_doc_parse_db_version "mariadb  Ver 15.1 Distrib 10.11.14-MariaDB, for debian-linux-gnu (x86_64) using  EditLine wrapper")"
+    v3="$(_wptt_doc_parse_db_version "mariadbd  Ver 10.11.14-MariaDB-0ubuntu0.24.04.1 for debian-linux-gnu on x86_64 (Ubuntu 24.04)")"
+    v4="$(_wptt_doc_parse_db_version "mysql  Ver 8.0.36-0ubuntu0.22.04.1 for Linux on x86_64 ((Ubuntu))")"
+    printf "%s|%s|%s|%s\n" "$v1" "$v2" "$v3" "$v4"
+  ' _ "$WPTT_DOCTOR_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "11.4.4-MariaDB|10.11.14-MariaDB|10.11.14-MariaDB|8.0.36"
+  [[ "$output" != *"15.2"* ]]
+  [[ "$output" != *"15.1"* ]]
+}
