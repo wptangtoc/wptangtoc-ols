@@ -1,3 +1,18 @@
+## 🚀 Phiên bản 8.5.2.2
+
+## 🚀 Tính năng mới
+
+- **Tùy chỉnh đường dẫn lưu trữ sao lưu sang ổ cứng ngoài (`backup_root_dir`):** Bổ sung Custom Hook cho phép chuyển toàn bộ dữ liệu sao lưu từ thư mục mặc định (`/usr/local/backup-website`) sang ổ đĩa gán ngoài hoặc phân vùng riêng mà không cần chỉnh sửa tệp lõi và không bị ghi đè khi nâng cấp hệ thống.
+  - Tự động đồng bộ nhất quán trên toàn bộ các tác vụ liên quan (sao lưu/khôi phục, đám mây, Telegram, nhân bản/chuyển máy chủ, quản lý ổ đĩa, kiểm tra sức khỏe hệ thống và cơ sở dữ liệu).
+  - Tích hợp 4 lớp bảo vệ an toàn (kiểm tra đường dẫn tuyệt đối hợp lệ, chặn symlink, chặn ghi vào vùng lõi hệ thống và yêu cầu thư mục cha phải tồn tại). Nếu cấu hình không hợp lệ hoặc ổ đĩa ngoài chưa sẵn sàng, hệ thống sẽ tự động cảnh báo và quay về thư mục mặc định để đảm bảo an toàn dữ liệu.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.1
 
 ## WPTangToc OLS v8.5.2.1
