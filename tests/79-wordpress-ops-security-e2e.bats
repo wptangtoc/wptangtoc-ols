@@ -18,6 +18,8 @@ DEBUG_SCRIPT="/etc/wptt/wordpress/wp-debug"
 SALT_SCRIPT="/etc/wptt/wordpress/thay-salt"
 PREFIX_SCRIPT="/etc/wptt/wordpress/thay-doi-tien-to"
 CRON_SCRIPT="/etc/wptt/wordpress/wp-cron-job"
+LOCKDOWN_SCRIPT="/etc/wptt/bao-mat/wptt-lock-down"
+CHATTR_SCRIPT="/etc/wptt/bao-mat/wptt-chattr-file-lock"
 THEM_WEB_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
 XOA_WEB_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
 
@@ -281,6 +283,18 @@ _provision_wp_site() {
 
 _cleanup_domain() {
   local dom="$1"
+  if [[ -f "/etc/wptt/vhost/.${dom}.conf" ]]; then
+    if [[ -f "$LOCKDOWN_SCRIPT" ]]; then
+      wptt_run_detached env CI=true bash "$LOCKDOWN_SCRIPT" "$dom" off || true
+    fi
+    if [[ -f "$CHATTR_SCRIPT" ]]; then
+      wptt_run_detached env CI=true bash "$CHATTR_SCRIPT" "$dom" off || true
+    fi
+    _wp_as_site "$dom" db query "DROP TRIGGER IF EXISTS trg_e2e79_fail_prefix;" >/dev/null 2>&1 || true
+  fi
+  if command -v chattr >/dev/null 2>&1 && [[ -d "/usr/local/lsws/${dom}/html" ]]; then
+    chattr -i -- "/usr/local/lsws/${dom}/html" "/usr/local/lsws/${dom}/html/wp-config.php" 2>/dev/null || true
+  fi
   /bin/rm -f -- "/etc/cron.d/wp-cron-job-${dom}.cron" "/etc/cron.d/wp-cron-job-${dom//./_}_cron" 2>/dev/null || true
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
     wptt_run_detached bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$dom" || true
@@ -510,6 +524,161 @@ setup() {
   # Cô lập đa site: DOM_A vẫn giữ tiền tố wp_ và HTTP 200
   [[ "$(_wp_as_site "$DOM_A" db prefix)" == "wp_" ]]
   _wait_http_code "$DOM_A" "/" "200"
+}
+
+@test "E2E 4B [DB Prefix Security Guards & Fault-Injection Full Rollback]: Chặn Multisite/Symlink và Rollback 100% khi MariaDB Trigger lỗi" {
+  [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  local user_b grp_b cfg_b php_bin cur_prefix tables_before tables_after orig_sha after_sha
+  user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
+  grp_b="$(id -gn -- "$user_b" 2>/dev/null || printf '%s' "$user_b")"
+  cfg_b="/usr/local/lsws/${DOM_B}/html/wp-config.php"
+  php_bin="$(_get_site_php_bin "$DOM_B")"
+
+  cur_prefix="$(_wp_as_site "$DOM_B" db prefix)"
+  [[ -n "$cur_prefix" ]]
+  tables_before="$(_wp_as_site "$DOM_B" db query "SHOW TABLES;" --skip-column-names | sort)"
+  [[ -n "$tables_before" ]]
+
+  local bak_cfg="${STATE_DIR}/wp-config.4b.orig"
+  /bin/cp -f -- "$cfg_b" "$bak_cfg"
+  /bin/chmod 600 -- "$bak_cfg"
+  orig_sha="$(sha256sum -- "$cfg_b" | awk '{print $1}')"
+
+  # --- Guard 1: Multisite ---
+  awk 'NR==1 { print; print "define( '\''MULTISITE'\'', true );"; next } { print }' "$bak_cfg" >"$cfg_b"
+  /bin/chown "${user_b}:${grp_b}" -- "$cfg_b"
+  /bin/chmod 600 -- "$cfg_b"
+
+  run wptt_run_close_fds env CI=true bash "$PREFIX_SCRIPT" "$DOM_B"
+  local ms_status="$status"
+
+  # Khôi phục wp-config.php gốc ngay trước khi gọi WP-CLI kiểm chứng DB (vì MULTISITE=true sẽ khiến WP-CLI tìm bảng *_site)
+  /bin/cp -f -- "$bak_cfg" "$cfg_b"
+  /bin/chown "${user_b}:${grp_b}" -- "$cfg_b"
+  /bin/chmod 600 -- "$cfg_b"
+
+  [[ "$ms_status" -ne 0 ]]
+  [[ "$(_wp_as_site "$DOM_B" db prefix)" == "$cur_prefix" ]]
+  tables_after="$(_wp_as_site "$DOM_B" db query "SHOW TABLES;" --skip-column-names | sort)"
+  [[ "$tables_after" == "$tables_before" ]]
+
+  # --- Guard 2: Symlink wp-config.php ---
+  local sym_target="${STATE_DIR}/wp-config.4b.symlink_target.php"
+  /bin/cp -f -- "$bak_cfg" "$sym_target"
+  /bin/rm -f -- "$cfg_b"
+  ln -s -- "$sym_target" "$cfg_b"
+
+  run wptt_run_close_fds env CI=true bash "$PREFIX_SCRIPT" "$DOM_B"
+  local sym_status="$status"
+  local sym_output="$output"
+
+  # Khôi phục wp-config.php vật lý ngay trước khi truy vấn DB kiểm chứng
+  /bin/rm -f -- "$cfg_b" "$sym_target"
+  /bin/cp -f -- "$bak_cfg" "$cfg_b"
+  /bin/chown "${user_b}:${grp_b}" -- "$cfg_b"
+  /bin/chmod 600 -- "$cfg_b"
+
+  [[ "$sym_status" -ne 0 ]]
+  [[ "${sym_output,,}" == *"symlink"* ]]
+  [[ "$(_wp_as_site "$DOM_B" db prefix)" == "$cur_prefix" ]]
+  tables_after="$(_wp_as_site "$DOM_B" db query "SHOW TABLES;" --skip-column-names | sort)"
+  [[ "$tables_after" == "$tables_before" ]]
+
+  # --- Fault Injection Rollback thật trên MariaDB (không mock) ---
+  _wp_as_site "$DOM_B" db query "DROP TRIGGER IF EXISTS trg_e2e79_fail_prefix; CREATE TRIGGER trg_e2e79_fail_prefix BEFORE UPDATE ON \`${cur_prefix}options\` FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'E2E79_INJECTED_UPDATE_FAIL';"
+
+  run wptt_run_close_fds env CI=true bash "$PREFIX_SCRIPT" "$DOM_B"
+  local fi_status="$status"
+
+  # Luôn dọn trigger sau khi test xong dù kết quả thế nào
+  _wp_as_site "$DOM_B" db query "DROP TRIGGER IF EXISTS trg_e2e79_fail_prefix;" || true
+
+  # Xác minh bắt buộc: báo lỗi thật, hoàn tác 100% bảng/meta/wp-config.php, 0 file tạm rò rỉ
+  [[ "$fi_status" -ne 0 ]]
+  [[ "$(_wp_as_site "$DOM_B" db prefix)" == "$cur_prefix" ]]
+
+  tables_after="$(_wp_as_site "$DOM_B" db query "SHOW TABLES;" --skip-column-names | sort)"
+  [[ "$tables_after" == "$tables_before" ]]
+
+  local opt_roles="" um_caps=""
+  opt_roles="$(_wp_as_site "$DOM_B" db query "SELECT COUNT(*) FROM \`${cur_prefix}options\` WHERE option_name = '${cur_prefix}user_roles';" --skip-column-names | tr -d '[:space:]')"
+  um_caps="$(_wp_as_site "$DOM_B" db query "SELECT COUNT(*) FROM \`${cur_prefix}usermeta\` WHERE meta_key = '${cur_prefix}capabilities';" --skip-column-names | tr -d '[:space:]')"
+  [[ "$opt_roles" -ge 1 ]]
+  [[ "$um_caps" -ge 1 ]]
+
+  "$php_bin" -l "$cfg_b" >/dev/null
+  wptt_assert_file_mode "$cfg_b" "600"
+  [[ "$(stat -c '%U:%G' "$cfg_b")" == "${user_b}:${grp_b}" ]]
+  after_sha="$(sha256sum -- "$cfg_b" | awk '{print $1}')"
+  [[ "$after_sha" == "$orig_sha" ]]
+
+  _wait_http_code "$DOM_B" "/" "200"
+  local body_b
+  body_b="$(_curl_http_body "$DOM_B" "/")"
+  [[ "$body_b" == *"Target Post B 79"* ]]
+
+  # Không rò rỉ file tạm
+  local leaked_cfg_tmp leaked_wptt_tmp
+  leaked_cfg_tmp="$(find "/usr/local/lsws/${DOM_B}/html" -maxdepth 1 -name '.wp-config.php.wptt_tmp_*' 2>/dev/null || true)"
+  leaked_wptt_tmp="$(find /etc/wptt/tmp -maxdepth 1 -name 'wptt_prefix_*' 2>/dev/null || true)"
+  [[ -z "$leaked_cfg_tmp" ]]
+  [[ -z "$leaked_wptt_tmp" ]]
+
+  /bin/rm -f -- "$bak_cfg"
+}
+
+@test "E2E 4C [DB Prefix Rename Under Lockdown (chattr +i & mode 400)]: Đổi tiền tố thành công dưới Lockdown và tự khóa lại 400 + chattr +i" {
+  [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  local user_b grp_b cfg_b php_bin prefix_before locked_new_prefix
+  user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
+  grp_b="$(id -gn -- "$user_b" 2>/dev/null || printf '%s' "$user_b")"
+  cfg_b="/usr/local/lsws/${DOM_B}/html/wp-config.php"
+  php_bin="$(_get_site_php_bin "$DOM_B")"
+  prefix_before="$(_wp_as_site "$DOM_B" db prefix)"
+  [[ -n "$prefix_before" ]]
+
+  # Bật Lockdown thật cho DOM_B
+  run wptt_run_close_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" on
+  wptt_assert_status 0
+  [[ "$(_vhost_conf_val "$DOM_B" "lock_down")" == "1" ]]
+  wptt_assert_file_mode "$cfg_b" "400"
+
+  # Chạy thay-doi-tien-to trực tiếp bằng tham số "$DOM_B" dưới trạng thái Lockdown
+  run wptt_run_close_fds env CI=true bash "$PREFIX_SCRIPT" "$DOM_B"
+  wptt_assert_status 0
+
+  locked_new_prefix="$(_wp_as_site "$DOM_B" db prefix)"
+  [[ -n "$locked_new_prefix" && "$locked_new_prefix" != "$prefix_before" ]]
+
+  # Kiểm chứng wp-config.php GIỮ NGUYÊN mode 400, đúng owner, pass php -l và đã khóa lại immutable
+  wptt_assert_file_mode "$cfg_b" "400"
+  [[ "$(stat -c '%U:%G' "$cfg_b")" == "${user_b}:${grp_b}" ]]
+  "$php_bin" -l "$cfg_b" >/dev/null
+
+  if command -v lsattr >/dev/null 2>&1; then
+    local attr_out=""
+    attr_out="$(lsattr -d -- "$cfg_b" 2>/dev/null || true)"
+    [[ "$attr_out" =~ ^[^[:space:]]*i[^[:space:]]*[[:space:]] ]]
+  fi
+
+  # Người dùng vhost bị chặn tuyệt đối không thể ghi vào wp-config.php
+  run /sbin/runuser -u "$user_b" -- tee -a "$cfg_b" <<< "/* lockdown write test */"
+  [[ "$status" -ne 0 ]]
+
+  # DOM_B vẫn phục vụ HTTP 200 đúng bài viết; DOM_A vẫn giữ nguyên wp_ & HTTP 200
+  _wait_http_code "$DOM_B" "/" "200"
+  local body_b
+  body_b="$(_curl_http_body "$DOM_B" "/")"
+  [[ "$body_b" == *"Target Post B 79"* ]]
+
+  [[ "$(_wp_as_site "$DOM_A" db prefix)" == "wp_" ]]
+  _wait_http_code "$DOM_A" "/" "200"
+
+  # Tắt Lockdown lại cho DOM_B để E2E 5 chạy bình thường
+  run wptt_run_close_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" off
+  wptt_assert_status 0
 }
 
 @test "E2E 5 [WP-Cron Systemd/Crond Offloading]: Bật tách WP-Cron sang /etc/cron.d/ chạy non-root, tắt dọn sạch cron & DISABLE_WP_CRON" {

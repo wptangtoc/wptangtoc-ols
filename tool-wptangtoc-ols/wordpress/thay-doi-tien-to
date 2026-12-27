@@ -1,185 +1,687 @@
 #!/bin/bash
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
+# @description: Thay đổi tiền tố Database WordPress chuẩn Enterprise Atomic + Full Rollback
 # @since: 2026
 
+# shellcheck disable=SC2317
 function huong_dan() {
   cat <<'EOF'
   🛡️ TÍNH NĂNG: THAY ĐỔI TIỀN TỐ DATABASE (DATABASE PREFIX)
 
   Mặc định khi cài đặt WordPress, tất cả các bảng dữ liệu (Tables) trong Cơ sở dữ liệu sẽ bắt đầu bằng chữ `wp_` (Ví dụ: `wp_users`, `wp_posts`). Sự phổ biến này biến nó thành "miếng mồi ngon" cho các công cụ hack tự động (SQL Injection) chuyên dò tìm và khai thác lỗ hổng dựa trên cấu trúc chuẩn này.
 
-  Tính năng này sẽ tự động thay đổi (Đổi tên) toàn bộ tiền tố `wp_` thành một chuỗi ngẫu nhiên (Ví dụ: `wp_abcd_`), biến cấu trúc Database của bạn trở nên độc nhất.
+  Tính năng này sẽ tự động thay đổi (Đổi tên) toàn bộ tiền tố `wp_` thành một chuỗi ngẫu nhiên (Ví dụ: `a1b2c_`), biến cấu trúc Database của bạn trở nên độc nhất.
 
-  🚀 CƠ CHẾ HOẠT ĐỘNG (FULL AUTOMATION):
-  ➜ Rename Tables: Quét và đổi tên toàn bộ hàng chục bảng dữ liệu trong MariaDB/MySQL sang tiền tố mới siêu tốc.
-  ➜ Cập nhật wp-config.php: Tự động sửa lại biến `$table_prefix` trong file cấu hình lõi của WordPress để hệ thống nhận diện bảng mới.
-  ➜ Vá Option & Meta Key: Đặc biệt quan trọng, tự động chạy truy vấn SQL để sửa lại các phân quyền trong bảng `usermeta` và `options` có chứa tiền tố cũ, giúp website không bị mất quyền Admin.
-  ➜ Xóa Object Cache: Tự động Flush toàn bộ Cache bộ nhớ (Valkey/Redis) để mọi thay đổi khớp nhau lập tức.
+  🚀 CƠ CHẾ HOẠT ĐỘNG (ENTERPRISE ATOMIC + FULL ROLLBACK):
+  ➜ Single Atomic Rename: Đổi tên toàn bộ bảng trong MariaDB/MySQL bằng duy nhất 1 lệnh `RENAME TABLE` nguyên tử.
+  ➜ Transactional Meta Update: Cập nhật `options` và `usermeta` trong 1 Transaction duy nhất, kiểm tra 0 va chạm trước khi thực thi.
+  ➜ Atomic wp-config.php: Ghi file tạm cùng phân vùng, kiểm tra cú pháp `php -l`, bảo toàn owner/mode (kể cả Lockdown `400` + `chattr +i`) rồi tráo nguyên tử `mv -fT`.
+  ➜ Auto Rollback 100%: Nếu bất kỳ bước nào gặp sự cố hoặc tiến trình bị ngắt, hệ thống tự động hoàn tác toàn bộ bảng, dữ liệu meta và `wp-config.php` về nguyên trạng.
+  ➜ Xóa Cache toàn diện: Tự động xóa OPcache, Object Cache (Valkey/Redis) và Memcached.
 
   ⚠️ CẢNH BÁO QUAN TRỌNG (HÃY ĐỌC KỸ TRƯỚC KHI BẤM BẬT):
-  - Tuyệt đối bắt buộc: BẠN PHẢI BACKUP DATABASE trước khi thực hiện. Dù xác suất lỗi là rất thấp, nhưng nếu Server bị sập nguồn đúng lúc đang đổi tên bảng, Database có thể bị hỏng cấu trúc.
+  - Tuyệt đối bắt buộc: BẠN PHẢI BACKUP DATABASE trước khi thực hiện.
   - Giới hạn: Công cụ này KHÔNG hỗ trợ hệ thống WordPress mạng lưới (Multisite/MU). Nếu phát hiện file `wp-config.php` là Symlink, hệ thống sẽ từ chối chạy để bảo vệ máy chủ.
 EOF
 }
 
+set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
-wptt_load_main_conf
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
+wptt_load_main_conf 2>/dev/null
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
+. /etc/wptt/echo-color 2>/dev/null
 
-. /etc/wptt/echo-color
+MENU_ARG="${1:-}"
+NAME="${1:-}"
+[[ "$NAME" == "98" ]] && NAME=""
 
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_BOLD_WHITE}Quản lý WordPress ➜ Thay đổi tiền tố database${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
 
-. /etc/wptt/tenmien --wp-only
-lua_chon_NAME "Thay đổi tiền tố database"
+# ==============================================================================
+# TRẠNG THÁI & STATE MACHINE ROLLBACK / CLEANUP (TRAP FAIL-SAFE)
+# ==============================================================================
+CURRENT_WPCLI_HOME=""
+WORK_TMP_DIR=""
+CFG_TMP_FILE=""
+wp_config_path=""
+path=""
+php_bin=""
+OLD_PREFIX=""
+NEW_PREFIX=""
+OLD_PREFIX_LIKE=""
+NEW_PREFIX_LIKE=""
+ORIG_CFG_MODE=""
+TARGET_CFG_MODE=""
+ROLLBACK_RENAME_SQL=""
 
-[[ "$NAME" == "0" || -z "$NAME" ]] && wptt_quay_ve_menu "${1:-}" 0
+IN_CRITICAL_SECTION=0
+STATE_TABLES_RENAMED=0
+STATE_META_UPDATED=0
+STATE_CFG_UPDATED=0
+HAS_OPTIONS_TABLE=0
+HAS_USERMETA_TABLE=0
+RESTORE_CFG_IMMUTABLE=0
+RESTORE_DIR_IMMUTABLE=0
+ROLLBACK_EXECUTED=0
 
-path_conf="/etc/wptt/vhost/.$NAME.conf"
-
-# Kiểm tra an toàn bằng khối { ... }
-[[ ! -f "$path_conf" ]] && {
-  echoDo "Tên miền không tồn tại trên hệ thống này"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+_wptt_calc_wpcli_mem() {
+  local mem_kb=0 k="" v=""
+  while IFS=': ' read -r k v _; do
+    if [[ "$k" == "MemTotal" ]]; then
+      mem_kb="$v"
+      break
+    fi
+  done </proc/meminfo 2>/dev/null
+  if [[ "$mem_kb" =~ ^[0-9]+$ ]] && ((mem_kb > 0 && mem_kb <= 786432)); then
+    printf '256M'
+  else
+    printf '512M'
+  fi
 }
 
-path="/usr/local/lsws/$NAME/html"
+_wptt_has_immutable_flag() {
+  local target="$1"
+  local attr_out=""
+  command -v lsattr >/dev/null 2>&1 || return 1
+  [[ -e "$target" ]] || return 1
+  attr_out="$(lsattr -d -- "$target" 2>/dev/null || true)"
+  [[ -n "$attr_out" ]] && awk '$1 ~ /i/ {f=1; exit} END {exit !f}' <<<"$attr_out"
+}
 
-# Kiểm tra an toàn bằng khối { ... }
-[[ ! -f "$path/wp-load.php" ]] && {
+_wptt_flush_caches_quiet() {
+  if ! declare -F wptt_xoa_opcache >/dev/null 2>&1 && [[ -f /etc/wptt/cache/lib-opcache-clear ]]; then
+    # shellcheck source=/dev/null
+    . /etc/wptt/cache/lib-opcache-clear 2>/dev/null || true
+  fi
+  if declare -F wptt_xoa_opcache >/dev/null 2>&1 && [[ -n "${NAME:-}" ]]; then
+    wptt_xoa_opcache "$NAME" >/dev/null 2>&1 || true
+  fi
+  if ((${#WP_EXEC[@]} > 0)) && [[ -n "$path" && -d "$path" ]]; then
+    timeout 30 "${WP_EXEC[@]}" cache flush --path="$path" </dev/null >/dev/null 2>&1 || true
+  fi
+  if systemctl is-active --quiet memcached.service 2>/dev/null \
+    && command -v socat >/dev/null 2>&1 \
+    && [[ -S /var/run/memcached/memcached.sock ]]; then
+    printf 'flush_all\r\n' | socat - UNIX-CONNECT:/var/run/memcached/memcached.sock >/dev/null 2>&1 || true
+  fi
+}
+
+_wptt_prefix_rollback() {
+  local reason="${1:-Lỗi không xác định}"
+  if ((ROLLBACK_EXECUTED == 1)); then
+    return 0
+  fi
+  ROLLBACK_EXECUTED=1
+
+  # 1. Khôi phục wp-config.php nguyên tử từ bản backup nếu đã ghi đè
+  if ((STATE_CFG_UPDATED == 1)) && [[ -n "$WORK_TMP_DIR" && -f "${WORK_TMP_DIR}/wp-config.php.bak" && -n "$wp_config_path" && -n "$path" ]]; then
+    if command -v chattr >/dev/null 2>&1; then
+      chattr -i -- "$path" "$wp_config_path" 2>/dev/null || true
+    fi
+    local rb_cfg_tmp=""
+    rb_cfg_tmp="$( (umask 077 && mktemp -p "$path" ".wp-config.php.wptt_tmp_XXXXXX") 2>/dev/null || true )"
+    if [[ -n "$rb_cfg_tmp" && -f "$rb_cfg_tmp" ]]; then
+      if /bin/cp -f -- "${WORK_TMP_DIR}/wp-config.php.bak" "$rb_cfg_tmp" 2>/dev/null; then
+        /bin/chown -- "${User_name_vhost}:${User_name_vhost}" "$rb_cfg_tmp" 2>/dev/null || true
+        /bin/chmod -- "${ORIG_CFG_MODE:-600}" "$rb_cfg_tmp" 2>/dev/null || true
+        /bin/mv -fT -- "$rb_cfg_tmp" "$wp_config_path" 2>/dev/null || /bin/rm -f -- "$rb_cfg_tmp" 2>/dev/null || true
+      else
+        /bin/rm -f -- "$rb_cfg_tmp" 2>/dev/null || true
+      fi
+    fi
+    STATE_CFG_UPDATED=0
+  fi
+
+  # 2. Hoàn tác UPDATE options & usermeta (phòng hờ bảng MyISAM không rollback theo Transaction)
+  if ((STATE_META_UPDATED == 1 || STATE_TABLES_RENAMED == 1)) && [[ -n "$WORK_TMP_DIR" && -d "$WORK_TMP_DIR" && -n "$NEW_PREFIX" && -n "$OLD_PREFIX" ]]; then
+    local rb_meta_sql="${WORK_TMP_DIR}/rollback_meta.sql"
+    {
+      printf 'START TRANSACTION;\n'
+      if ((HAS_OPTIONS_TABLE == 1)); then
+        printf "UPDATE \`%soptions\` SET option_name = CONCAT('%s', SUBSTRING(option_name, CHAR_LENGTH('%s') + 1)) WHERE option_name LIKE '%s%%';\n" \
+          "$NEW_PREFIX" "$OLD_PREFIX" "$NEW_PREFIX" "$NEW_PREFIX_LIKE"
+      fi
+      if ((HAS_USERMETA_TABLE == 1)); then
+        printf "UPDATE \`%susermeta\` SET meta_key = CONCAT('%s', SUBSTRING(meta_key, CHAR_LENGTH('%s') + 1)) WHERE meta_key LIKE '%s%%';\n" \
+          "$NEW_PREFIX" "$OLD_PREFIX" "$NEW_PREFIX" "$NEW_PREFIX_LIKE"
+      fi
+      printf 'COMMIT;\n'
+    } >"$rb_meta_sql"
+    timeout 60 "${WP_EXEC[@]}" db query --path="$path" <"$rb_meta_sql" >/dev/null 2>&1 || true
+    STATE_META_UPDATED=0
+  fi
+
+  # 3. Hoàn tác RENAME TABLE trả toàn bộ bảng về OLD_PREFIX
+  if ((STATE_TABLES_RENAMED == 1)) && [[ -n "$ROLLBACK_RENAME_SQL" && -n "$WORK_TMP_DIR" && -d "$WORK_TMP_DIR" ]]; then
+    local rb_rename_sql="${WORK_TMP_DIR}/rollback_rename.sql"
+    printf '%s\n' "$ROLLBACK_RENAME_SQL" >"$rb_rename_sql"
+    timeout 120 "${WP_EXEC[@]}" db query --path="$path" <"$rb_rename_sql" >/dev/null 2>&1 || true
+    STATE_TABLES_RENAMED=0
+  fi
+
+  # 4. Xóa OPcache & Object Cache để tránh lệch tiền tố
+  _wptt_flush_caches_quiet
+
+  # 5. Ghi log rõ ràng
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "ERROR" "Đã kích hoạt Rollback đổi tiền tố cho ${NAME} về ${OLD_PREFIX} (lý do: ${reason})"
+  fi
+}
+
+_wptt_cleanup_state() {
+  if ((IN_CRITICAL_SECTION == 1)); then
+    _wptt_prefix_rollback "Tiến trình bị ngắt giữa chừng"
+    IN_CRITICAL_SECTION=0
+  fi
+
+  if [[ -n "$CFG_TMP_FILE" && -e "$CFG_TMP_FILE" ]]; then
+    case "$CFG_TMP_FILE" in
+      /usr/local/lsws/?*.?*/html/.wp-config.php.wptt_tmp_?*)
+        /bin/rm -f -- "${CFG_TMP_FILE:?}" 2>/dev/null || true
+        ;;
+    esac
+    CFG_TMP_FILE=""
+  fi
+
+  if command -v chattr >/dev/null 2>&1; then
+    if ((RESTORE_CFG_IMMUTABLE == 1)) && [[ -n "$wp_config_path" && -f "$wp_config_path" ]]; then
+      chattr +i -- "$wp_config_path" 2>/dev/null || true
+      RESTORE_CFG_IMMUTABLE=0
+    fi
+    if ((RESTORE_DIR_IMMUTABLE == 1)) && [[ -n "$path" && -d "$path" ]]; then
+      chattr +i -- "$path" 2>/dev/null || true
+      RESTORE_DIR_IMMUTABLE=0
+    fi
+  fi
+
+  if [[ -n "$CURRENT_WPCLI_HOME" && -d "$CURRENT_WPCLI_HOME" ]]; then
+    case "$CURRENT_WPCLI_HOME" in
+      /etc/wptt/tmp/wptt_prefix_wpcli_?*|/usr/local/lsws/?*.?*/.wptt_wpcli_?*|/tmp/wptt_wpcli_?*)
+        /bin/rm -rf -- "${CURRENT_WPCLI_HOME:?}" 2>/dev/null || true
+        ;;
+    esac
+    CURRENT_WPCLI_HOME=""
+  fi
+
+  if [[ -n "$WORK_TMP_DIR" && -d "$WORK_TMP_DIR" ]]; then
+    case "$WORK_TMP_DIR" in
+      /etc/wptt/tmp/wptt_prefix_work_?*)
+        /bin/rm -rf -- "${WORK_TMP_DIR:?}" 2>/dev/null || true
+        ;;
+    esac
+    WORK_TMP_DIR=""
+  fi
+}
+
+# shellcheck disable=SC2317
+_wptt_trap_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_cleanup_state
+  exit "$rc"
+}
+trap _wptt_trap_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+_wptt_exit() {
+  local code="${1:-0}"
+  local pause="${2:-}"
+  _wptt_cleanup_state
+  trap - EXIT INT TERM HUP
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    if [[ -n "$pause" ]]; then
+      wptt_quay_ve_menu "$MENU_ARG" "$code" "$pause"
+    else
+      wptt_quay_ve_menu "$MENU_ARG" "$code"
+    fi
+  fi
+  exit "$code"
+}
+
+# ==============================================================================
+# GIAO DIỆN & CHỌN WEBSITE
+# ==============================================================================
+printf '%b\n' "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+center_text "${C_BOLD_WHITE}Quản lý WordPress ➜ Thay đổi tiền tố database${C_RESET}"
+printf '%b\n\n' "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+
+if [[ -z "$NAME" ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/tenmien --wp-only
+  lua_chon_NAME "Thay đổi tiền tố database"
+fi
+
+if [[ "${NAME:-0}" == "0" || -z "${NAME:-}" ]]; then
+  _wptt_exit 0
+fi
+
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echoDo "Tên miền '${NAME}' không hợp lệ"
+  _wptt_exit 1 "enter"
+fi
+
+path_conf="/etc/wptt/vhost/.${NAME}.conf"
+if [[ ! -f "$path_conf" ]]; then
+  echoDo "Tên miền không tồn tại trên hệ thống này"
+  _wptt_exit 1 "enter"
+fi
+
+path="/usr/local/lsws/${NAME}/html"
+if [[ ! -d "$path" || -L "$path" || ! -f "${path}/wp-load.php" ]]; then
   echoDo "Hệ thống xác nhận bạn không sử dụng WordPress"
   echoDo "Tính năng này chỉ có thể hoạt động trên WordPress"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
+fi
+
+wp_config_path="${path}/wp-config.php"
+
+# ==============================================================================
+# PREFLIGHT BẢO MẬT: CHỐNG SYMLINK, SYMLINK TRAVERSAL & MULTISITE
+# ==============================================================================
+if [[ ! -e "$wp_config_path" && ! -L "$wp_config_path" ]]; then
+  echoDo "Lỗi: Không tìm thấy tệp wp-config.php tại ${path}"
+  _wptt_exit 1 "enter"
+fi
+
+if [[ -L "$wp_config_path" ]]; then
+  printf '\n%b\n' "${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+  printf '%b\n' "${C_RED}│   CẢNH BÁO BẢO MẬT: PHÁT HIỆN SYMLINK TẠI WP-CONFIG.PHP                   │${C_RESET}"
+  printf '%b\n' "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  printf '  Hệ thống nhận thấy tệp %bwp-config.php%b là một liên kết ảo (Symlink).\n' "${C_YELLOW}" "${C_RESET}"
+  printf '  Để ngăn chặn rủi ro hacker lợi dụng Symlink đánh lừa máy chủ ghi đè\n'
+  printf '  các tệp tin hệ điều hành, tiến trình này đã bị chặn tự động an toàn.\n'
+  printf '%b\n' "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+  printf '%b  HƯỚNG DẪN CÁCH KHẮC PHỤC:%b\n' "${C_CYAN}" "${C_RESET}"
+  printf '  1. Truy cập thư mục: %b%s%b\n' "${C_YELLOW}" "$path" "${C_RESET}"
+  printf '  2. Xóa liên kết ảo wp-config.php hiện tại đi.\n'
+  printf '  3. Copy/Tạo lại một file wp-config.php vật lý (file thật) vào đó.\n'
+  printf '  4. Chạy lại tính năng này sau khi đã xử lý xong.\n'
+  printf '%b\n\n' "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+  _wptt_exit 1 "enter"
+fi
+
+real_docroot="$(realpath -- "$path" 2>/dev/null || true)"
+real_cfg="$(realpath -- "$wp_config_path" 2>/dev/null || true)"
+if [[ -z "$real_docroot" || -z "$real_cfg" || "$real_cfg" != "${real_docroot}/wp-config.php" ]]; then
+  echoDo "CẢNH BÁO BẢO MẬT: Đường dẫn thực của wp-config.php nằm ngoài thư mục website hợp lệ!"
+  _wptt_exit 1 "enter"
+fi
+
+if grep -Eiq "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]MULTISITE['\"][[:space:]]*,[[:space:]]*['\"]?true['\"]?[[:space:]]*\)" "$wp_config_path" 2>/dev/null; then
+  echoDo "Tính năng này không hỗ trợ website WordPress Multisite"
+  _wptt_exit 1 "enter"
+fi
+
+# Kiểm tra wp-config.php có đúng 1 dòng khai báo $table_prefix hợp lệ (ngoài comment //, #, /* */)
+prefix_decl_count="$(awk '
+  BEGIN { in_block = 0; cnt = 0 }
+  {
+    line = $0
+    out = ""
+    while (length(line) > 0) {
+      if (in_block) {
+        idx = index(line, "*/")
+        if (idx == 0) { line = ""; break }
+        line = substr(line, idx + 2)
+        in_block = 0
+      } else {
+        idx_b = index(line, "/*")
+        if (idx_b > 0) {
+          out = out substr(line, 1, idx_b - 1)
+          line = substr(line, idx_b + 2)
+          in_block = 1
+        } else {
+          out = out line
+          line = ""
+        }
+      }
+    }
+    sub(/\/\/.*$/, "", out)
+    sub(/#.*$/, "", out)
+    if (out ~ /^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*[\x27"][A-Za-z0-9_]+[\x27"][[:space:]]*;/) {
+      cnt++
+    }
+  }
+  END { print cnt }
+' "$wp_config_path" 2>/dev/null || printf '0')"
+
+if [[ "$prefix_decl_count" != "1" ]]; then
+  echoDo "Lỗi: wp-config.php phải chứa đúng 1 dòng khai báo \$table_prefix hợp lệ (tìm thấy: ${prefix_decl_count})!"
+  _wptt_exit 1 "enter"
+fi
+
+if [[ ! -f /usr/local/bin/wp || ! -x "$RUNUSER_BIN" ]]; then
+  echoDo "Lỗi: Thiếu WP-CLI hoặc runuser trên hệ thống!"
+  _wptt_exit 1 "enter"
+fi
+
+wptt_check_mariadb "$MENU_ARG"
+
+unset User_name_vhost phien_ban_php_domain_thuc_thi lock_down
+wptt_load_vhost_conf "$path_conf" 2>/dev/null
+# shellcheck source=/dev/null
+if ! . /etc/wptt/php/php-cli-domain-config "$NAME" >/dev/null 2>&1; then
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
+  _runloi "Không xác định được phiên bản PHP"
+  _wptt_exit 1 "enter"
+fi
+
+# shellcheck disable=SC2154 # phien_ban_php_domain_thuc_thi được nạp từ php-cli-domain-config
+php_bin="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php"
+if [[ -z "${User_name_vhost:-}" ]] || ! id -u "$User_name_vhost" >/dev/null 2>&1 || [[ ! -x "$php_bin" ]]; then
+  echoDo "Lỗi: Không tìm thấy user vhost hoặc binary PHP (${php_bin}) hợp lệ!"
+  _wptt_exit 1 "enter"
+fi
+
+# Kiểm tra cú pháp wp-config.php gốc trước khi đụng vào DB
+if ! "$php_bin" -l "$wp_config_path" >/dev/null 2>&1; then
+  echoDo "Lỗi: Tệp wp-config.php hiện tại có lỗi cú pháp PHP, đã dừng để tránh hỏng website!"
+  _wptt_exit 1 "enter"
+fi
+
+# ==============================================================================
+# KHỞI TẠO KHÔNG GIAN TẠM CÔ LẬP CHO WP-CLI & ROOT WORKDIR
+# ==============================================================================
+WP_MEM_LIMIT="$(_wptt_calc_wpcli_mem)"
+(umask 077 && /bin/mkdir -p -- /etc/wptt/tmp) 2>/dev/null || true
+
+WORK_TMP_DIR="$(umask 077 && mktemp -d -p /etc/wptt/tmp wptt_prefix_work_XXXXXX)" || {
+  echoDo "Lỗi: Không thể tạo thư mục làm việc tạm!"
+  _wptt_exit 1 "enter"
 }
 
-# Kiểm tra Multisite bằng Regex an toàn xuyên comment
-if grep -Eiq "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]MULTISITE['\"][[:space:]]*,[[:space:]]*['\"]?true['\"]?[[:space:]]*\)" "$path/wp-config.php" 2>/dev/null; then
-  echoDo "Tính năng này không hỗ trợ website WordPress Multisite"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+if "$RUNUSER_BIN" -u "$User_name_vhost" -- test -x /etc/wptt/tmp 2>/dev/null; then
+  CURRENT_WPCLI_HOME="$(mktemp -d -p /etc/wptt/tmp wptt_prefix_wpcli_XXXXXX)" || _wptt_exit 1 "enter"
+else
+  CURRENT_WPCLI_HOME="$(mktemp -d -p "/usr/local/lsws/${NAME}" .wptt_wpcli_XXXXXX)" || _wptt_exit 1 "enter"
 fi
+/bin/mkdir -p "${CURRENT_WPCLI_HOME}/cache"
+/bin/chown -R -- "${User_name_vhost}:${User_name_vhost}" "$CURRENT_WPCLI_HOME" 2>/dev/null || true
+/bin/chmod 0700 -- "$CURRENT_WPCLI_HOME" "${CURRENT_WPCLI_HOME}/cache" 2>/dev/null || true
 
-wptt_check_mariadb "${1:-}"
-#chạy lệnh [[ -L "/usr/local/lsws/$NAME/html/wp-config.php" ]], Bash sẽ chỉ kiểm tra chính cái điểm cuối cùng (tức là file wp-config.php). Nó không bận tâm việc các thư mục cha (như $NAME hay html) có phải là symlink hay không.
-# Chống tấn công Symlink (Ghi đè file hệ thống /etc/shadow)
-if [[ -L "$path/wp-config.php" ]]; then #xách định wp-config.php có phải symlink không?
-  echo -e "\n${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-  echo -e "${C_RED}│   CẢNH BÁO BẢO MẬT: PHÁT HIỆN SYMLINK TẠI WP-CONFIG.PHP                   │${C_RESET}"
-  echo -e "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  echo -e "  Hệ thống nhận thấy tệp ${C_YELLOW}wp-config.php${C_RESET} là một liên kết ảo (Symlink)."
-  echo -e "  Để ngăn chặn rủi ro hacker lợi dụng Symlink đánh lừa máy chủ ghi đè"
-  echo -e "  các tệp tin hệ điều hành, tiến trình này đã bị chặn tự động an toàn."
-  echo -e "${C_RED}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  echo -e "${C_CYAN}  HƯỚNG DẪN CÁCH KHẮC PHỤC:${C_RESET}"
-  echo -e "  1. Truy cập thư mục: ${C_YELLOW}$path${C_RESET}"
-  echo -e "  2. Xóa liên kết ảo wp-config.php hiện tại đi."
-  echo -e "  3. Copy/Tạo lại một file wp-config.php vật lý (file thật) vào đó."
-  echo -e "  4. Chạy lại tính năng này sau khi đã xử lý xong."
-  echo -e "${C_RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
+WP_EXEC=(
+  nice -n 10
+  "$RUNUSER_BIN" -u "$User_name_vhost" --
+  env "HOME=${CURRENT_WPCLI_HOME}" "WP_CLI_CACHE_DIR=${CURRENT_WPCLI_HOME}/cache"
+  "$php_bin" -d "disable_functions=" -d "memory_limit=${WP_MEM_LIMIT}"
+  /usr/local/bin/wp --skip-plugins --skip-themes
+)
 
-wptt_load_vhost_conf "$path_conf"
-if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
-  wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
-  _runloi "Không xác định được phiên bản PHP"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
-fi
-
-# Khai báo WP_EXEC chuẩn quyền User
-WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp)
-
-unset NEW_PREFIX OLD_PREFIX dongy
-
-# Sinh tiền tố mới (Sử dụng chữ thường a-z và số để an toàn tuyệt đối với mọi hệ điều hành MySQL)
-ramdom_db=$(openssl rand -base64 32 | tr -dc 'a-z0-9' | head -c 5)
-NEW_PREFIX="${ramdom_db}_"
-
-# Lấy tiền tố cũ
-OLD_PREFIX=$("${WP_EXEC[@]}" db prefix --path="$path" 2>/dev/null)
+# ==============================================================================
+# PREFLIGHT DATABASE: ĐỌC TIỀN TỐ CŨ, LẤY DANH SÁCH BẢNG & SINH TIỀN TỐ MỚI 0 VA CHẠM
+# ==============================================================================
+OLD_PREFIX="$(timeout 30 "${WP_EXEC[@]}" db prefix --path="$path" </dev/null 2>/dev/null | tr -d '\r\n' || true)"
 if [[ -z "$OLD_PREFIX" || ! "$OLD_PREFIX" =~ ^[a-zA-Z0-9_]+$ ]]; then
   _runloi "Tiền tố Database cũ không hợp lệ hoặc không đọc được ('${OLD_PREFIX}')"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 tien_to_cu="$OLD_PREFIX"
+OLD_PREFIX_LIKE="${OLD_PREFIX//_/\\_}"
 
-# ==============================================================================
-# SỬ DỤNG HÀM XÁC NHẬN CHUẨN UX WPTANGTOC OLS
-# ==============================================================================
-echo ""
-if ! wptt_xac_nhan "Bạn có chắc chắn muốn thay đổi tiền tố DB cho $NAME không?" "Tiền tố sẽ được đổi từ ${C_YELLOW}$tien_to_cu${C_RESET} thành ${C_GREEN}${NEW_PREFIX}${C_RESET}" "Lưu ý: Hãy BACKUP website trước khi sử dụng tính năng này! " "Đồng ý (Thay đổi)" "Hủy thao tác"; then
-  echo -e "${C_YELLOW}Đã hủy thao tác.${C_RESET}\n"
-  wptt_quay_ve_menu "${1:-}" 0
+raw_tables="$(timeout 60 "${WP_EXEC[@]}" db query "SHOW TABLES LIKE '${OLD_PREFIX_LIKE}%';" --skip-column-names --path="$path" </dev/null 2>/dev/null || true)"
+TABLES_ARR=()
+while IFS= read -r tbl; do
+  tbl="${tbl//$'\r'/}"
+  [[ -n "$tbl" ]] || continue
+  if [[ "$tbl" =~ ^[a-zA-Z0-9_]+$ && "$tbl" == "${OLD_PREFIX}"* ]]; then
+    TABLES_ARR+=("$tbl")
+    [[ "$tbl" == "${OLD_PREFIX}options" ]] && HAS_OPTIONS_TABLE=1
+    [[ "$tbl" == "${OLD_PREFIX}usermeta" ]] && HAS_USERMETA_TABLE=1
+  fi
+done <<<"$raw_tables"
+
+if ((${#TABLES_ARR[@]} == 0)); then
+  echoDo "Lỗi: Không tìm thấy bảng dữ liệu nào với tiền tố '${OLD_PREFIX}' trong cơ sở dữ liệu!"
+  _wptt_exit 1 "enter"
 fi
 
-echo ""
-wp_config_path="$path/wp-config.php"
+# Sinh NEW_PREFIX (bắt đầu bằng chữ cái thường a-z, dài 5 ký tự + '_') và đảm bảo 0 va chạm tuyệt đối
+NEW_PREFIX=""
+attempt=0
+while ((attempt < 5)); do
+  first_char="$(openssl rand -base64 16 | LC_ALL=C tr -dc '[:lower:]' | head -c 1)"
+  rest_chars="$(openssl rand -base64 32 | LC_ALL=C tr -dc '[:lower:]0-9' | head -c 4)"
+  cand_prefix="${first_char}${rest_chars}_"
+  ((attempt++))
 
-# Mở khóa chattr
-[[ $lock_down ]] && chattr -i "$wp_config_path"
+  [[ "${#cand_prefix}" -eq 6 && "$cand_prefix" != "$OLD_PREFIX" ]] || continue
+  cand_like="${cand_prefix//_/\\_}"
 
+  clash_tbl="$(timeout 30 "${WP_EXEC[@]}" db query "SHOW TABLES LIKE '${cand_like}%';" --skip-column-names --path="$path" </dev/null 2>/dev/null || true)"
+  [[ -z "$clash_tbl" ]] || continue
+
+  if ((HAS_OPTIONS_TABLE == 1)); then
+    clash_opt="$(timeout 30 "${WP_EXEC[@]}" db query "SELECT COUNT(*) FROM \`${OLD_PREFIX}options\` WHERE option_name LIKE '${cand_like}%';" --skip-column-names --path="$path" </dev/null 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$clash_opt" == "0" ]] || continue
+  fi
+
+  if ((HAS_USERMETA_TABLE == 1)); then
+    clash_um="$(timeout 30 "${WP_EXEC[@]}" db query "SELECT COUNT(*) FROM \`${OLD_PREFIX}usermeta\` WHERE meta_key LIKE '${cand_like}%';" --skip-column-names --path="$path" </dev/null 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$clash_um" == "0" ]] || continue
+  fi
+
+  NEW_PREFIX="$cand_prefix"
+  NEW_PREFIX_LIKE="$cand_like"
+  break
+done
+
+if [[ -z "$NEW_PREFIX" ]]; then
+  echoDo "Lỗi: Không thể sinh tiền tố mới không va chạm sau 5 lần thử!"
+  _wptt_exit 1 "enter"
+fi
+
+# Ghi nhận quyền file & trạng thái immutable thực tế của wp-config.php và thư mục web
+ORIG_CFG_MODE="$(stat -c '%a' -- "$wp_config_path" 2>/dev/null || printf '600')"
+if [[ -n "${lock_down:-}" || "$ORIG_CFG_MODE" == "400" ]]; then
+  TARGET_CFG_MODE="400"
+else
+  TARGET_CFG_MODE="600"
+fi
+
+if _wptt_has_immutable_flag "$wp_config_path" || [[ -n "${lock_down:-}" ]]; then
+  RESTORE_CFG_IMMUTABLE=1
+fi
+if _wptt_has_immutable_flag "$path"; then
+  RESTORE_DIR_IMMUTABLE=1
+fi
+
+# Sao lưu nguyên trạng wp-config.php vào WORK_TMP_DIR (mode 600)
+if ! (umask 077 && /bin/cp -f -- "$wp_config_path" "${WORK_TMP_DIR}/wp-config.php.bak"); then
+  echoDo "Lỗi: Không thể sao lưu wp-config.php trước khi thực thi!"
+  _wptt_exit 1 "enter"
+fi
+/bin/chmod 600 -- "${WORK_TMP_DIR}/wp-config.php.bak"
+
+# ==============================================================================
+# XÁC NHẬN NGƯỜI DÙNG (TÔN TRỌNG CI=true / CI=false)
+# ==============================================================================
+printf '\n'
+if ! wptt_xac_nhan "Bạn có chắc chắn muốn thay đổi tiền tố DB cho $NAME không?" \
+  "Tiền tố sẽ được đổi từ ${C_YELLOW}${tien_to_cu}${C_RESET} thành ${C_GREEN}${NEW_PREFIX}${C_RESET}" \
+  "Lưu ý: Hãy BACKUP website trước khi sử dụng tính năng này! " \
+  "Đồng ý (Thay đổi)" "Hủy thao tác"; then
+  printf '%b\n\n' "${C_YELLOW}Đã hủy thao tác.${C_RESET}"
+  _wptt_exit 0
+fi
+
+printf '\n'
 UI_STRING="Thay đổi tiền tố website $NAME từ $tien_to_cu thành ${NEW_PREFIX}"
 _runing "$UI_STRING"
 
-# 1. Lấy danh sách các bảng hiện tại với tiền tố cũ (escape '_' cho SQL LIKE)
-OLD_PREFIX_LIKE="${OLD_PREFIX//_/\\_}"
-TABLES=$("${WP_EXEC[@]}" db query "SHOW TABLES LIKE '${OLD_PREFIX_LIKE}%'" --skip-column-names --path="$path" 2>/dev/null)
+# Dựng sẵn câu SQL RENAME TABLE nguyên tử xuôi & ngược
+rename_pairs=()
+rollback_pairs=()
+for tbl in "${TABLES_ARR[@]}"; do
+  new_tbl="${NEW_PREFIX}${tbl#"$OLD_PREFIX"}"
+  rename_pairs+=("\`${tbl}\` TO \`${new_tbl}\`")
+  rollback_pairs+=("\`${new_tbl}\` TO \`${tbl}\`")
+done
 
-if [[ -n "$TABLES" ]]; then
-  # 2. Đổi tên từng bảng một cách mượt mà (Bịt kín Output)
-  for TABLE in $TABLES; do
-    [[ "$TABLE" == "${OLD_PREFIX}"* ]] || continue
-    NEW_TABLE="${NEW_PREFIX}${TABLE#"$OLD_PREFIX"}"
-    "${WP_EXEC[@]}" db query "RENAME TABLE \`$TABLE\` TO \`$NEW_TABLE\`;" --path="$path" >/dev/null 2>&1
-  done
+RENAME_SQL="RENAME TABLE $(printf '%s, ' "${rename_pairs[@]}" | sed 's/, $//');"
+ROLLBACK_RENAME_SQL="RENAME TABLE $(printf '%s, ' "${rollback_pairs[@]}" | sed 's/, $//');"
 
-  # 3. Cập nhật bảng Options và Usermeta bằng logic SQL chuẩn xác (Bịt kín Output chống rác màn hình)
-  "${WP_EXEC[@]}" db query "UPDATE \`${NEW_PREFIX}options\` SET option_name = CONCAT('${NEW_PREFIX}', SUBSTRING(option_name, CHAR_LENGTH('${OLD_PREFIX}') + 1)) WHERE option_name LIKE '${OLD_PREFIX_LIKE}%';" --path="$path" >/dev/null 2>&1
-  "${WP_EXEC[@]}" db query "UPDATE \`${NEW_PREFIX}usermeta\` SET meta_key = CONCAT('${NEW_PREFIX}', SUBSTRING(meta_key, CHAR_LENGTH('${OLD_PREFIX}') + 1)) WHERE meta_key LIKE '${OLD_PREFIX_LIKE}%';" --path="$path" >/dev/null 2>&1
+db_err_log="${WORK_TMP_DIR}/db_err.log"
+IN_CRITICAL_SECTION=1
 
-  # 4. Sửa file wp-config.php cực an toàn bằng Regex & khôi phục quyền sở hữu user vhost (tránh root:root 600 làm sập PHP/WP-CLI)
-  sed -i -e "s/\$table_prefix[[:space:]]*=[[:space:]]*['\"][^'\"]*['\"]/\$table_prefix = '${NEW_PREFIX}'/" "$wp_config_path"
-  chown "${User_name_vhost}:${User_name_vhost}" "$wp_config_path" 2>/dev/null || true
-  chmod 600 "$wp_config_path" 2>/dev/null || true
+# ==============================================================================
+# BƯỚC 1: SINGLE ATOMIC RENAME TABLE
+# ==============================================================================
+rename_sql_file="${WORK_TMP_DIR}/rename.sql"
+printf '%s\n' "$RENAME_SQL" >"$rename_sql_file"
 
-  # ================== XÓA CACHE TOÀN DIỆN ==================
-  #xoá opcache cache
-  if ! declare -F wptt_xoa_opcache >/dev/null 2>&1; then
-    . /etc/wptt/cache/lib-opcache-clear
-  fi
-
-  wptt_xoa_opcache "$NAME"
-  #xoá opcache cache
-
-  #xoá object cache
-  "${WP_EXEC[@]}" cache flush --path="$path" >/dev/null 2>&1
-
-  if [ "$(systemctl is-active memcached.service)" == "active" ]; then
-    echo "flush_all" | socat - UNIX-CONNECT:/var/run/memcached/memcached.sock >/dev/null 2>&1
-  fi
-
-  # Xác thực lại kết quả
-  tien_to_moi=$("${WP_EXEC[@]}" db prefix --path="$path" 2>/dev/null)
-
-  if [[ "$tien_to_moi" == "$tien_to_cu" || -z "$tien_to_moi" ]]; then
-    _runloi "$UI_STRING"
-    [[ $lock_down ]] && chattr +i "$wp_config_path"
-    wptt_quay_ve_menu "${1:-}" 1 #trả về lỗi ngừng luôn
-  else
-    _rundone "$UI_STRING"
-  fi
-else
+if ! timeout 120 "${WP_EXEC[@]}" db query --path="$path" <"$rename_sql_file" >/dev/null 2>"$db_err_log"; then
+  err_msg="$(tail -n 3 "$db_err_log" 2>/dev/null | tr '\n' ' ' || true)"
+  _wptt_prefix_rollback "Lỗi Bước 1 RENAME TABLE: ${err_msg}"
+  IN_CRITICAL_SECTION=0
   _runloi "$UI_STRING"
-  echo -e "${C_RED:-}$UI_STRING (Không tìm thấy Table)${C_RESET:-}"
-  [[ $lock_down ]] && chattr +i "$wp_config_path"
-  wptt_quay_ve_menu "${1:-}" 1 "enter" #trả về lỗi ngừng luôn
+  [[ -n "$err_msg" ]] && printf '%bChi tiết:%b %s\n' "${C_YELLOW}" "${C_RESET}" "$err_msg"
+  _wptt_exit 1 "enter"
+fi
+STATE_TABLES_RENAMED=1
+
+# ==============================================================================
+# BƯỚC 2: TRANSACTIONAL UPDATE CHO OPTIONS & USERMETA
+# ==============================================================================
+if ((HAS_OPTIONS_TABLE == 1 || HAS_USERMETA_TABLE == 1)); then
+  update_meta_sql="${WORK_TMP_DIR}/update_meta.sql"
+  {
+    printf 'START TRANSACTION;\n'
+    if ((HAS_OPTIONS_TABLE == 1)); then
+      printf "UPDATE \`%soptions\` SET option_name = CONCAT('%s', SUBSTRING(option_name, CHAR_LENGTH('%s') + 1)) WHERE option_name LIKE '%s%%';\n" \
+        "$NEW_PREFIX" "$NEW_PREFIX" "$OLD_PREFIX" "$OLD_PREFIX_LIKE"
+    fi
+    if ((HAS_USERMETA_TABLE == 1)); then
+      printf "UPDATE \`%susermeta\` SET meta_key = CONCAT('%s', SUBSTRING(meta_key, CHAR_LENGTH('%s') + 1)) WHERE meta_key LIKE '%s%%';\n" \
+        "$NEW_PREFIX" "$NEW_PREFIX" "$OLD_PREFIX" "$OLD_PREFIX_LIKE"
+    fi
+    printf 'COMMIT;\n'
+  } >"$update_meta_sql"
+
+  if ! timeout 120 "${WP_EXEC[@]}" db query --path="$path" <"$update_meta_sql" >/dev/null 2>"$db_err_log"; then
+    err_msg="$(tail -n 3 "$db_err_log" 2>/dev/null | tr '\n' ' ' || true)"
+    _wptt_prefix_rollback "Lỗi Bước 2 UPDATE options/usermeta: ${err_msg}"
+    IN_CRITICAL_SECTION=0
+    _runloi "$UI_STRING"
+    [[ -n "$err_msg" ]] && printf '%bChi tiết:%b %s\n' "${C_YELLOW}" "${C_RESET}" "$err_msg"
+    _wptt_exit 1 "enter"
+  fi
+fi
+STATE_META_UPDATED=1
+
+# ==============================================================================
+# BƯỚC 3: CẬP NHẬT WP-CONFIG.PHP NGUYÊN TỬ + KIỂM CHỨNG PHP -L
+# ==============================================================================
+if command -v chattr >/dev/null 2>&1; then
+  if ((RESTORE_DIR_IMMUTABLE == 1)); then
+    chattr -i -- "$path" 2>/dev/null || true
+  fi
+  if ((RESTORE_CFG_IMMUTABLE == 1)); then
+    chattr -i -- "$wp_config_path" 2>/dev/null || true
+  fi
 fi
 
-wptt_logs "INFO" "Thay đổi tiền tố website $NAME"
+CFG_TMP_FILE="$( (umask 077 && mktemp -p "$path" ".wp-config.php.wptt_tmp_XXXXXX") 2>/dev/null || true )"
+if [[ -z "$CFG_TMP_FILE" || ! -f "$CFG_TMP_FILE" ]]; then
+  _wptt_prefix_rollback "Lỗi Bước 3: Không thể tạo file tạm wp-config.php"
+  IN_CRITICAL_SECTION=0
+  _runloi "$UI_STRING"
+  _wptt_exit 1 "enter"
+fi
 
-# Đóng khóa chattr
-[[ $lock_down ]] && chattr +i "$wp_config_path"
+if ! awk -v newp="$NEW_PREFIX" '
+  BEGIN { in_block = 0; replaced = 0 }
+  {
+    raw = $0
+    line = raw
+    out = ""
+    while (length(line) > 0) {
+      if (in_block) {
+        idx = index(line, "*/")
+        if (idx == 0) { line = ""; break }
+        line = substr(line, idx + 2)
+        in_block = 0
+      } else {
+        idx_b = index(line, "/*")
+        if (idx_b > 0) {
+          out = out substr(line, 1, idx_b - 1)
+          line = substr(line, idx_b + 2)
+          in_block = 1
+        } else {
+          out = out line
+          line = ""
+        }
+      }
+    }
+    sub(/\/\/.*$/, "", out)
+    sub(/#.*$/, "", out)
+    if (!replaced && out ~ /^[[:space:]]*\$table_prefix[[:space:]]*=[[:space:]]*[\x27"][A-Za-z0-9_]+[\x27"][[:space:]]*;/) {
+      sub(/\$table_prefix[[:space:]]*=[[:space:]]*[\x27"][A-Za-z0-9_]+[\x27"]/, "$table_prefix = \x27" newp "\x27", raw)
+      replaced = 1
+    }
+    print raw
+  }
+  END { if (!replaced) exit 2 }
+' "$wp_config_path" >"$CFG_TMP_FILE"; then
+  _wptt_prefix_rollback "Lỗi Bước 3: Không thể cập nhật dòng \$table_prefix trong wp-config.php"
+  IN_CRITICAL_SECTION=0
+  _runloi "$UI_STRING"
+  _wptt_exit 1 "enter"
+fi
 
-wptt_quay_ve_menu "${1:-}" 0
+if ! "$php_bin" -l "$CFG_TMP_FILE" >/dev/null 2>&1 || ! grep -qF -- "$NEW_PREFIX" "$CFG_TMP_FILE"; then
+  _wptt_prefix_rollback "Lỗi Bước 3: wp-config.php mới không vượt qua kiểm tra cú pháp php -l"
+  IN_CRITICAL_SECTION=0
+  _runloi "$UI_STRING"
+  _wptt_exit 1 "enter"
+fi
+
+/bin/chown -- "${User_name_vhost}:${User_name_vhost}" "$CFG_TMP_FILE" 2>/dev/null || true
+/bin/chmod -- "$TARGET_CFG_MODE" "$CFG_TMP_FILE" 2>/dev/null || true
+
+if ! /bin/mv -fT -- "$CFG_TMP_FILE" "$wp_config_path"; then
+  _wptt_prefix_rollback "Lỗi Bước 3: Hoán đổi nguyên tử wp-config.php thất bại"
+  IN_CRITICAL_SECTION=0
+  _runloi "$UI_STRING"
+  _wptt_exit 1 "enter"
+fi
+CFG_TMP_FILE=""
+STATE_CFG_UPDATED=1
+
+# ==============================================================================
+# BƯỚC 4: XÓA CACHE & XÁC THỰC CUỐI CÙNG
+# ==============================================================================
+_wptt_flush_caches_quiet
+
+tien_to_moi="$(timeout 30 "${WP_EXEC[@]}" db prefix --path="$path" </dev/null 2>/dev/null | tr -d '\r\n' || true)"
+verify_ok=1
+if [[ "$tien_to_moi" != "$NEW_PREFIX" ]]; then
+  verify_ok=0
+fi
+
+if ((verify_ok == 1 && HAS_OPTIONS_TABLE == 1)); then
+  if ! timeout 30 "${WP_EXEC[@]}" db query \
+    "SELECT COUNT(*) FROM \`${NEW_PREFIX}options\` WHERE option_name = '${NEW_PREFIX}user_roles';" \
+    --skip-column-names --path="$path" </dev/null >/dev/null 2>&1; then
+    verify_ok=0
+  fi
+fi
+
+if ((verify_ok == 0)); then
+  _wptt_prefix_rollback "Xác thực cuối cùng thất bại (tiền tố đọc được: '${tien_to_moi}', kỳ vọng: '${NEW_PREFIX}')"
+  IN_CRITICAL_SECTION=0
+  _runloi "$UI_STRING"
+  _wptt_exit 1
+fi
+
+IN_CRITICAL_SECTION=0
+_rundone "$UI_STRING"
+declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Thay đổi tiền tố website $NAME từ $tien_to_cu thành $NEW_PREFIX"
+
+_wptt_exit 0
