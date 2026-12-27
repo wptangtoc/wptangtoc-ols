@@ -54,8 +54,21 @@ wptt_check_lsws "${1:-}"
 # ==============================================================================
 NAME="${Website_chinh:-}"
 domain_phuc_vu="wptangtoc-ols.com"
+if ! declare -F wptt_resolve_staging_cloudflare_config >/dev/null 2>&1; then
+  # shellcheck source=/dev/null
+  if [[ -r /etc/wptt/gia-lap-website/lib-staging-dns ]]; then
+    . /etc/wptt/gia-lap-website/lib-staging-dns 2>/dev/null || true
+  elif [[ -r "${BASH_SOURCE[0]%/*}/lib-staging-dns" ]]; then
+    . "${BASH_SOURCE[0]%/*}/lib-staging-dns" 2>/dev/null || true
+  fi
+fi
+if declare -F wptt_resolve_staging_cloudflare_config >/dev/null 2>&1; then
+  wptt_resolve_staging_cloudflare_config "$NAME" "blank"
+  domain_phuc_vu="${WPTT_STAGING_BASE_DOMAIN:-wptangtoc-ols.com}"
+  unset WPTT_STAGING_CF_ZONE_ID WPTT_STAGING_CF_API_TOKEN WPTT_STAGING_CF_EMAIL WPTT_STAGING_CF_API_KEY
+fi
 
-# 1. Tính toán không gian an toàn cho Subdomain (Cắt bỏ phần đuôi .wptangtoc-ols.com)
+# 1. Tính toán không gian an toàn cho Subdomain (Cắt bỏ phần đuôi .domain_phuc_vu)
 max_subdomain_len=$((63 - ${#domain_phuc_vu} - 1)) # -1 cho dấu chấm nối
 
 # 2. Xóa bỏ các ký tự đặc biệt khỏi Tên miền chính để làm tiền tố
@@ -65,6 +78,7 @@ clean_name=$(echo "$clean_name" | tr '[:upper:]' '[:lower:]')
 # 3. Tính toán không gian còn lại cho tiền tố (Dành 5 ký tự cho hậu tố random)
 # Ví dụ random là "abcd", thì cần 5 ký tự (1 gạch ngang + 4 random)
 max_prefix_len=$((max_subdomain_len - 5))
+((max_prefix_len < 4)) && max_prefix_len=4
 
 # 4. Cắt gọt tiền tố nếu nó quá dài
 if [[ ${#clean_name} -gt $max_prefix_len ]]; then
@@ -93,7 +107,7 @@ echo -e "${C_YELLOW}Hệ thống sẽ tự động cấp phát tên miền và c
 # CẤU HÌNH CLOUDFLARE DNS & TẠO VHOST
 # ==============================================================================
 _runing "Kết nối Cloudflare API để tạo tên miền giả lập ($STAGING_DOMAIN)"
-. /etc/wptt/gia-lap-website/cloudflare-dns "${subdomain_ten_mien}" "$ip" >/dev/null 2>&1
+. /etc/wptt/gia-lap-website/cloudflare-dns "${subdomain_ten_mien}" "$ip" "$STAGING_DOMAIN" "$NAME" "blank" >/dev/null 2>&1
 _rundone "Kết nối Cloudflare API để tạo tên miền giả lập ($STAGING_DOMAIN)"
 
 wptt_logs "INFO" "Giả lập website $STAGING_DOMAIN mới trắng"
@@ -230,6 +244,25 @@ password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
 EXTRA_PHP_CONFIG="define( 'WP_DEBUG_LOG', false );
 define( 'WP_DEBUG_DISPLAY', false );"
 
+_DEFAULT_EXTRA_PHP_CONFIG="$EXTRA_PHP_CONFIG"
+_EXTRA_PHP_FILTERED=0
+if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]] \
+  && declare -F wptt_hooks_preload_once >/dev/null 2>&1 \
+  && wptt_hooks_preload_once \
+  && declare -F wptt_has_filter >/dev/null 2>&1 \
+  && wptt_has_filter "wp_config_extra"; then
+  _custom_extra_php=""
+  _custom_extra_php="$(
+    printf '%s\n' "$EXTRA_PHP_CONFIG" \
+      | WPTT_HOOK_DOMAIN="$STAGING_DOMAIN" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$STAGING_DOMAIN/html" \
+        wptt_hook_filter "wp_config_extra" "$STAGING_DOMAIN" "${User_name_vhost:-}" "/usr/local/lsws/$STAGING_DOMAIN/html"
+  )"
+  if [[ -n "$_custom_extra_php" && "$_custom_extra_php" != "$EXTRA_PHP_CONFIG" ]]; then
+    EXTRA_PHP_CONFIG="$_custom_extra_php"
+    _EXTRA_PHP_FILTERED=1
+  fi
+fi
+
 # 1. TRUYỀN MẬT KHẨU ẨN tránh lộ qua ps & BẮT MÃ THOÁT (EXIT STATUS) TRỰC TIẾP
 if printf "%s" "$password_database_website_giai_ma" | /usr/local/bin/wp core config \
   --dbname="$DB_Name_web" \
@@ -245,6 +278,34 @@ if printf "%s" "$password_database_website_giai_ma" | /usr/local/bin/wp core con
   status_config=0
 else
   status_config=1
+fi
+
+if ((status_config == 0 && _EXTRA_PHP_FILTERED == 1)) && [[ -s "/usr/local/lsws/$STAGING_DOMAIN/html/wp-config.php" ]]; then
+  _cfg_php_bin=""
+  if [[ -n "${phien_ban_php_domain_thuc_thi:-}" && -x "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" ]]; then
+    _cfg_php_bin="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php"
+  else
+    _cfg_php_bin="$(command -v php 2>/dev/null || true)"
+  fi
+  if [[ -n "$_cfg_php_bin" ]] && ! "$_cfg_php_bin" -l "/usr/local/lsws/$STAGING_DOMAIN/html/wp-config.php" >/dev/null 2>&1; then
+    wptt_logs "WARN" "[hooks] Filter wp_config_extra làm lỗi cú pháp wp-config.php của $STAGING_DOMAIN -> tự hoàn nguyên về mặc định"
+    /bin/rm -f -- "/usr/local/lsws/$STAGING_DOMAIN/html/wp-config.php"
+    if printf "%s" "$password_database_website_giai_ma" | /usr/local/bin/wp core config \
+      --dbname="$DB_Name_web" \
+      --dbuser="$DB_User_web" \
+      --prompt=dbpass \
+      --dbhost="localhost" \
+      --dbprefix="${tien_to_db}_" \
+      --dbcharset="utf8mb4" \
+      --dbcollate="utf8mb4_unicode_ci" \
+      --allow-root \
+      --path="/usr/local/lsws/$STAGING_DOMAIN/html/" \
+      --extra-php="$_DEFAULT_EXTRA_PHP_CONFIG" >/dev/null 2>&1; then
+      status_config=0
+    else
+      status_config=1
+    fi
+  fi
 fi
 
 if [[ "$status_config" -eq 1 ]]; then
@@ -310,7 +371,7 @@ while [[ -z "$check_dns" && -z "$api_google_check_dns_online_ipv4" && -z "$api_c
   sleep 3
 
   if [[ $(cat "$TEMP_DNS_gia_lap") == '15' ]]; then
-    . /etc/wptt/gia-lap-website/cloudflare-dns "${subdomain_ten_mien}" "$ip" >/dev/null 2>&1
+    . /etc/wptt/gia-lap-website/cloudflare-dns "${subdomain_ten_mien}" "$ip" "$STAGING_DOMAIN" "$NAME" "blank" >/dev/null 2>&1
   fi
 
   if [[ $(cat "$TEMP_DNS_gia_lap") == '30' ]]; then
@@ -388,6 +449,11 @@ left_text " ${C_YELLOW}Ghi chú:${C_RESET}" 2
 left_text " - Hãy copy Mật khẩu và lưu lại ngay lập tức!" 2
 left_text " - Bản thử nghiệm đã được tự động chặn Google (Noindex)." 2
 echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  WPTT_HOOK_DOMAIN="$STAGING_DOMAIN" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$STAGING_DOMAIN/html" \
+    wptt_hook_action "after_install_wordpress" "$STAGING_DOMAIN" "${User_name_vhost:-}" "/usr/local/lsws/$STAGING_DOMAIN/html" "${PROTOCOL:-https}://$STAGING_DOMAIN" || true
+fi
 
 check_menu_wptangtoc_active=${1:-}
 if [[ "$check_menu_wptangtoc_active" == "98" ]]; then

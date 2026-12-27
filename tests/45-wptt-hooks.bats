@@ -204,7 +204,7 @@ inspect_env_and_fds() {
       extra+="${fd},"
     fi
   done
-  printf 'FD200=%d|FD7=%d|EXTRA_FDS=[%s]|SECRETS=[%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s]\n' \
+  printf 'FD200=%d|FD7=%d|EXTRA_FDS=[%s]|SECRETS=[%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s]\n' \
     "$([[ -e /proc/self/fd/200 ]] && echo 1 || echo 0)" \
     "$([[ -e /proc/self/fd/7 ]] && echo 1 || echo 0)" \
     "$extra" \
@@ -217,8 +217,15 @@ inspect_env_and_fds() {
     "${redis_acl_pass_luu:-UNSET}" \
     "${telegram_api:-UNSET}" \
     "${telegram_id:-UNSET}" \
+    "${BOT_TOKEN:-UNSET}" \
+    "${CHAT_ID:-UNSET}" \
     "${cloudflare_api_token:-UNSET}" \
-    "${CLOUDFLARE_API_TOKEN:-UNSET}"
+    "${CLOUDFLARE_API_TOKEN:-UNSET}" \
+    "${dns_cloudflare_api_key:-UNSET}" \
+    "${decrypted_key:-UNSET}" \
+    "${WPTT_STAGING_CF_API_TOKEN:-UNSET}" \
+    "${WPTT_STAGING_CF_API_KEY:-UNSET}" \
+    "${WPTT_STAGING_CF_EMAIL:-UNSET}"
 }
 add_action "after_backup" "inspect_env_and_fds" 10
 EOF
@@ -237,8 +244,15 @@ EOF
     export redis_acl_pass_luu="secret_redis_acl_saved"
     export telegram_api="secret_tg_token"
     export telegram_id="secret_tg_chat_id"
+    export BOT_TOKEN="secret_bot_tok"
+    export CHAT_ID="secret_chat_id"
     export cloudflare_api_token="secret_cf_tok"
     export CLOUDFLARE_API_TOKEN="secret_CF_TOK"
+    export dns_cloudflare_api_key="secret_dns_cf_key"
+    export decrypted_key="secret_decrypted_key"
+    export WPTT_STAGING_CF_API_TOKEN="secret_stg_tok"
+    export WPTT_STAGING_CF_API_KEY="secret_stg_key"
+    export WPTT_STAGING_CF_EMAIL="secret_stg_email"
     . "$3"
     exec 200>"$4/test.lock"
     exec 7>"$4/extra.fd"
@@ -250,7 +264,7 @@ EOF
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$TEST_TMP"
   wptt_assert_status 0
   wptt_assert_output_contains "FD200=0|FD7=0|EXTRA_FDS=[]"
-  wptt_assert_output_contains "SECRETS=[UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET]"
+  wptt_assert_output_contains "SECRETS=[UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET|UNSET]"
   wptt_assert_output_contains "PARENT_FD200_ALIVE"
 }
 
@@ -896,15 +910,17 @@ add_filter "backup_timestamp" "evil_ts" 10
 EOF
   chmod 600 -- "$HOOK_DIR/functions.sh"
 
+  local err_f="$TEST_TMP/ts_err.log"
   run bash -c '
     export WPTT_HOOK_ALLOW_NONROOT=1
     export WPTT_HOOK_DIR="$1"
     export WPTT_HOOK_CACHE_DIR="$2"
     . "$3"
-    wptt_format_backup_timestamp "demo.vn" "full"
-  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+    wptt_format_backup_timestamp "demo.vn" "full" 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_f"
   wptt_assert_status 0
   [[ "$output" =~ ^[0-9]{2}gio_[0-9]{2}_[0-9]{2}_[0-9]{4}$ ]]
+  grep -qF "[wptt-hooks WARN]" "$err_f"
 
   # Ca 3: CLI wptt hooks test backup_timestamp hoạt động trực tiếp
   cat >"$HOOK_DIR/functions.sh" <<'EOF'
@@ -984,15 +1000,17 @@ add_filter "author_name" "too_long_author" 10
 EOF
   chmod 600 -- "$HOOK_DIR/functions.sh"
 
+  local err_f="$TEST_TMP/author_err.log"
   run bash -c '
     export WPTT_HOOK_ALLOW_NONROOT=1
     export WPTT_HOOK_DIR="$1"
     export WPTT_HOOK_CACHE_DIR="$2"
     . "$3"
-    wptt_get_author_name "status"
-  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+    wptt_get_author_name "status" 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_f"
   wptt_assert_status 0
   [[ "$output" == "Gia Tuấn" ]]
+  grep -qF "[wptt-hooks WARN]" "$err_f"
 
   # Ca 5: CLI wptt hooks test author_name hoạt động trực tiếp
   cat >"$HOOK_DIR/functions.sh" <<'EOF'
@@ -1049,13 +1067,14 @@ add_filter "backup_exclude_patterns" "custom_excludes" 10
 EOF
   chmod 600 -- "$HOOK_DIR/functions.sh"
 
+  local err_f="$TEST_TMP/excludes_err.log"
   run bash -c '
     export WPTT_HOOK_ALLOW_NONROOT=1
     export WPTT_HOOK_DIR="$1"
     export WPTT_HOOK_CACHE_DIR="$2"
     . "$3"
-    wptt_get_backup_excludes "demo.vn" "zstd"
-  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+    wptt_get_backup_excludes "demo.vn" "zstd" 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_f"
   wptt_assert_status 0
   local ex_out="$output"
   wptt_assert_output_contains "wp-content/cache"
@@ -1065,6 +1084,7 @@ EOF
   run ! grep -qF "/etc/shadow" <<<"$ex_out"
   run ! grep -qF "../escape" <<<"$ex_out"
   run ! grep -qF -- "--checkpoint=1" <<<"$ex_out"
+  grep -qF "[wptt-hooks WARN]" "$err_f"
 
   # Ca 3: CLI wptt hooks test hỗ trợ đầy đủ các filter mới (wp_robots_txt, wp_config_extra, default_index_php)
   cat >"$HOOK_DIR/functions.sh" <<'EOF'
@@ -1406,14 +1426,14 @@ EOF
   [[ "$(wc -l <"$hook_log" | tr -d ' ')" == "2" ]]
 }
 
-@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 37 hook và lọc theo từ khóa ngay cả khi chưa init" {
+@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 45 hook và lọc theo từ khóa ngay cả khi chưa init" {
   local missing_dir="$TEST_TMP/non-existent-hook-dir"
 
-  # Toàn bộ 37 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
+  # Toàn bộ 45 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog
   wptt_assert_status 0
-  wptt_assert_output_contains "DANH MỤC 37 HOOK & FILTER CHÍNH THỨC"
+  wptt_assert_output_contains "DANH MỤC 45 HOOK & FILTER CHÍNH THỨC"
   wptt_assert_output_contains "htaccess_default_content"
   wptt_assert_output_contains "lscache_import_data"
   wptt_assert_output_contains "on_resource_alert"
@@ -1422,12 +1442,19 @@ EOF
   wptt_assert_output_contains "after_migrate_website"
   wptt_assert_output_contains "after_toggle_website"
   wptt_assert_output_contains "after_add_alias"
+  wptt_assert_output_contains "after_remove_alias"
+  wptt_assert_output_contains "after_wp_update"
+  wptt_assert_output_contains "after_ip_ban"
+  wptt_assert_output_contains "after_ip_unban"
+  wptt_assert_output_contains "on_expiry_alert"
+  wptt_assert_output_contains "after_os_update"
+  wptt_assert_output_contains "after_wptt_rollback"
   wptt_assert_output_contains "mariadb_tuning_cnf"
   wptt_assert_output_contains "after_auto_tune"
 
   local hook_count=""
   hook_count="$(grep -cE '^[[:space:]]+-[[:space:]]+[a-z0-9_]+[[:space:]]+\(' <<<"$output")"
-  [[ "$hook_count" == "37" ]]
+  [[ "$hook_count" == "45" ]]
 
   # Lọc theo từ khóa ssl
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
@@ -1438,12 +1465,32 @@ EOF
   local ssl_out="$output"
   run ! grep -qF "mariadb_tuning_cnf" <<<"$ssl_out"
 
-  # Lọc theo từ khóa staging
+  # Lọc theo các từ khóa mới: alias, wp_update, ip_ban, expiry, rollback
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
-    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog staging
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog alias
   wptt_assert_status 0
-  wptt_assert_output_contains "before_staging_push"
-  wptt_assert_output_contains "after_staging_push"
+  wptt_assert_output_contains "after_add_alias"
+  wptt_assert_output_contains "after_remove_alias"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog wp_update
+  wptt_assert_status 0
+  wptt_assert_output_contains "after_wp_update"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog ip_ban
+  wptt_assert_status 0
+  wptt_assert_output_contains "after_ip_ban"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog expiry
+  wptt_assert_status 0
+  wptt_assert_output_contains "on_expiry_alert"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog rollback
+  wptt_assert_status 0
+  wptt_assert_output_contains "after_wptt_rollback"
 
   # Từ khóa không khớp -> thông báo gọn và trả exit 0
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
@@ -1539,4 +1586,284 @@ EOF
   grep -qF 'wptt_hook_action "after_add_alias"' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-alias-domain"
   grep -qF 'wptt_has_filter "mariadb_tuning_cnf"' "$REPO_ROOT/tool-wptangtoc-ols/cau-hinh/wptt-auto-tune"
   grep -qF 'wptt_hook_action "after_auto_tune"' "$REPO_ROOT/tool-wptangtoc-ols/cau-hinh/wptt-auto-tune"
+}
+
+@test "Hooks 26. [Final Round Integration] on_expiry_alert (không rò BOT_TOKEN/CHAT_ID), after_wp_update, after_os_update & kiểm phủ Phần A/B" {
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+on_exp_cb() {
+  printf 'EXP type=%s dom=%s days=%s date=%s env_dom=%s bot=%s chat=%s\n' \
+    "$1" "$2" "$3" "$4" "${WPTT_HOOK_DOMAIN:-}" "${BOT_TOKEN:-UNSET}" "${CHAT_ID:-UNSET}"
+}
+on_wp_upd_cb() {
+  printf 'WPUPD dom=%s scope=%s doc=%s target=%s\n' "$1" "$2" "$3" "$4"
+}
+on_os_upd_cb() {
+  printf 'OSUPD reboot=%s family=%s\n' "$1" "$2"
+}
+add_action "on_expiry_alert" "on_exp_cb" 10
+add_action "after_wp_update" "on_wp_upd_cb" 10
+add_action "after_os_update" "on_os_upd_cb" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    export BOT_TOKEN="tg_secret_bot_token"
+    export CHAT_ID="tg_secret_chat_id"
+    . "$3"
+    WPTT_HOOK_DOMAIN="shop.vn" wptt_hook_action "on_expiry_alert" "ssl" "shop.vn" "5" "Dec 31 23:59:59 2026 GMT"
+    WPTT_HOOK_DOMAIN="shop.vn" wptt_hook_action "after_wp_update" "shop.vn" "plugin" "/usr/local/lsws/shop.vn/html" "woocommerce"
+    wptt_hook_action "after_os_update" "1" "RHEL"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "EXP type=ssl dom=shop.vn days=5 date=Dec 31 23:59:59 2026 GMT env_dom=shop.vn bot=UNSET chat=UNSET"
+  wptt_assert_output_contains "WPUPD dom=shop.vn scope=plugin doc=/usr/local/lsws/shop.vn/html target=woocommerce"
+  wptt_assert_output_contains "OSUPD reboot=1 family=RHEL"
+
+  # Xác minh độ phủ toàn bộ file Phần A & Phần B
+  grep -qF 'wptt_hook_action "after_ssl_issue" "$NAME" "paid"' "$REPO_ROOT/tool-wptangtoc-ols/ssl/wptt-config-ssl-tra-phi"
+  grep -qF 'wptt_hook_action "after_ssl_issue" "$NAME" "$_ssl_prov"' "$REPO_ROOT/tool-wptangtoc-ols/ssl/wptt-mo-rong-ssl-free"
+  grep -qF 'wptt_hook_action "before_restore"' "$REPO_ROOT/tool-wptangtoc-ols/db/wptt-nhapdatabase"
+  grep -qF 'wptt_hook_action "after_restore"' "$REPO_ROOT/tool-wptangtoc-ols/db/wptt-nhapdatabase"
+  grep -qF 'wptt_hook_action "after_restore" "$domain" "trash"' "$REPO_ROOT/tool-wptangtoc-ols/trash/wptt-trash-restore"
+  grep -qF 'wptt_has_filter "wp_config_extra"' "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/gia-lap-website-wordpress-moi-hoan-toan"
+  grep -qF 'wptt_hook_action "after_install_wordpress"' "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/gia-lap-website-wordpress-moi-hoan-toan"
+  grep -qF 'wptt_hook_action "after_remove_alias"' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-xoa-alias-domain"
+  grep -qF 'wptt_hook_action "after_wp_update" "$NAME" "core"' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/update-core"
+  grep -qF 'wptt_hook_action "after_wp_update" "$NAME" "plugin"' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/update-plugin"
+  grep -qF 'wptt_hook_action "after_wp_update" "$NAME" "theme"' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/update-theme"
+  grep -qF 'wptt_hook_action "after_wp_update" "$NAME" "full"' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/update-full"
+  grep -qF 'wptt_hook_action "after_ip_ban"' "$REPO_ROOT/tool-wptangtoc-ols/fail2ban/wptt-khoa-ip"
+  grep -qF 'wptt_hook_action "after_ip_unban"' "$REPO_ROOT/tool-wptangtoc-ols/fail2ban/wptt-mokhoaip"
+  grep -qF 'wptt_hook_action "on_expiry_alert" "ssl"' "$REPO_ROOT/tool-wptangtoc-ols/add-one/check-ssl-han-su-dung.sh"
+  grep -qF 'wptt_hook_action "on_expiry_alert" "domain"' "$REPO_ROOT/tool-wptangtoc-ols/add-one/check-domain-het-han.sh"
+  grep -qF 'wptt_hook_action "after_os_update"' "$REPO_ROOT/tool-wptangtoc-ols/update/wptt-update-he-thong"
+  grep -qF 'wptt_hook_action "after_wptt_rollback"' "$REPO_ROOT/tool-wptangtoc-ols/update/wptt-rollback-update-wptangtoc"
+}
+
+@test "Hooks 27. [Staging Custom Cloudflare DNS] staging_cloudflare_config cho phép tự dùng domain & Cloudflare API Token/Key riêng, bỏ qua hub hãng và tự fallback khi sai" {
+  local mock_bin="$TEST_TMP/cf-mock-bin"
+  local curl_log="$TEST_TMP/cf-curl.log"
+  mkdir -p -- "$mock_bin"
+  cat >"$mock_bin/curl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$curl_log"
+exit 0
+EOF
+  chmod +x "$mock_bin/curl"
+
+  # Ca 1: Custom Scoped API Token (Bearer) + domain riêng dev.agency.vn -> không gọi hub.wptangtoc.com
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+my_cf_token() {
+  cat <<'CFG'
+STAGING_BASE_DOMAIN=dev.agency.vn
+CF_ZONE_ID=0123456789abcdef0123456789abcdef
+CF_API_TOKEN=tok_super_secret_123
+CF_TTL=300
+CF_PROXIED=true
+CFG
+}
+add_filter "staging_cloudflare_config" "my_cf_token" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  : >"$curl_log"
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    export PATH="$4:$PATH"
+    . "$5" "shop-ab12" "203.0.113.10" "shop-ab12.dev.agency.vn" "shop.vn" "blank"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$mock_bin" "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/cloudflare-dns"
+  wptt_assert_status 0
+  grep -qF "https://api.cloudflare.com/client/v4/zones/0123456789abcdef0123456789abcdef/dns_records" "$curl_log"
+  grep -qF "Authorization: Bearer tok_super_secret_123" "$curl_log"
+  grep -qF '"name":"shop-ab12.dev.agency.vn"' "$curl_log"
+  grep -qF '"ttl":300,"proxied":true' "$curl_log"
+  run ! grep -qF "hub.wptangtoc.com" "$curl_log"
+
+  # Ca 2: Custom Global API Key (Email + Key)
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+my_cf_global() {
+  cat <<'CFG'
+STAGING_BASE_DOMAIN=staging.client.vn
+CF_ZONE_ID=abcdef0123456789abcdef0123456789
+CF_EMAIL=ops@client.vn
+CF_API_KEY=global_key_xyz
+CFG
+}
+add_filter "staging_cloudflare_config" "my_cf_global" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  : >"$curl_log"
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    export PATH="$4:$PATH"
+    . "$5" "blog-cd34" "203.0.113.20" "blog-cd34.staging.client.vn" "blog.vn" "clone"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$mock_bin" "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/cloudflare-dns"
+  wptt_assert_status 0
+  grep -qF "X-Auth-Email: ops@client.vn" "$curl_log"
+  grep -qF "X-Auth-Key: global_key_xyz" "$curl_log"
+  run ! grep -qF "hub.wptangtoc.com" "$curl_log"
+
+  # Ca 3: Cấu hình sai (Zone ID không đủ 32 hex) -> ghi WARN & tự fallback về wptangtoc-ols.com (WPTT_STAGING_CF_CUSTOM=0)
+  local stg_lib="$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/lib-staging-dns"
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+bad_cf_cfg() {
+  printf 'STAGING_BASE_DOMAIN=dev.agency.vn\nCF_ZONE_ID=invalid_zone\nCF_API_TOKEN=tok123\n'
+}
+add_filter "staging_cloudflare_config" "bad_cf_cfg" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    . "$4"
+    wptt_resolve_staging_cloudflare_config "shop.vn" "blank"
+    printf "BASE=%s|CUSTOM=%s\n" "$WPTT_STAGING_BASE_DOMAIN" "$WPTT_STAGING_CF_CUSTOM"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$stg_lib"
+  wptt_assert_status 0
+  wptt_assert_output_contains "BASE=wptangtoc-ols.com|CUSTOM=0"
+
+  # Ca 3b: Partial Override hợp lệ (chỉ trả 3 key) -> giữ TTL=3600 & PROXIED=false; và mặc định khi không có filter
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+partial_cf_cfg() {
+  printf 'STAGING_BASE_DOMAIN=STAGE.AGENCY.VN\nCF_ZONE_ID=0123456789abcdef0123456789abcdef\nCF_API_TOKEN=tok_partial_1\n'
+}
+add_filter "staging_cloudflare_config" "partial_cf_cfg" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    . "$4"
+    wptt_resolve_staging_cloudflare_config "shop.vn" "blank"
+    printf "PARTIAL=%s|%s|%s|%s\n" "$WPTT_STAGING_BASE_DOMAIN" "$WPTT_STAGING_CF_CUSTOM" "$WPTT_STAGING_CF_TTL" "$WPTT_STAGING_CF_PROXIED"
+    WPTT_NO_HOOKS=1 wptt_resolve_staging_cloudflare_config "shop.vn" "blank"
+    printf "DEFAULT=%s|%s\n" "$WPTT_STAGING_BASE_DOMAIN" "$WPTT_STAGING_CF_CUSTOM"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$stg_lib"
+  wptt_assert_status 0
+  wptt_assert_output_contains "PARTIAL=stage.agency.vn|1|3600|false"
+  wptt_assert_output_contains "DEFAULT=wptangtoc-ols.com|0"
+
+  # Ca 4: CLI wptt hooks catalog cloudflare & wptt hooks test staging_cloudflare_config
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog cloudflare
+  wptt_assert_status 0
+  wptt_assert_output_contains "staging_cloudflare_config"
+}
+
+@test "Hooks 28. [3-Tier Generic Filter Engine] wptt_apply_value, wptt_apply_kv & wptt_apply_lines chống Dynamic Scoping, hỗ trợ Partial Override & Safe Relpath" {
+  # 1. wptt_apply_value: Fast-Path 0-load + --strip-ansi + --max + --regex + --lower + chống đụng biến caller
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+good_val() { printf '  \033[1;33mCustom_TAG-01\033[0m  \n'; }
+bad_val()  { printf 'INVALID SPACE VALUE!!!\n'; }
+add_filter "demo_good_val" "good_val" 10
+add_filter "demo_bad_val"  "bad_val"  10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    # Fast-Path khi WPTT_NO_HOOKS=1 (không load lib/wptt-hooks)
+    fast_out=""
+    WPTT_NO_HOOKS=1 wptt_apply_value fast_out "demo_good_val" "FALLBACK_FAST" --strip-ansi --max 20
+    loaded_after_fast="${_WPTT_HOOKS_LIB_LOADED:-0}"
+
+    # Chống xung đột Dynamic Scoping: caller đặt tên biến trùng key/val/out_var
+    key="CALLER_KEY"
+    val="CALLER_VAL"
+    out_var="CALLER_OUT"
+    wptt_apply_value out_var "demo_good_val" "def" --strip-ansi --lower --max 20 --regex "^[a-z0-9_-]+$" -- "arg1"
+    bad_out=""
+    wptt_apply_value bad_out "demo_bad_val" "SAFE_DEF" --max 12 --regex "^[a-zA-Z0-9_-]+$"
+    printf "FAST=%s|LOADED=%s|OUT=%s|BAD=%s|CALLER=%s/%s\n" \
+      "$fast_out" "$loaded_after_fast" "$out_var" "$bad_out" "$key" "$val"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "FAST=FALLBACK_FAST|LOADED=0|OUT=custom_tag-01|BAD=SAFE_DEF|CALLER=CALLER_KEY/CALLER_VAL"
+  wptt_assert_output_contains "[wptt-hooks WARN]"
+
+  # 2. wptt_apply_kv: Partial Override (chỉ in 2/5 key), gỡ nháy đơn/kép, chặn EVIL_VAR & chống đụng biến
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+partial_kv() {
+  cat <<'KV'
+# comment line
+HOST = "db.custom.internal"
+PORT = '3307'
+EVIL_VAR = injected_value
+KV
+}
+add_filter "demo_kv" "partial_kv" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    key="KEEP_KEY"
+    val="KEEP_VAL"
+    line="KEEP_LINE"
+    h="localhost"
+    p="3306"
+    u="root"
+    t="30"
+    m="strict"
+    EVIL_VAR="SAFE_UNTOUCHED"
+    wptt_apply_kv "demo_kv" "HOST:h PORT:p USER:u TIMEOUT:t MODE:m" -- "ctx1"
+    printf "KV=%s|%s|%s|%s|%s|EVIL=%s|CALLER=%s/%s/%s\n" \
+      "$h" "$p" "$u" "$t" "$m" "$EVIL_VAR" "$key" "$val" "$line"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "KV=db.custom.internal|3307|root|30|strict|EVIL=SAFE_UNTOUCHED|CALLER=KEEP_KEY/KEEP_VAL/KEEP_LINE"
+
+  # 3. wptt_apply_lines --safe-relpath: chặn /etc/shadow, ../escape, --option; giữ dòng hợp lệ
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+mixed_lines() {
+  cat
+  printf './wp-content/uploads/tmp/\n'
+  printf '/etc/shadow\n'
+  printf '../escape\n'
+  printf -- '--checkpoint=1\n'
+  printf '*.mp4\n'
+}
+add_filter "demo_lines" "mixed_lines" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  local err_ln="$TEST_TMP/lines_err.log"
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    printf "wp-content/cache\n" | wptt_apply_lines "demo_lines" --safe-relpath -- "demo.vn" 2>"$4"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB" "$err_ln"
+  wptt_assert_status 0
+  local ln_out="$output"
+  wptt_assert_output_contains "wp-content/cache"
+  wptt_assert_output_contains "wp-content/uploads/tmp"
+  wptt_assert_output_contains "*.mp4"
+  run ! grep -qF "/etc/shadow" <<<"$ln_out"
+  run ! grep -qF "../escape" <<<"$ln_out"
+  run ! grep -qF -- "--checkpoint=1" <<<"$ln_out"
+  grep -qF "[wptt-hooks WARN]" "$err_ln"
 }

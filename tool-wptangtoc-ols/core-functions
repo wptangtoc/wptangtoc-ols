@@ -3284,177 +3284,80 @@ wptt_hook_filter_deprecated() {
   _wptt_hooks_apply_filters_deprecated "$@"
 }
 
-# Tạo chuỗi timestamp đặt tên file backup (hỗ trợ filter WordPress-style: backup_timestamp)
-# Mặc định: HHgio_DD_MM_YYYY. Người dùng có thể đổi sang ISO 8601 (vd: _2026-12-26_15-30-00).
-# Ràng buộc an toàn tên file: chỉ [a-zA-Z0-9_-], dài 1..64 (cấm dấu chấm, dấu /, khoảng trắng).
+# Thin Wrappers Fast-Path O(1) (Tầng 1 — 0 subshell khi chưa bật/chưa đăng ký filter)
+wptt_apply_value() {
+  local __wptt_fv_out="${1:-}" __wptt_fv_hook="${2:-}" __wptt_fv_def="${3:-}"
+  [[ "$__wptt_fv_out" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+  printf -v "$__wptt_fv_out" '%s' "$__wptt_fv_def"
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    return 0
+  fi
+  wptt_hooks_preload_once || return 0
+  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "$__wptt_fv_hook"; then
+    return 0
+  fi
+  _wptt_hooks_apply_value "$@"
+}
+
+wptt_apply_kv() {
+  local __wptt_kv_hook="${1:-}"
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    return 0
+  fi
+  wptt_hooks_preload_once || return 0
+  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "$__wptt_kv_hook"; then
+    return 0
+  fi
+  _wptt_hooks_apply_kv "$@"
+}
+
+wptt_apply_lines() {
+  local __wptt_ln_hook="${1:-}"
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    cat
+    return 0
+  fi
+  if ! wptt_hooks_preload_once || ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "$__wptt_ln_hook"; then
+    cat
+    return 0
+  fi
+  _wptt_hooks_apply_lines "$@"
+}
+
+# Tạo chuỗi timestamp đặt tên file backup (filter: backup_timestamp)
 wptt_format_backup_timestamp() {
-  local domain="${1:-}"
-  local mode="${2:-full}"
-  local default_ts=""
+  local domain="${1:-}" mode="${2:-full}" default_ts="" out_ts=""
   default_ts="$(date +%Hgio_%d_%m_%Y)"
-
-  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
-    printf '%s' "$default_ts"
-    return 0
-  fi
-  if ! _wptt_hooks_ensure_loaded; then
-    printf '%s' "$default_ts"
-    return 0
-  fi
-  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
-  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "backup_timestamp"; then
-    printf '%s' "$default_ts"
-    return 0
-  fi
-
-  local filtered="" custom_ts=""
-  filtered="$(
-    printf '%s\n' "$default_ts" \
-      | WPTT_HOOK_DOMAIN="$domain" wptt_hook_filter "backup_timestamp" "$domain" "$mode"
-  )"
-  IFS= read -r custom_ts <<<"$filtered"
-  custom_ts="${custom_ts//$'\r'/}"
-
-  if [[ -n "$custom_ts" && "${#custom_ts}" -le 64 && "$custom_ts" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-    printf '%s' "$custom_ts"
-    return 0
-  fi
-
-  if [[ -n "$custom_ts" && "$custom_ts" != "$default_ts" ]]; then
-    declare -F wptt_logs >/dev/null 2>&1 \
-      && wptt_logs "WARN" "[hooks] Filter backup_timestamp trả giá trị không hợp lệ ('${custom_ts}') -> dùng mặc định ${default_ts}" 2>/dev/null || true
-  fi
-  printf '%s' "$default_ts"
-  return 0
+  WPTT_HOOK_DOMAIN="$domain" wptt_apply_value out_ts "backup_timestamp" "$default_ts" \
+    --max 64 --regex '^[a-zA-Z0-9_-]+$' -- "$domain" "$mode"
+  printf '%s' "$out_ts"
 }
 
-# Lấy tên tác giả hiển thị trên giao diện/thông báo (hỗ trợ filter WordPress-style: author_name)
-# Mặc định: "Gia Tuấn". Người dùng/Agency có thể tùy biến (white-label) qua add_filter "author_name".
-# Tự lọc mã điều khiển/ANSI và giới hạn độ dài <=52 ký tự để không làm vỡ khung giao diện 78 cột.
+# Lấy tên tác giả hiển thị (filter: author_name)
 wptt_get_author_name() {
-  local context="${1:-ui}"
-  local default_author="Gia Tuấn"
-
-  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
-    printf '%s' "$default_author"
-    return 0
-  fi
-  if ! _wptt_hooks_ensure_loaded; then
-    printf '%s' "$default_author"
-    return 0
-  fi
-  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
-  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "author_name"; then
-    printf '%s' "$default_author"
-    return 0
-  fi
-
-  local filtered="" custom_author=""
-  filtered="$(
-    printf '%s\n' "$default_author" \
-      | wptt_hook_filter "author_name" "$context"
-  )"
-  IFS= read -r custom_author <<<"$filtered"
-  custom_author="${custom_author//$'\r'/}"
-  custom_author="$(printf '%s' "$custom_author" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g; s/[[:cntrl:]]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
-
-  if [[ -n "$custom_author" && "${#custom_author}" -le 52 ]]; then
-    printf '%s' "$custom_author"
-    return 0
-  fi
-
-  if [[ -n "$custom_author" && "$custom_author" != "$default_author" ]]; then
-    declare -F wptt_logs >/dev/null 2>&1 \
-      && wptt_logs "WARN" "[hooks] Filter author_name trả giá trị không hợp lệ (rỗng hoặc >52 ký tự) -> dùng mặc định ${default_author}" 2>/dev/null || true
-  fi
-  printf '%s' "$default_author"
-  return 0
+  local context="${1:-ui}" out_author=""
+  wptt_apply_value out_author "author_name" "Gia Tuấn" --strip-ansi --max 52 -- "$context"
+  printf '%s' "$out_author"
 }
 
-# Lấy tên thương hiệu phần mềm hiển thị (hỗ trợ filter WordPress-style: app_title)
-# Mặc định: "WPTANGTOC OLS" (hoặc $2). Giới hạn <=40 ký tự, tự lọc ANSI/ký tự điều khiển.
+# Lấy tên thương hiệu phần mềm hiển thị (filter: app_title)
 wptt_get_app_title() {
-  local context="${1:-ui}"
-  local default_title="${2:-WPTANGTOC OLS}"
-
-  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
-    printf '%s' "$default_title"
-    return 0
-  fi
-  if ! _wptt_hooks_ensure_loaded; then
-    printf '%s' "$default_title"
-    return 0
-  fi
-  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
-  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "app_title"; then
-    printf '%s' "$default_title"
-    return 0
-  fi
-
-  local filtered="" custom_title=""
-  filtered="$(
-    printf '%s\n' "$default_title" \
-      | wptt_hook_filter "app_title" "$context"
-  )"
-  IFS= read -r custom_title <<<"$filtered"
-  custom_title="${custom_title//$'\r'/}"
-  custom_title="$(printf '%s' "$custom_title" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g; s/[[:cntrl:]]//g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
-
-  if [[ -n "$custom_title" && "${#custom_title}" -le 40 ]]; then
-    printf '%s' "$custom_title"
-    return 0
-  fi
-
-  if [[ -n "$custom_title" && "$custom_title" != "$default_title" ]]; then
-    declare -F wptt_logs >/dev/null 2>&1 \
-      && wptt_logs "WARN" "[hooks] Filter app_title trả giá trị không hợp lệ (rỗng hoặc >40 ký tự) -> dùng mặc định ${default_title}" 2>/dev/null || true
-  fi
-  printf '%s' "$default_title"
-  return 0
+  local context="${1:-ui}" default_title="${2:-WPTANGTOC OLS}" out_title=""
+  wptt_apply_value out_title "app_title" "$default_title" --strip-ansi --max 40 -- "$context"
+  printf '%s' "$out_title"
 }
 
-# Lấy danh sách mẫu loại trừ khi sao lưu mã nguồn (hỗ trợ filter WordPress-style: backup_exclude_patterns)
-# Mỗi dòng là 1 đường dẫn/mẫu tương đối (không bắt đầu bằng / hoặc -, không chứa .. hay ký tự điều khiển).
+# Lấy danh sách mẫu loại trừ khi sao lưu mã nguồn (filter: backup_exclude_patterns)
 wptt_get_backup_excludes() {
-  local domain="${1:-}"
-  local fmt="${2:-zip}"
-  local default_excludes=""
-  default_excludes=$'wp-content/ai1wm-backups\nwp-content/cache\nwp-content/updraft\nerror_log\nwp-content/debug.log\nwp-content/uploads/backupbuddy_backups\nwp-content/backups-dup-pro\nwp-content/backups-dup-lite'
-
-  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
-    printf '%s\n' "$default_excludes"
-    return 0
-  fi
-  if ! _wptt_hooks_ensure_loaded; then
-    printf '%s\n' "$default_excludes"
-    return 0
-  fi
-  _wptt_hooks_load_dir "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" 0
-  if ! declare -F wptt_has_filter >/dev/null 2>&1 || ! wptt_has_filter "backup_exclude_patterns"; then
-    printf '%s\n' "$default_excludes"
-    return 0
-  fi
-
-  local filtered="" line=""
-  filtered="$(
-    printf '%s\n' "$default_excludes" \
-      | WPTT_HOOK_DOMAIN="$domain" wptt_hook_filter --allow-empty "backup_exclude_patterns" "$domain" "$fmt"
-  )"
-
-  while IFS= read -r line; do
-    line="${line//$'\r'/}"
-    line="${line#./}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    line="${line%/}"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    # Chặn đường dẫn tuyệt đối, option injection (-...), path traversal (..), ký tự điều khiển
-    if [[ "$line" == /* || "$line" == -* || "$line" == *".."* || "$line" == *$'\n'* || "$line" == *$'\t'* ]]; then
-      declare -F wptt_logs >/dev/null 2>&1 \
-        && wptt_logs "WARN" "[hooks] Bỏ qua mẫu backup_exclude_patterns không an toàn: '${line}'" 2>/dev/null || true
-      continue
-    fi
-    printf '%s\n' "$line"
-  done <<<"$filtered"
-  return 0
+  local domain="${1:-}" fmt="${2:-zip}"
+  printf '%s\n' \
+    "wp-content/ai1wm-backups" \
+    "wp-content/cache" \
+    "wp-content/updraft" \
+    "error_log" \
+    "wp-content/debug.log" \
+    "wp-content/uploads/backupbuddy_backups" \
+    "wp-content/backups-dup-pro" \
+    "wp-content/backups-dup-lite" \
+    | WPTT_HOOK_DOMAIN="$domain" wptt_apply_lines "backup_exclude_patterns" --safe-relpath -- "$domain" "$fmt"
 }

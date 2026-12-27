@@ -107,6 +107,10 @@ for domain in "${ROOT_DOMAINS[@]}"; do
 
   # Thay đổi điều kiện if ở đây:
   if [[ "$days_left" -le 14 && "$days_left" -gt 0 ]]; then
+    if declare -F wptt_hook_action >/dev/null 2>&1; then
+      WPTT_HOOK_DOMAIN="$domain" \
+        wptt_hook_action "on_expiry_alert" "domain" "$domain" "$days_left" "$expiry_date" || true
+    fi
     send_telegram_message "$domain" "$expiry_date" "$days_left"
   fi
 done

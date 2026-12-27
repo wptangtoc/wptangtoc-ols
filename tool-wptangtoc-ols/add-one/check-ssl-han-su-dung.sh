@@ -89,6 +89,10 @@ check_certificate() {
   days_remaining=$(((expiry_timestamp - current_timestamp) / 86400))
 
   if [[ $days_remaining -le $THRESHOLD ]]; then
+    if declare -F wptt_hook_action >/dev/null 2>&1; then
+      WPTT_HOOK_DOMAIN="$domain" \
+        wptt_hook_action "on_expiry_alert" "ssl" "$domain" "$days_remaining" "$expiry_date" || true
+    fi
     # Format message cho đẹp hơn với Markdown
     message="Cảnh báo chứng chỉ SSL $domain Hết hạn sau: $days_remaining ngày $expiry_date Vui lòng gia hạn sớm"
     send_telegram_message "$message"

@@ -1,18 +1,60 @@
 #!/bin/bash
-. /etc/wptt/core-functions 2>/dev/null
+# shellcheck source=/dev/null
+if ! declare -F wptt_apply_kv >/dev/null 2>&1; then
+  . "${WPTT_CORE_FUNCTIONS:-/etc/wptt/core-functions}" 2>/dev/null || true
+fi
+if ! declare -F wptt_resolve_staging_cloudflare_config >/dev/null 2>&1; then
+  # shellcheck source=/dev/null
+  if [[ -r /etc/wptt/gia-lap-website/lib-staging-dns ]]; then
+    . /etc/wptt/gia-lap-website/lib-staging-dns 2>/dev/null || true
+  elif [[ -r "${BASH_SOURCE[0]%/*}/lib-staging-dns" ]]; then
+    . "${BASH_SOURCE[0]%/*}/lib-staging-dns" 2>/dev/null || true
+  fi
+fi
 
-API=$(curl --tlsv1.3 -s -m 5 "https://hub.wptangtoc.com/domain" -A 'Domain wptangtoc ols' | tr -d ' ' | tr -d '\n')
-EMAIL=$(echo "$API" | python3 -c "import sys, json; print(json.load(sys.stdin)['cloudflare']['email'])")
-KEY=$(echo "$API" | python3 -c "import sys, json; print(json.load(sys.stdin)['cloudflare']['key'])")
-zones=$(echo "$API" | python3 -c "import sys, json; print(json.load(sys.stdin)['cloudflare']['zones'])")
+_cf_rec_sub="${1:-}"
+_cf_rec_ip="${2:-}"
+_cf_rec_fqdn="${3:-}"
+_cf_src_dom="${4:-}"
+_cf_mode="${5:-staging}"
 
-function dns_wptangtoc_ols(){
-curl -X POST "https://api.cloudflare.com/client/v4/zones/$zones/dns_records" \
-     -H "X-Auth-Email: $EMAIL" \
-     -H "X-Auth-Key: $KEY" \
-     -H "Content-Type: application/json" \
-     --data '{"type":"A","name":"'"$1"'","content":"'"$2"'","ttl":3600,"priority":10,"proxied":false}'
-}
+if declare -F wptt_resolve_staging_cloudflare_config >/dev/null 2>&1; then
+  wptt_resolve_staging_cloudflare_config "$_cf_src_dom" "$_cf_mode"
+fi
 
-dns_wptangtoc_ols "$1" "$2" >/dev/null 2>&1
-unset API EMAIL KEY zones
+if [[ "${WPTT_STAGING_CF_CUSTOM:-0}" == "1" ]]; then
+  _cf_rec_name="${_cf_rec_fqdn:-$_cf_rec_sub}"
+  _cf_payload="{\"type\":\"A\",\"name\":\"${_cf_rec_name}\",\"content\":\"${_cf_rec_ip}\",\"ttl\":${WPTT_STAGING_CF_TTL:-3600},\"proxied\":${WPTT_STAGING_CF_PROXIED:-false}}"
+  if [[ -n "${WPTT_STAGING_CF_API_TOKEN:-}" ]]; then
+    curl -fsS --connect-timeout 5 --max-time 15 -X POST \
+      "https://api.cloudflare.com/client/v4/zones/${WPTT_STAGING_CF_ZONE_ID}/dns_records" \
+      -H "Authorization: Bearer ${WPTT_STAGING_CF_API_TOKEN}" \
+      -H "Content-Type: application/json" \
+      --data "$_cf_payload" >/dev/null 2>&1 || true
+  else
+    curl -fsS --connect-timeout 5 --max-time 15 -X POST \
+      "https://api.cloudflare.com/client/v4/zones/${WPTT_STAGING_CF_ZONE_ID}/dns_records" \
+      -H "X-Auth-Email: ${WPTT_STAGING_CF_EMAIL}" \
+      -H "X-Auth-Key: ${WPTT_STAGING_CF_API_KEY}" \
+      -H "Content-Type: application/json" \
+      --data "$_cf_payload" >/dev/null 2>&1 || true
+  fi
+  unset _cf_rec_sub _cf_rec_ip _cf_rec_fqdn _cf_src_dom _cf_mode _cf_rec_name _cf_payload
+  unset WPTT_STAGING_CF_ZONE_ID WPTT_STAGING_CF_API_TOKEN WPTT_STAGING_CF_EMAIL WPTT_STAGING_CF_API_KEY
+else
+  API=$(curl --tlsv1.3 -s -m 5 "https://hub.wptangtoc.com/domain" -A 'Domain wptangtoc ols' | tr -d ' ' | tr -d '\n')
+  EMAIL=$(echo "$API" | python3 -c "import sys, json; print(json.load(sys.stdin)['cloudflare']['email'])")
+  KEY=$(echo "$API" | python3 -c "import sys, json; print(json.load(sys.stdin)['cloudflare']['key'])")
+  zones=$(echo "$API" | python3 -c "import sys, json; print(json.load(sys.stdin)['cloudflare']['zones'])")
+
+  function dns_wptangtoc_ols(){
+  curl -X POST "https://api.cloudflare.com/client/v4/zones/$zones/dns_records" \
+       -H "X-Auth-Email: $EMAIL" \
+       -H "X-Auth-Key: $KEY" \
+       -H "Content-Type: application/json" \
+       --data '{"type":"A","name":"'"$1"'","content":"'"$2"'","ttl":3600,"priority":10,"proxied":false}'
+  }
+
+  dns_wptangtoc_ols "$_cf_rec_sub" "$_cf_rec_ip" >/dev/null 2>&1
+  unset API EMAIL KEY zones _cf_rec_sub _cf_rec_ip _cf_rec_fqdn _cf_src_dom _cf_mode
+fi
