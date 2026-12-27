@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.5.2.1
+
+## WPTangToc OLS v8.5.2.1
+
+### 🚀 Tính năng mới
+- **Bổ sung hook mở rộng mới:** Mở rộng thêm điểm móc (hook) trong hệ thống Custom Hook, giúp quản trị viên dễ dàng tự động hóa và tùy biến thêm các quy trình vận hành máy chủ mà không cần can thiệp vào mã nguồn lõi.
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến cơ chế filter hook:** Nâng cao khả năng xử lý và độ tin cậy khi tùy biến dữ liệu/cấu hình thông qua filter hook, giúp các đoạn mã mở rộng của quản trị viên hoạt động linh hoạt, ổn định và an toàn hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.0
 
 ## WPTangToc OLS v8.5.2.0
