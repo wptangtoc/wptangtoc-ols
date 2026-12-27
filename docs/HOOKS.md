@@ -65,7 +65,7 @@ Cấu trúc siêu phẳng (không có thư mục con lồng nhau):
 | `wptt hooks list` | Liệt kê tất cả file đang **Bật** (`.sh`), **Tắt** (`.sh.off`), file **Lỗi** và bảng hook/filter đã đăng ký |
 | `wptt hooks enable <tên>` | Bật lại snippet đang tắt (`<tên>.sh.off` → `<tên>.sh`) + kiểm tra cú pháp |
 | `wptt hooks disable <tên>` | Tắt tạm snippet (`<tên>.sh` → `<tên>.sh.off`) mà không xóa code |
-| `wptt hooks check` | Kiểm tra quyền, chủ sở hữu `root:root`, symlink và cú pháp `bash -n` toàn bộ `/etc/wptt-hook.d` |
+| `wptt hooks check [--fix]` | Kiểm tra quyền, chủ sở hữu `root:root`, symlink, ký tự Windows/ẩn (CRLF/BOM/NBSP) và cú pháp `bash -n` toàn bộ `/etc/wptt-hook.d` (thêm `--fix` để tự sửa quyền `600`/`root:root` & chuyển về Unix LF) |
 | `wptt hooks test <tên_hook> [args...]` | Chạy thử (dry-run) 1 action hoặc filter ngay trên terminal để debug |
 | `wptt hooks --help` | Hiển thị bảng hướng dẫn nhanh ngay trên terminal |
 
@@ -617,7 +617,13 @@ add_filter "backup_root_dir" "use_external_backup_disk" 10
    - Nếu 1 file bị lỗi cú pháp hoặc sai quyền, chỉ riêng file đó bị bỏ qua kèm cảnh báo `WARN` — các file hợp lệ khác và toàn bộ menu WPTangToc OLS vẫn chạy bình thường.
    - Chạy `wptt hooks check` bất kỳ lúc nào để soi chi tiết file đang bị chặn.
 
-3. **Safe Mode (`WPTT_NO_HOOKS=1`):**
+3. **Auto-Heal CRLF / UTF-8 BOM / Ký tự ẩn (Chống lỗi SFTP Windows & Copy-Paste):**
+   - Khi bạn tải file `.sh` từ Windows lên qua SFTP/WinSCP hoặc copy-paste từ web/Word vào `/etc/wptt-hook.d/`, file thường dính xuống dòng CRLF (`\r\n`), UTF-8 BOM (`EF BB BF`) hoặc khoảng trắng ẩn (NBSP `U+00A0`, Zero-Width Space `U+200B`) khiến Bash báo lỗi cú pháp khó hiểu.
+   - Sau khi file vượt qua đủ chốt bảo mật (file thường, không symlink, `root:root`, không `g+w`/`o+w`), engine tự động làm sạch nguyên tử sang chuẩn Unix LF với `LC_ALL=C` — giữ nguyên 100% tiếng Việt UTF-8 có dấu và không tự sửa mù dấu nháy cong.
+   - `wptt hooks check` và `wptt docter` luôn chạy ở chế độ **Read-Only 100%** (chỉ cảnh báo); dùng **`wptt hooks check --fix`** để tự chuẩn hóa đồng loạt quyền `600`/`root:root` và bóc sạch CRLF/BOM.
+   - Nếu quản trị bằng `git`/`rsync` và không muốn engine tự ghi lại file gốc, đặt biến môi trường `WPTT_HOOK_AUTO_HEAL=0`.
+
+4. **Safe Mode (`WPTT_NO_HOOKS=1`):**
    - Khi cần chẩn đoán sự cố hoặc chạy tác vụ khẩn cấp mà không nạp bất kỳ custom hook nào:
      ```bash
      WPTT_NO_HOOKS=1 wptt them-website -d example.com

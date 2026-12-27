@@ -2463,6 +2463,18 @@ EOF_HOOK_README_TAIL
 }
 
 _wptt_hooks_cli_pick_editor() {
+  local conf_ed=""
+  if [[ -r /etc/wptt/.wptt.conf && ! -L /etc/wptt/.wptt.conf ]]; then
+    conf_ed="$(awk -F= '/^[[:space:]]*editor_cau_hinh=/{val=$2; gsub(/^["'\''[:space:]]+|["'\''[:space:]]+$/, "", val); print val; exit}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+    case "$conf_ed" in
+      nano|vim|vi)
+        if command -v "$conf_ed" >/dev/null 2>&1; then
+          printf '%s' "$conf_ed"
+          return 0
+        fi
+        ;;
+    esac
+  fi
   local ed="${VISUAL:-${EDITOR:-}}"
   if [[ -n "$ed" ]] && command -v "$ed" >/dev/null 2>&1; then
     printf '%s' "$ed"
@@ -2477,6 +2489,38 @@ _wptt_hooks_cli_pick_editor() {
   return 1
 }
 
+_wptt_hooks_cli_open_editor() {
+  local editor="$1"
+  local target="$2"
+  case "$editor" in
+    nano|*/nano)
+      "$editor" -w "$target"
+      ;;
+    *)
+      "$editor" "$target"
+      ;;
+  esac
+}
+
+_wptt_hooks_cli_heal_and_check() {
+  local target="$1"
+  if _wptt_hooks_cli_load_lib 2>/dev/null; then
+    if _wptt_hooks_has_dirty_chars "$target"; then
+      if _wptt_hooks_heal_file "$target" 1; then
+        printf '%b[✔] Đã tự động chuẩn hóa CRLF/BOM sang chuẩn Unix LF: %s%b\n' "${C_GREEN:-}" "$target" "${C_RESET:-}"
+      fi
+    fi
+  fi
+}
+
+_wptt_hooks_cli_warn_curly_quotes() {
+  local target="$1"
+  if LC_ALL=C grep -q -E $'(\xe2\x80\x9c|\xe2\x80\x9d|\xe2\x80\x98|\xe2\x80\x99)' -- "$target" 2>/dev/null; then
+    printf '%b↳ Gợi ý: Phát hiện dấu nháy cong (“ ” ‘ ’) do copy từ web/Word — hãy đổi về dấu nháy thẳng (" \x27).%b\n' \
+      "${C_YELLOW:-}" "${C_RESET:-}" >&2
+  fi
+}
+
 # @cmd: hooks
 # @group: system
 # @usage: <init|catalog|edit|new|list|enable|disable|check|test> [tham-số...]
@@ -2489,7 +2533,7 @@ _wptt_hooks_cli_pick_editor() {
 #   list                    Liệt kê file đang Bật/Tắt và bảng hook/filter đã đăng ký
 #   enable <tên>            Bật snippet đang tắt (<tên>.sh.off -> <tên>.sh)
 #   disable <tên>           Tắt tạm snippet (<tên>.sh -> <tên>.sh.off)
-#   check                   Kiểm tra quyền, owner root:root, symlink và cú pháp bash -n
+#   check [--fix]           Kiểm tra quyền, owner root:root, symlink, CRLF/BOM và cú pháp bash -n (--fix để tự sửa)
 #   test <tên_hook> [args]  Chạy thử (dry-run) 1 hook/filter ngay trên terminal để debug
 # @example: wptt hooks init
 # @example: wptt hooks catalog ssl
@@ -2635,14 +2679,16 @@ EOF_HOOK_FUNCTIONS
         printf '%bLỗi: Không tìm thấy trình soạn thảo (nano/vim/vi). Hãy đặt biến EDITOR.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
         return 1
       fi
-      "$editor" "$target"
+      _wptt_hooks_cli_open_editor "$editor" "$target"
       /bin/chmod 600 -- "$target" 2>/dev/null || true
+      _wptt_hooks_cli_heal_and_check "$target"
       local syntax_err=""
       if syntax_err="$(bash -n "$target" 2>&1)"; then
         printf '%b[✔] Kiểm tra cú pháp bash -n thành công: %s%b\n' "${C_GREEN:-}" "$target" "${C_RESET:-}"
         return 0
       else
         printf '%b[✖] Phát hiện lỗi cú pháp trong %s:%b\n%s\n' "${C_RED:-}" "$target" "${C_RESET:-}" "$syntax_err" >&2
+        _wptt_hooks_cli_warn_curly_quotes "$target"
         printf '%b↳ File này sẽ tự động bị bỏ qua (Recovery Mode) cho đến khi bạn sửa đúng cú pháp.%b\n' "${C_YELLOW:-}" "${C_RESET:-}" >&2
         return 1
       fi
@@ -2694,8 +2740,10 @@ EOF_SNIPPET
       if [[ -t 0 && -t 1 && "${CI:-}" != "true" ]]; then
         local editor=""
         if editor="$(_wptt_hooks_cli_pick_editor)"; then
-          "$editor" "$target"
+          _wptt_hooks_cli_open_editor "$editor" "$target"
+          _wptt_hooks_cli_heal_and_check "$target"
           if ! bash -n "$target" 2>&1; then
+            _wptt_hooks_cli_warn_curly_quotes "$target"
             printf '%b[⚠] Cảnh báo: %s đang có lỗi cú pháp (sẽ bị bỏ qua trong Recovery Mode).%b\n' "${C_YELLOW:-}" "$target" "${C_RESET:-}" >&2
             return 1
           fi
@@ -2726,8 +2774,10 @@ EOF_SNIPPET
       fi
       /bin/mv -fT -- "$src" "$dst"
       /bin/chmod 600 -- "$dst"
+      _wptt_hooks_cli_heal_and_check "$dst"
       printf '%b[✔] Đã BẬT snippet: %s%b\n' "${C_GREEN:-}" "$dst" "${C_RESET:-}"
       if ! bash -n "$dst" 2>&1; then
+        _wptt_hooks_cli_warn_curly_quotes "$dst"
         printf '%b[⚠] Cảnh báo: %s có lỗi cú pháp, hãy chạy wptt hooks edit %s để sửa.%b\n' "${C_YELLOW:-}" "$dst" "$base" "${C_RESET:-}" >&2
         return 1
       fi
@@ -2762,6 +2812,62 @@ EOF_SNIPPET
 
     check)
       _wptt_hooks_cli_load_lib || return 1
+      local do_fix=0
+      if [[ "${1:-}" == "--fix" ]]; then
+        do_fix=1
+      elif [[ -n "${1:-}" ]]; then
+        printf '%bLỗi: Tham số không hợp lệ cho wptt hooks check: %s (hỗ trợ: --fix)%b\n' "${C_RED:-}" "$1" "${C_RESET:-}" >&2
+        return 1
+      fi
+
+      if ((do_fix == 1)); then
+        if [[ ! -e "$hook_dir" && ! -L "$hook_dir" ]]; then
+          printf '%b[i] Chưa khởi tạo %s. Chạy: wptt hooks init%b\n' "${C_CYAN:-}" "$hook_dir" "${C_RESET:-}"
+          return 0
+        fi
+        if [[ -L "$hook_dir" ]]; then
+          printf '%bLỗi bảo mật: %s là symlink, từ chối --fix!%b\n' "${C_RED:-}" "$hook_dir" "${C_RESET:-}" >&2
+          return 1
+        fi
+        /bin/chmod 700 -- "$hook_dir" 2>/dev/null || true
+        [[ "$(id -u)" == "0" ]] && /bin/chown root:root -- "$hook_dir" 2>/dev/null || true
+
+        local fix_count=0 f="" base="" f_st="" f_uid="" f_gid="" f_mode="" fixed_this=0 prev_ng=0
+        shopt -q nullglob && prev_ng=1
+        shopt -s nullglob
+        for f in "${hook_dir}"/*.sh; do
+          base="${f##*/}"
+          [[ "$base" == .* ]] && continue
+          if [[ -L "$f" ]]; then
+            printf '  %b[✖]%b Bỏ qua symlink (từ chối tự sửa vì lý do bảo mật): %s\n' "${C_RED:-}" "${C_RESET:-}" "$base" >&2
+            continue
+          fi
+          [[ -f "$f" ]] || continue
+          fixed_this=0
+          f_st="$(stat -c '%u:%g:%a' -- "$f" 2>/dev/null || true)"
+          if [[ -n "$f_st" ]]; then
+            IFS=':' read -r f_uid f_gid f_mode <<<"$f_st"
+            if [[ "$(id -u)" == "0" && ( "$f_uid" != "0" || "$f_gid" != "0" ) ]]; then
+              /bin/chown root:root -- "$f" 2>/dev/null && fixed_this=1
+            fi
+            if [[ ! "$f_mode" =~ ^[0-7]+$ ]] || (( (8#$f_mode & 8#022) != 0 )) || [[ "$f_mode" != "600" ]]; then
+              /bin/chmod 600 -- "$f" 2>/dev/null && fixed_this=1
+            fi
+          fi
+          if _wptt_hooks_has_dirty_chars "$f"; then
+            if _wptt_hooks_heal_file "$f" 1; then
+              fixed_this=1
+            fi
+          fi
+          if ((fixed_this == 1)); then
+            fix_count=$((fix_count + 1))
+            printf '  %b[✔]%b Đã tự sửa chuẩn bảo mật/Unix LF: %s\n' "${C_GREEN:-}" "${C_RESET:-}" "$base"
+          fi
+        done
+        ((prev_ng == 0)) && shopt -u nullglob
+        printf '%b[i] Hoàn tất tự động sửa chữa (--fix): %d file đã được chuẩn hóa.%b\n' "${C_CYAN:-}" "$fix_count" "${C_RESET:-}"
+      fi
+
       _wptt_hooks_audit_dir "$hook_dir"
       if ((WPTT_HOOK_AUDIT_EXISTS == 0)); then
         printf '%b[i] Chưa khởi tạo %s. Chạy: wptt hooks init%b\n' "${C_CYAN:-}" "$hook_dir" "${C_RESET:-}"

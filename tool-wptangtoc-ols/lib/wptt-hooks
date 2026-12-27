@@ -297,13 +297,69 @@ _wptt_hooks_validate_dir() {
   return 0
 }
 
+# Kiểm tra file có dính ký tự Windows/ẩn (CRLF, UTF-8 BOM, NBSP U+00A0, ZWSP U+200B)
+_wptt_hooks_has_dirty_chars() {
+  local file="$1"
+  [[ -f "$file" && -r "$file" && ! -L "$file" ]] || return 1
+  if LC_ALL=C grep -q -E $'(\r|\xc2\xa0|\xe2\x80\x8b)' -- "$file" 2>/dev/null; then
+    return 0
+  fi
+  local head3=""
+  head3="$(LC_ALL=C head -c 3 -- "$file" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  [[ "$head3" == "efbbbf" ]]
+}
+
+# Tự động làm sạch nguyên tử CRLF / UTF-8 BOM / NBSP / ZWSP (giữ nguyên 100% tiếng Việt UTF-8)
+_wptt_hooks_heal_file() {
+  local file="$1"
+  local quiet="${2:-0}"
+
+  [[ -f "$file" && ! -L "$file" && -w "$file" ]] || return 1
+  _wptt_hooks_has_dirty_chars "$file" || return 0
+
+  local dir="${file%/*}"
+  [[ "$dir" == "$file" ]] && dir="."
+
+  local tmp_clean=""
+  tmp_clean="$(umask 077 && mktemp -p "$dir" ".wptt-hook-clean.XXXXXX" 2>/dev/null || true)"
+  [[ -n "$tmp_clean" ]] || return 1
+
+  if ! LC_ALL=C sed \
+    -e '1s/^\xef\xbb\xbf//' \
+    -e 's/\r$//' \
+    -e 's/\xc2\xa0/ /g' \
+    -e 's/\xe2\x80\x8b//g' \
+    -- "$file" >"$tmp_clean"; then
+    /bin/rm -f -- "$tmp_clean" 2>/dev/null || true
+    return 1
+  fi
+
+  if ! /bin/chmod 600 -- "$tmp_clean" 2>/dev/null; then
+    /bin/rm -f -- "$tmp_clean" 2>/dev/null || true
+    return 1
+  fi
+  if [[ "$(id -u)" == "0" ]]; then
+    /bin/chown root:root -- "$tmp_clean" 2>/dev/null || true
+  fi
+  if ! /bin/mv -fT -- "$tmp_clean" "$file" 2>/dev/null; then
+    /bin/rm -f -- "$tmp_clean" 2>/dev/null || true
+    return 1
+  fi
+
+  if ((quiet == 0)); then
+    _wptt_hooks_log "INFO" "Auto-Heal: Đã tự động chuyển đổi CRLF/BOM/ký tự ẩn sang chuẩn Unix LF cho '${file}'"
+  fi
+  return 0
+}
+
 # Trả mã lỗi phân biệt để wptt hooks check & wptt docter báo rõ nguyên nhân:
-#   0 = hợp lệ | 1 = symlink/không phải file thường | 2 = sai owner | 3 = sai quyền g+w/o+w | 4 = lỗi cú pháp bash -n
+#   0 = hợp lệ | 1 = symlink/không phải file thường | 2 = sai owner | 3 = sai quyền g+w/o+w | 4 = lỗi cú pháp bash -n | 5 = dính CRLF/BOM/ký tự ẩn
 _wptt_hooks_check_syntax_cached() {
   local file="$1"
   local mtime="$2"
   local size="$3"
   local quiet="${4:-0}"
+  local auto_heal="${5:-0}"
 
   local cache_base="" safe_key="" cache_file="" cached=""
   cache_base="$(_wptt_hooks_tmp_base)"
@@ -314,6 +370,22 @@ _wptt_hooks_check_syntax_cached() {
     IFS= read -r cached <"$cache_file" 2>/dev/null || true
     if [[ "$cached" == "${mtime}:${size}:ok" ]]; then
       return 0
+    fi
+  fi
+
+  if _wptt_hooks_has_dirty_chars "$file"; then
+    if ((auto_heal == 1)) && [[ "${WPTT_HOOK_AUTO_HEAL:-1}" != "0" ]] && _wptt_hooks_heal_file "$file" "$quiet"; then
+      local new_st=""
+      new_st="$(stat -c '%Y:%s' -- "$file" 2>/dev/null || true)"
+      if [[ -n "$new_st" ]]; then
+        IFS=':' read -r mtime size <<<"$new_st"
+      fi
+    else
+      /bin/rm -f -- "$cache_file" 2>/dev/null || true
+      if ((quiet == 0)); then
+        _wptt_hooks_log "WARN" "File hook '${file}' dính ký tự Windows/ẩn (CRLF/BOM/NBSP) — chạy 'wptt hooks check --fix' để tự sửa"
+      fi
+      return 5
     fi
   fi
 
@@ -338,6 +410,7 @@ _wptt_hooks_check_syntax_cached() {
 _wptt_hooks_validate_file() {
   local file="$1"
   local quiet="${2:-0}"
+  local auto_heal="${3:-0}"
 
   if [[ -L "$file" ]]; then
     ((quiet == 0)) && _wptt_hooks_log "WARN" "Từ chối file hook là symlink: $file"
@@ -367,7 +440,7 @@ _wptt_hooks_validate_file() {
     return 3
   fi
 
-  _wptt_hooks_check_syntax_cached "$file" "$mtime" "$size" "$quiet"
+  _wptt_hooks_check_syntax_cached "$file" "$mtime" "$size" "$quiet" "$auto_heal"
 }
 
 # Thu thập danh sách file *.sh theo chuẩn nạp: functions.sh đầu tiên, sau đó bảng chữ cái LC_ALL=C
@@ -430,7 +503,7 @@ _wptt_hooks_load_dir() {
   local _had_e=0 _had_u=0 _had_pipefail=0
   for f in "${candidates[@]+"${candidates[@]}"}"; do
     [[ -n "$f" ]] || continue
-    if ! _wptt_hooks_validate_file "$f" 0; then
+    if ! _wptt_hooks_validate_file "$f" 0 1; then
       continue
     fi
     _had_e=0
@@ -499,7 +572,7 @@ _wptt_hooks_audit_dir() {
     base="${f##*/}"
     [[ "$base" == .* ]] && continue
     vrc=0
-    _wptt_hooks_validate_file "$f" 1 || vrc=$?
+    _wptt_hooks_validate_file "$f" 1 0 || vrc=$?
     case "$vrc" in
       0)
         WPTT_HOOK_AUDIT_ACTIVE=$((WPTT_HOOK_AUDIT_ACTIVE + 1))
@@ -519,6 +592,10 @@ _wptt_hooks_audit_dir() {
       4)
         WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
         WPTT_HOOK_AUDIT_ISSUES+=("${base}: lỗi cú pháp Bash (bash -n thất bại)")
+        ;;
+      5)
+        WPTT_HOOK_AUDIT_INVALID=$((WPTT_HOOK_AUDIT_INVALID + 1))
+        WPTT_HOOK_AUDIT_ISSUES+=("${base}: dính ký tự Windows/ẩn (CRLF/BOM/NBSP) — chạy 'wptt hooks check --fix' để tự sửa")
         ;;
     esac
   done

@@ -2099,3 +2099,109 @@ EOF
     grep -qF 'wptt_get_backup_root_dir' "$REPO_ROOT/tool-wptangtoc-ols/$f"
   done
 }
+
+@test "Hooks 32. [Auto-Heal CRLF/BOM/NBSP/ZWSP & check --fix] Bảo toàn tiếng Việt UTF-8, Read-Only check/audit, WPTT_HOOK_AUTO_HEAL=0 & Security Gate" {
+  local dirty_file="$HOOK_DIR/10-win-upload.sh"
+  local hit_log="$TEST_TMP/win_heal_hit.log"
+
+  # 1. Tạo snippet dính đồng thời UTF-8 BOM + CRLF + NBSP + ZWSP kèm tiếng Việt có dấu
+  printf '\xef\xbb\xbf#!/bin/bash\r\n# Ghi chú tiếng Việt: Quản trị hệ thống WPTangToc OLS\r\nwin_hello() {\r\n  local\xc2\xa0dom="$1"\r\n  printf "Xin chào Việt Nam: %%s\\n" "$dom" >"%s"\xe2\x80\x8b\r\n}\r\nadd_action "after_add_website" "win_hello" 10\r\n' \
+    "$hit_log" >"$dirty_file"
+  chmod 600 -- "$dirty_file"
+  local orig_sha=""
+  orig_sha="$(sha256sum "$dirty_file" | awk '{print $1}')"
+
+  # 2. wptt hooks check (không --fix) và _wptt_hooks_audit_dir phải báo lỗi mã 5 & giữ Read-Only 100%
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    rc=0
+    _wptt_hooks_validate_file "$4" 1 0 || rc=$?
+    _wptt_hooks_audit_dir "$1"
+    printf "VRC=%d|INV=%d|ISSUE=%s\n" "$rc" "$WPTT_HOOK_AUDIT_INVALID" "${WPTT_HOOK_AUDIT_ISSUES[0]:-}"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$HOOKS_LIB" "$dirty_file"
+  wptt_assert_status 0
+  wptt_assert_output_contains "VRC=5|INV=1|ISSUE=10-win-upload.sh: dính ký tự Windows/ẩn"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks check
+  wptt_assert_status 1
+  wptt_assert_output_contains "wptt hooks check --fix"
+  [[ "$(sha256sum "$dirty_file" | awk '{print $1}')" == "$orig_sha" ]]
+
+  # 3. WPTT_HOOK_AUTO_HEAL=0 -> từ chối sạch và KHÔNG sửa file gốc
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_AUTO_HEAL=0
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "after_add_website" "noheal.test"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ ! -f "$hit_log" ]]
+  [[ "$(sha256sum "$dirty_file" | awk '{print $1}')" == "$orig_sha" ]]
+
+  # 4. Nạp bình thường -> Auto-Heal nguyên tử sang LF, giữ nguyên tiếng Việt, mode 600, chạy ngay lần đầu
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "after_add_website" "healed.test"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ -f "$hit_log" ]]
+  grep -qxF "Xin chào Việt Nam: healed.test" "$hit_log"
+  grep -qF "Ghi chú tiếng Việt: Quản trị hệ thống WPTangToc OLS" "$dirty_file"
+  [[ "$(stat -c '%a' -- "$dirty_file")" == "600" ]]
+  run ! LC_ALL=C grep -q -E $'(\r|\xc2\xa0|\xe2\x80\x8b)' -- "$dirty_file"
+  [[ "$(LC_ALL=C head -c 3 -- "$dirty_file" | od -An -tx1 | tr -d ' \n')" != "efbbbf" ]]
+
+  # 5. Security Gate trước khi heal: file quyền 666 & symlink KHÔNG bị auto-heal và bị chặn
+  local wide_file="$HOOK_DIR/20-wide-crlf.sh"
+  printf '#!/bin/bash\r\necho wide\r\n' >"$wide_file"
+  chmod 666 -- "$wide_file"
+  local wide_sha=""
+  wide_sha="$(sha256sum "$wide_file" | awk '{print $1}')"
+
+  local ext_target="$TEST_TMP/ext-crlf.sh"
+  printf '#!/bin/bash\r\necho sym\r\n' >"$ext_target"
+  chmod 600 -- "$ext_target"
+  local ext_sha=""
+  ext_sha="$(sha256sum "$ext_target" | awk '{print $1}')"
+  ln -sfn "$ext_target" "$HOOK_DIR/30-sym-crlf.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_hook_action "after_add_website" "secgate.test"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$(sha256sum "$wide_file" | awk '{print $1}')" == "$wide_sha" ]]
+  [[ "$(sha256sum "$ext_target" | awk '{print $1}')" == "$ext_sha" ]]
+  /bin/rm -f -- "$wide_file" "$HOOK_DIR/30-sym-crlf.sh"
+
+  # 6. wptt hooks check --fix: sửa file CRLF quyền 644 -> 600 + LF -> exit 0; symlink vẫn bị chặn exit 1
+  local fix_file="$HOOK_DIR/40-need-fix.sh"
+  printf '\xef\xbb\xbf#!/bin/bash\r\nfix_cb() { printf "ok\\n"; }\r\nadd_action "after_add_website" "fix_cb" 10\r\n' >"$fix_file"
+  chmod 644 -- "$fix_file"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks check --fix
+  wptt_assert_status 0
+  wptt_assert_output_contains "Toàn bộ Custom Hooks đạt chuẩn bảo mật & cú pháp!"
+  [[ "$(stat -c '%a' -- "$fix_file")" == "600" ]]
+  run ! LC_ALL=C grep -q $'\r' -- "$fix_file"
+
+  # Thêm symlink -> check --fix phải từ chối & trả exit 1, không đụng file đích symlink
+  ln -sfn "$ext_target" "$HOOK_DIR/50-bad-sym.sh"
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks check --fix
+  wptt_assert_status 1
+  [[ "$(sha256sum "$ext_target" | awk '{print $1}')" == "$ext_sha" ]]
+}
