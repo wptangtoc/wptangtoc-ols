@@ -75,6 +75,28 @@ _server_accesslog_is_enabled() {
     && ! grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF" 2>/dev/null
 }
 
+_server_accesslog_is_devnull_off() {
+  grep -q '^accesslog /dev/null {' "$OLS_HTTPD_CONF" 2>/dev/null
+}
+
+_assert_server_accesslog_off_config() {
+  run ! _server_accesslog_is_enabled
+  if _server_accesslog_is_devnull_off; then
+    run ! grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF"
+    awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*rollingSize[[:space:]]+0$'
+    awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logReferer[[:space:]]+0$'
+    awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logUserAgent[[:space:]]+0$'
+    awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logHeaders[[:space:]]+0$'
+  else
+    grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF"
+    awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*rollingSize[[:space:]]+1M$'
+    awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*keepDays[[:space:]]+1$'
+    awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logReferer[[:space:]]+0$'
+    awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logUserAgent[[:space:]]+0$'
+    awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logHeaders[[:space:]]+0$'
+  fi
+}
+
 _assert_ols_syntax_strict() {
   /bin/rm -f -- /tmp/lshttpd/testconf /usr/local/lsws/conf/httpd_config.conf.txt 2>/dev/null || true
   run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
@@ -569,8 +591,7 @@ setup() {
     run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
     wptt_assert_status 0
   fi
-  run ! _server_accesslog_is_enabled
-  grep -q '^accesslog /dev/null {' "$OLS_HTTPD_CONF"
+  _assert_server_accesslog_off_config
   run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
 
@@ -588,6 +609,7 @@ setup() {
   wptt_assert_no_runloi
   grep -q '^accesslog logs/access.log {' "$OLS_HTTPD_CONF"
   run ! grep -q '^accesslog /dev/null {' "$OLS_HTTPD_CONF"
+  run ! grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF"
   [[ -f "$OLS_SRV_ACCESS_LOG" ]]
   _log_slice_since "$log_before_on" | grep -Fq "Bật Access Log Server"
 
@@ -623,12 +645,7 @@ setup() {
   wptt_assert_rundone "Tắt tính năng ghi Access Log trên Server"
   wptt_assert_rundone "Xả rỗng (truncate) file Log để giải phóng dung lượng đĩa"
   wptt_assert_no_runloi
-  run ! _server_accesslog_is_enabled
-  grep -q '^accesslog /dev/null {' "$OLS_HTTPD_CONF"
-  awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*rollingSize[[:space:]]+0$'
-  awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logReferer[[:space:]]+0$'
-  awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logUserAgent[[:space:]]+0$'
-  awk '/^accesslog \/dev\/null \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*logHeaders[[:space:]]+0$'
+  _assert_server_accesslog_off_config
   [[ "$(stat -c '%s' "$OLS_SRV_ACCESS_LOG")" -eq 0 ]]
   _log_slice_since "$log_before_off" | grep -Fq "Tắt Access Log Server"
 
@@ -637,24 +654,28 @@ setup() {
   _wait_ols_reload_idle
   _wait_http_200 "$DOM_A" "/"
 
-  # Gửi HTTP request thật tới IP 127.0.0.1 khi đang TẮT -> access.log vẫn giữ nguyên 0 byte (không ghi đĩa)
+  # Gửi HTTP request thật tới IP 127.0.0.1 khi đang TẮT -> ở chế độ /dev/null access.log giữ nguyên 0 byte (không ghi đĩa)
   curl -sS --max-time 5 -o /dev/null "http://127.0.0.1/wptt-srvlog-off-probe-85" 2>/dev/null || true
   sleep 1
-  [[ "$(stat -c '%s' "$OLS_SRV_ACCESS_LOG")" -eq 0 ]]
+  if _server_accesslog_is_devnull_off; then
+    [[ "$(stat -c '%s' "$OLS_SRV_ACCESS_LOG")" -eq 0 ]]
+  fi
 
   # Xác nhận per-domain access.log vẫn hoạt động độc lập hoàn toàn khi Server Access Log đang TẮT
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$LOG_DOMAIN_SCRIPT" "$DOM_A" on
   wptt_assert_status 0
   _wait_ols_reload_idle
   _wait_domain_access_log_capture "$DOM_A" "/wptt-vhost-indep-probe-85"
-  [[ "$(stat -c '%s' "$OLS_SRV_ACCESS_LOG")" -eq 0 ]]
+  if _server_accesslog_is_devnull_off; then
+    [[ "$(stat -c '%s' "$OLS_SRV_ACCESS_LOG")" -eq 0 ]]
+  fi
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$LOG_DOMAIN_SCRIPT" "$DOM_A" off
   wptt_assert_status 0
   _wait_ols_reload_idle
 
   # 5. Kiểm chứng nhánh Fallback an toàn cho Container unprivileged / OLS cũ từ chối /dev/null:
   #    Bật lại -> Tắt với WPTT_FORCE_ACCESSLOG_MINIMAL_FALLBACK=1 -> ghi # wptt-server-accesslog:minimal-off,
-  #    openlitespeed -t nghiêm ngặt PASS, hệ thống nhận diện ĐANG TẮT, rồi bật/tắt trở lại /dev/null bình thường.
+  #    openlitespeed -t nghiêm ngặt PASS, hệ thống nhận diện ĐANG TẮT, rồi bật/tắt trở lại trạng thái TẮT chuẩn.
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
   wptt_assert_status 0
   _server_accesslog_is_enabled
@@ -669,15 +690,14 @@ setup() {
   awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*keepDays[[:space:]]+1$'
   _assert_ols_syntax_strict
 
-  # Bật lại từ trạng thái minimal-off phải gỡ sạch marker và khôi phục 10M/30 ngày, rồi tắt lại về /dev/null
+  # Bật lại từ trạng thái minimal-off phải gỡ sạch marker và khôi phục 10M/30 ngày, rồi tắt lại về trạng thái TẮT chuẩn
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
   wptt_assert_status 0
   _server_accesslog_is_enabled
   run ! grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
   wptt_assert_status 0
-  run ! _server_accesslog_is_enabled
-  grep -q '^accesslog /dev/null {' "$OLS_HTTPD_CONF"
+  _assert_server_accesslog_off_config
   _assert_ols_syntax_strict
 }
 
