@@ -1,0 +1,363 @@
+#!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @license: GPLv3
+# @since: 2026
+
+set -o pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+function huong_dan() {
+  cat <<'EOF'
+  🩺 TÍNH NĂNG: TRỢ LÝ BÁO LỖI & CHẨN ĐOÁN NHANH (WPTT FEEDBACK)
+
+  Công cụ giúp bạn thu thập báo cáo chẩn đoán chuẩn Enterprise bằng `wptt doctor`
+  (chế độ Read-Only 100%, tự ẩn danh IP/domain và che mật khẩu/token) trước khi
+  mở Issue trên GitHub hoặc gửi hỗ trợ cộng đồng.
+
+  🚀 CHỨC NĂNG CHÍNH:
+  ➜ Sàng lọc nhanh: Hiển thị phiên bản hiện hành và nhắc kiểm tra Custom Hooks
+    (WPTT_NO_HOOKS=1) để tách biệt lỗi lõi với snippet tùy biến.
+  ➜ Xuất báo cáo toàn máy chủ: Chạy `wptt doctor --export --anon` (mode 600).
+  ➜ Xuất báo cáo riêng 1 website: Chọn nhanh domain và soi sâu từng tầng dịch vụ.
+  ➜ Phân luồng đúng kênh: GitHub Issues (lỗi code), Group WP Tăng Tốc (hỏi đáp),
+    SECURITY.md (lỗ hổng bảo mật riêng tư) theo chuẩn BUG_REPORT_GUIDE.md.
+EOF
+}
+
+# shellcheck source=/dev/null
+. /etc/wptt/core-functions 2>/dev/null || true
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+ngon_ngu="${ngon_ngu:-vi}"
+# shellcheck source=/dev/null
+. /etc/wptt/echo-color 2>/dev/null || true
+
+export box_inner_width=78
+C_DIM="${C_DIM:-\033[2m}"
+
+MENU_ARG="${1:-}"
+TMP_OUT_FILE=""
+
+readonly WPTT_URL_BUG_CHOOSE="https://github.com/wptangtoc/wptangtoc-ols/issues/new/choose"
+readonly WPTT_URL_BUG_GUIDE="https://github.com/wptangtoc/wptangtoc-ols/blob/main/BUG_REPORT_GUIDE.md"
+readonly WPTT_URL_SECURITY="https://github.com/wptangtoc/wptangtoc-ols/blob/main/SECURITY.md"
+readonly WPTT_URL_GROUP="https://www.facebook.com/groups/wptangtoc/"
+readonly WPTT_URL_DOCS="https://wptangtoc.com/wptangtoc-ols-huong-dan/"
+
+_wptt_fb_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  if [[ -n "${TMP_OUT_FILE:-}" && -f "$TMP_OUT_FILE" ]]; then
+    case "$TMP_OUT_FILE" in
+      /etc/wptt/tmp/wptt_feedback_?*)
+        /bin/rm -f -- "${TMP_OUT_FILE:?}" 2>/dev/null || true
+        ;;
+    esac
+  fi
+  exit "$rc"
+}
+trap _wptt_fb_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+_wptt_fb_exit() {
+  local code="${1:-0}"
+  local pause="${2:-}"
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    if [[ -n "$pause" ]]; then
+      wptt_quay_ve_menu "$MENU_ARG" "$code" "$pause"
+    else
+      wptt_quay_ve_menu "$MENU_ARG" "$code"
+    fi
+  fi
+  exit "$code"
+}
+
+_wptt_fb_resolve_cli() {
+  if [[ -r /usr/bin/wptt ]]; then
+    printf '%s' "/usr/bin/wptt"
+    return 0
+  fi
+  if [[ -x /usr/local/bin/wptt ]]; then
+    printf '%s' "/usr/local/bin/wptt"
+    return 0
+  fi
+  return 1
+}
+
+_wptt_fb_count_active_hooks() {
+  local hook_dir="${WPTT_HOOK_DIR:-/etc/wptt-hook.d}"
+  local count=0 f="" base=""
+  if [[ -d "$hook_dir" && ! -L "$hook_dir" ]]; then
+    shopt -s nullglob
+    for f in "${hook_dir}"/*.sh; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      base="${f##*/}"
+      [[ "$base" == .* ]] && continue
+      ((++count))
+    done
+    shopt -u nullglob
+  fi
+  printf '%d' "$count"
+}
+
+_wptt_fb_valid_domain() {
+  local dom="${1:-}"
+  [[ -n "$dom" && "${#dom}" -le 253 ]] || return 1
+  [[ "$dom" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]]
+}
+
+_wptt_fb_extract_report_path() {
+  local log_file="$1"
+  local esc=$'\033'
+  local found=""
+  found="$(sed -E "s/${esc}\[[0-9;?]*[a-zA-Z]//g" "$log_file" 2>/dev/null \
+    | grep -oE '/etc/wptt/tmp/wptt-doctor-report-[0-9]{8}-[0-9]{6}\.txt' \
+    | tail -n 1 || true)"
+  if [[ -n "$found" && -f "$found" && ! -L "$found" ]]; then
+    printf '%s' "$found"
+    return 0
+  fi
+  return 1
+}
+
+_wptt_fb_print_header() {
+  if [[ -t 1 ]]; then
+    clear 2>/dev/null || true
+  fi
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  center_text "${C_BOLD_WHITE:-}BÁO LỖI & CHẨN ĐOÁN WPTANGTOC OLS ➜ GIA TUẤN${C_RESET:-}"
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+}
+
+_wptt_fb_print_preflight() {
+  local ver="${version_wptangtoc_ols:-không rõ}"
+  local hook_count="0"
+  hook_count="$(_wptt_fb_count_active_hooks)"
+
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "Phiên bản hiện tại : ${C_GREEN:-}v${ver}${C_RESET:-}  (Khuyến nghị chạy ${C_YELLOW:-}wptt update${C_RESET:-} trước)" 2
+  if ((hook_count > 0)); then
+    left_text "Custom Hooks       : ${C_YELLOW:-}Đang bật ${hook_count} snippet${C_RESET:-} (thử ${C_CYAN:-}WPTT_NO_HOOKS=1${C_RESET:-} để loại trừ)" 2
+  else
+    left_text "Custom Hooks       : ${C_GREEN:-}Không có snippet đang bật${C_RESET:-}" 2
+  fi
+  left_text "Chế độ chẩn đoán   : ${C_GREEN:-}Read-Only 100%${C_RESET:-} (tự ẩn danh IP/domain & che mật khẩu)" 2
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+}
+
+_wptt_fb_show_channels() {
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  center_text "${C_BOLD_WHITE:-}KÊNH TIẾP NHẬN BÁO LỖI & HỖ TRỢ CHÍNH CHỦ${C_RESET:-}"
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "${C_GREEN:-}1. Báo lỗi mã nguồn / Đề xuất tính năng (GitHub Issues):${C_RESET:-}" 2
+  left_text "  ${WPTT_URL_BUG_CHOOSE}" 2
+  left_text "${C_CYAN:-}2. Hỏi đáp sử dụng, tối ưu WordPress, lỗi plugin/theme:${C_RESET:-}" 2
+  left_text "  ${WPTT_URL_GROUP}" 2
+  left_text "${C_RED:-}3. Lỗ hổng bảo mật (TUYỆT ĐỐI KHÔNG mở Issue công khai):${C_RESET:-}" 2
+  left_text "  ${WPTT_URL_SECURITY}" 2
+  left_text "${C_YELLOW:-}4. Nội quy báo lỗi chuẩn & Tài liệu hướng dẫn:${C_RESET:-}" 2
+  left_text "  ${WPTT_URL_BUG_GUIDE}" 2
+  left_text "  ${WPTT_URL_DOCS}" 2
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "${C_DIM}Phát triển & bảo trì bởi Gia Tuấn • Open-Source GPLv3 • wptangtoc.com${C_RESET:-}" 2
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+}
+
+_wptt_fb_run_doctor_export() {
+  local target_domain="${1:-}"
+  local wptt_cli=""
+  wptt_cli="$(_wptt_fb_resolve_cli)" || {
+    echoDo "Lỗi: Không tìm thấy công cụ CLI /usr/bin/wptt để chạy chẩn đoán."
+    return 1
+  }
+
+  local -a cmd=(/bin/bash "$wptt_cli" doctor)
+  local task_label="Thu thập báo cáo chẩn đoán ẩn danh toàn máy chủ"
+  if [[ -n "$target_domain" ]]; then
+    if ! _wptt_fb_valid_domain "$target_domain" || [[ ! -f "/etc/wptt/vhost/.${target_domain}.conf" ]]; then
+      echoDo "Lỗi: Tên miền '${target_domain}' không tồn tại hoặc không hợp lệ."
+      return 1
+    fi
+    cmd+=("$target_domain")
+    task_label="Thu thập báo cáo chẩn đoán ẩn danh cho ${target_domain}"
+  fi
+  cmd+=(--export --anon)
+
+  /bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || {
+    echoDo "Lỗi: Không thể tạo thư mục tạm /etc/wptt/tmp."
+    return 1
+  }
+  TMP_OUT_FILE="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_feedback_XXXXXX.log)" || {
+    echoDo "Lỗi: Không thể khởi tạo file tạm ghi log chẩn đoán."
+    return 1
+  }
+
+  _runing "$task_label"
+  local doc_rc=0
+  "${cmd[@]}" >"$TMP_OUT_FILE" 2>&1 || doc_rc=$?
+
+  local report_path=""
+  report_path="$(_wptt_fb_extract_report_path "$TMP_OUT_FILE" || true)"
+
+  if [[ -z "$report_path" ]]; then
+    _runloi "$task_label"
+    printf '%bChi tiết lỗi gần nhất:%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+    tail -n 10 "$TMP_OUT_FILE" 2>/dev/null || true
+    if declare -F wptt_logs >/dev/null 2>&1; then
+      wptt_logs "ERROR" "wptt-feedback không xuất được báo cáo doctor (rc=${doc_rc}, domain=${target_domain:-all})"
+    fi
+    return 1
+  fi
+
+  _rundone "$task_label"
+  if declare -F wptt_logs >/dev/null 2>&1; then
+    wptt_logs "INFO" "Xuất báo cáo báo lỗi ẩn danh (domain=${target_domain:-all}, rc=${doc_rc})"
+  fi
+
+  local health_note=""
+  case "$doc_rc" in
+    0) health_note="${C_GREEN:-}Hệ thống sạch (0 lỗi, 0 cảnh báo)${C_RESET:-}" ;;
+    1) health_note="${C_RED:-}Phát hiện lỗi nghiêm trọng [✖] (mã thoát: 1)${C_RESET:-}" ;;
+    2) health_note="${C_YELLOW:-}Phát hiện cảnh báo [⚠] (mã thoát: 2)${C_RESET:-}" ;;
+    *) health_note="${C_YELLOW:-}Hoàn tất chẩn đoán (mã thoát: ${doc_rc})${C_RESET:-}" ;;
+  esac
+
+  printf '\n%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  center_text "${C_BOLD_WHITE:-}BÁO CÁO CHẨN ĐOÁN ẨN DANH ĐÃ SẴN SÀNG${C_RESET:-}"
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "Kết quả soi : ${health_note}" 2
+  left_text "File báo cáo: ${C_YELLOW:-}${report_path}${C_RESET:-}" 2
+  left_text "Quyền file  : ${C_GREEN:-}600 (chỉ root đọc)${C_RESET:-} • Đã ẩn danh IP & tên miền" 2
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "${C_CYAN:-}Các bước gửi báo lỗi chuẩn:${C_RESET:-}" 2
+  left_text "1) Xem & copy nội dung báo cáo (rà soát nhanh 1 lần trước khi đăng):" 2
+  left_text "  ${C_BOLD_WHITE:-}cat ${report_path}${C_RESET:-}" 2
+  left_text "2) Mở mẫu Bug Report trên GitHub và dán vào ô Log lỗi:" 2
+  left_text "  ${WPTT_URL_BUG_CHOOSE}" 2
+  left_text "3) Xóa file tạm sau khi gửi xong:" 2
+  left_text "  rm -f -- ${report_path}" 2
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "${C_DIM}Phát triển & bảo trì bởi Gia Tuấn • Open-Source GPLv3 • wptangtoc.com${C_RESET:-}" 2
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+  local md_fence='``'
+  md_fence+='`'
+  printf '%bMẹo dán gọn trên GitHub Issue (chi tiết xem BUG_REPORT_GUIDE.md):%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  cat <<EOF_MD
+<details>
+<summary>Báo cáo chẩn đoán từ <code>wptt doctor --export --anon</code></summary>
+
+${md_fence}text
+(Dán nội dung từ lệnh cat ở trên vào đây)
+${md_fence}
+
+</details>
+EOF_MD
+  printf '\n'
+  return 0
+}
+
+_wptt_fb_select_domain_and_export() {
+  if [[ ! -r /etc/wptt/tenmien ]]; then
+    echoDo "Lỗi: Không tìm thấy thư viện chọn tên miền /etc/wptt/tenmien."
+    return 1
+  fi
+  NAME=""
+  # shellcheck source=/dev/null
+  . /etc/wptt/tenmien
+  lua_chon_NAME "Xuất báo cáo lỗi cho website"
+
+  if [[ -z "${NAME:-}" || "$NAME" == "0" ]]; then
+    printf '%bĐã hủy thao tác chọn website.%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+    return 0
+  fi
+
+  _wptt_fb_run_doctor_export "$NAME"
+}
+
+main() {
+  # Hỗ trợ gọi nhanh bằng cờ CLI (không cần tương tác menu)
+  case "${1:-}" in
+    --server | server)
+      _wptt_fb_print_header
+      _wptt_fb_run_doctor_export "" || _wptt_fb_exit 1
+      _wptt_fb_exit 0
+      ;;
+    --domain | -d)
+      if [[ -z "${2:-}" ]]; then
+        echoDo "Thiếu tên miền. Cách dùng: /usr/bin/wptt-feedback --domain tenmien.com"
+        _wptt_fb_exit 2
+      fi
+      _wptt_fb_print_header
+      _wptt_fb_run_doctor_export "$2" || _wptt_fb_exit 1
+      _wptt_fb_exit 0
+      ;;
+    --channels | channels | --info)
+      _wptt_fb_print_header
+      _wptt_fb_show_channels
+      _wptt_fb_exit 0
+      ;;
+    -h | --help)
+      huong_dan
+      exit 0
+      ;;
+  esac
+
+  _wptt_fb_print_header
+  _wptt_fb_print_preflight
+
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  center_text "${C_BOLD_WHITE:-}CHỌN PHƯƠNG THỨC BÁO LỖI / HỖ TRỢ${C_RESET:-}"
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "${C_GREEN:-}1)${C_RESET:-} Xuất báo cáo lỗi TOÀN MÁY CHỦ ẩn danh (wptt doctor --export --anon)" 2
+  left_text "${C_GREEN:-}2)${C_RESET:-} Xuất báo cáo lỗi cho 1 WEBSITE cụ thể (chọn tên miền)" 2
+  left_text "${C_CYAN:-}3)${C_RESET:-} Xem kênh báo lỗi GitHub, Group cộng đồng & Bảo mật (SECURITY.md)" 2
+  left_text "${C_YELLOW:-}0)${C_RESET:-} Quay về menu chính" 2
+  printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  left_text "${C_DIM}Phát triển & bảo trì bởi Gia Tuấn • Open-Source GPLv3 • wptangtoc.com${C_RESET:-}" 2
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+  local choice=""
+  while true; do
+    printf '%bNhập lựa chọn của bạn [0-3]: %b' "${C_CYAN:-}" "${C_RESET:-}"
+    if ! IFS= read -r choice; then
+      printf '\n'
+      _wptt_fb_exit 0
+    fi
+    case "$choice" in
+      1)
+        printf '\n'
+        if _wptt_fb_run_doctor_export ""; then
+          _wptt_fb_exit 0 "enter"
+        else
+          _wptt_fb_exit 1 "enter"
+        fi
+        ;;
+      2)
+        printf '\n'
+        if _wptt_fb_select_domain_and_export; then
+          _wptt_fb_exit 0 "enter"
+        else
+          _wptt_fb_exit 1 "enter"
+        fi
+        ;;
+      3)
+        printf '\n'
+        _wptt_fb_show_channels
+        _wptt_fb_exit 0 "enter"
+        ;;
+      0)
+        _wptt_fb_exit 0
+        ;;
+      *)
+        printf '%bLựa chọn không hợp lệ. Vui lòng nhập số từ 0 đến 3.%b\n' "${C_RED:-}" "${C_RESET:-}"
+        ;;
+    esac
+  done
+}
+
+main "$@"
