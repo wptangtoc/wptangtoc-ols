@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.2.2)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.2.3)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.2.2**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.2.3**.
 
 ---
 
@@ -635,16 +635,17 @@ Tính năng xóa transient trong WordPress là một công cụ hữu ích để
 
 Mặc định khi cài đặt WordPress, tất cả các bảng dữ liệu (Tables) trong Cơ sở dữ liệu sẽ bắt đầu bằng chữ `wp_` (Ví dụ: `wp_users`, `wp_posts`). Sự phổ biến này biến nó thành "miếng mồi ngon" cho các công cụ hack tự động (SQL Injection) chuyên dò tìm và khai thác lỗ hổng dựa trên cấu trúc chuẩn này.
 
-Tính năng này sẽ tự động thay đổi (Đổi tên) toàn bộ tiền tố `wp_` thành một chuỗi ngẫu nhiên (Ví dụ: `wp_abcd_`), biến cấu trúc Database của bạn trở nên độc nhất.
+Tính năng này sẽ tự động thay đổi (Đổi tên) toàn bộ tiền tố `wp_` thành một chuỗi ngẫu nhiên (Ví dụ: `a1b2c_`), biến cấu trúc Database của bạn trở nên độc nhất.
 
-🚀 CƠ CHẾ HOẠT ĐỘNG (FULL AUTOMATION):
-➜ Rename Tables: Quét và đổi tên toàn bộ hàng chục bảng dữ liệu trong MariaDB/MySQL sang tiền tố mới siêu tốc.
-➜ Cập nhật wp-config.php: Tự động sửa lại biến `$table_prefix` trong file cấu hình lõi của WordPress để hệ thống nhận diện bảng mới.
-➜ Vá Option & Meta Key: Đặc biệt quan trọng, tự động chạy truy vấn SQL để sửa lại các phân quyền trong bảng `usermeta` và `options` có chứa tiền tố cũ, giúp website không bị mất quyền Admin.
-➜ Xóa Object Cache: Tự động Flush toàn bộ Cache bộ nhớ (Valkey/Redis) để mọi thay đổi khớp nhau lập tức.
+🚀 CƠ CHẾ HOẠT ĐỘNG (ENTERPRISE ATOMIC + FULL ROLLBACK):
+➜ Single Atomic Rename: Đổi tên toàn bộ bảng trong MariaDB/MySQL bằng duy nhất 1 lệnh `RENAME TABLE` nguyên tử.
+➜ Transactional Meta Update: Cập nhật `options` và `usermeta` trong 1 Transaction duy nhất, kiểm tra 0 va chạm trước khi thực thi.
+➜ Atomic wp-config.php: Ghi file tạm cùng phân vùng, kiểm tra cú pháp `php -l`, bảo toàn owner/mode (kể cả Lockdown `400` + `chattr +i`) rồi tráo nguyên tử `mv -fT`.
+➜ Auto Rollback 100%: Nếu bất kỳ bước nào gặp sự cố hoặc tiến trình bị ngắt, hệ thống tự động hoàn tác toàn bộ bảng, dữ liệu meta và `wp-config.php` về nguyên trạng.
+➜ Xóa Cache toàn diện: Tự động xóa OPcache, Object Cache (Valkey/Redis) và Memcached.
 
 ⚠️ CẢNH BÁO QUAN TRỌNG (HÃY ĐỌC KỸ TRƯỚC KHI BẤM BẬT):
-- Tuyệt đối bắt buộc: BẠN PHẢI BACKUP DATABASE trước khi thực hiện. Dù xác suất lỗi là rất thấp, nhưng nếu Server bị sập nguồn đúng lúc đang đổi tên bảng, Database có thể bị hỏng cấu trúc.
+- Tuyệt đối bắt buộc: BẠN PHẢI BACKUP DATABASE trước khi thực hiện.
 - Giới hạn: Công cụ này KHÔNG hỗ trợ hệ thống WordPress mạng lưới (Multisite/MU). Nếu phát hiện file `wp-config.php` là Symlink, hệ thống sẽ từ chối chạy để bảo vệ máy chủ.
 ```
 

@@ -1,3 +1,20 @@
+## 🚀 Phiên bản 8.5.2.3
+
+## WPTangToc OLS v8.5.2.3
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến tính năng thay đổi tiền tố (prefix) WordPress:** Nâng cao độ ổn định trong quá trình xử lý và bổ sung phương án khôi phục dự phòng (rollback) khi gặp sự cố, giúp bảo vệ an toàn dữ liệu website.
+
+### 🐛 Sửa lỗi
+- **Khắc phục lỗi tương thích khi nâng cấp toàn bộ tính năng:** Xử lý lỗi xảy ra trên các website đang bật chế độ khóa bảo mật WordPress (Lockdown), đảm bảo quá trình nâng cấp diễn ra ổn định và liền mạch.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.2
 
 ## 🚀 Tính năng mới
