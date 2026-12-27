@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
 
 function huong_dan() {
@@ -16,73 +17,152 @@ EOF
 }
 
 wptt_load_main_conf 2>/dev/null
-if [[ -z "$ngon_ngu" ]]; then
+if [[ -z "${ngon_ngu:-}" ]]; then
   ngon_ngu='vi'
 fi
 
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
 tinh_nang_ten="Hạ cấp phiên bản Plugins"
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_BOLD_WHITE}Quản lý cập nhật WordPress ➜ $tinh_nang_ten${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 
-NAME=$1
-if [[ "$NAME" = "98" ]]; then
+MENU_ARG="${1:-}"
+NAME="${1:-}"
+if [[ "$NAME" == "98" ]]; then
   NAME=""
 fi
 
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+
+_wptt_calc_wpcli_mem() {
+  local mem_kb=0 k="" v=""
+  while IFS=': ' read -r k v _; do
+    if [[ "$k" == "MemTotal" ]]; then
+      mem_kb="$v"
+      break
+    fi
+  done </proc/meminfo 2>/dev/null
+  if [[ "$mem_kb" =~ ^[0-9]+$ ]] && ((mem_kb > 0 && mem_kb <= 786432)); then
+    printf '256M'
+  else
+    printf '512M'
+  fi
+}
+
+CURRENT_IS_LOCKED=0
+CURRENT_WPCLI_HOME=""
+
+_wptt_cleanup_state() {
+  if ((CURRENT_IS_LOCKED == 1)) && [[ -n "${NAME:-}" ]]; then
+    if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
+      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on >/dev/null 2>&1 || true
+    fi
+    CURRENT_IS_LOCKED=0
+  fi
+  if [[ -n "$CURRENT_WPCLI_HOME" && -d "$CURRENT_WPCLI_HOME" ]]; then
+    case "$CURRENT_WPCLI_HOME" in
+      /etc/wptt/tmp/wptt_wpcli_?*|/usr/local/lsws/?*.?*/.wptt_wpcli_?*|/tmp/wptt_wpcli_?*)
+        /bin/rm -rf -- "${CURRENT_WPCLI_HOME:?}" 2>/dev/null || true
+        ;;
+    esac
+    CURRENT_WPCLI_HOME=""
+  fi
+}
+
+_wptt_trap_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_cleanup_state
+  exit "$rc"
+}
+trap _wptt_trap_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+_wptt_exit() {
+  local code="${1:-0}"
+  local pause="${2:-}"
+  _wptt_cleanup_state
+  trap - EXIT INT TERM HUP
+  if [[ -n "$pause" ]]; then
+    wptt_quay_ve_menu "$MENU_ARG" "$code" "$pause"
+  else
+    wptt_quay_ve_menu "$MENU_ARG" "$code"
+  fi
+  exit "$code"
+}
+
 if [[ -z "$NAME" ]]; then
+  # shellcheck source=/dev/null
   . /etc/wptt/tenmien --wp-only
   lua_chon_NAME "$tinh_nang_ten"
 fi
 
-if [[ "$NAME" = "0" || -z "$NAME" ]]; then
-  wptt_quay_ve_menu "${1:-}" 1
+if [[ "$NAME" == "0" || -z "$NAME" ]]; then
+  _wptt_exit 1
+fi
+
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echoDo "Lỗi: Tên miền '$NAME' không hợp lệ."
+  _wptt_exit 1 "enter"
 fi
 
 pathcheck="/etc/wptt/vhost/.$NAME.conf"
 if [[ ! -f "$pathcheck" ]]; then
   clear
   echoDo "Lỗi: Tên miền '$NAME' không tồn tại trên hệ thống này."
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 
 path="/usr/local/lsws/$NAME/html"
 if [[ ! -f "$path/wp-load.php" ]]; then
   clear
   echoDo "Lỗi: Website $NAME chưa được cài đặt WordPress."
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 
+if [[ ! -f /usr/local/bin/wp || ! -x "$RUNUSER_BIN" ]]; then
+  echoDo "Lỗi: Thiếu WP-CLI hoặc runuser trên hệ thống."
+  _wptt_exit 1 "enter"
+fi
+
+unset User_name_vhost phien_ban_php_domain_thuc_thi lock_down
 wptt_load_vhost_conf "$pathcheck" 2>/dev/null
+# shellcheck source=/dev/null
 if ! . /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null; then
   wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME"
   _runloi "Không xác định được phiên bản PHP"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 
-wptt_check_mariadb "${1:-}"
-WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" /usr/local/bin/wp)
+php_bin="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi:-}/bin/php"
+if [[ -z "${User_name_vhost:-}" || ! -x "$php_bin" ]]; then
+  echoDo "Lỗi: Không tìm thấy user hoặc binary PHP (${php_bin}) cho website ${NAME}."
+  _wptt_exit 1 "enter"
+fi
 
-# ==============================================================================
-# HỆ THỐNG BẢO VỆ LOCKDOWN (TRAP)
-# ==============================================================================
-CURRENT_IS_LOCKED=0
-_wptt_restore_lockdown() {
-  if (( CURRENT_IS_LOCKED == 1 )) && [[ -n "${NAME:-}" ]]; then
-    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on >/dev/null 2>&1 || true
-    CURRENT_IS_LOCKED=0
-  fi
-}
-_wptt_trap_cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM
-  _wptt_restore_lockdown
-  exit "$rc"
-}
-trap _wptt_trap_cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+wptt_check_mariadb "$MENU_ARG"
+
+WP_MEM_LIMIT="$(_wptt_calc_wpcli_mem)"
+(umask 077 && /bin/mkdir -p -- /etc/wptt/tmp) 2>/dev/null || true
+if "$RUNUSER_BIN" -u "$User_name_vhost" -- test -x /etc/wptt/tmp 2>/dev/null; then
+  CURRENT_WPCLI_HOME="$(mktemp -d -p /etc/wptt/tmp wptt_wpcli_XXXXXX)" || _wptt_exit 1
+else
+  CURRENT_WPCLI_HOME="$(mktemp -d -p "/usr/local/lsws/${NAME}" .wptt_wpcli_XXXXXX)" || _wptt_exit 1
+fi
+/bin/mkdir -p "${CURRENT_WPCLI_HOME}/cache"
+/bin/chown -R -- "${User_name_vhost}:${User_name_vhost}" "$CURRENT_WPCLI_HOME" 2>/dev/null || true
+/bin/chmod 0700 -- "$CURRENT_WPCLI_HOME" "${CURRENT_WPCLI_HOME}/cache" 2>/dev/null || true
+
+WP_EXEC=(
+  nice -n 10
+  "$RUNUSER_BIN" -u "$User_name_vhost" --
+  env "HOME=${CURRENT_WPCLI_HOME}" "WP_CLI_CACHE_DIR=${CURRENT_WPCLI_HOME}/cache"
+  "$php_bin" -d "disable_functions=" -d "memory_limit=${WP_MEM_LIMIT}"
+  /usr/local/bin/wp
+)
 # ==============================================================================
 # 1. LẤY DANH SÁCH PLUGIN (Tối ưu hóa: Dùng WP-CLI thay vì gọi file PHP ngoài)
 # ==============================================================================
@@ -94,14 +174,14 @@ wp_status=$?
 
 if [[ $wp_status -ne 0 || ${#selects[@]} -eq 0 ]]; then
   echoDo "Lỗi: Không thể quét được danh sách plugin hoặc website chưa cài plugin nào."
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 
 echo -e "\n${C_YELLOW}Danh sách các plugin hiện có trên website $NAME:${C_RESET}"
-PS3="$(tput setab 0)-//- Chọn plugin bạn muốn hạ cấp [1-${#selects[@]}] [0=Thoát]:$(tput sgr0) "
+PS3="$(tput setab 0 2>/dev/null || true)-//- Chọn plugin bạn muốn hạ cấp [1-${#selects[@]}] [0=Thoát]:$(tput sgr0 2>/dev/null || true) "
 select opt in "${selects[@]}"; do
-  if [[ "$REPLY" == "0" || -z "$REPLY" ]]; then
-    wptt_quay_ve_menu "${1:-}" 0
+  if [[ "${REPLY:-}" == "0" || -z "${REPLY:-}" ]]; then
+    _wptt_exit 0
   elif [[ "$REPLY" =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 1 && 10#$REPLY <= ${#selects[@]} )); then
     plugin_downupgrade="$opt"
     break
@@ -131,15 +211,15 @@ mapfile -t version_selects < <(timeout 15 curl -s "https://api.wordpress.org/plu
 if [[ ${#version_selects[@]} -eq 0 ]]; then
   echoDo "Không thể tìm thấy danh sách phiên bản cũ cho plugin: $plugin_show_name"
   echo "Nguyên nhân có thể do đây là plugin trả phí hoặc API mạng bị lỗi."
-  wptt_quay_ve_menu "${1:-}" 1
+  _wptt_exit 1
 fi
 
 clear
 echo -e "\n${C_YELLOW}Chọn phiên bản của [$plugin_show_name] bạn muốn áp dụng:${C_RESET}"
-PS3="$(tput setab 0)-//- Nhập số thứ tự phiên bản [1-${#version_selects[@]}] [0=Thoát]:$(tput sgr0) "
+PS3="$(tput setab 0 2>/dev/null || true)-//- Nhập số thứ tự phiên bản [1-${#version_selects[@]}] [0=Thoát]:$(tput sgr0 2>/dev/null || true) "
 select opt in "${version_selects[@]}"; do
-  if [[ "$REPLY" == "0" || -z "$REPLY" ]]; then
-    wptt_quay_ve_menu "${1:-}" 0
+  if [[ "${REPLY:-}" == "0" || -z "${REPLY:-}" ]]; then
+    _wptt_exit 0
   elif [[ "$REPLY" =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 1 && 10#$REPLY <= ${#version_selects[@]} )); then
     plugin_version_phien_ban="$opt"
     break
@@ -152,20 +232,23 @@ done
 # 3. THỰC THI HẠ CẤP VÀ XỬ LÝ LỖI
 # ==============================================================================
 # Tạm tắt Lockdown an toàn (Đã có Trap bảo vệ ở trên)
-if [[ -n "$lock_down" ]]; then
+if [[ -n "${lock_down:-}" ]]; then
   CURRENT_IS_LOCKED=1
-  . /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off >/dev/null 2>&1
+  if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
+    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off >/dev/null 2>&1 || true
+  fi
 fi
 
-_runing "Tải và hạ cấp $plugin_show_name xuống phiên bản v$plugin_version_phien_ban"
+task_downgrade="Tải và hạ cấp $plugin_show_name xuống phiên bản v$plugin_version_phien_ban"
+_runing "$task_downgrade"
 exit_status_final=0
 
 # Thực thi lệnh tải plugin và BẮT LỖI
-if "${WP_EXEC[@]}" plugin install "$plugin_downupgrade" --version="${plugin_version_phien_ban}" --force --path="$path" >/dev/null 2>&1; then
-  _rundone "Tải và hạ cấp $plugin_show_name xuống phiên bản v$plugin_version_phien_ban"
+if timeout 150 "${WP_EXEC[@]}" plugin install "$plugin_downupgrade" --version="${plugin_version_phien_ban}" --force --path="$path" </dev/null >/dev/null 2>&1; then
+  _rundone "$task_downgrade"
   wptt_logs "INFO" "Hạ cấp plugin $plugin_downupgrade website $NAME xuống bản $plugin_version_phien_ban"
 else
-  _runloi "Tải và hạ cấp $plugin_show_name xuống phiên bản v$plugin_version_phien_ban"
+  _runloi "$task_downgrade"
   echo -e "${C_RED:-}Hạ cấp thất bại! Không thể tải hoặc ghi đè file plugin.${C_RESET:-}"
   wptt_logs "ERROR" "Lỗi hạ cấp plugin $plugin_downupgrade website $NAME"
   exit_status_final=1
@@ -175,7 +258,8 @@ fi
 # 4. HOÀN TRẢ TRẠNG THÁI (DỌN DẸP / PHÂN QUYỀN)
 # ==============================================================================
 if [[ "$exit_status_final" -eq 0 ]]; then
-  _runing "Dọn dẹp Cache và phân quyền"
+  task_clean="Dọn dẹp Cache và phân quyền"
+  _runing "$task_clean"
 
   (
     # shellcheck source=/dev/null
@@ -183,22 +267,29 @@ if [[ "$exit_status_final" -eq 0 ]]; then
     wptt_xoa_opcache "$NAME"
   ) >/dev/null 2>&1 || true
 
+  perm_err=0
   # Khôi phục phân quyền chuẩn
   if [[ "$CURRENT_IS_LOCKED" -eq 1 ]]; then
-    find "$path/wp-content/plugins" -type f -print0 | xargs -0 chmod 404
-    find "$path/wp-content/plugins" -type d -print0 | xargs -0 chmod 515
-    find "$path/wp-content/uploads" -type d -print0 | xargs -0 chmod 755
-    . /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on >/dev/null 2>&1
+    find "$path/wp-content/plugins" -type f -exec chmod 404 -- {} + 2>/dev/null || perm_err=1
+    find "$path/wp-content/plugins" -type d -exec chmod 515 -- {} + 2>/dev/null || perm_err=1
+    if [[ -d "$path/wp-content/uploads" ]]; then
+      find "$path/wp-content/uploads" -type d -exec chmod 755 -- {} + 2>/dev/null || true
+    fi
+    if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
+      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on >/dev/null 2>&1 || true
+    fi
     CURRENT_IS_LOCKED=0 # Reset biến Trap
   else
-    find "$path/wp-content/plugins" -type f -print0 | xargs -0 chmod 644
-    find "$path/wp-content/plugins" -type d -print0 | xargs -0 chmod 755
+    find "$path/wp-content/plugins" -type f -exec chmod 644 -- {} + 2>/dev/null || perm_err=1
+    find "$path/wp-content/plugins" -type d -exec chmod 755 -- {} + 2>/dev/null || perm_err=1
   fi
-  _rundone "Dọn dẹp Cache và phân quyền"
+
+  if ((perm_err == 0)); then
+    _rundone "$task_clean"
+  else
+    _runloi "$task_clean"
+    exit_status_final=1
+  fi
 fi
 
-_wptt_restore_lockdown
-trap - EXIT INT TERM
-wptt_quay_ve_menu "${1:-}" 0
-
-exit "$exit_status_final"
+_wptt_exit "$exit_status_final"

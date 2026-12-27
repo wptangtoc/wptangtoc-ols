@@ -73,12 +73,78 @@ CURRENT_IS_LOCKED=0
 CURRENT_HAD_PRE_MAINT=1
 CURRENT_WPCLI_HOME=""
 
-_wptt_release_site_resources() {
-  # 1. Khôi phục Lockdown ngay lập tức nếu tiến trình bị ngắt giữa chừng
-  if ((CURRENT_IS_LOCKED == 1)) && [[ -n "$CURRENT_DOMAIN" ]]; then
-    if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
-      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$CURRENT_DOMAIN" on >/dev/null 2>&1 || true
+_wptt_unlock_site_for_update() {
+  local site_dom="$1"
+  local site_path="/usr/local/lsws/${site_dom}/html"
+  local f="" target_dir=""
+  if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
+    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$site_dom" off >/dev/null 2>&1 || true
+  fi
+  [[ -d "$site_path" && ! -L "$site_path" ]] || return 0
+  /bin/chmod u+rwx -- "$site_path" 2>/dev/null || true
+  [[ -d "${site_path}/wp-content" && ! -L "${site_path}/wp-content" ]] && /bin/chmod u+rwx -- "${site_path}/wp-content" 2>/dev/null || true
+  [[ -d "${site_path}/wp-content/upgrade" && ! -L "${site_path}/wp-content/upgrade" ]] && /bin/chmod -R u+rwX -- "${site_path}/wp-content/upgrade" 2>/dev/null || true
+
+  shopt -s nullglob
+  for f in "${site_path}/index.php" "${site_path}/xmlrpc.php" "${site_path}"/wp-*.php; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    [[ "${f##*/}" == "wp-config.php" ]] && continue
+    /bin/chmod u+rw -- "$f" 2>/dev/null || true
+  done
+  shopt -u nullglob
+
+  for target_dir in \
+    "${site_path}/wp-admin" \
+    "${site_path}/wp-includes" \
+    "${site_path}/wp-content/plugins" \
+    "${site_path}/wp-content/themes" \
+    "${site_path}/wp-content/languages" \
+    "${site_path}/wp-content/upgrade" \
+    "${site_path}/wp-content/upgrade-temp-backup"; do
+    if [[ -d "$target_dir" && ! -L "$target_dir" ]]; then
+      /bin/chmod -R u+rwX -- "$target_dir" 2>/dev/null || true
     fi
+  done
+}
+
+_wptt_relock_site_after_update() {
+  local site_dom="$1"
+  local site_path="/usr/local/lsws/${site_dom}/html"
+  local f="" target_dir=""
+  if [[ -d "$site_path" && ! -L "$site_path" ]]; then
+    for target_dir in \
+      "${site_path}/wp-admin" \
+      "${site_path}/wp-includes" \
+      "${site_path}/wp-content/plugins" \
+      "${site_path}/wp-content/themes"; do
+      if [[ -d "$target_dir" && ! -L "$target_dir" ]]; then
+        find "$target_dir" -type f -exec /bin/chmod 404 -- {} + 2>/dev/null || true
+        find "$target_dir" -type d -exec /bin/chmod 515 -- {} + 2>/dev/null || true
+      fi
+    done
+    shopt -s nullglob
+    for f in "${site_path}/index.php" "${site_path}/xmlrpc.php" "${site_path}"/wp-*.php; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      if [[ "${f##*/}" == "wp-config.php" ]]; then
+        /bin/chmod 400 -- "$f" 2>/dev/null || true
+      else
+        /bin/chmod 404 -- "$f" 2>/dev/null || true
+      fi
+    done
+    shopt -u nullglob
+    [[ -d "${site_path}/wp-content" && ! -L "${site_path}/wp-content" ]] && /bin/chmod 515 -- "${site_path}/wp-content" 2>/dev/null || true
+    [[ -d "${site_path}/wp-content/uploads" && ! -L "${site_path}/wp-content/uploads" ]] && /bin/chmod 755 -- "${site_path}/wp-content/uploads" 2>/dev/null || true
+    /bin/chmod 515 -- "$site_path" 2>/dev/null || true
+  fi
+  if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
+    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$site_dom" on >/dev/null 2>&1 || true
+  fi
+}
+
+_wptt_release_site_resources() {
+  # 1. Khôi phục Lockdown (cả quyền 404/515/400 lẫn chattr +i) ngay lập tức nếu tiến trình bị ngắt giữa chừng
+  if ((CURRENT_IS_LOCKED == 1)) && [[ -n "$CURRENT_DOMAIN" ]]; then
+    _wptt_relock_site_after_update "$CURRENT_DOMAIN"
     CURRENT_IS_LOCKED=0
   fi
 
@@ -249,26 +315,32 @@ for NAME in "${wp_domains[@]}"; do
     /usr/local/bin/wp
   )
 
-  # Tạm tắt Lockdown nếu website đang bật khóa chattr +i
+  # Tạm tắt Lockdown (gỡ chattr +i và cấp quyền ghi tạm thời cho user vhost)
   if [[ -n "${lock_down:-}" ]]; then
     CURRENT_IS_LOCKED=1
-    if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
-      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off >/dev/null 2>&1 || true
-    fi
+    _wptt_unlock_site_for_update "$NAME"
   fi
 
   printf '>> [%s] Bắt đầu cập nhật %s (PHP %s, Mem %s)...\n' "$(date '+%F %T')" "$NAME" "$phien_ban_php_domain_thuc_thi" "$WP_MEM_LIMIT" >>"$LOG_FILE"
 
-  # 1. Plugins (không dùng --skip-plugins để hỗ trợ cả plugin thương mại)
-  if ! timeout 150 "${WP_EXEC[@]}" plugin update --all --path="$path" </dev/null >>"$LOG_FILE" 2>&1; then
-    error_flag=1
-    failed_steps+=("plugin")
+  # 1. Plugins (chỉ chạy update --all khi thực sự có bản cập nhật khả dụng; giữ nguyên hook cho plugin thương mại)
+  avail_plugins=""
+  avail_plugins="$(timeout 60 "${WP_EXEC[@]}" plugin list --update=available --field=name --quiet --path="$path" </dev/null 2>>"$LOG_FILE" || true)"
+  if [[ -n "$avail_plugins" ]]; then
+    if ! timeout 150 "${WP_EXEC[@]}" plugin update --all --path="$path" </dev/null >>"$LOG_FILE" 2>&1; then
+      error_flag=1
+      failed_steps+=("plugin")
+    fi
   fi
 
-  # 2. Themes (không dùng --skip-themes để hỗ trợ cả theme thương mại như Bricks/Flatsome)
-  if ! timeout 150 "${WP_EXEC[@]}" theme update --all --path="$path" </dev/null >>"$LOG_FILE" 2>&1; then
-    error_flag=1
-    failed_steps+=("theme")
+  # 2. Themes (chỉ chạy update --all khi có bản cập nhật khả dụng, tránh lỗi giả "version higher than expected")
+  avail_themes=""
+  avail_themes="$(timeout 60 "${WP_EXEC[@]}" theme list --update=available --field=name --quiet --path="$path" </dev/null 2>>"$LOG_FILE" || true)"
+  if [[ -n "$avail_themes" ]]; then
+    if ! timeout 150 "${WP_EXEC[@]}" theme update --all --path="$path" </dev/null >>"$LOG_FILE" 2>&1; then
+      error_flag=1
+      failed_steps+=("theme")
+    fi
   fi
 
   # 3. Ngôn ngữ

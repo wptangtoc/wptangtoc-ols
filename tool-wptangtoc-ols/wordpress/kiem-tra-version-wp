@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
 
 function huong_dan() {
@@ -19,60 +20,136 @@ function huong_dan() {
 EOF
 }
 
-wptt_load_main_conf
-if [[ -z "$ngon_ngu" ]]; then
+wptt_load_main_conf 2>/dev/null
+if [[ -z "${ngon_ngu:-}" ]]; then
   ngon_ngu='vi'
 fi
 
-. /etc/wptt/echo-color
+# shellcheck source=/dev/null
+. /etc/wptt/echo-color 2>/dev/null
+
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+CURRENT_WPCLI_HOME=""
+
+_wptt_cleanup_wpcli() {
+  if [[ -n "$CURRENT_WPCLI_HOME" && -d "$CURRENT_WPCLI_HOME" ]]; then
+    case "$CURRENT_WPCLI_HOME" in
+      /etc/wptt/tmp/wptt_wpcli_?*|/usr/local/lsws/?*.?*/.wptt_wpcli_?*|/tmp/wptt_wpcli_?*)
+        /bin/rm -rf -- "${CURRENT_WPCLI_HOME:?}" 2>/dev/null || true
+        ;;
+    esac
+    CURRENT_WPCLI_HOME=""
+  fi
+}
+
+_wptt_trap_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_cleanup_wpcli
+  exit "$rc"
+}
+trap _wptt_trap_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+_wptt_exit() {
+  local code="${1:-0}"
+  local pause="${2:-}"
+  _wptt_cleanup_wpcli
+  trap - EXIT INT TERM HUP
+  if [[ -n "$pause" ]]; then
+    wptt_quay_ve_menu "$check_menu_wptangtoc_active" "$code" "$pause"
+  else
+    wptt_quay_ve_menu "$check_menu_wptangtoc_active" "$code"
+  fi
+  exit "$code"
+}
 
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_BOLD_WHITE}Quản lý cập nhật WordPress ➜ Kiểm tra phiên bản WordPress${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 
-NAME=$1
-if [[ $NAME = "98" ]]; then
-	NAME=''
+check_menu_wptangtoc_active="${1:-}"
+NAME="${1:-}"
+if [[ "$NAME" == "98" ]]; then
+  NAME=""
 fi
 
 if [[ -z "$NAME" ]]; then
+  # shellcheck source=/dev/null
   . /etc/wptt/tenmien --wp-only
   lua_chon_NAME "Kiểm tra phiên bản WordPress"
 fi
 
-if [[ "$NAME" = "0" || -z "$NAME" ]]; then
-  wptt_quay_ve_menu "${1:-}" 0
+if [[ "$NAME" == "0" || -z "$NAME" ]]; then
+  _wptt_exit 0
+fi
+
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echoDo "Tên miền '${NAME}' không hợp lệ"
+  _wptt_exit 1 "enter"
 fi
 
 pathcheck="/etc/wptt/vhost/.$NAME.conf"
 if [[ ! -f "$pathcheck" ]]; then
   clear
   echoDo "Tên miền không tồn tại trên hệ thống này"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 
 pathcheckwp="/usr/local/lsws/$NAME/html/wp-load.php"
 if [[ ! -f "$pathcheckwp" ]]; then
   echo "He thong xac nhan ban chua kich hoat su dung WordPress"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
 
+if [[ ! -f /usr/local/bin/wp || ! -x "$RUNUSER_BIN" ]]; then
+  echoDo "Thiếu WP-CLI hoặc runuser trên hệ thống"
+  _wptt_exit 1 "enter"
+fi
+
+unset User_name_vhost phien_ban_php_domain_thuc_thi path version
+# shellcheck source=/dev/null
 if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
   wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
   _runloi "Không xác định được phiên bản PHP"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  _wptt_exit 1 "enter"
 fi
-unset path version
 path="/usr/local/lsws/$NAME/html"
-wptt_load_vhost_conf "$NAME"
+wptt_load_vhost_conf "$NAME" 2>/dev/null
 
-version=$(/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp core version --allow-root --path="$path")
+php_bin="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi:-}/bin/php"
+if [[ -z "${User_name_vhost:-}" || ! -x "$php_bin" ]]; then
+  echoDo "Không tìm thấy user hoặc binary PHP (${php_bin}) cho website ${NAME}"
+  _wptt_exit 1 "enter"
+fi
+
+(umask 077 && /bin/mkdir -p -- /etc/wptt/tmp) 2>/dev/null || true
+if "$RUNUSER_BIN" -u "$User_name_vhost" -- test -x /etc/wptt/tmp 2>/dev/null; then
+  CURRENT_WPCLI_HOME="$(mktemp -d -p /etc/wptt/tmp wptt_wpcli_XXXXXX)" || _wptt_exit 1
+else
+  CURRENT_WPCLI_HOME="$(mktemp -d -p "/usr/local/lsws/${NAME}" .wptt_wpcli_XXXXXX)" || _wptt_exit 1
+fi
+/bin/mkdir -p "${CURRENT_WPCLI_HOME}/cache"
+/bin/chown -R -- "${User_name_vhost}:${User_name_vhost}" "$CURRENT_WPCLI_HOME" 2>/dev/null || true
+/bin/chmod 0700 -- "$CURRENT_WPCLI_HOME" "${CURRENT_WPCLI_HOME}/cache" 2>/dev/null || true
+
+WP_EXEC=(
+  "$RUNUSER_BIN" -u "$User_name_vhost" --
+  env "HOME=${CURRENT_WPCLI_HOME}" "WP_CLI_CACHE_DIR=${CURRENT_WPCLI_HOME}/cache"
+  "$php_bin" -d "disable_functions="
+  /usr/local/bin/wp
+)
+
+version="$("${WP_EXEC[@]}" core version --path="$path" </dev/null)"
 echo "website $NAME Đang sử dụng Core WordPress phiên bản: $version               "
 echo "Phiên bản Plugins website $NAME:"
-/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp plugin list --fields=name,version,update_version --allow-root --path="$path"
+"${WP_EXEC[@]}" plugin list --fields=name,version,update_version --path="$path" </dev/null
 echo "Phiên bản Themes website $NAME:"
-/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp theme list --fields=name,version,update_version --allow-root --path="$path"
-check_menu_wptangtoc_active=$1
-if [[ $check_menu_wptangtoc_active = "98" ]]; then
-  wptt_quay_ve_menu "${1:-}" 0 "enter"
+"${WP_EXEC[@]}" theme list --fields=name,version,update_version --path="$path" </dev/null
+
+_wptt_cleanup_wpcli
+trap - EXIT INT TERM HUP
+if [[ "$check_menu_wptangtoc_active" == "98" ]]; then
+  wptt_quay_ve_menu "$check_menu_wptangtoc_active" 0 "enter"
 fi
