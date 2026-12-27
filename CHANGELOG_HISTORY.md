@@ -1,3 +1,23 @@
+## 🚀 Phiên bản 8.5.2.4
+
+## WPTangToc OLS v8.5.2.4
+
+### 🚀 Tính năng mới
+- **Trợ lý báo lỗi & hướng dẫn chẩn đoán nhanh (`wptt-feedback`):** Giúp quản trị viên thu thập báo cáo chẩn đoán an toàn bằng `wptt doctor` (chế độ chỉ đọc, tự động ẩn danh IP/tên miền, che mật khẩu/token và lưu tệp quyền `600`) cho toàn máy chủ hoặc từng website riêng lẻ; tích hợp kiểm tra nhanh Custom Hooks (`WPTT_NO_HOOKS=1`) và phân luồng đúng kênh hỗ trợ (GitHub Issues, cộng đồng, báo cáo lỗ hổng bảo mật riêng tư) để rút ngắn thời gian xử lý sự cố.
+
+### 🐛 Sửa lỗi
+- **Sửa lỗi kiểm tra phiên bản trong `wptt docter`:** Khắc phục sự cố khi công cụ chẩn đoán rà soát phiên bản WPTangToc OLS, đảm bảo kết quả kiểm tra sức khỏe máy chủ chính xác và đáng tin cậy hơn.
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến giao diện cập nhật WPTangToc OLS:** Tinh chỉnh phần hiển thị khi nâng cấp, giúp quản trị viên theo dõi thông tin và trạng thái cập nhật rõ ràng, trực quan hơn trên terminal.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.3
 
 ## WPTangToc OLS v8.5.2.3

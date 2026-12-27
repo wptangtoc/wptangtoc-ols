@@ -1,4 +1,4 @@
-# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.2.3)
+# 📚 Tài Liệu Tính Năng Chính Thức WPTangToc OLS (v8.5.2.4)
 
 - **Tác giả:** Hoàng Gia Tuấn ([@wptangtoc](https://wptangtoc.com/gia-tuan/))
 - **Trang chủ:** https://wptangtoc.com
@@ -9,7 +9,7 @@
 curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols
 ```
 
-> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.2.3**.
+> Tài liệu này được biên dịch tự động 100% từ các tính năng chính thức trong Menu của **WPTangToc OLS v8.5.2.4**.
 
 ---
 
@@ -5451,6 +5451,30 @@ Nói một cách đơn giản, đây là cách bạn đổi mật khẩu hoặc 
 Mục Đích Chính
 * Bảo mật: Cập nhật mật khẩu định kỳ, hoặc khi nghi ngờ thông tin đăng nhập cũ bị lộ.
 * Khi có thay đổi người dùng: Nếu người khác tiếp quản việc quản lý file.
+```
+
+---
+
+## Báo lỗi đến => (`wptt-feedback`)
+
+- **Danh mục:** Báo lỗi đến =>
+- **Vị trí menu:** Menu chính › 25. Báo lỗi đến =>  _(bấm lần lượt: 25)_
+- **Tệp nguồn:** `/etc/wptt/wptt-feedback`
+
+```text
+🩺 TÍNH NĂNG: TRỢ LÝ BÁO LỖI & CHẨN ĐOÁN NHANH (WPTT FEEDBACK)
+
+Công cụ giúp bạn thu thập báo cáo chẩn đoán chuẩn Enterprise bằng `wptt doctor`
+(chế độ Read-Only 100%, tự ẩn danh IP/domain và che mật khẩu/token) trước khi
+mở Issue trên GitHub hoặc gửi hỗ trợ cộng đồng.
+
+🚀 CHỨC NĂNG CHÍNH:
+➜ Sàng lọc nhanh: Hiển thị phiên bản hiện hành và nhắc kiểm tra Custom Hooks
+  (WPTT_NO_HOOKS=1) để tách biệt lỗi lõi với snippet tùy biến.
+➜ Xuất báo cáo toàn máy chủ: Chạy `wptt doctor --export --anon` (mode 600).
+➜ Xuất báo cáo riêng 1 website: Chọn nhanh domain và soi sâu từng tầng dịch vụ.
+➜ Phân luồng đúng kênh: GitHub Issues (lỗi code), Group WP Tăng Tốc (hỏi đáp),
+  SECURITY.md (lỗ hổng bảo mật riêng tư) theo chuẩn BUG_REPORT_GUIDE.md.
 ```
 
 ---
