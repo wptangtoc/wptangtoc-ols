@@ -302,3 +302,103 @@ EOF
   wptt_assert_output_contains "systemctl restart valkey"
   wptt_assert_output_contains "SUMMARY:0/1/0"
 }
+
+@test "Doctor 11. [Branding & Hook Immunity] wptt doctor giữ nguyên WPTANGTOC OLS & Gia Tuấn dù bật hook White-Label" {
+  local core_lib="$REPO_ROOT/tool-wptangtoc-ols/core-functions"
+  # lib/wptt-docter tuyệt đối không gọi wptt_get_app_title hay wptt_get_author_name
+  ! grep -qE 'wptt_get_app_title|wptt_get_author_name' "$WPTT_DOCTOR_LIB"
+
+  local hook_dir="$TEST_TMP/doc-wl-hooks"
+  local cache_dir="$TEST_TMP/doc-wl-cache"
+  mkdir -p -- "$hook_dir" "$cache_dir"
+  chmod 700 -- "$hook_dir" "$cache_dir"
+  cat >"$hook_dir/functions.sh" <<'EOF'
+doc_wl_title() { printf 'CUSTOM_AGENCY_PANEL\n'; }
+doc_wl_author() { printf 'CUSTOM_AGENCY_AUTHOR\n'; }
+add_filter "app_title" "doc_wl_title" 10
+add_filter "author_name" "doc_wl_author" 10
+EOF
+  chmod 600 -- "$hook_dir/functions.sh"
+
+  run env \
+    WPTT_HOOK_ALLOW_NONROOT=1 \
+    WPTT_HOOK_DIR="$hook_dir" \
+    WPTT_HOOK_CACHE_DIR="$cache_dir" \
+    bash "$WPTT_CLI" docter -d "client-shop.vn" --no-color
+  [[ "$status" -eq 1 || "$status" -eq 2 ]]
+  wptt_assert_output_contains "WPTANGTOC OLS DOCTOR"
+  wptt_assert_output_contains "Tác giả: Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"
+  wptt_assert_output_contains "https://wptangtoc.com/wptangtoc-ols-huong-dan/"
+  wptt_assert_output_contains "https://github.com/wptangtoc/wptangtoc-ols"
+  wptt_assert_output_contains "Phát triển & bảo trì bởi Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"
+  [[ "$output" != *"CUSTOM_AGENCY_PANEL"* ]]
+  [[ "$output" != *"CUSTOM_AGENCY_AUTHOR"* ]]
+
+  # Xác minh thêm hook White-Label vẫn hoạt động bình thường trên core-functions (không bị phá)
+  run env \
+    WPTT_HOOK_ALLOW_NONROOT=1 \
+    WPTT_HOOK_DIR="$hook_dir" \
+    WPTT_HOOK_CACHE_DIR="$cache_dir" \
+    bash -c '. "$1"; printf "%s|%s\n" "$(wptt_get_app_title "menu" "WPTANGTOC OLS")" "$(wptt_get_author_name "menu")"' _ "$core_lib"
+  wptt_assert_status 0
+  wptt_assert_output_contains "CUSTOM_AGENCY_PANEL|CUSTOM_AGENCY_AUTHOR"
+}
+
+@test "Doctor 12. [Export + Anon + Exit Code + Căn lề 80 cột] File export sạch ANSI, không ẩn danh nhầm wptangtoc.com/Gia Tuấn, giữ exit code FAIL và khung thẳng hàng" {
+  # 1. Chạy --export --anon với tên miền khách giả (không tồn tại -> chắc chắn có DOC_FAIL > 0 -> exit code = 1)
+  run bash "$WPTT_CLI" doctor -d "secret-client-brand.vn" --export --anon
+  wptt_assert_status 1
+  [[ "$output" != *"secret-client-brand.vn"* ]]
+  wptt_assert_output_contains "site-1.example"
+
+  local exported=""
+  exported="$(find "$TEST_TMP" -maxdepth 1 -name 'wptt-doctor-report-*.txt' | head -n 1)"
+  [[ -f "$exported" ]]
+  wptt_assert_file_mode "$exported" "600"
+
+  local content=""
+  content="$(cat "$exported")"
+  # Sạch 100% mã màu ANSI
+  [[ "$content" != *$'\033'* ]]
+  # Ẩn danh tên miền khách nhưng KHÔNG ẩn danh nhầm nhận diện chính chủ
+  [[ "$content" != *"secret-client-brand.vn"* ]]
+  [[ "$content" == *"site-1.example"* ]]
+  [[ "$content" == *"WPTANGTOC OLS DOCTOR"* ]]
+  [[ "$content" == *"https://wptangtoc.com/wptangtoc-ols-huong-dan/"* ]]
+  [[ "$content" == *"https://github.com/wptangtoc/wptangtoc-ols"* ]]
+  [[ "$content" == *"Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"* ]]
+
+  # 2. Kiểm chứng ngay cả khi target_domain là wptangtoc.com, các dòng nhận diện chính chủ trong footer/header vẫn nguyên vẹn
+  run bash -c '
+    export LC_ALL="C.UTF-8"
+    . "$1"
+    DOC_TMP_DIR="$2"
+    DOC_TMP_FILES=()
+    DOC_EXPORT=1; DOC_ANON=0; DOC_QUIET=0; DOC_JSON=0
+    DOC_C_CYAN="\033[1;36m"; DOC_C_WHITE="\033[1;37m"; DOC_C_DIM="\033[2m"; DOC_C_RESET="\033[0m"
+    DOC_RAW_FILE="$2/box_raw.txt"
+    : >"$DOC_RAW_FILE"
+    _wptt_doc_render_header "2026-12-27 22:00:00" >/dev/null
+    _wptt_doc_render_footer >/dev/null
+    _wptt_doc_sanitize_file "$DOC_RAW_FILE" "$2/box_clean.txt" 1 1 "wptangtoc.com"
+  ' _ "$WPTT_DOCTOR_LIB" "$TEST_TMP"
+  wptt_assert_status 0
+
+  # Kiểm chứng mọi dòng của header (4 dòng) và footer (6 dòng) đều đúng 80 cột và sạch ANSI
+  run python3 - "$TEST_TMP/box_clean.txt" <<'PY'
+import sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    text = f.read()
+assert '\x1b' not in text, "ANSI leak in sanitized doctor header/footer!"
+assert 'https://wptangtoc.com/wptangtoc-ols-huong-dan/' in text
+assert 'https://github.com/wptangtoc/wptangtoc-ols' in text
+assert 'Gia Tuấn • Open-Source GPLv3 • wptangtoc.com' in text
+lines = [ln for ln in text.splitlines() if ln.strip()]
+assert len(lines) == 10, f"Expected 10 box lines (4 header + 6 footer), got {len(lines)}"
+widths = [len(ln) for ln in lines]
+assert all(w == 80 for w in widths), f"Misaligned doctor box widths: {list(zip(widths, lines))}"
+print("DOCTOR_BOX_80_OK")
+PY
+  wptt_assert_status 0
+  wptt_assert_output_contains "DOCTOR_BOX_80_OK"
+}

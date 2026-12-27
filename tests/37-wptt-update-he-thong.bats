@@ -495,3 +495,143 @@ exit 0
   run grep -q '^lswsctrl reload$\|^lswsctrl restart$\|^reboot-server$' "$CALLS_LOG"
   [ "$status" -ne 0 ]
 }
+
+# ==============================================================================
+# 6. NHẬN DIỆN TÁC GIẢ MẪU A TRONG WPTT-UPDATE & WPTT-UPDATE2
+# ==============================================================================
+
+_extract_render_box_fn() {
+  local src_file="$1"
+  awk '
+    /^_wptt_render_update_complete_box\(\)/ { in_fn=1 }
+    in_fn { print }
+    in_fn && /^\}$/ { exit }
+  ' "$src_file"
+}
+
+@test "Update-Box 15. [Mẫu A & Dữ liệu động] wptt-update2 và wptt-update in đúng khung hoàn tất Mẫu A, bỏ v dư, hỗ trợ old ➜ new" {
+  local upd1="$REPO_ROOT/tool-wptangtoc-ols/wptt-update"
+  local upd2="$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
+  bash -n "$upd1"
+  bash -n "$upd2"
+
+  # Xác minh wptt-update lưu WPTT_UPDATE_OLD_VERSION và cả 2 file có header chuẩn GPLv3
+  grep -q 'WPTT_UPDATE_OLD_VERSION' "$upd1"
+  grep -q '# @license: GPLv3' "$upd1"
+  grep -q '# @license: GPLv3' "$upd2"
+
+  local fn_file="$TEST_TMP/render_box_fn.sh"
+  _extract_render_box_fn "$upd2" >"$fn_file"
+  [[ -s "$fn_file" ]]
+
+  # Kịch bản 1: Có old_ver khác new_ver (có tiền tố v dư) -> hiển thị old ➜ new
+  run bash -c '
+    export LC_ALL="C.UTF-8"
+    . "$1"
+    WPTT_UPDATE_OLD_VERSION="v8.5.2.1"
+    _wptt_render_update_complete_box "v8.5.2.2" "" "main"
+  ' _ "$fn_file"
+  wptt_assert_status 0
+  wptt_assert_output_contains "CẬP NHẬT WPTANGTOC OLS HOÀN TẤT (v8.5.2.2)"
+  wptt_assert_output_contains "8.5.2.1  ➜  8.5.2.2  (Nhánh: main)"
+  wptt_assert_output_contains "https://wptangtoc.com/wptangtoc-ols-huong-dan/"
+  wptt_assert_output_contains "https://github.com/wptangtoc/wptangtoc-ols"
+  wptt_assert_output_contains "Phát triển & bảo trì bởi Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"
+
+  # Kịch bản 2: old_ver == new_ver -> chỉ hiện new_ver (không có ➜)
+  run bash -c '
+    export LC_ALL="C.UTF-8"
+    . "$1"
+    WPTT_UPDATE_OLD_VERSION="8.5.2.2"
+    _wptt_render_update_complete_box "8.5.2.2" "" "beta"
+  ' _ "$fn_file"
+  wptt_assert_status 0
+  wptt_assert_output_contains "Phiên bản : 8.5.2.2  (Nhánh: beta)"
+  [[ "$output" != *"➜"* ]]
+}
+
+@test "Update-Box 16. [Miễn nhiễm Hook] Khung hoàn tất wptt-update2 giữ nguyên WPTANGTOC OLS & Gia Tuấn khi bật hook White-Label" {
+  local upd1="$REPO_ROOT/tool-wptangtoc-ols/wptt-update"
+  local upd2="$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
+  local core_lib="$REPO_ROOT/tool-wptangtoc-ols/core-functions"
+
+  # Tuyệt đối không gọi wptt_get_app_title hay wptt_get_author_name trong luồng update
+  ! grep -qE 'wptt_get_app_title|wptt_get_author_name' "$upd1"
+  ! grep -qE 'wptt_get_app_title|wptt_get_author_name' "$upd2"
+
+  local hook_dir="$TEST_TMP/wl-hooks"
+  local cache_dir="$TEST_TMP/wl-cache"
+  mkdir -p -- "$hook_dir" "$cache_dir"
+  chmod 700 -- "$hook_dir" "$cache_dir"
+  cat >"$hook_dir/functions.sh" <<'EOF'
+wl_title() { printf 'FAKE_PANEL_BRAND\n'; }
+wl_author() { printf 'FAKE_AUTHOR_NAME\n'; }
+add_filter "app_title" "wl_title" 10
+add_filter "author_name" "wl_author" 10
+EOF
+  chmod 600 -- "$hook_dir/functions.sh"
+
+  local fn_file="$TEST_TMP/render_box_fn.sh"
+  _extract_render_box_fn "$upd2" >"$fn_file"
+
+  run bash -c '
+    export LC_ALL="C.UTF-8"
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    . "$4"
+    # Kiểm chứng hook White-Label thực sự đang hoạt động ở nơi khác
+    [[ "$(wptt_get_app_title "menu" "WPTANGTOC OLS")" == "FAKE_PANEL_BRAND" ]] || exit 21
+    [[ "$(wptt_get_author_name "menu")" == "FAKE_AUTHOR_NAME" ]] || exit 22
+    # Nhưng khung cập nhật hoàn tất vẫn giữ nguyên danh tính gốc
+    _wptt_render_update_complete_box "8.5.2.2" "8.5.2.1" "main"
+  ' _ "$hook_dir" "$cache_dir" "$core_lib" "$fn_file"
+  wptt_assert_status 0
+  wptt_assert_output_contains "CẬP NHẬT WPTANGTOC OLS HOÀN TẤT (v8.5.2.2)"
+  wptt_assert_output_contains "Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"
+  [[ "$output" != *"FAKE_PANEL_BRAND"* ]]
+  [[ "$output" != *"FAKE_AUTHOR_NAME"* ]]
+}
+
+@test "Update-Box 17. [Căn lề Unicode 80 cột & Ẩn khi Quiet/Cron] Mọi dòng khung thẳng hàng cạnh phải và tắt khi chạy ngầm" {
+  local upd2="$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
+  local fn_file="$TEST_TMP/render_box_fn.sh"
+  _extract_render_box_fn "$upd2" >"$fn_file"
+
+  # 1. Kiểm chứng độ rộng hiển thị mọi dòng khung sau khi lọc ANSI đều bằng đúng 80 ký tự
+  run bash -c '
+    export LC_ALL="C.UTF-8"
+    unset NO_COLOR
+    export TERM="xterm-256color"
+    . "$1"
+    _wptt_render_update_complete_box "8.5.2.2" "8.5.2.1" "main"
+  ' _ "$fn_file"
+  wptt_assert_status 0
+
+  run python3 - "$output" <<'PY'
+import re, sys
+text = sys.argv[1]
+ansi_re = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+lines = [ansi_re.sub('', ln) for ln in text.splitlines() if ln.strip()]
+assert len(lines) == 9, f"Expected 9 box lines, got {len(lines)}: {lines}"
+widths = [len(ln) for ln in lines]
+assert all(w == 80 for w in widths), f"Misaligned widths: {list(zip(widths, lines))}"
+print("ALIGN_80_OK")
+PY
+  wptt_assert_status 0
+  wptt_assert_output_contains "ALIGN_80_OK"
+
+  # 2. Kiểm chứng chế độ im lặng / cron / auto-update KHÔNG in khung
+  local env_case=""
+  for env_case in "WPTT_AUTO_UPDATE=1" "WPTT_UPDATE_QUIET=1" "WPTT_QUIET=1" "WPTT_CALLER=wptt-auto-update" "WPTT_CALLER=cron"; do
+    run bash -c "
+      export LC_ALL='C.UTF-8'
+      export ${env_case}
+      . \"\$1\"
+      _wptt_render_update_complete_box '8.5.2.2' '8.5.2.1' 'main'
+    " _ "$fn_file"
+    wptt_assert_status 0
+    [[ -z "$output" ]]
+  done
+}
