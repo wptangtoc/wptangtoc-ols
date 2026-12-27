@@ -3361,3 +3361,70 @@ wptt_get_backup_excludes() {
     "wp-content/backups-dup-lite" \
     | WPTT_HOOK_DOMAIN="$domain" wptt_apply_lines "backup_exclude_patterns" --safe-relpath -- "$domain" "$fmt"
 }
+
+# Lấy thư mục gốc lưu trữ backup (filter: backup_root_dir — 4 lớp bảo vệ Zero-Trust)
+wptt_get_backup_root_dir() {
+  local context="${1:-backup}" default_dir="/usr/local/backup-website" candidate=""
+  wptt_apply_value candidate "backup_root_dir" "$default_dir" --strip-ansi --max 200 -- "$context"
+
+  if [[ "$candidate" == "$default_dir" ]]; then
+    printf '%s' "$default_dir"
+    return 0
+  fi
+
+  # Chuẩn hóa: cắt sạch dấu '/' thừa ở cuối (trừ '/')
+  while [[ "$candidate" != "/" && "$candidate" == */ ]]; do
+    candidate="${candidate%/}"
+  done
+
+  if [[ "$candidate" == "$default_dir" ]]; then
+    printf '%s' "$default_dir"
+    return 0
+  fi
+
+  local warn_reason="" parent_dir=""
+  # Lớp 1: Whitelist ký tự, tối thiểu 2 tầng thư mục, cấm '.' và '..'
+  if [[ ! "$candidate" =~ ^/[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$ || "/$candidate/" == *"/../"* || "/$candidate/" == *"/./"* ]]; then
+    warn_reason="đường dẫn không hợp lệ hoặc chưa đủ 2 tầng thư mục"
+  fi
+
+  # Lớp 2: Blacklist phân khu lõi Linux & WPTangToc OLS
+  if [[ -z "$warn_reason" ]]; then
+    case "$candidate" in
+      /etc|/etc/*|/usr/local/lsws|/usr/local/lsws/*|/var/lib/mysql|/var/lib/mysql/*|\
+      /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*|/bin|/bin/*|/sbin|/sbin/*|\
+      /lib|/lib/*|/lib64|/lib64/*|/run|/run/*|/root|/root/*|/wptangtoc-ols|/wptangtoc-ols/*|\
+      /tmp|/tmp/*|/var/tmp|/var/tmp/*)
+        warn_reason="nằm trong phân khu lõi hệ thống bị cấm"
+        ;;
+    esac
+  fi
+
+  # Lớp 3: Chống Symlink Attack
+  if [[ -z "$warn_reason" && -L "$candidate" ]]; then
+    warn_reason="là symlink (chặn Symlink Attack)"
+  fi
+
+  # Lớp 4: Chống typo / ổ đĩa ngoài chưa mount
+  if [[ -z "$warn_reason" ]]; then
+    parent_dir="${candidate%/*}"
+    if [[ ! -d "$parent_dir" ]]; then
+      warn_reason="thư mục cha '${parent_dir}' không tồn tại (ổ đĩa chưa mount hoặc sai đường dẫn)"
+    elif [[ -e "$candidate" && ! -d "$candidate" ]]; then
+      warn_reason="đích đã tồn tại nhưng không phải thư mục"
+    fi
+  fi
+
+  if [[ -n "$warn_reason" ]]; then
+    if declare -F _wptt_hooks_log >/dev/null 2>&1; then
+      _wptt_hooks_log "WARN" "Filter 'backup_root_dir' bị từ chối ('${candidate}': ${warn_reason}) -> dùng mặc định '${default_dir}'"
+    elif declare -F wptt_logs >/dev/null 2>&1; then
+      wptt_logs "WARN" "[hooks] Filter 'backup_root_dir' bị từ chối ('${candidate}': ${warn_reason}) -> dùng mặc định '${default_dir}'" 2>/dev/null || true
+    fi
+    printf '%s' "$default_dir"
+    return 0
+  fi
+
+  printf '%s' "$candidate"
+  return 0
+}

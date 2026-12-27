@@ -28,6 +28,9 @@ EOF
 }
 
 . /etc/wptt/core-functions
+BACKUP_ROOT="/usr/local/backup-website"
+declare -F wptt_get_backup_root_dir >/dev/null 2>&1 && BACKUP_ROOT="$(wptt_get_backup_root_dir "db")"
+[[ -d "$BACKUP_ROOT" ]] || /bin/mkdir -p -m 700 -- "$BACKUP_ROOT" 2>/dev/null || true
 wptt_load_main_conf
 if [[ -z "$ngon_ngu" ]]; then
   ngon_ngu='vi'
@@ -178,7 +181,7 @@ if [[ $NAME = 'Tất cả website' ]]; then
   fi
 
   START_TIMESTAMP_FILE=$(mktemp -p "/etc/wptt/tmp" wptt_ts_start_XXXXXX) #khởi tạo file temp để xác định bắt đầu thực thi all
-  before_optimize_full_all="$(get_backup_dir_size "/usr/local/backup-website")"
+  before_optimize_full_all="$(get_backup_dir_size "$BACKUP_ROOT")"
 
   if [[ -d /etc/wptt/vhost ]]; then
     echo "Sao lưu toàn bộ database"
@@ -229,7 +232,7 @@ if [[ $NAME = 'Tất cả website' ]]; then
 
       if [[ -d "$path" ]]; then
         if [[ $ggdriver2 != '1998' ]]; then
-          if [[ -d "/usr/local/backup-website/$domain" ]] && [[ $(find "/usr/local/backup-website/$domain" -type f -newer "$START_TIMESTAMP_FILE" ! -newer "$END_TIMESTAMP_FILE" -print -quit 2>/dev/null) ]]; then
+          if [[ -d "$BACKUP_ROOT/$domain" ]] && [[ $(find "$BACKUP_ROOT/$domain" -type f -newer "$START_TIMESTAMP_FILE" ! -newer "$END_TIMESTAMP_FILE" -print -quit 2>/dev/null) ]]; then
             left_text "Hoàn tất backup database website: $domain"
           fi
         else
@@ -241,7 +244,7 @@ if [[ $NAME = 'Tất cả website' ]]; then
     if [[ $ggdriver2 != '1998' ]]; then
       print_border_mid
       left_text "Dung lượng thư mục trước khi sao lưu  : $before_optimize_full_all"
-      left_text "Dung lượng thư mục sau khi sao lưu    : $(get_backup_dir_size "/usr/local/backup-website")"
+      left_text "Dung lượng thư mục sau khi sao lưu    : $(get_backup_dir_size "$BACKUP_ROOT")"
     fi
 
     # [UX ĐỈNH CAO] - TRUY VẤN O(1) VỚI QUOTA API BỎ QUA RPLONE SIZE CHẬM CHẠP
@@ -317,7 +320,7 @@ if [[ ! -f "$pathcheck" ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-backup_dir="/usr/local/backup-website/$NAME"
+backup_dir="$BACKUP_ROOT/$NAME"
 mkdir -p "$backup_dir"
 before_optimize="$(get_backup_dir_size "$backup_dir")"
 
@@ -428,7 +431,7 @@ elif [[ "$sql_gz" = '2' ]]; then
 else
   FILE_DB="$NAME$timedate.sql"
 fi
-DB_OUTPUT="/usr/local/backup-website/$NAME/$FILE_DB"
+DB_OUTPUT="$BACKUP_ROOT/$NAME/$FILE_DB"
 
 # 2. Thực thi lệnh Dump vào ống nước (Pipeline)
 if [[ "$sql_gz" = '1' ]]; then
@@ -461,6 +464,17 @@ else
 
   # Dọn dẹp file rác do dump lỗi sinh ra
   $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup rm -f "$DB_OUTPUT" 2>/dev/null
+
+  if [[ -e /proc/self/fd/200 ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&-
+  fi
+  /bin/rm -f -- "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null || true
+
+  if declare -F wptt_hook_action >/dev/null 2>&1; then
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "on_backup_fail" "$NAME" "db" "db_dump_failed" "exit=${db_backup_status:-1}" || true
+  fi
 
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
@@ -645,7 +659,7 @@ if [[ $checkdathietlap ]]; then
     echo "" # Tạo một dòng trống cho giao diện thoáng đãng
 
     # UPLOAD O(1)
-    wptt_upload_db_ux "/usr/local/backup-website/$NAME/$FILE_DB" "wptangtoc:$CLOUD_DIR/$NAME" "Database"
+    wptt_upload_db_ux "$BACKUP_ROOT/$NAME/$FILE_DB" "wptangtoc:$CLOUD_DIR/$NAME" "Database"
 
     # KIỂM TRA ĐÍCH DANH FILE O(1) THAY VÌ QUÉT LIST CHẬM CHẠP
     check_db=$(rclone lsf "wptangtoc:$CLOUD_DIR/$NAME/$FILE_DB" 2>/dev/null)
@@ -660,6 +674,7 @@ if [[ $checkdathietlap ]]; then
 
     else
       kiem_tra_xem_file_da_uploads=""
+      _wptt_cloud_upload_failed=1
       _runloi "File backup database uploads $drive_name"
     fi
 
@@ -693,7 +708,7 @@ if [[ $checkdathietlap ]]; then
     if [[ -n "$kiem_tra_xem_file_da_uploads" ]] && [[ "$clearfile" = "y" || "$ggdriver2" = "1998" ]]; then
       _runing "Xoá file backup database tại local"
 
-      $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup rm -f "/usr/local/backup-website/${NAME:?}/$FILE_DB"
+      $ep_luong_cpu_disk_thu_tu_yeu_tien_thap_dang_chay_auto_backup rm -f -- "${BACKUP_ROOT:?}/${NAME:?}/$FILE_DB"
       local_deleted=1
 
       _rundone "Xoá file backup database tại local"
@@ -758,14 +773,20 @@ if [[ -n "$FILE_TEMP_CLOUD_SIZE" && -f "$FILE_TEMP_CLOUD_SIZE" ]]; then
 fi
 
 # 1. Báo cho Kernel mở khóa đồng bộ và chờ xác nhận (Synchronous)
-flock -u 200
-# 2. Đóng File Descriptor
-exec 200>&-
-rm -f "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null
+if [[ -e /proc/self/fd/200 ]]; then
+  flock -u 200 2>/dev/null || true
+  exec 200>&-
+fi
+/bin/rm -f -- "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null || true
 
-if [[ "${db_backup_status:-1}" -eq 0 && -f "${DB_OUTPUT:-}" ]] && declare -F wptt_hook_action >/dev/null 2>&1; then
-  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
-    wptt_hook_action "after_backup" "$NAME" "" "${DB_OUTPUT:-}" || true
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  if ((${_wptt_cloud_upload_failed:-0} == 1)); then
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "on_backup_fail" "$NAME" "db" "cloud_upload_failed" "${drive_name:-rclone}" || true
+  elif [[ "${db_backup_status:-1}" -eq 0 ]] && { [[ -f "${DB_OUTPUT:-}" || "${local_deleted:-0}" -eq 1 ]]; }; then
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "after_backup" "$NAME" "" "${DB_OUTPUT:-}" || true
+  fi
 fi
 
 wptt_quay_ve_menu "${1:-}" 0
