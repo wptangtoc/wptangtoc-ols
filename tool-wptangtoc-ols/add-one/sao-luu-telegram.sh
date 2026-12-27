@@ -7,6 +7,8 @@ umask 077
 
 . /etc/wptt/echo-color 2>/dev/null
 . /etc/wptt/core-functions 2>/dev/null
+BACKUP_ROOT="/usr/local/backup-website"
+declare -F wptt_get_backup_root_dir >/dev/null 2>&1 && BACKUP_ROOT="$(wptt_get_backup_root_dir "telegram")"
 wptt_load_main_conf 2>/dev/null
 
 export box_inner_width=78
@@ -169,8 +171,8 @@ max_allowed_packet=1G
 default-character-set=utf8mb4
 EOF
 
-mkdir -p "/usr/local/backup-website/$domain"
-db_path="/usr/local/backup-website/$domain/${domain}${timedate}.sql.gz"
+mkdir -p "$BACKUP_ROOT/$domain"
+db_path="$BACKUP_ROOT/$domain/${domain}${timedate}.sql.gz"
 set -o pipefail
 mariadb-dump --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" | gzip >"$db_path"
 db_dump_rc=$?
@@ -187,7 +189,7 @@ if [[ $db_dump_rc -eq 0 && -s "$db_path" ]]; then
     split -b 19m -d -a 4 "$db_path" "${db_path}.part_"
 
     # Vá lỗi SC2010: Dùng Globbing thay cho ls | grep
-    for sql_part_path in "/usr/local/backup-website/$domain/${domain}${timedate}.sql.gz.part_"*; do
+    for sql_part_path in "$BACKUP_ROOT/$domain/${domain}${timedate}.sql.gz.part_"*; do
       [[ -f "$sql_part_path" ]] || continue
       sql_part=$(basename "$sql_part_path")
 
@@ -215,7 +217,7 @@ rm -f "${db_path:?}"
 
 # 2. SAO LƯU MÃ NGUỒN (SOURCE CODE)
 _runing "Nén Mã nguồn (Source Code)"
-zip_path="/usr/local/backup-website/$domain/${domain}${timedate}.zip"
+zip_path="$BACKUP_ROOT/$domain/${domain}${timedate}.zip"
 
 # Vá lỗi SC2035: Dùng ./* thay cho * để tránh xung đột với tùy chọn của lệnh zip
 cd "$path" && zip -r -q "$zip_path" -x "wp-content/ai1wm-backups/*" -x "wp-content/cache/*" -x "wp-content/updraft/*" -x "error_log" -x "wp-content/debug.log" -x "wp-content/uploads/backupbuddy_backups/*" -x "wp-content/backups-dup-*/*" -- .
@@ -230,7 +232,7 @@ if [[ -s "$zip_path" ]]; then
     split -b 19m -d -a 4 "$zip_path" "${zip_path}.part_"
 
     # Vá lỗi SC2010: Dùng Globbing thay cho ls | grep
-    for zip_part_path in "/usr/local/backup-website/$domain/${domain}${timedate}.zip.part_"*; do
+    for zip_part_path in "$BACKUP_ROOT/$domain/${domain}${timedate}.zip.part_"*; do
       [[ -f "$zip_part_path" ]] || continue
       zip_part=$(basename "$zip_part_path")
 

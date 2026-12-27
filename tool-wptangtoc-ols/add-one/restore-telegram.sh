@@ -19,6 +19,8 @@ EOF
 }
 
 . /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UI Xác nhận
+BACKUP_ROOT="/usr/local/backup-website"
+declare -F wptt_get_backup_root_dir >/dev/null 2>&1 && BACKUP_ROOT="$(wptt_get_backup_root_dir "telegram")"
 wptt_load_main_conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
 . /etc/wptt/echo-color 2>/dev/null
@@ -147,7 +149,7 @@ telegram_id="${telegram_tmp_id:-$telegram_id}"
 # ==============================================================================
 download_and_merge_telegram() {
   local target_file="$1"
-  local path_dl="/usr/local/backup-website/$NAME"
+  local path_dl="$BACKUP_ROOT/$NAME"
   mkdir -p "$path_dl"
   rm -f "${path_dl:?}/${target_file:?}"
 
@@ -230,7 +232,7 @@ if wptt_xac_nhan "Xác nhận để tải File này về máy chủ?" "${C_BOLD_
   if download_and_merge_telegram "$file1"; then
     taifile1_ok=true
   else
-    rm -f -- "/usr/local/backup-website/${NAME:?}/${file1:?}"
+    rm -f -- "${BACKUP_ROOT:?}/${NAME:?}/${file1:?}"
   fi
 fi
 
@@ -292,7 +294,7 @@ if [[ ${#selects[@]} -gt 0 && "$dongy_taifile1" == "y" ]]; then
         if download_and_merge_telegram "$file2"; then
           taifile2_ok=true
         else
-          rm -f -- "/usr/local/backup-website/${NAME:?}/${file2:?}"
+          rm -f -- "${BACKUP_ROOT:?}/${NAME:?}/${file2:?}"
         fi
       fi
     fi
@@ -309,7 +311,7 @@ echo -e "${C_GREEN}├───────────────────�
 has_error=false
 
 if [[ "$dongy_taifile1" == "y" ]]; then
-  if $taifile1_ok && [[ -f "/usr/local/backup-website/$NAME/$file1" ]]; then
+  if $taifile1_ok && [[ -f "$BACKUP_ROOT/$NAME/$file1" ]]; then
     left_text "▪ Đã lưu & ghép xong: ${C_GREEN}$file1${C_RESET}" 2
   else
     left_text "▪ Lỗi tải xuống     : ${C_RED}$file1${C_RESET}" 2
@@ -318,7 +320,7 @@ if [[ "$dongy_taifile1" == "y" ]]; then
 fi
 
 if [[ "$dongy_taifile2" == "y" && -n "$file2" ]]; then
-  if $taifile2_ok && [[ -f "/usr/local/backup-website/$NAME/$file2" ]]; then
+  if $taifile2_ok && [[ -f "$BACKUP_ROOT/$NAME/$file2" ]]; then
     left_text "▪ Đã lưu & ghép xong: ${C_GREEN}$file2${C_RESET}" 2
   else
     left_text "▪ Lỗi tải xuống     : ${C_RED}$file2${C_RESET}" 2
@@ -328,7 +330,7 @@ fi
 
 if ! $has_error && [[ "$dongy_taifile1" == "y" || "$dongy_taifile2" == "y" ]]; then
   echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  left_text "Khu vực lưu trữ: /usr/local/backup-website/$NAME/"
+  left_text "Khu vực lưu trữ: $BACKUP_ROOT/$NAME/"
   echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
   echo -e "${C_CYAN}Ghi chú:${C_RESET} File đã sẵn sàng. Bạn có thể sử dụng Menu Khôi phục ngay bây giờ."
   echo "Nếu bạn cần restore hãy vào menu sao lưu và khôi phục [5] => khôi phục website [2]"

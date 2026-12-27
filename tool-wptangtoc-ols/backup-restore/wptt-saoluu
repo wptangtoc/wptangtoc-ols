@@ -31,6 +31,9 @@ EOF
 
 # shellcheck source=/dev/null
 . /etc/wptt/core-functions
+BACKUP_ROOT="/usr/local/backup-website"
+declare -F wptt_get_backup_root_dir >/dev/null 2>&1 && BACKUP_ROOT="$(wptt_get_backup_root_dir "full")"
+[[ -d "$BACKUP_ROOT" ]] || /bin/mkdir -p -m 700 -- "$BACKUP_ROOT" 2>/dev/null || true
 wptt_load_main_conf || true
 if [[ -z "${ngon_ngu:-}" ]]; then
   ngon_ngu='vi'
@@ -148,10 +151,10 @@ _wptt_saoluu_release_resources() {
     _wptt_saoluu_kill_tree "$$"
     [[ -n "${DB_OUTPUT:-}" && -f "$DB_OUTPUT" ]] && /bin/rm -f -- "$DB_OUTPUT" 2>/dev/null || true
     [[ -n "${SRC_OUTPUT:-}" && -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT" 2>/dev/null || true
-    if [[ -n "${NAME:-}" && -n "${times:-}" && -d "/usr/local/backup-website/${NAME}" ]]; then
+    if [[ -n "${NAME:-}" && -n "${times:-}" && -d "$BACKUP_ROOT/${NAME}" ]]; then
       local _f=""
       shopt -s nullglob
-      for _f in "/usr/local/backup-website/${NAME}/${NAME}${times}".*; do
+      for _f in "$BACKUP_ROOT/${NAME}/${NAME}${times}".*; do
         /bin/rm -f -- "$_f" 2>/dev/null || true
       done
       shopt -u nullglob
@@ -320,7 +323,7 @@ if [[ "$NAME" = 'Tất cả website' ]]; then
 
   START_TIMESTAMP_FILE="$(mktemp -p /etc/wptt/tmp wptt_bk_start_XXXXXX)" #khởi tạo file temp để xác định bắt đầu thực thi all
 
-  before_optimize_full_all="$(get_backup_dir_size "/usr/local/backup-website")"
+  before_optimize_full_all="$(get_backup_dir_size "$BACKUP_ROOT")"
   shopt -s nullglob
   for filepath in /etc/wptt/vhost/.*.conf; do
     [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
@@ -362,7 +365,7 @@ if [[ "$NAME" = 'Tất cả website' ]]; then
 
       if [[ -d "$path" ]]; then
         if [[ $ggdriver2 != '1998' ]]; then #xac nhan da xoa tai local thì không phải check điều kiện file đã được khhởi tạo chưa
-          if [[ $(find "/usr/local/backup-website/$domain" -type f -newer "$START_TIMESTAMP_FILE" ! -newer "$END_TIMESTAMP_FILE" -ls) ]]; then
+          if [[ $(find "$BACKUP_ROOT/$domain" -type f -newer "$START_TIMESTAMP_FILE" ! -newer "$END_TIMESTAMP_FILE" -ls) ]]; then
             left_text "Hoàn tất backup website: $domain"
           fi
         else
@@ -374,7 +377,7 @@ if [[ "$NAME" = 'Tất cả website' ]]; then
     if [[ $ggdriver2 != '1998' ]]; then
       print_border_mid
       left_text "Dung lượng thư mục trước khi sao lưu  : $before_optimize_full_all"
-      left_text "Dung lượng thư mục sau khi sao lưu    : $(get_backup_dir_size "/usr/local/backup-website")"
+      left_text "Dung lượng thư mục sau khi sao lưu    : $(get_backup_dir_size "$BACKUP_ROOT")"
     fi
 
     if [[ $ggdriver = '1998' ]]; then #xac nhan có uploads drive
@@ -481,7 +484,7 @@ if [[ "${2:-}" = '12345' ]] || [[ "${2:-}" = '1998' ]]; then
 fi
 
 wptt_logs "INFO" "Sao lưu website $NAME"
-pathcheck="/usr/local/backup-website/$NAME"
+pathcheck="$BACKUP_ROOT/$NAME"
 if ! /bin/mkdir -p -- "$pathcheck" 2>/dev/null; then
   _runloi "Sao lưu website $NAME"
   echoDo "Không thể tạo thư mục lưu trữ backup: $pathcheck"
@@ -519,13 +522,13 @@ fi
 #check disk điều kiện xem có đủ năng sao lưu không
 if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
   # shellcheck source=/dev/null
-  . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "/usr/local/backup-website/$NAME/$NAME$times.tar.zst"
+  . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "$BACKUP_ROOT/$NAME/$NAME$times.tar.zst"
 elif [[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]]; then
   # shellcheck source=/dev/null
-  . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "/usr/local/backup-website/$NAME/$NAME$times.tar.gz"
+  . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "$BACKUP_ROOT/$NAME/$NAME$times.tar.gz"
 else
   # shellcheck source=/dev/null
-  . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "/usr/local/backup-website/$NAME/$NAME$times.zip"
+  . /etc/wptt/backup-restore/wptt-check-disk-dieu-kien-backup "/usr/local/lsws/$NAME/html" "$BACKUP_ROOT/$NAME/$NAME$times.zip"
 fi
 
 if [[ "${dieu_kien_disk:-0}" = '0' ]]; then #không đủ điều kiện để sao lưu
@@ -533,6 +536,10 @@ if [[ "${dieu_kien_disk:-0}" = '0' ]]; then #không đủ điều kiện để s
   echo "Không đủ disk để thực thi backup"
   wptt_logs "ERROR" "Sao lưu website $NAME thất bại: không đủ dung lượng đĩa/inodes tại $pathcheck"
   _wptt_saoluu_release_resources
+  if declare -F wptt_hook_action >/dev/null 2>&1; then
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "on_backup_fail" "$NAME" "full" "disk_full" "${pathcheck:-}" || true
+  fi
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
@@ -558,6 +565,10 @@ if ! TEMP_CNF="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf 2>/de
   _runloi "Sao lưu database website $NAME"
   wptt_logs "ERROR" "Sao lưu website $NAME thất bại: không thể tạo file tạm cấu hình DB trong /etc/wptt/tmp"
   _wptt_saoluu_release_resources
+  if declare -F wptt_hook_action >/dev/null 2>&1; then
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "on_backup_fail" "$NAME" "full" "temp_file_failed" "/etc/wptt/tmp" || true
+  fi
   wptt_quay_ve_menu "${1:-}" 1
 fi
 /bin/chmod 600 -- "$TEMP_CNF" 2>/dev/null || true # Chỉ root mới đọc được
@@ -610,7 +621,7 @@ elif [[ "${sql_gz:-}" = '2' ]]; then
 else
   FILE_DB="$NAME$times.sql"
 fi
-DB_OUTPUT="/usr/local/backup-website/$NAME/$FILE_DB"
+DB_OUTPUT="$BACKUP_ROOT/$NAME/$FILE_DB"
 
 # 2. Thực thi lệnh Dump qua đường ống (Pipeline)
 (
@@ -699,7 +710,7 @@ fi
 
 if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
   FILE_SRC="$NAME$times.tar.zst"
-  SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
+  SRC_OUTPUT="$BACKUP_ROOT/$NAME/$FILE_SRC"
   [[ -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT"
 
   (
@@ -719,7 +730,7 @@ if [[ "${dinh_dang_nen_ma_nguon:-}" = '1' ]]; then #nén mã nguồn zstd
 
 elif [[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]]; then #nén mã nguồn gzip
   FILE_SRC="$NAME$times.tar.gz"
-  SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
+  SRC_OUTPUT="$BACKUP_ROOT/$NAME/$FILE_SRC"
   [[ -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT"
 
   (
@@ -739,7 +750,7 @@ elif [[ "${dinh_dang_nen_ma_nguon:-}" = '2' ]]; then #nén mã nguồn gzip
 
 else #nén mã nguồn zip
   FILE_SRC="$NAME$times.zip"
-  SRC_OUTPUT="/usr/local/backup-website/$NAME/$FILE_SRC"
+  SRC_OUTPUT="$BACKUP_ROOT/$NAME/$FILE_SRC"
   [[ -f "$SRC_OUTPUT" ]] && /bin/rm -f -- "$SRC_OUTPUT"
 
   (
@@ -945,8 +956,8 @@ if [[ "$checkdathietlap" == "1" ]]; then
         return 0
       }
 
-      wptt_upload_ux "/usr/local/backup-website/$NAME/$FILE_SRC" "wptangtoc:$CLOUD_DIR/$NAME" "Mã Nguồn"
-      wptt_upload_ux "/usr/local/backup-website/$NAME/$FILE_DB" "wptangtoc:$CLOUD_DIR/$NAME" "Database"
+      wptt_upload_ux "$BACKUP_ROOT/$NAME/$FILE_SRC" "wptangtoc:$CLOUD_DIR/$NAME" "Mã Nguồn"
+      wptt_upload_ux "$BACKUP_ROOT/$NAME/$FILE_DB" "wptangtoc:$CLOUD_DIR/$NAME" "Database"
 
       # KIỂM TRA ĐÍCH DANH CẢ 2 FILE O(1) TRƯỚC KHI XÁC NHẬN UPLOAD THÀNH CÔNG
       check_src=$(rclone lsf "wptangtoc:$CLOUD_DIR/$NAME/$FILE_SRC" 2>/dev/null)
@@ -962,6 +973,7 @@ if [[ "$checkdathietlap" == "1" ]]; then
 
       else
         kiem_tra_xem_file_da_uploads=""
+        _wptt_cloud_upload_failed=1
         _runloi "File backup uploads $drive_name"
       fi
 
@@ -998,7 +1010,7 @@ if [[ "$checkdathietlap" == "1" ]]; then
       if [[ -n "${kiem_tra_xem_file_da_uploads:-}" ]] && [[ "${clearfile:-}" = "y" || "${ggdriver2:-}" = "1998" ]]; then
         _runing "Xoá file backup tại local"
         # TINH GỌN XÓA LOCAL XUỐNG 1 DÒNG DỄ NHÌN
-        ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} /bin/rm -f -- "/usr/local/backup-website/${NAME:?}/${FILE_SRC:?}" "/usr/local/backup-website/${NAME:?}/${FILE_DB:?}"
+        ${LOW_PRIO_PREFIX[@]+"${LOW_PRIO_PREFIX[@]}"} /bin/rm -f -- "${BACKUP_ROOT:?}/${NAME:?}/${FILE_SRC:?}" "${BACKUP_ROOT:?}/${NAME:?}/${FILE_DB:?}"
         _rundone "Xoá file backup tại local"
       fi
 
@@ -1016,9 +1028,9 @@ if [[ "$tuanxacnhandb" = "1" && "$tuanxacnhan" = "1" ]]; then
   center_text "Sao lưu website $NAME thành công"
   if ! [[ "${clearfile:-}" = "y" || "${ggdriver2:-}" = "1998" ]]; then
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-    left_text "Thư mục backup  : /usr/local/backup-website/$NAME"
+    left_text "Thư mục backup  : $BACKUP_ROOT/$NAME"
     left_text "Thư mục website : /usr/local/lsws/$NAME/html"
-    left_text "Disk : $(df -BG | awk '$NF=="/"{printf "%d/%dGB (%s)\n", $3,$2,$5}')                        "
+    left_text "Disk : $({ df -BG -- "$BACKUP_ROOT" 2>/dev/null || df -BG / 2>/dev/null; } | awk 'NR==2{printf "%d/%dGB (%s)\n", $3,$2,$5}')                        "
     echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
 
     echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -1039,7 +1051,7 @@ else
   echo -e "${RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
 fi
 
-disk="$(df -BG | awk '$NF=="/"{printf "%d/%d\n", $3,$2,$5}')"
+disk="$({ df -BG -- "$BACKUP_ROOT" 2>/dev/null || df -BG / 2>/dev/null; } | awk 'NR==2{printf "%d/%d\n", $3,$2,$5}')"
 disk_dang_dung="${disk%%/*}"
 disk_tong="${disk#*/}"
 disk_tong="${disk_tong%% *}"
@@ -1054,7 +1066,7 @@ if [[ "$disk_kha_dung" =~ ^-?[0-9]+$ ]]; then
     RED='\033[0;33m'
     echo -e "${RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
     left_text "Cảnh báo FULLDISK khi disk ổ cứng còn dưới: 2GB"
-    left_text "Disk: $(df -BG | awk '$NF=="/"{printf "%d/%dGB (%s)\n", $3,$2,$5}')"
+    left_text "Disk: $({ df -BG -- "$BACKUP_ROOT" 2>/dev/null || df -BG / 2>/dev/null; } | awk 'NR==2{printf "%d/%dGB (%s)\n", $3,$2,$5}')"
     left_text "Để kiểm tra dung lượng ổ cứng đang được sử dụng như thế nào - gõ lệnh: wptt disk"
     echo -e "${RED}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
   fi
@@ -1110,9 +1122,25 @@ fi
 
 _wptt_saoluu_release_resources
 
-if ((final_exit_code == 0)) && declare -F wptt_hook_action >/dev/null 2>&1; then
-  WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
-    wptt_hook_action "after_backup" "$NAME" "${SRC_OUTPUT:-}" "${DB_OUTPUT:-}" || true
+if declare -F wptt_hook_action >/dev/null 2>&1; then
+  if ((final_exit_code != 0)); then
+    _fail_reason="db_and_source_failed"
+    if [[ "${tuanxacnhandb:-0}" != "1" && "${tuanxacnhan:-0}" != "1" ]]; then
+      _fail_reason="db_and_source_failed"
+    elif [[ "${tuanxacnhandb:-0}" != "1" ]]; then
+      _fail_reason="db_dump_failed"
+    elif [[ "${tuanxacnhan:-0}" != "1" ]]; then
+      _fail_reason="source_archive_failed"
+    fi
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "on_backup_fail" "$NAME" "full" "$_fail_reason" "${pathcheck:-}" || true
+  elif ((${_wptt_cloud_upload_failed:-0} == 1)); then
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "on_backup_fail" "$NAME" "full" "cloud_upload_failed" "${drive_name:-rclone}" || true
+  else
+    WPTT_HOOK_DOMAIN="$NAME" WPTT_HOOK_USER="${User_name_vhost:-}" WPTT_HOOK_DOCROOT="/usr/local/lsws/$NAME/html" \
+      wptt_hook_action "after_backup" "$NAME" "${SRC_OUTPUT:-}" "${DB_OUTPUT:-}" || true
+  fi
 fi
 
 wptt_quay_ve_menu "${1:-}" "$final_exit_code"
