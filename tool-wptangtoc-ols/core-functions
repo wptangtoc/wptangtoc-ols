@@ -3428,3 +3428,76 @@ wptt_get_backup_root_dir() {
   printf '%s' "$candidate"
   return 0
 }
+
+# Lấy chuẩn Collation khi tạo Database & cấu hình wp-config.php (filter: db_collation)
+wptt_get_db_collation() {
+  local domain="${1:-}" context="${2:-website}" out_collate=""
+  WPTT_HOOK_DOMAIN="$domain" wptt_apply_value out_collate "db_collation" "utf8mb4_unicode_ci" \
+    --max 64 --regex '^utf8mb4_[a-zA-Z0-9_]+$' -- "$domain" "$context"
+  printf '%s' "$out_collate"
+}
+
+# Cho phép hook tùy biến tên Database & User Database (filter KEY=VAL: db_credentials_naming)
+# Hỗ trợ partial override (chỉ đổi DB_NAME hoặc chỉ đổi DB_USER), kiểm tra chặt chống SQL Injection & tên hệ thống
+wptt_apply_db_credentials_naming() {
+  local __wptt_dn_dom="${1:-}" __wptt_dn_ctx="${2:-website}" __wptt_dn_db_var="${3:-}" __wptt_dn_user_var="${4:-}"
+  [[ "$__wptt_dn_db_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+  if [[ -n "$__wptt_dn_user_var" && ! "$__wptt_dn_user_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    return 1
+  fi
+
+  local __wptt_dn_def_db="${!__wptt_dn_db_var:-}" __wptt_dn_def_user=""
+  [[ -n "$__wptt_dn_user_var" ]] && __wptt_dn_def_user="${!__wptt_dn_user_var:-}"
+
+  local __wptt_dn_db="$__wptt_dn_def_db" __wptt_dn_usr="$__wptt_dn_def_user"
+  if [[ -n "$__wptt_dn_user_var" ]]; then
+    WPTT_HOOK_DOMAIN="$__wptt_dn_dom" wptt_apply_kv "db_credentials_naming" \
+      "DB_NAME:__wptt_dn_db DB_USER:__wptt_dn_usr" -- "$__wptt_dn_dom" "$__wptt_dn_ctx"
+  else
+    WPTT_HOOK_DOMAIN="$__wptt_dn_dom" wptt_apply_kv "db_credentials_naming" \
+      "DB_NAME:__wptt_dn_db" -- "$__wptt_dn_dom" "$__wptt_dn_ctx"
+  fi
+
+  local __wptt_dn_bad_db=0 __wptt_dn_bad_user=0
+  if [[ "$__wptt_dn_db" != "$__wptt_dn_def_db" ]]; then
+    if [[ ! "$__wptt_dn_db" =~ ^[a-zA-Z0-9_]{1,60}$ ]]; then
+      __wptt_dn_bad_db=1
+    else
+      case "${__wptt_dn_db,,}" in
+        mysql|information_schema|performance_schema|sys|test) __wptt_dn_bad_db=1 ;;
+      esac
+    fi
+    if ((__wptt_dn_bad_db == 1)); then
+      if declare -F _wptt_hooks_log >/dev/null 2>&1; then
+        _wptt_hooks_log "WARN" "Filter 'db_credentials_naming' trả DB_NAME không hợp lệ ('${__wptt_dn_db}') -> giữ mặc định '${__wptt_dn_def_db}'"
+      elif declare -F wptt_logs >/dev/null 2>&1; then
+        wptt_logs "WARN" "[hooks] Filter 'db_credentials_naming' trả DB_NAME không hợp lệ ('${__wptt_dn_db}') -> giữ mặc định '${__wptt_dn_def_db}'" 2>/dev/null || true
+      fi
+      __wptt_dn_db="$__wptt_dn_def_db"
+    fi
+  fi
+
+  if [[ -n "$__wptt_dn_user_var" && "$__wptt_dn_usr" != "$__wptt_dn_def_user" ]]; then
+    if [[ ! "$__wptt_dn_usr" =~ ^[a-zA-Z0-9_]{1,60}$ ]]; then
+      __wptt_dn_bad_user=1
+    else
+      case "${__wptt_dn_usr,,}" in
+        root|mysql|mariadb|mariadb_sys|debian_sys_maint|admin) __wptt_dn_bad_user=1 ;;
+      esac
+    fi
+    if ((__wptt_dn_bad_user == 1)); then
+      if declare -F _wptt_hooks_log >/dev/null 2>&1; then
+        _wptt_hooks_log "WARN" "Filter 'db_credentials_naming' trả DB_USER không hợp lệ ('${__wptt_dn_usr}') -> giữ mặc định '${__wptt_dn_def_user}'"
+      elif declare -F wptt_logs >/dev/null 2>&1; then
+        wptt_logs "WARN" "[hooks] Filter 'db_credentials_naming' trả DB_USER không hợp lệ ('${__wptt_dn_usr}') -> giữ mặc định '${__wptt_dn_def_user}'" 2>/dev/null || true
+      fi
+      __wptt_dn_usr="$__wptt_dn_def_user"
+    fi
+  fi
+
+  printf -v "$__wptt_dn_db_var" '%s' "$__wptt_dn_db"
+  if [[ -n "$__wptt_dn_user_var" ]]; then
+    printf -v "$__wptt_dn_user_var" '%s' "$__wptt_dn_usr"
+  fi
+  return 0
+}

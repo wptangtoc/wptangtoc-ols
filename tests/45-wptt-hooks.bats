@@ -1426,14 +1426,14 @@ EOF
   [[ "$(wc -l <"$hook_log" | tr -d ' ')" == "2" ]]
 }
 
-@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 48 hook và lọc theo từ khóa ngay cả khi chưa init" {
+@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 51 hook và lọc theo từ khóa ngay cả khi chưa init" {
   local missing_dir="$TEST_TMP/non-existent-hook-dir"
 
-  # Toàn bộ 48 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
+  # Toàn bộ 51 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog
   wptt_assert_status 0
-  wptt_assert_output_contains "DANH MỤC 48 HOOK & FILTER CHÍNH THỨC"
+  wptt_assert_output_contains "DANH MỤC 51 HOOK & FILTER CHÍNH THỨC"
   wptt_assert_output_contains "htaccess_default_content"
   wptt_assert_output_contains "lscache_import_data"
   wptt_assert_output_contains "on_resource_alert"
@@ -1454,10 +1454,13 @@ EOF
   wptt_assert_output_contains "on_backup_fail"
   wptt_assert_output_contains "wp_install_defaults"
   wptt_assert_output_contains "backup_root_dir"
+  wptt_assert_output_contains "db_credentials_naming"
+  wptt_assert_output_contains "db_collation"
+  wptt_assert_output_contains "before_auto_delete_backup"
 
   local hook_count=""
   hook_count="$(grep -cE '^[[:space:]]+-[[:space:]]+[a-z0-9_]+[[:space:]]+\(' <<<"$output")"
-  [[ "$hook_count" == "48" ]]
+  [[ "$hook_count" == "51" ]]
 
   # Lọc nhanh backup_root_dir
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
@@ -2204,4 +2207,139 @@ EOF
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks check --fix
   wptt_assert_status 1
   [[ "$(sha256sum "$ext_target" | awk '{print $1}')" == "$ext_sha" ]]
+}
+
+@test "Hooks 33. [DB Naming, Collation, ISO Incremental Restore & Auto-Delete Veto 42] Kiểm chứng đủ 4 bản vá lõi" {
+  # 1. Filter db_credentials_naming: đổi tên chuẩn db__<dom>__<rand> / dba__... và chặn SQLi / tên hệ thống
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+custom_db_naming() {
+  local dom="${1//./_}"
+  printf 'DB_NAME=db__%s__a1b2\nDB_USER=dba__%s__a1b2\n' "$dom" "$dom"
+}
+add_filter "db_credentials_naming" "custom_db_naming" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    db="old_db" usr="old_usr"
+    wptt_apply_db_credentials_naming "shop.vn" "website" db usr
+    printf "DB=%s|USR=%s\n" "$db" "$usr"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "DB=db__shop_vn__a1b2|USR=dba__shop_vn__a1b2"
+
+  # Chặn SQLi & tên hệ thống (mysql / root) -> tự fallback về mặc định
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+evil_db_naming() {
+  printf 'DB_NAME=mysql\nDB_USER=root\n'
+}
+add_filter "db_credentials_naming" "evil_db_naming" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    db="safe_def_db" usr="safe_def_usr"
+    wptt_apply_db_credentials_naming "shop.vn" "website" db usr 2>/dev/null
+    printf "DB=%s|USR=%s\n" "$db" "$usr"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "DB=safe_def_db|USR=safe_def_usr"
+
+  # 2. Filter db_collation: đổi sang utf8mb4_unicode_520_ci & chặn giá trị bẩn
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+custom_collate() { printf 'utf8mb4_unicode_520_ci\n'; }
+add_filter "db_collation" "custom_collate" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_get_db_collation "shop.vn" "wordpress"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$output" == "utf8mb4_unicode_520_ci" ]]
+
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+bad_collate() { printf 'latin1_swedish_ci; DROP TABLE x\n'; }
+add_filter "db_collation" "bad_collate" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    wptt_get_db_collation "shop.vn" "wordpress" 2>/dev/null
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  [[ "$output" == "utf8mb4_unicode_ci" ]]
+
+  # Xác minh static coverage cho db_credentials_naming & db_collation
+  grep -qF 'wptt_apply_db_credentials_naming' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-themwebsite"
+  grep -qF 'wptt_get_db_collation' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-themwebsite"
+  grep -qF 'wptt_apply_db_credentials_naming' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-subfolder-website"
+  grep -qF 'wptt_get_db_collation' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-subfolder-website"
+  grep -qF 'wptt_get_db_collation' "$REPO_ROOT/tool-wptangtoc-ols/wptt-install-wordpress2"
+
+  # 3. ISO 8601 Incremental Restore parser: không còn awk -F'_' & trích đúng MM_YYYY + YYYY/MM cho mọi định dạng
+  run ! grep -q "awk -F'_'" "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-khoiphuc-luy-tien-tung-phan"
+
+  run bash -c '
+    eval "$(awk "/^_wptt_extract_incremental_ym\(\)/,/^\}/" "$1")"
+    a1="$(_wptt_extract_incremental_ym "demo.com15gio_28_12_2026-wptt-luy-tien-tung-phan-core.zip" "demo.com" "mm_yyyy")"
+    a2="$(_wptt_extract_incremental_ym "demo.com15gio_28_12_2026-wptt-luy-tien-tung-phan-core.zip" "demo.com" "yyyy_slash_mm")"
+    b1="$(_wptt_extract_incremental_ym "/bak/demo.com2026-12-28_15-30-00-wptt-luy-tien-tung-phan-core.zip" "demo.com" "mm_yyyy")"
+    b2="$(_wptt_extract_incremental_ym "/bak/demo.com2026-12-28_15-30-00-wptt-luy-tien-tung-phan-core.zip" "demo.com" "yyyy_slash_mm")"
+    c1="$(_wptt_extract_incremental_ym "demo.com2026-03-09T041500-wptt-luy-tien-tung-phan-core.zip" "demo.com" "mm_yyyy")"
+    c2="$(_wptt_extract_incremental_ym "demo.com2026-03-09T041500-wptt-luy-tien-tung-phan-core.zip" "demo.com" "yyyy_slash_mm")"
+    d1="$(_wptt_extract_incremental_ym "demo.com20260715-wptt-luy-tien-tung-phan-core.zip" "demo.com" "mm_yyyy")"
+    printf "%s|%s|%s|%s|%s|%s|%s\n" "$a1" "$a2" "$b1" "$b2" "$c1" "$c2" "$d1"
+  ' _ "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-khoiphuc-luy-tien-tung-phan"
+  wptt_assert_status 0
+  [[ "$output" == "12_2026|2026/12|12_2026|2026/12|03_2026|2026/03|07_2026" ]]
+
+  # 4. Veto 42 before_auto_delete_backup: kiểm chứng static cả local & cloud + test runtime veto 42
+  grep -qF 'wptt_hook_action "before_auto_delete_backup" "$domain" "local"' \
+    "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-auto-delete-local-backup"
+  grep -qF 'wptt_hook_action "before_auto_delete_backup" "$domain" "cloud"' \
+    "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-auto-delete-google-driver-backup"
+
+  cat >"$HOOK_DIR/functions.sh" <<'EOF'
+veto_auto_del() {
+  local dom="$1" tgt="$2" keep="$3" del_cnt="$4"
+  printf 'SEEN=%s|%s|%s|%s\n' "$dom" "$tgt" "$keep" "$del_cnt"
+  [[ "$dom" == "vip-lock.vn" ]] && return 42
+  return 0
+}
+add_action "before_auto_delete_backup" "veto_auto_del" 10
+EOF
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run bash -c '
+    export WPTT_HOOK_ALLOW_NONROOT=1
+    export WPTT_HOOK_DIR="$1"
+    export WPTT_HOOK_CACHE_DIR="$2"
+    . "$3"
+    rc_vip=0
+    wptt_hook_action "before_auto_delete_backup" "vip-lock.vn" "cloud" "3" "5" || rc_vip=$?
+    rc_ok=0
+    wptt_hook_action "before_auto_delete_backup" "normal.vn" "local" "3" "2" || rc_ok=$?
+    printf "RC_VIP=%d|RC_OK=%d\n" "$rc_vip" "$rc_ok"
+  ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
+  wptt_assert_status 0
+  wptt_assert_output_contains "SEEN=vip-lock.vn|cloud|3|5"
+  wptt_assert_output_contains "SEEN=normal.vn|local|3|2"
+  wptt_assert_output_contains "RC_VIP=42|RC_OK=0"
 }

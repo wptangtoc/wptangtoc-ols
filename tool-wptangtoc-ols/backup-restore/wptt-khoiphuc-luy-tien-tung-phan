@@ -85,19 +85,64 @@ if ! flock -n 200; then
 fi
 
 # ==============================================================================
+# HELPER TÁCH THÁNG/NĂM TƯƠNG THÍCH CẢ MẶC ĐỊNH (DD_MM_YYYY) LẪN ISO 8601 (YYYY-MM-DD / YYYYMMDD)
+# ==============================================================================
+_wptt_extract_incremental_ym() {
+  local raw="$1"
+  local dom="$2"
+  local fmt="${3:-mm_yyyy}" # mm_yyyy | yyyy_slash_mm
+  local base="" ts="" yyyy="" mm=""
+
+  base="${raw##*/}"
+  ts="${base#"$dom"}"
+  ts="${ts%-wptt-luy-tien-tung-phan-core.zip}"
+  ts="${ts%-wptt-luy-tien-tung-phan-core}"
+  ts="${ts%%.*}"
+
+  # 1. Chuẩn ISO 8601 (YYYY-MM-DD hoặc YYYY_MM_DD) — Công thức 7 backup_timestamp
+  if [[ "$ts" =~ ((19|20)[0-9]{2})[-_](0[1-9]|1[0-2])[-_](0[1-9]|[12][0-9]|3[01]) ]]; then
+    yyyy="${BASH_REMATCH[1]}"
+    mm="${BASH_REMATCH[3]}"
+  # 2. Chuẩn mặc định WPTangToc OLS (..._DD_MM_YYYY hoặc ..._MM_YYYY)
+  elif [[ "$ts" =~ (^|[^0-9])(0[1-9]|1[0-2])[-_]((19|20)[0-9]{2})([^0-9]|$) ]]; then
+    mm="${BASH_REMATCH[2]}"
+    yyyy="${BASH_REMATCH[3]}"
+  # 3. Chuẩn ISO compact (YYYYMMDD)
+  elif [[ "$ts" =~ ((19|20)[0-9]{2})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]) ]]; then
+    yyyy="${BASH_REMATCH[1]}"
+    mm="${BASH_REMATCH[3]}"
+  # 4. Fallback đọc mtime thực tế nếu truyền đường dẫn file tồn tại
+  elif [[ -f "$raw" ]]; then
+    local mtime=""
+    mtime="$(stat -c '%Y' -- "$raw" 2>/dev/null || true)"
+    if [[ "$mtime" =~ ^[0-9]+$ ]]; then
+      mm="$(date -d "@${mtime}" +"%m" 2>/dev/null || true)"
+      yyyy="$(date -d "@${mtime}" +"%Y" 2>/dev/null || true)"
+    fi
+  fi
+
+  [[ -n "$mm" && -n "$yyyy" ]] || return 1
+  if [[ "$fmt" == "yyyy_slash_mm" ]]; then
+    printf '%s/%s' "$yyyy" "$mm"
+  else
+    printf '%s_%s' "$mm" "$yyyy"
+  fi
+}
+
+# ==============================================================================
 # 2. CHỌN MỐC THỜI GIAN MÃ NGUỒN (CORE + UPLOADS)
 # ==============================================================================
 selects_code=()
 for entry in $(ls -At "$BACKUP_ROOT/$NAME"/ 2>/dev/null | grep '\-wptt\-luy\-tien\-tung\-phan\-core.zip$' | sed 's/-wptt-luy-tien-tung-phan-core.zip//g'); do
-  suffix_date=$(echo "$entry" | sed "s/^$NAME//g" | cut -f1 -d '.' | awk -F'_' '{print $(NF-1)"_"$(NF)}')
-  if [[ -f "${BACKUP_ROOT}/$NAME/$NAME-${suffix_date}-wptt-luy-tien-wp-uploads-dir.zip" ]]; then
+  suffix_date="$(_wptt_extract_incremental_ym "${BACKUP_ROOT}/${NAME}/${entry}-wptt-luy-tien-tung-phan-core.zip" "$NAME" "mm_yyyy" || true)"
+  if [[ -n "$suffix_date" && -f "${BACKUP_ROOT}/$NAME/$NAME-${suffix_date}-wptt-luy-tien-wp-uploads-dir.zip" ]]; then
     selects_code+=("$entry")
   fi
 done
 
 for entry in $(ls -At /usr/local/lsws/"$NAME"/backup-website 2>/dev/null | grep '\-wptt\-luy\-tien\-tung\-phan\-core.zip$' | sed 's/-wptt-luy-tien-tung-phan-core.zip//g'); do
-  suffix_date=$(echo "$entry" | sed "s/^$NAME//g" | cut -f1 -d '.' | awk -F'_' '{print $(NF-1)"_"$(NF)}')
-  if [[ -f "/usr/local/lsws/$NAME/backup-website/$NAME-${suffix_date}-wptt-luy-tien-wp-uploads-dir.zip" ]]; then
+  suffix_date="$(_wptt_extract_incremental_ym "/usr/local/lsws/${NAME}/backup-website/${entry}-wptt-luy-tien-tung-phan-core.zip" "$NAME" "mm_yyyy" || true)"
+  if [[ -n "$suffix_date" && -f "/usr/local/lsws/$NAME/backup-website/$NAME-${suffix_date}-wptt-luy-tien-wp-uploads-dir.zip" ]]; then
     selects_code+=("$entry")
   fi
 done
@@ -117,7 +162,11 @@ echo -e "${C_CYAN}├───────────────────�
 i=1
 for val in "${selects_code[@]}"; do
   full_name="${val}-wptt-luy-tien-tung-phan-core.zip"
-  suffix_date=$(echo "$val" | sed "s/^$NAME//g" | awk -F'_' '{print $(NF-1)"_"$(NF)}')
+  if [[ -f "${BACKUP_ROOT}/$NAME/$full_name" ]]; then
+    suffix_date="$(_wptt_extract_incremental_ym "${BACKUP_ROOT}/$NAME/$full_name" "$NAME" "mm_yyyy" || true)"
+  else
+    suffix_date="$(_wptt_extract_incremental_ym "/usr/local/lsws/$NAME/backup-website/$full_name" "$NAME" "mm_yyyy" || true)"
+  fi
   uploads_name="${NAME}-${suffix_date}-wptt-luy-tien-wp-uploads-dir.zip"
 
   if [[ -f "${BACKUP_ROOT}/$NAME/$full_name" ]]; then
@@ -288,7 +337,7 @@ if [[ "$duong_dan_thu_muc_ma_nguon" == *.zip ]]; then
     rm -f "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock" 2>/dev/null
     wptt_quay_ve_menu "${1:-}" 1
   fi
-  _preflight_ym=$(basename "$duong_dan_thu_muc_ma_nguon" | grep "^$NAME" | sed "s/^$NAME//g" | sed 's/-wptt-luy-tien-tung-phan-core//g' | cut -f1 -d '.' | awk -F'_' '{print $(NF-1)"_"$(NF)}')
+  _preflight_ym="$(_wptt_extract_incremental_ym "$duong_dan_thu_muc_ma_nguon" "$NAME" "mm_yyyy" || true)"
   _preflight_up="${BACKUP_ROOT}/$NAME/$NAME-${_preflight_ym}-wptt-luy-tien-wp-uploads-dir.zip"
   [[ ! -f "$_preflight_up" ]] && _preflight_up="/usr/local/lsws/$NAME/backup-website/$NAME-${_preflight_ym}-wptt-luy-tien-wp-uploads-dir.zip"
   if [[ -f "$_preflight_up" ]] && command -v unzip &>/dev/null && ! unzip -t "$_preflight_up" >/dev/null 2>&1; then
@@ -508,7 +557,7 @@ if [[ -n "$lock_down" ]]; then
   . /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off
 fi
 
-check_time_restore_thang_nam=$(basename "$duong_dan_thu_muc_ma_nguon" | grep "^$NAME" | sed "s/^$NAME//g" | sed 's/-wptt-luy-tien-tung-phan-core//g' | cut -f1 -d '.' | awk -F'_' '{print $(NF-1)"_"$(NF)}')
+check_time_restore_thang_nam="$(_wptt_extract_incremental_ym "$duong_dan_thu_muc_ma_nguon" "$NAME" "mm_yyyy" || true)"
 uploads_zip="${BACKUP_ROOT}/$NAME/$NAME-${check_time_restore_thang_nam}-wptt-luy-tien-wp-uploads-dir.zip"
 [[ ! -f "$uploads_zip" ]] && uploads_zip="/usr/local/lsws/$NAME/backup-website/$NAME-${check_time_restore_thang_nam}-wptt-luy-tien-wp-uploads-dir.zip"
 
@@ -557,7 +606,7 @@ thuc_thi_giai_nen() {
         fi
       fi
 
-      check_time_restore_nam_thang_uploads=$(basename "$duong_dan_thu_muc_ma_nguon" | grep "^$NAME" | sed "s/^$NAME//g" | sed 's/-wptt-luy-tien-tung-phan-core//g' | cut -f1 -d '.' | awk -F'_' '{print $(NF)"/"$(NF-1)}')
+      check_time_restore_nam_thang_uploads="$(_wptt_extract_incremental_ym "$duong_dan_thu_muc_ma_nguon" "$NAME" "yyyy_slash_mm" || true)"
       unzip -oq "$duong_dan_thu_muc_ma_nguon" "wp-content/uploads/$check_time_restore_nam_thang_uploads/*" -d "$target_dir"/ 2>/dev/null
     fi
   fi

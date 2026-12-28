@@ -53,14 +53,21 @@ xoa_backup_cu() {
     fi
 
     # Chỉ xóa file uploads lũy tiến theo tháng MM_YYYY khi không còn bản core.zip nào tham chiếu tháng đó
+    # (Tương thích cả định dạng mặc định _MM_YYYY lẫn ISO 8601 YYYY-MM / YYYY_MM / YYYYMM)
     local kept_source_files=("${source_files[@]:0:$so_ban}")
-    local ufile mm_yyyy sfile still_referenced
+    local ufile mm_yyyy mm_part yyyy_part sfile still_referenced
     for ufile in "${uploads_files[@]}"; do
-        [[ "$ufile" =~ ([0-9]{2}_[0-9]{4})-wptt-luy-tien-wp-uploads-dir\.zip$ ]] || continue
-        mm_yyyy="${BASH_REMATCH[1]}"
+        [[ "$ufile" =~ ([0-9]{2})_([0-9]{4})-wptt-luy-tien-wp-uploads-dir\.zip$ ]] || continue
+        mm_part="${BASH_REMATCH[1]}"
+        yyyy_part="${BASH_REMATCH[2]}"
+        mm_yyyy="${mm_part}_${yyyy_part}"
         still_referenced=0
         for sfile in "${kept_source_files[@]}"; do
-            if [[ "$sfile" == *"_${mm_yyyy}-wptt-luy-tien-tung-phan-core.zip" ]]; then
+            [[ "$sfile" == *"-wptt-luy-tien-tung-phan-core.zip" ]] || continue
+            if [[ "$sfile" == *"_${mm_yyyy}-wptt-luy-tien-tung-phan-core.zip" \
+              || "$sfile" == *"${yyyy_part}-${mm_part}-"* \
+              || "$sfile" == *"${yyyy_part}_${mm_part}_"* \
+              || "$sfile" == *"${yyyy_part}${mm_part}"* ]]; then
                 still_referenced=1
                 break
             fi
@@ -72,6 +79,16 @@ xoa_backup_cu() {
 
     # 2. XÓA GOM LÔ (BATCHING) - CHỈ CHẠY RM 1 LẦN DUY NHẤT
     if [[ ${#files_to_delete[@]} -gt 0 ]]; then
+        if declare -F wptt_hook_action >/dev/null 2>&1; then
+            local _wptt_hook_rc=0
+            WPTT_HOOK_DOMAIN="$domain" \
+                wptt_hook_action "before_auto_delete_backup" "$domain" "local" "$so_ban" "${#files_to_delete[@]}" || _wptt_hook_rc=$?
+            if ((_wptt_hook_rc == 42)); then
+                declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "INFO" "Hủy tự động xóa backup local website ${domain} theo custom hook (before_auto_delete_backup, veto 42)" 2>/dev/null || true
+                return 0
+            fi
+        fi
+
         # Tuyệt kỹ Bash: Nối thẳng chuỗi đường dẫn tuyệt đối vào đầu mọi phần tử của mảng 
         # (Không cần for, không subshell, chạy bằng tốc độ gốc của Bash)
         local delete_paths=( "${files_to_delete[@]/#/$backup_dir/}" )
