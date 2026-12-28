@@ -115,10 +115,12 @@ _wptt_reset_cleanup() {
 echo -e "${C_YELLOW}➤ [2/5] Đang khởi tạo chứng chỉ SSL tự ký ECDSA cho các Virtual Hosts...${C_RESET}"
 
 ssl_base_dir="/etc/wptt-ssl-tu-ky"
-if [[ -d "$ssl_base_dir" ]]; then
-  /bin/rm -rf -- "${ssl_base_dir:?}"
-fi
 /bin/mkdir -p -- "$ssl_base_dir"
+ssl_stage_dir="$(mktemp -d /etc/wptt-ssl-tu-ky.stage.XXXXXX)" || {
+  _wptt_reset_cleanup
+  _runloi "Không thể tạo thư mục tạm để tái tạo chứng chỉ SSL tự ký"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+}
 
 shopt -s nullglob
 vhost_files=(/etc/wptt/vhost/.*.conf)
@@ -136,7 +138,7 @@ if ((${#vhost_files[@]} > 0)); then
     fi
 
     if [[ -d "/usr/local/lsws/$domain" ]]; then
-      domain_ssl_dir="$ssl_base_dir/$domain"
+      domain_ssl_dir="$ssl_stage_dir/$domain"
       key_file="$domain_ssl_dir/$domain.key"
       crt_file="$domain_ssl_dir/cert.crt"
       /bin/mkdir -p -- "$domain_ssl_dir" || continue
@@ -156,19 +158,38 @@ if ((${#vhost_files[@]} > 0)); then
 fi
 
 # Luôn đảm bảo có chứng chỉ tự ký fallback cho $NAME (Website_chinh) dù đã chuyển sang vhost_bk
-if [[ -n "$NAME" && "$NAME" =~ ^[a-zA-Z0-9.-]+$ && ( ! -s "$ssl_base_dir/$NAME/$NAME.key" || ! -s "$ssl_base_dir/$NAME/cert.crt" ) ]]; then
-  /bin/mkdir -p -- "$ssl_base_dir/$NAME"
+if [[ -n "$NAME" && "$NAME" =~ ^[a-zA-Z0-9.-]+$ && ( ! -s "$ssl_stage_dir/$NAME/$NAME.key" || ! -s "$ssl_stage_dir/$NAME/cert.crt" ) ]]; then
+  /bin/mkdir -p -- "$ssl_stage_dir/$NAME"
   if /usr/bin/openssl req -x509 -nodes -days 3650 \
     -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
-    -keyout "$ssl_base_dir/$NAME/$NAME.key" \
-    -out "$ssl_base_dir/$NAME/cert.crt" \
+    -keyout "$ssl_stage_dir/$NAME/$NAME.key" \
+    -out "$ssl_stage_dir/$NAME/cert.crt" \
     -addext "subjectAltName=DNS:$NAME,DNS:*.$NAME" \
     -subj "/C=VN/ST=Hanoi/L=Hanoi/O=wptangtoc ols/OU=IT Department/CN=$NAME/emailAddress=admin@example.com" \
     >/dev/null 2>&1; then
-    /bin/chmod 600 -- "$ssl_base_dir/$NAME/$NAME.key"
-    /bin/chmod 644 -- "$ssl_base_dir/$NAME/cert.crt"
+    /bin/chmod 600 -- "$ssl_stage_dir/$NAME/$NAME.key"
+    /bin/chmod 644 -- "$ssl_stage_dir/$NAME/cert.crt"
   fi
 fi
+
+# Tráo từng cặp chứng chỉ nguyên tử vào /etc/wptt-ssl-tu-ky (không bao giờ xóa trống thư mục khi OLS đang chạy)
+shopt -s nullglob
+for staged_dir in "$ssl_stage_dir"/*; do
+  [[ -d "$staged_dir" ]] || continue
+  s_dom="${staged_dir##*/}"
+  /bin/mkdir -p -- "${ssl_base_dir}/${s_dom}"
+  [[ -s "${staged_dir}/${s_dom}.key" ]] && /bin/mv -fT -- "${staged_dir}/${s_dom}.key" "${ssl_base_dir}/${s_dom}/${s_dom}.key"
+  [[ -s "${staged_dir}/cert.crt" ]] && /bin/mv -fT -- "${staged_dir}/cert.crt" "${ssl_base_dir}/${s_dom}/cert.crt"
+done
+for existing_dir in "$ssl_base_dir"/*; do
+  [[ -d "$existing_dir" ]] || continue
+  e_dom="${existing_dir##*/}"
+  if [[ ! -d "${ssl_stage_dir}/${e_dom}" ]]; then
+    /bin/rm -rf -- "${existing_dir:?}" 2>/dev/null || true
+  fi
+done
+shopt -u nullglob
+/bin/rm -rf -- "${ssl_stage_dir:?}" 2>/dev/null || true
 
 # ==============================================================================
 # BƯỚC 3: TÁI TẠO CẤU HÌNH LÕI HTTPD & VIRTUAL HOSTS
@@ -985,7 +1006,50 @@ if [[ "${WPTT_NO_HOOKS:-0}" != "1" && -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]
 fi
 
 if wptt_ols_test_syntax_strict; then
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+  # Chờ worker smart-reload hoặc đợt graceful restart trước hoàn tất để tránh lswsctrl restart
+  # gặp RESTARTING=1 (/tmp/lshttpd/graceful.pid) rồi exit 0 mà không nạp cấu hình mới
+  _ols_wait=0
+  while ((_ols_wait < 12)) && { [[ -f /tmp/lshttpd/graceful.pid ]] || [[ -f /etc/wptt/tmp/run/lsws-reload.processing ]]; }; do
+    sleep 1
+    ((_ols_wait++))
+  done
+
+  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+
+  # Xác minh sau graceful restart OLS thực sự lắng nghe cả HTTP (:80) lẫn HTTPS (:443);
+  # nếu cổng 443 bị rớt hoặc graceful restart kẹt -> tự động hard restart sạch qua systemctl/lswsctrl
+  _ols_ready=0
+  _ols_try=0
+  while ((_ols_try < 10)); do
+    if [[ ! -f /tmp/lshttpd/graceful.pid ]] \
+      && curl -s --max-time 2 -o /dev/null "http://127.0.0.1/" 2>/dev/null \
+      && curl -sk --max-time 2 -o /dev/null "https://127.0.0.1/" 2>/dev/null; then
+      _ols_ready=1
+      break
+    fi
+    sleep 1
+    ((_ols_try++))
+  done
+
+  if ((_ols_ready == 0)); then
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files lsws.service >/dev/null 2>&1; then
+      systemctl restart lsws >/dev/null 2>&1 || true
+    else
+      /usr/local/lsws/bin/lswsctrl stop >/dev/null 2>&1 || true
+      sleep 1
+      /usr/local/lsws/bin/lswsctrl start >/dev/null 2>&1 || true
+    fi
+    _ols_try=0
+    while ((_ols_try < 10)); do
+      if curl -s --max-time 2 -o /dev/null "http://127.0.0.1/" 2>/dev/null \
+        && curl -sk --max-time 2 -o /dev/null "https://127.0.0.1/" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+      ((_ols_try++))
+    done
+  fi
+
   pkill -TERM lsphp 2>/dev/null || true
   /bin/rm -rf -- "${lsws_conf_bak:?}" 2>/dev/null || true
   lsws_conf_bak=""
