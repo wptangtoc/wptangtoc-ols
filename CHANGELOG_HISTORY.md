@@ -1,3 +1,26 @@
+## 🚀 Phiên bản 8.5.2.5
+
+## WPTangToc OLS v8.5.2.5
+
+### 🚀 Tính năng mới
+- **Tùy chỉnh Database linh hoạt qua Hook/Filter:** Bổ sung bộ lọc (Filter) cho phép quản trị viên tùy biến quy tắc đặt tên Database, DB User và chuẩn bảng mã (Collation) cơ sở dữ liệu theo nhu cầu triển khai.
+- **Bảo vệ bản sao lưu trước khi xóa tự động:** Bổ sung hook `before_auto_delete_backup` hỗ trợ cơ chế chặn xóa (veto) cho cả tác vụ dọn dẹp tự động trên Google Drive và bộ nhớ cục bộ, giúp ngăn ngừa rủi ro mất dữ liệu quan trọng.
+
+### 🐛 Sửa lỗi
+- **Khôi phục sao lưu lũy tiến từng phần:** Khắc phục lỗi phân tích tên tệp chứa dấu gạch dưới và định dạng thời gian ISO, đảm bảo quá trình khôi phục dữ liệu diễn ra chính xác và an toàn.
+- **Hạ cấp WordPress trên AlmaLinux 10:** Sửa lỗi không thể hạ cấp phiên bản WordPress trên các máy chủ chạy hệ điều hành AlmaLinux 10.
+- **Chuyển website trên Ubuntu:** Khắc phục lỗi đồng bộ dữ liệu qua `rsync` khi di chuyển website trên hệ điều hành Ubuntu.
+
+### 🛠️ Tối ưu hệ thống
+- **Factory Reset LiteSpeed Webserver:** Cải tiến khả năng tương thích và độ ổn định khi khôi phục cài đặt gốc LiteSpeed Webserver trên hệ điều hành Ubuntu.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.4
 
 ## WPTangToc OLS v8.5.2.4
