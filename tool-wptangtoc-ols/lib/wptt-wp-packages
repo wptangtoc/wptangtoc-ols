@@ -1,0 +1,492 @@
+#!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @since: 2026
+# @description: Thư viện dùng chung (Single Source of Truth) thực thi 2 Filter Hook
+#               wp_default_plugins và wp_default_themes khi cài WordPress mới
+#               (wptt-install-wordpress2 & gia-lap-website-wordpress-moi-hoan-toan).
+#
+# Nguyên tắc Enterprise (Side-Effect Free):
+#   - TUYỆT ĐỐI không đặt trap toàn cục, không đổi IFS/set -e của shell cha.
+#   - Fast-Path O(1): không đăng ký filter -> 0 lệnh WP-CLI, 0 thay đổi hành vi.
+#   - Drop Privileges: mọi lệnh WP-CLI chạy bằng đúng Linux user của website qua runuser.
+#   - Tài nguyên (VPS 512MB RAM): tuần tự từng mục, nice -n 10, timeout 120s.
+#   - Fail-open từng mục & Theme Guard 3 pha (install -> activate -> delete/cleanup_unused).
+
+if [[ "${_WPTT_WP_PACKAGES_LIB_LOADED:-0}" == "1" ]]; then
+  return 0
+fi
+_WPTT_WP_PACKAGES_LIB_LOADED=1
+
+_wptt_wp_pkg_log() {
+  local level="${1:-WARN}"
+  local msg="${2:-}"
+  if declare -F _wptt_hooks_log >/dev/null 2>&1; then
+    _wptt_hooks_log "$level" "$msg"
+  else
+    if declare -F wptt_logs >/dev/null 2>&1; then
+      wptt_logs "$level" "[hooks] $msg" 2>/dev/null || true
+    fi
+    if [[ "$level" == "WARN" || "$level" == "ERROR" ]]; then
+      printf '[wptt-hooks %s] %s\n' "$level" "$msg" >&2
+    fi
+  fi
+}
+
+_wptt_wp_pkg_is_valid_slug() {
+  local val="${1:-}"
+  local slug_re='^[a-z0-9][a-z0-9._-]{0,99}$'
+  [[ -n "$val" && "$val" =~ $slug_re && "$val" != *".."* ]]
+}
+
+_wptt_wp_pkg_is_valid_target() {
+  local val="${1:-}"
+  if _wptt_wp_pkg_is_valid_slug "$val"; then
+    return 0
+  fi
+  local url_re='^https://[^[:space:]"'\''`\\;|<>$]+$'
+  [[ -n "$val" && "$val" =~ $url_re && "$val" != *".."* && ! "$val" =~ [[:cntrl:]] ]]
+}
+
+_wptt_wp_pkg_resolve_bins() {
+  _WPTT_PKG_RUNUSER_BIN="${WPTT_RUNUSER_BIN:-}"
+  if [[ -z "$_WPTT_PKG_RUNUSER_BIN" ]]; then
+    _WPTT_PKG_RUNUSER_BIN="$(command -v runuser 2>/dev/null || true)"
+  fi
+  if [[ -z "$_WPTT_PKG_RUNUSER_BIN" && -x /sbin/runuser ]]; then
+    _WPTT_PKG_RUNUSER_BIN="/sbin/runuser"
+  elif [[ -z "$_WPTT_PKG_RUNUSER_BIN" && -x /usr/sbin/runuser ]]; then
+    _WPTT_PKG_RUNUSER_BIN="/usr/sbin/runuser"
+  fi
+  if [[ -z "$_WPTT_PKG_RUNUSER_BIN" || ! -x "$_WPTT_PKG_RUNUSER_BIN" ]]; then
+    return 1
+  fi
+
+  _WPTT_PKG_WP_BIN="${WPTT_WP_CLI_BIN:-}"
+  if [[ -z "$_WPTT_PKG_WP_BIN" ]]; then
+    _WPTT_PKG_WP_BIN="$(command -v wp 2>/dev/null || true)"
+  fi
+  if [[ -z "$_WPTT_PKG_WP_BIN" && -x /usr/local/bin/wp ]]; then
+    _WPTT_PKG_WP_BIN="/usr/local/bin/wp"
+  elif [[ -z "$_WPTT_PKG_WP_BIN" && -x /usr/bin/wp ]]; then
+    _WPTT_PKG_WP_BIN="/usr/bin/wp"
+  fi
+  if [[ -z "$_WPTT_PKG_WP_BIN" || ! -e "$_WPTT_PKG_WP_BIN" ]]; then
+    return 2
+  fi
+
+  _WPTT_PKG_TIMEOUT_BIN="$(command -v timeout 2>/dev/null || true)"
+  _WPTT_PKG_NICE_BIN="$(command -v nice 2>/dev/null || true)"
+
+  local php_ver="${1:-}"
+  _WPTT_PKG_PHP_BIN="${WPTT_WP_PHP_BIN:-}"
+  if [[ -z "$_WPTT_PKG_PHP_BIN" ]]; then
+    if [[ -n "$php_ver" && -x "/usr/local/lsws/lsphp${php_ver}/bin/php" ]] \
+      && [[ "$_WPTT_PKG_WP_BIN" == "/usr/local/bin/wp" || "$_WPTT_PKG_WP_BIN" == "/usr/bin/wp" ]]; then
+      _WPTT_PKG_PHP_BIN="/usr/local/lsws/lsphp${php_ver}/bin/php"
+    elif [[ ! -x "$_WPTT_PKG_WP_BIN" ]]; then
+      _WPTT_PKG_PHP_BIN="$(command -v php 2>/dev/null || true)"
+    fi
+  fi
+  return 0
+}
+
+# Chạy 1 lệnh WP-CLI bằng đúng user của website, dựng lệnh bằng mảng Bash (không eval)
+_wptt_wp_pkg_exec() {
+  local user="$1"
+  local docroot="$2"
+  local wp_home="$3"
+  local capture_stdout="$4"
+  shift 4
+
+  local -a cmd=()
+  if [[ -n "${_WPTT_PKG_TIMEOUT_BIN:-}" ]]; then
+    cmd+=("$_WPTT_PKG_TIMEOUT_BIN" "120")
+  fi
+  if [[ -n "${_WPTT_PKG_NICE_BIN:-}" ]]; then
+    cmd+=("$_WPTT_PKG_NICE_BIN" "-n" "10")
+  fi
+  cmd+=(
+    "$_WPTT_PKG_RUNUSER_BIN" "-u" "$user" "--"
+    "env" "HOME=${wp_home}" "WP_CLI_CACHE_DIR=${wp_home}/cache"
+  )
+  if [[ -n "${_WPTT_PKG_PHP_BIN:-}" && -x "$_WPTT_PKG_PHP_BIN" ]]; then
+    cmd+=("$_WPTT_PKG_PHP_BIN" "-d" "disable_functions=" "-d" "memory_limit=256M" "$_WPTT_PKG_WP_BIN")
+  else
+    cmd+=("$_WPTT_PKG_WP_BIN")
+  fi
+  cmd+=("--path=${docroot}" "$@")
+
+  if [[ "$capture_stdout" == "1" ]]; then
+    "${cmd[@]}" </dev/null 2>/dev/null
+  else
+    "${cmd[@]}" </dev/null >/dev/null 2>&1
+  fi
+}
+
+_wptt_wp_pkg_run_plugins() {
+  local domain="$1"
+  local mode="$2"
+  local docroot="$3"
+  local user="$4"
+  local php_ver="$5"
+  local wp_home="$6"
+
+  local raw_out=""
+  raw_out="$(
+    WPTT_HOOK_DOMAIN="$domain" \
+      WPTT_HOOK_USER="$user" \
+      WPTT_HOOK_DOCROOT="$docroot" \
+      WPTT_HOOK_PHP_VER="$php_ver" \
+      wptt_hook_filter --allow-empty "wp_default_plugins" "$domain" "$mode" "$docroot" "$user" </dev/null
+  )"
+
+  [[ -n "$raw_out" ]] || return 0
+
+  local line="" action="" target="" rc=0
+  while IFS= read -r line; do
+    line="${line//$'\r'/}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    action=""
+    target=""
+    case "$line" in
+      activate:*)
+        action="activate"
+        target="${line#activate:}"
+        ;;
+      install:*)
+        action="install"
+        target="${line#install:}"
+        ;;
+      delete:*)
+        action="delete"
+        target="${line#delete:}"
+        ;;
+      https://*)
+        action="activate"
+        target="$line"
+        ;;
+      *:*)
+        _wptt_wp_pkg_log "WARN" "wp_default_plugins: bỏ qua chỉ thị không hợp lệ '${line}'"
+        continue
+        ;;
+      *)
+        action="activate"
+        target="$line"
+        ;;
+    esac
+
+    target="${target#"${target%%[![:space:]]*}"}"
+    target="${target%"${target##*[![:space:]]}"}"
+
+    case "$action" in
+      activate)
+        if ! _wptt_wp_pkg_is_valid_target "$target"; then
+          _wptt_wp_pkg_log "WARN" "wp_default_plugins: từ chối target không hợp lệ cho activate '${target}'"
+          continue
+        fi
+        rc=0
+        _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 plugin install "$target" --activate --quiet || rc=$?
+        if ((rc != 0)); then
+          _wptt_wp_pkg_log "WARN" "wp_default_plugins: cài/kích hoạt plugin '${target}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+        fi
+        ;;
+      install)
+        if ! _wptt_wp_pkg_is_valid_target "$target"; then
+          _wptt_wp_pkg_log "WARN" "wp_default_plugins: từ chối target không hợp lệ cho install '${target}'"
+          continue
+        fi
+        rc=0
+        _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 plugin install "$target" --quiet || rc=$?
+        if ((rc != 0)); then
+          _wptt_wp_pkg_log "WARN" "wp_default_plugins: cài plugin '${target}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+        fi
+        ;;
+      delete)
+        if ! _wptt_wp_pkg_is_valid_slug "$target"; then
+          _wptt_wp_pkg_log "WARN" "wp_default_plugins: từ chối slug không hợp lệ cho delete '${target}'"
+          continue
+        fi
+        rc=0
+        _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 plugin delete "$target" --quiet || rc=$?
+        if ((rc != 0)); then
+          _wptt_wp_pkg_log "WARN" "wp_default_plugins: xóa plugin '${target}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+        fi
+        ;;
+    esac
+  done <<<"$raw_out"
+  return 0
+}
+
+_wptt_wp_pkg_run_themes() {
+  local domain="$1"
+  local mode="$2"
+  local docroot="$3"
+  local user="$4"
+  local php_ver="$5"
+  local wp_home="$6"
+
+  local raw_out=""
+  raw_out="$(
+    WPTT_HOOK_DOMAIN="$domain" \
+      WPTT_HOOK_USER="$user" \
+      WPTT_HOOK_DOCROOT="$docroot" \
+      WPTT_HOOK_PHP_VER="$php_ver" \
+      wptt_hook_filter --allow-empty "wp_default_themes" "$domain" "$mode" "$docroot" "$user" </dev/null
+  )"
+
+  [[ -n "$raw_out" ]] || return 0
+
+  local -a phase_install=()
+  local -a phase_activate=()
+  local -a phase_delete=()
+  local do_cleanup_unused=0
+
+  local line="" action="" target=""
+  while IFS= read -r line; do
+    line="${line//$'\r'/}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    if [[ "$line" == "cleanup_unused" ]]; then
+      do_cleanup_unused=1
+      continue
+    fi
+
+    action=""
+    target=""
+    case "$line" in
+      activate:*)
+        action="activate"
+        target="${line#activate:}"
+        ;;
+      install:*)
+        action="install"
+        target="${line#install:}"
+        ;;
+      delete:*)
+        action="delete"
+        target="${line#delete:}"
+        ;;
+      https://*)
+        action="activate"
+        target="$line"
+        ;;
+      *:*)
+        _wptt_wp_pkg_log "WARN" "wp_default_themes: bỏ qua chỉ thị không hợp lệ '${line}'"
+        continue
+        ;;
+      *)
+        action="activate"
+        target="$line"
+        ;;
+    esac
+
+    target="${target#"${target%%[![:space:]]*}"}"
+    target="${target%"${target##*[![:space:]]}"}"
+
+    case "$action" in
+      install)
+        if ! _wptt_wp_pkg_is_valid_target "$target"; then
+          _wptt_wp_pkg_log "WARN" "wp_default_themes: từ chối target không hợp lệ cho install '${target}'"
+          continue
+        fi
+        phase_install+=("$target")
+        ;;
+      activate)
+        if ! _wptt_wp_pkg_is_valid_target "$target"; then
+          _wptt_wp_pkg_log "WARN" "wp_default_themes: từ chối target không hợp lệ cho activate '${target}'"
+          continue
+        fi
+        phase_activate+=("$target")
+        ;;
+      delete)
+        if ! _wptt_wp_pkg_is_valid_slug "$target"; then
+          _wptt_wp_pkg_log "WARN" "wp_default_themes: từ chối slug không hợp lệ cho delete '${target}'"
+          continue
+        fi
+        phase_delete+=("$target")
+        ;;
+    esac
+  done <<<"$raw_out"
+
+  local item="" rc=0
+
+  # Pha 1: Cài toàn bộ install:<target> trước (đảm bảo Parent Theme vào trước Child Theme)
+  for item in "${phase_install[@]+"${phase_install[@]}"}"; do
+    rc=0
+    _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 theme install "$item" --quiet || rc=$?
+    if ((rc != 0)); then
+      _wptt_wp_pkg_log "WARN" "wp_default_themes: cài theme '${item}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+    fi
+  done
+
+  # Pha 2: Cài & kích hoạt toàn bộ activate:<target>
+  for item in "${phase_activate[@]+"${phase_activate[@]}"}"; do
+    rc=0
+    _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 theme install "$item" --activate --quiet || rc=$?
+    if ((rc != 0)); then
+      _wptt_wp_pkg_log "WARN" "wp_default_themes: cài/kích hoạt theme '${item}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+    fi
+  done
+
+  # Pha 3: Xóa theme theo delete:<slug> và cleanup_unused (BẮT BUỘC bảo vệ active stylesheet & parent template)
+  if ((${#phase_delete[@]} == 0 && do_cleanup_unused == 0)); then
+    return 0
+  fi
+
+  local active_stylesheet="" parent_template=""
+  active_stylesheet="$(_wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 1 option get stylesheet --quiet || true)"
+  active_stylesheet="${active_stylesheet//$'\r'/}"
+  active_stylesheet="${active_stylesheet#"${active_stylesheet%%[![:space:]]*}"}"
+  active_stylesheet="${active_stylesheet%"${active_stylesheet##*[![:space:]]}"}"
+
+  parent_template="$(_wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 1 option get template --quiet || true)"
+  parent_template="${parent_template//$'\r'/}"
+  parent_template="${parent_template#"${parent_template%%[![:space:]]*}"}"
+  parent_template="${parent_template%"${parent_template##*[![:space:]]}"}"
+
+  if [[ -z "$active_stylesheet" ]]; then
+    _wptt_wp_pkg_log "WARN" "wp_default_themes: không đọc được active stylesheet từ WP-CLI -> hủy pha xóa theme để chống trắng trang"
+    return 0
+  fi
+
+  local -A deleted_map=()
+  for item in "${phase_delete[@]+"${phase_delete[@]}"}"; do
+    if [[ "$item" == "$active_stylesheet" ]] || [[ -n "$parent_template" && "$item" == "$parent_template" ]]; then
+      _wptt_wp_pkg_log "WARN" "wp_default_themes: từ chối xóa theme đang hoạt động/parent ('${item}', active='${active_stylesheet}', template='${parent_template}')"
+      continue
+    fi
+    rc=0
+    _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 theme delete "$item" --quiet || rc=$?
+    if ((rc != 0)); then
+      _wptt_wp_pkg_log "WARN" "wp_default_themes: xóa theme '${item}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+    else
+      deleted_map["$item"]=1
+    fi
+  done
+
+  if ((do_cleanup_unused == 1)); then
+    local installed_list="" slug=""
+    if ! installed_list="$(_wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 1 theme list --field=name --quiet)"; then
+      _wptt_wp_pkg_log "WARN" "wp_default_themes: không lấy được danh sách theme để cleanup_unused -> bỏ qua"
+      return 0
+    fi
+    while IFS= read -r slug; do
+      slug="${slug//$'\r'/}"
+      slug="${slug#"${slug%%[![:space:]]*}"}"
+      slug="${slug%"${slug##*[![:space:]]}"}"
+      [[ -z "$slug" ]] && continue
+      if ! _wptt_wp_pkg_is_valid_slug "$slug"; then
+        continue
+      fi
+      if [[ "$slug" == "$active_stylesheet" ]] || [[ -n "$parent_template" && "$slug" == "$parent_template" ]]; then
+        continue
+      fi
+      [[ -n "${deleted_map[$slug]+x}" ]] && continue
+
+      rc=0
+      _wptt_wp_pkg_exec "$user" "$docroot" "$wp_home" 0 theme delete "$slug" --quiet || rc=$?
+      if ((rc != 0)); then
+        _wptt_wp_pkg_log "WARN" "wp_default_themes: cleanup_unused xóa theme '${slug}' thất bại (mã ${rc}) -> tiếp tục (fail-open)"
+      else
+        deleted_map["$slug"]=1
+      fi
+    done <<<"$installed_list"
+  fi
+
+  return 0
+}
+
+wptt_apply_wp_default_packages() {
+  local domain="${1:-}"
+  local mode="${2:-standard}"
+  local docroot="${3:-}"
+  local user="${4:-}"
+  local php_ver="${5:-}"
+
+  # Fast-Path O(1): thoát tức thì khi tắt hook hoặc chưa có thư mục hook
+  if [[ "${WPTT_NO_HOOKS:-0}" == "1" || ! -d "${WPTT_HOOK_DIR:-/etc/wptt-hook.d}" ]]; then
+    return 0
+  fi
+  if ! declare -F wptt_hooks_preload_once >/dev/null 2>&1 || ! wptt_hooks_preload_once; then
+    return 0
+  fi
+  if ! declare -F wptt_has_filter >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local has_plugins=0 has_themes=0
+  wptt_has_filter "wp_default_plugins" && has_plugins=1
+  wptt_has_filter "wp_default_themes" && has_themes=1
+  if ((has_plugins == 0 && has_themes == 0)); then
+    return 0
+  fi
+
+  # Kiểm tra điều kiện tiên quyết & bảo mật hạ quyền
+  if [[ -z "$domain" || -z "$docroot" || ! -d "$docroot" || -L "$docroot" ]]; then
+    _wptt_wp_pkg_log "WARN" "wp_default_plugins/themes: docroot không hợp lệ ('${docroot}') -> bỏ qua"
+    return 0
+  fi
+  if [[ -z "$user" || "$user" == "root" || ! "$user" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    _wptt_wp_pkg_log "WARN" "wp_default_plugins/themes: Linux user không hợp lệ hoặc là root ('${user}') -> bỏ qua vì lý do bảo mật"
+    return 0
+  fi
+
+  local bin_rc=0
+  _wptt_wp_pkg_resolve_bins "$php_ver" || bin_rc=$?
+  if ((bin_rc != 0)); then
+    _wptt_wp_pkg_log "WARN" "wp_default_plugins/themes: thiếu runuser hoặc WP-CLI (mã ${bin_rc}) -> bỏ qua"
+    return 0
+  fi
+
+  # Nếu đang chạy bằng root trước bước phân quyền cuối của installer, đồng bộ quyền docroot
+  # để WP-CLI hạ quyền chạy bằng $user có thể ghi vào wp-content/plugins và wp-content/themes
+  if [[ "$(id -u)" == "0" && "$docroot" == /usr/local/lsws/*/html ]]; then
+    /bin/chown -hR -- "${user}:${user}" "$docroot" 2>/dev/null || true
+  fi
+
+  local tmp_base="" cand="${WPTT_HOOK_CACHE_DIR:-/etc/wptt/tmp}" docroot_parent=""
+  if [[ "$cand" == "/etc/wptt/tmp" && "$(id -u)" == "0" ]]; then
+    (umask 077; /bin/mkdir -p -- /etc/wptt/tmp) 2>/dev/null || true
+  fi
+  if [[ -d "$cand" && -w "$cand" && ! -L "$cand" ]] \
+    && "$_WPTT_PKG_RUNUSER_BIN" -u "$user" -- test -x "$cand" 2>/dev/null; then
+    tmp_base="$cand"
+  else
+    docroot_parent="${docroot%/*}"
+    if [[ -n "$docroot_parent" && "$docroot_parent" != "$docroot" && -d "$docroot_parent" && -w "$docroot_parent" && ! -L "$docroot_parent" ]]; then
+      tmp_base="$docroot_parent"
+    fi
+  fi
+  if [[ -z "$tmp_base" ]]; then
+    _wptt_wp_pkg_log "WARN" "wp_default_plugins/themes: không có thư mục tạm an toàn (/etc/wptt/tmp hoặc thư mục cha docroot) -> bỏ qua"
+    return 0
+  fi
+
+  local wp_home=""
+  wp_home="$(umask 077; mktemp -d -p "$tmp_base" ".wptt_wp_pkg_XXXXXX" 2>/dev/null || true)"
+  if [[ -z "$wp_home" || ! -d "$wp_home" ]]; then
+    _wptt_wp_pkg_log "WARN" "wp_default_plugins/themes: không tạo được thư mục cache tạm -> bỏ qua"
+    return 0
+  fi
+  /bin/mkdir -p -- "${wp_home}/cache" 2>/dev/null || true
+  if [[ "$(id -u)" == "0" ]]; then
+    /bin/chown -R -- "${user}:${user}" "$wp_home" 2>/dev/null || true
+  fi
+  /bin/chmod 0700 -- "$wp_home" "${wp_home}/cache" 2>/dev/null || true
+
+  if ((has_plugins == 1)); then
+    _wptt_wp_pkg_run_plugins "$domain" "$mode" "$docroot" "$user" "$php_ver" "$wp_home" || true
+  fi
+  if ((has_themes == 1)); then
+    _wptt_wp_pkg_run_themes "$domain" "$mode" "$docroot" "$user" "$php_ver" "$wp_home" || true
+  fi
+
+  /bin/rm -rf -- "${wp_home:?}" 2>/dev/null || true
+  return 0
+}

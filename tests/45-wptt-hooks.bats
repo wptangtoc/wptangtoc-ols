@@ -1426,14 +1426,14 @@ EOF
   [[ "$(wc -l <"$hook_log" | tr -d ' ')" == "2" ]]
 }
 
-@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 51 hook và lọc theo từ khóa ngay cả khi chưa init" {
+@test "Hooks 23. [CLI Catalog] wptt hooks catalog liệt kê đủ 53 hook và lọc theo từ khóa ngay cả khi chưa init" {
   local missing_dir="$TEST_TMP/non-existent-hook-dir"
 
-  # Toàn bộ 51 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
+  # Toàn bộ 53 hook (chạy khi WPTT_HOOK_DIR chưa tồn tại)
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog
   wptt_assert_status 0
-  wptt_assert_output_contains "DANH MỤC 51 HOOK & FILTER CHÍNH THỨC"
+  wptt_assert_output_contains "DANH MỤC 53 HOOK & FILTER CHÍNH THỨC"
   wptt_assert_output_contains "htaccess_default_content"
   wptt_assert_output_contains "lscache_import_data"
   wptt_assert_output_contains "on_resource_alert"
@@ -1453,6 +1453,8 @@ EOF
   wptt_assert_output_contains "after_auto_tune"
   wptt_assert_output_contains "on_backup_fail"
   wptt_assert_output_contains "wp_install_defaults"
+  wptt_assert_output_contains "wp_default_plugins"
+  wptt_assert_output_contains "wp_default_themes"
   wptt_assert_output_contains "backup_root_dir"
   wptt_assert_output_contains "db_credentials_naming"
   wptt_assert_output_contains "db_collation"
@@ -1460,7 +1462,12 @@ EOF
 
   local hook_count=""
   hook_count="$(grep -cE '^[[:space:]]+-[[:space:]]+[a-z0-9_]+[[:space:]]+\(' <<<"$output")"
-  [[ "$hook_count" == "51" ]]
+  [[ "$hook_count" == "53" ]]
+
+  # Đối chiếu tổng số dòng bảng tra cứu trong docs/HOOKS.md khớp 100% với catalog
+  local doc_table_count=""
+  doc_table_count="$(grep -cE '^\|[[:space:]]*[0-9]+[[:space:]]*\|[[:space:]]*`[a-z0-9_]+`[[:space:]]*\|' "$REPO_ROOT/docs/HOOKS.md")"
+  [[ "$doc_table_count" == "$hook_count" ]]
 
   # Lọc nhanh backup_root_dir
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
@@ -2342,4 +2349,219 @@ EOF
   wptt_assert_output_contains "SEEN=vip-lock.vn|cloud|3|5"
   wptt_assert_output_contains "SEEN=normal.vn|local|3|2"
   wptt_assert_output_contains "RC_VIP=42|RC_OK=0"
+}
+
+@test "Hooks 34. [wp_default_plugins & wp_default_themes] Fast-Path, bảo mật whitelist, 3 pha theme guard, fail-open & CLI/Docs sync" {
+  local pkg_lib="$REPO_ROOT/tool-wptangtoc-ols/lib/wptt-wp-packages"
+  local mock_bin="$TEST_TMP/mock_wp_bin"
+  local fake_docroot="$TEST_TMP/site_html"
+  local call_log="$TEST_TMP/wp_calls.log"
+  local err_log="$TEST_TMP/wp_pkg_err.log"
+  local ctx_log="$TEST_TMP/wp_pkg_ctx.log"
+
+  mkdir -p -- "$mock_bin" "$fake_docroot"
+
+  # Mock runuser: ghi nhận user hạ quyền rồi chạy lệnh phía sau '--'
+  cat >"$mock_bin/runuser" <<'EOF_MOCK_RUNUSER'
+#!/bin/bash
+target_user=""
+while (($# > 0)); do
+  case "$1" in
+    -u) target_user="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+export MOCK_RUNUSER_AS="$target_user"
+exec "$@"
+EOF_MOCK_RUNUSER
+  chmod +x -- "$mock_bin/runuser"
+
+  # Mock wp: ghi lại toàn bộ lệnh, giả lập lỗi theo biến môi trường và trả về stylesheet/template/theme list
+  cat >"$mock_bin/wp" <<'EOF_MOCK_WP'
+#!/bin/bash
+printf 'USER=%s|ARGS=%s\n' "${MOCK_RUNUSER_AS:-NONE}" "$*" >>"${MOCK_WP_LOG}"
+case "$*" in
+  *"plugin install fail-plugin"*)
+    exit 1
+    ;;
+  *"theme install https://cdn.example.com/broken-child.zip --activate"*)
+    exit 1
+    ;;
+  *"option get stylesheet"*)
+    printf '%s\n' "${MOCK_ACTIVE_STYLESHEET:-twentytwentyfive}"
+    exit 0
+    ;;
+  *"option get template"*)
+    printf '%s\n' "${MOCK_PARENT_TEMPLATE:-twentytwentyfive}"
+    exit 0
+    ;;
+  *"theme list --field=name"*)
+    printf '%s\n' ${MOCK_THEME_LIST:-twentytwentyfive twentytwentyfour twentytwentythree}
+    exit 0
+    ;;
+esac
+exit 0
+EOF_MOCK_WP
+  chmod +x -- "$mock_bin/wp"
+
+  # 1. Fast-Path O(1): không đăng ký filter -> 0 lệnh WP-CLI
+  : >"$call_log"
+  run env MOCK_WP_LOG="$call_log" \
+    WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash -c '
+      . "$1"
+      export PATH="${4}:${PATH}"
+      . "$2"
+      wptt_apply_wp_default_packages "fast.vn" "standard" "$3" "fastuser" "83"
+    ' _ "$CORE_LIB" "$pkg_lib" "$fake_docroot" "$mock_bin"
+  wptt_assert_status 0
+  [[ ! -s "$call_log" ]]
+
+  # 2. Plugin: activate:, install:, delete:, bare slug, https:// URL, bỏ qua dòng trống/comment/CRLF & fail-open + chặn input độc hại
+  cat >"$HOOK_DIR/functions.sh" <<EOF_PLUGINS
+my_default_plugins() {
+  printf 'CTX=%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    "\$1" "\$2" "\$3" "\$4" \
+    "\${WPTT_HOOK_DOMAIN:-}" "\${WPTT_HOOK_USER:-}" "\${WPTT_HOOK_DOCROOT:-}" "\${WPTT_HOOK_PHP_VER:-}" >"$ctx_log"
+  printf '# comment line\r\n'
+  printf '   \r\n'
+  printf 'delete:hello\r\n'
+  printf 'activate:litespeed-cache\r\n'
+  printf 'wordpress-seo\r\n'
+  printf 'install:wordfence\r\n'
+  printf 'https://cdn.example.com/custom-plugin.zip\r\n'
+  printf 'activate:fail-plugin\r\n'
+  printf 'activate:after-fail-ok\r\n'
+  # Các dòng độc hại phải bị chặn hoàn toàn
+  printf 'activate:http://evil.com/p.zip\r\n'
+  printf 'http://evil.com/bare.zip\r\n'
+  printf 'activate:/etc/passwd\r\n'
+  printf 'install:--force\r\n'
+  printf 'install:../traversal.zip\r\n'
+  printf 'activate:https://cdn.example.com/../escape.zip\r\n'
+  printf 'activate:https://cdn.example.com/a.zip;id\r\n'
+  printf 'delete:https://cdn.example.com/not-a-slug.zip\r\n'
+}
+add_filter "wp_default_plugins" "my_default_plugins" 10
+EOF_PLUGINS
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  : >"$call_log"
+  : >"$err_log"
+  run env MOCK_WP_LOG="$call_log" \
+    WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash -c '
+      . "$1"
+      export PATH="${5}:${PATH}"
+      . "$2"
+      wptt_apply_wp_default_packages "agency.vn" "staging" "$3" "agencyuser" "83" 2>"$4"
+    ' _ "$CORE_LIB" "$pkg_lib" "$fake_docroot" "$err_log" "$mock_bin"
+  wptt_assert_status 0
+
+  # Kiểm tra truyền đúng $1..$4 và WPTT_HOOK_*
+  grep -qxF "CTX=agency.vn|staging|${fake_docroot}|agencyuser|agency.vn|agencyuser|${fake_docroot}|83" "$ctx_log"
+
+  # Kiểm tra lệnh WP-CLI hợp lệ chạy bằng đúng user (agencyuser) và fail-open chạy tiếp sau fail-plugin
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin delete hello --quiet" "$call_log"
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin install litespeed-cache --activate --quiet" "$call_log"
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin install wordpress-seo --activate --quiet" "$call_log"
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin install wordfence --quiet" "$call_log"
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin install https://cdn.example.com/custom-plugin.zip --activate --quiet" "$call_log"
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin install fail-plugin --activate --quiet" "$call_log"
+  grep -qF "USER=agencyuser|ARGS=--path=${fake_docroot} plugin install after-fail-ok --activate --quiet" "$call_log"
+
+  # Không có input độc hại nào lọt vào WP-CLI
+  run ! grep -qE 'evil\.com|/etc/passwd|--force|traversal|escape|;id|not-a-slug' "$call_log"
+  grep -qF "[wptt-hooks WARN]" "$err_log"
+  grep -qF "fail-plugin" "$err_log"
+
+  # 3. Theme 3 pha + Theme Guard:
+  # Cố tình đảo ngược thứ tự khai báo (cleanup_unused, delete trước; activate giữa; install sau)
+  # và giả lập activate broken-child.zip THẤT BẠI -> xác minh:
+  #   - Thứ tự chạy thực tế: Pha 1 (install) -> Pha 2 (activate) -> Pha 3 (option get -> delete/cleanup_unused)
+  #   - Cả active stylesheet (child-active) lẫn parent template (parent-base) TUYỆT ĐỐI KHÔNG bị xóa!
+  cat >"$HOOK_DIR/functions.sh" <<'EOF_THEMES'
+my_default_themes() {
+  cat <<'LIST'
+cleanup_unused
+delete:child-active
+delete:parent-base
+delete:twentytwentythree
+activate:https://cdn.example.com/broken-child.zip
+install:astra
+LIST
+}
+add_filter "wp_default_themes" "my_default_themes" 10
+EOF_THEMES
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  : >"$call_log"
+  : >"$err_log"
+  run env MOCK_WP_LOG="$call_log" \
+    MOCK_ACTIVE_STYLESHEET="child-active" \
+    MOCK_PARENT_TEMPLATE="parent-base" \
+    MOCK_THEME_LIST="child-active parent-base twentytwentythree twentytwentyfour astra" \
+    WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash -c '
+      . "$1"
+      export PATH="${5}:${PATH}"
+      . "$2"
+      wptt_apply_wp_default_packages "theme.vn" "standard" "$3" "themeuser" "83" 2>"$4"
+    ' _ "$CORE_LIB" "$pkg_lib" "$fake_docroot" "$err_log" "$mock_bin"
+  wptt_assert_status 0
+
+  # Xác minh thứ tự bắt buộc: install (dòng 1) < activate (dòng 2) < option get (dòng 3-4) < delete (dòng 5+)
+  local l_inst="" l_act="" l_opt="" l_del=""
+  l_inst="$(grep -n "theme install astra --quiet" "$call_log" | head -n 1 | cut -d: -f1)"
+  l_act="$(grep -n "theme install https://cdn.example.com/broken-child.zip --activate --quiet" "$call_log" | head -n 1 | cut -d: -f1)"
+  l_opt="$(grep -n "option get stylesheet --quiet" "$call_log" | head -n 1 | cut -d: -f1)"
+  l_del="$(grep -n "theme delete twentytwentythree --quiet" "$call_log" | head -n 1 | cut -d: -f1)"
+  [[ -n "$l_inst" && -n "$l_act" && -n "$l_opt" && -n "$l_del" ]]
+  (( l_inst < l_act && l_act < l_opt && l_opt < l_del ))
+
+  # Active stylesheet và Parent template TUYỆT ĐỐI KHÔNG bị xóa (kể cả khi delete: và cleanup_unused yêu cầu)
+  run ! grep -qF "theme delete child-active" "$call_log"
+  run ! grep -qF "theme delete parent-base" "$call_log"
+  # Các theme thừa thực sự được dọn sạch
+  grep -qF "theme delete twentytwentythree --quiet" "$call_log"
+  grep -qF "theme delete twentytwentyfour --quiet" "$call_log"
+  grep -qF "theme delete astra --quiet" "$call_log"
+  grep -qF "từ chối xóa theme đang hoạt động/parent" "$err_log"
+
+  # 4. CLI dry-run wptt hooks test (hỗ trợ cả output có dữ liệu lẫn output rỗng)
+  cat >"$HOOK_DIR/functions.sh" <<'EOF_DRY'
+dry_plugins() {
+  if [[ "${2:-}" == "staging" ]]; then
+    printf 'activate:query-monitor\n'
+  fi
+}
+add_filter "wp_default_plugins" "dry_plugins" 10
+dry_themes() {
+  printf 'install:astra\ncleanup_unused\n'
+}
+add_filter "wp_default_themes" "dry_themes" 10
+EOF_DRY
+  chmod 600 -- "$HOOK_DIR/functions.sh"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test wp_default_plugins "demo.vn" "staging" "/usr/local/lsws/demo.vn/html" "demouser"
+  wptt_assert_status 0
+  wptt_assert_output_contains "activate:query-monitor"
+
+  # Output rỗng khi mode=standard không phát sinh WARN 0 byte
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test wp_default_plugins "demo.vn" "standard" "/usr/local/lsws/demo.vn/html" "demouser"
+  wptt_assert_status 0
+  run ! grep -qF "0 byte" <<<"$output"
+
+  run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
+    bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test wp_default_themes "demo.vn" "standard" "/usr/local/lsws/demo.vn/html" "demouser"
+  wptt_assert_status 0
+  wptt_assert_output_contains "install:astra"
+  wptt_assert_output_contains "cleanup_unused"
+
+  # 5. Static coverage: cả 2 script cài WordPress đều tích hợp wptt_apply_wp_default_packages
+  grep -qF 'wptt_apply_wp_default_packages "$NAME" "standard"' "$REPO_ROOT/tool-wptangtoc-ols/wptt-install-wordpress2"
+  grep -qF 'wptt_apply_wp_default_packages "$STAGING_DOMAIN" "staging"' "$REPO_ROOT/tool-wptangtoc-ols/gia-lap-website/gia-lap-website-wordpress-moi-hoan-toan"
 }
