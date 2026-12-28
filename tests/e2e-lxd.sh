@@ -361,7 +361,7 @@ resolve_host_path() {
 prepare_bats_in_container() {
   local resolved_target="$1"
 
-  if ! lxc exec "$CONTAINER" -- command -v bats >/dev/null 2>&1 </dev/null; then
+  if ! lxc exec "$CONTAINER" -- sh -c 'command -v bats' >/dev/null 2>&1 </dev/null; then
     printf '[FAIL] Instance "%s" chua cai bats.\n' "$CONTAINER" >&2
     printf '[HINT] Cai vao snapshot: lxc exec %s -- dnf install -y epel-release && lxc exec %s -- dnf install -y bats\n' \
       "$CONTAINER" "$CONTAINER" >&2
