@@ -9,16 +9,18 @@
 # Phân tầng : Tier 2 (Live VPS / LXD E2E - AlmaLinux / Rocky / Ubuntu / Debian)
 #
 # Phạm vi kiểm chứng thực chiến:
-#   1. Preflight bash -n, chặn domain không tồn tại & dựng 2 site WordPress thật
+#   1. Preflight bash -n, chặn domain không tồn tại & xác nhận 2 site HTTP 200
 #   2. Bật bảo vệ 1 site -> Fail2ban active, jail sống trên RAM, tách accesslog,
 #      cô lập chéo không chạm site đối chứng
 #   3. Brute Force thật: POST /wp-login.php qua OLS ghi vào access.log khớp
-#      fail2ban-regex; bơm 3 lần POST từ IP TEST-NET 203.0.113.78 -> Fail2ban
-#      BAN thật sự trên RAM -> Unban sạch
-#   4. Lũy đẳng bật 2 lần (0 nhân bản jail.local), thao tác đồng loạt all on,
-#      tắt riêng 1 site không ảnh hưởng site còn lại
-#   5. Tích hợp wptt-xoa-website tự gỡ jail + Fail2ban Garbage Collector (0 jail)
+#      fail2ban-regex (>= 1 matched); bơm 3 lần POST từ IP 203.0.113.78 ->
+#      Fail2ban BAN thật trên RAM -> Unban sạch
+#   4. Lũy đẳng bật 2 lần (0 nhân bản jail.local), thao tác đồng loạt all on
+#      (tự dọn site có sẵn bị bật ké), tắt riêng DOM_A gỡ khỏi RAM giữ DOM_B
+#   5. Tích hợp wptt-xoa-website tự gỡ jail khỏi RAM + Fail2ban Garbage Collector
+#      (tự dừng & gỡ sạch /etc/fail2ban khi VPS về 0 jail)
 #   6. Toàn vẹn hệ thống: openlitespeed -t, lsws & mariadb active, quyền 600
+#      trên .wptt.conf + vhost .conf, 0 file tạm Fail2ban/admin-bf rò rỉ
 # ==============================================================================
 
 bats_require_minimum_version 1.5.0
@@ -76,6 +78,17 @@ _sync_reload_ols() {
   ' || true
 }
 
+_wait_http_200() {
+  local dom="$1" path="${2:-/}"
+  local code="" i=0
+  for ((i = 0; i < 15; i++)); do
+    code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' --resolve "${dom}:80:127.0.0.1" "http://${dom}${path}" 2>/dev/null || true)"
+    [[ "$code" == "200" ]] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 _provision_wp_login_site() {
   local dom="$1"
   _cleanup_domain "$dom"
@@ -117,16 +130,72 @@ _cleanup_domain() {
   shopt -u nullglob
 }
 
+_snapshot_preexisting_state() {
+  : >"${STATE_DIR}/preexisting_domains.txt"
+  local f="" base="" dom=""
+  shopt -s nullglob
+  for f in /etc/wptt/vhost/.*.conf; do
+    [[ -f "$f" ]] || continue
+    base="${f##*/}"
+    dom="${base#.}"
+    dom="${dom%.conf}"
+    [[ "$dom" == "$DOM_A" || "$dom" == "$DOM_B" ]] && continue
+    if [[ -f "$(_filter_path_for_domain "$dom")" ]]; then
+      printf '%s\n' "$dom" >>"${STATE_DIR}/preexisting_domains.txt"
+    fi
+  done
+  shopt -u nullglob
+
+  if systemctl is-active --quiet fail2ban 2>/dev/null; then
+    printf '1\n' >"${STATE_DIR}/initial_fail2ban_active"
+    local jcnt=""
+    jcnt="$(fail2ban-client status 2>/dev/null | awk '/Number of jail:/ {print $NF}' | tr -d -c '0-9')"
+    printf '%s\n' "${jcnt:-0}" >"${STATE_DIR}/initial_jail_count"
+  else
+    printf '0\n' >"${STATE_DIR}/initial_fail2ban_active"
+    printf '0\n' >"${STATE_DIR}/initial_jail_count"
+  fi
+}
+
+_cleanup_all_on_side_effects() {
+  local pre_file="${STATE_DIR}/preexisting_domains.txt"
+  local f="" base="" dom=""
+  shopt -s nullglob
+  for f in /etc/wptt/vhost/.*.conf; do
+    [[ -f "$f" ]] || continue
+    base="${f##*/}"
+    dom="${base#.}"
+    dom="${dom%.conf}"
+    [[ "$dom" == "$DOM_A" || "$dom" == "$DOM_B" ]] && continue
+    if [[ -f "$pre_file" ]] && grep -qxF -- "$dom" "$pre_file" 2>/dev/null; then
+      continue
+    fi
+    if [[ -f "$(_filter_path_for_domain "$dom")" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$ADMIN_BF_SCRIPT" "$dom" off || true
+    fi
+  done
+  shopt -u nullglob
+}
+
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
   fi
+  # Nếu lượt trước bị SIGKILL còn sót STATE_DIR -> dọn tác dụng phụ all on trước khi tạo mới
   if [[ -d "$STATE_DIR" ]]; then
+    _cleanup_all_on_side_effects
     _cleanup_domain "$DOM_A"
     _cleanup_domain "$DOM_B"
     /bin/rm -rf -- "${STATE_DIR:?}"
   fi
   (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  _snapshot_preexisting_state
+
+  # Dựng sẵn 2 site thật ở setup_file để hỗ trợ chạy lẻ từng @test bằng --filter
+  _provision_wp_login_site "$DOM_A"
+  _provision_wp_login_site "$DOM_B"
+  _wait_http_200 "$DOM_A" "/wp-login.php"
+  _wait_http_200 "$DOM_B" "/wp-login.php"
 }
 
 teardown_file() {
@@ -140,6 +209,7 @@ teardown_file() {
     fail2ban-client set "$ja" unbanip "$TEST_ATTACK_IP" >/dev/null 2>&1 || true
     fail2ban-client set "$jb" unbanip "$TEST_ATTACK_IP" >/dev/null 2>&1 || true
   fi
+  _cleanup_all_on_side_effects
   _cleanup_domain "$DOM_A"
   _cleanup_domain "$DOM_B"
   /bin/rm -rf -- "${STATE_DIR:?}"
@@ -150,7 +220,7 @@ setup() {
   wptt_require_live_vps
 }
 
-@test "E2E 1 [Preflight, Syntax, Input Guards & Provision]: Pass bash -n, chặn domain không tồn tại và dựng 2 site WordPress thật" {
+@test "E2E 1 [Preflight, Syntax, Input Guards & Provision]: Pass bash -n, chặn domain không tồn tại và 2 site WordPress trả HTTP 200" {
   [[ -f "$ADMIN_BF_SCRIPT" ]]
   bash -n "$ADMIN_BF_SCRIPT"
   bash -n "$INSTALL_F2B_SCRIPT"
@@ -161,18 +231,8 @@ setup() {
   wptt_assert_status 1
   wptt_assert_output_contains "Tên miền không tồn tại"
 
-  _provision_wp_login_site "$DOM_A"
-  _provision_wp_login_site "$DOM_B"
-
-  local code_a="" code_b="" i=0
-  for ((i = 0; i < 15; i++)); do
-    code_a="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' --resolve "${DOM_A}:80:127.0.0.1" "http://${DOM_A}/wp-login.php" 2>/dev/null || true)"
-    code_b="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' --resolve "${DOM_B}:80:127.0.0.1" "http://${DOM_B}/wp-login.php" 2>/dev/null || true)"
-    [[ "$code_a" == "200" && "$code_b" == "200" ]] && break
-    sleep 0.5
-  done
-  [[ "$code_a" == "200" ]]
-  [[ "$code_b" == "200" ]]
+  _wait_http_200 "$DOM_A" "/wp-login.php"
+  _wait_http_200 "$DOM_B" "/wp-login.php"
 }
 
 @test "E2E 2 [Enable Single Domain & Live Fail2ban Jail]: Bật chống Brute Force cho DOM_A -> Fail2ban active, jail chạy trên RAM & cô lập DOM_B" {
@@ -204,7 +264,7 @@ setup() {
   /usr/local/lsws/bin/openlitespeed -t
 }
 
-@test "E2E 3 [Real Brute-Force Detection & Live Ban/Unban]: OLS ghi thật POST /wp-login.php khớp regex và Fail2ban BAN thật IP tấn công 203.0.113.78" {
+@test "E2E 3 [Real Brute-Force Detection & Live Ban/Unban]: OLS ghi thật POST /wp-login.php khớp regex (>= 1 matched) và Fail2ban BAN thật IP 203.0.113.78" {
   local jail_a="" filter_a="" log_a=""
   jail_a="$(_jail_name_for_domain "$DOM_A")"
   filter_a="$(_filter_path_for_domain "$DOM_A")"
@@ -229,7 +289,7 @@ setup() {
   if command -v fail2ban-regex >/dev/null 2>&1; then
     run fail2ban-regex "$log_a" "$filter_a"
     wptt_assert_status 0
-    grep -Eq 'Lines: [1-9][0-9]* lines,.*matched' <<<"$output"
+    grep -Eq 'Lines: [1-9][0-9]* lines,.*[,[:space:]][1-9][0-9]* matched' <<<"$output"
   fi
 
   # 2. Bơm 3 dòng POST /wp-login.php HTTP 200 từ IP tấn công TEST-NET 203.0.113.78 (không tự ban 127.0.0.1)
@@ -259,7 +319,7 @@ setup() {
   wptt_assert_output_not_contains "$TEST_ATTACK_IP"
 }
 
-@test "E2E 4 [Idempotency, Bulk all on & Single Off Isolation]: Bật lại lần 2 không nhân bản, all on bật cả 2 site, tắt DOM_A vẫn giữ DOM_B" {
+@test "E2E 4 [Idempotency, Bulk all on & Single Off Isolation]: Bật lại lần 2 không nhân bản, all on bật cả 2 site (dọn site sẵn có), tắt DOM_A gỡ khỏi RAM giữ DOM_B" {
   local jail_a="" jail_b="" filter_a="" filter_b=""
   jail_a="$(_jail_name_for_domain "$DOM_A")"
   jail_b="$(_jail_name_for_domain "$DOM_B")"
@@ -280,11 +340,15 @@ setup() {
   fail2ban-client status "$jail_a" >/dev/null 2>&1
   fail2ban-client status "$jail_b" >/dev/null 2>&1
 
-  # 3. Tắt riêng DOM_A -> gỡ sạch filter/jail/accesslog của DOM_A nhưng DOM_B vẫn sống nguyên vẹn
+  # Dọn sạch ngay các website có sẵn trên VPS bị `all on` bật ké
+  _cleanup_all_on_side_effects
+
+  # 3. Tắt riêng DOM_A -> gỡ sạch filter/jail (cả trong jail.local lẫn trên RAM)/accesslog của DOM_A nhưng DOM_B vẫn sống nguyên vẹn
   run wptt_run_close_fds timeout 60 env CI=true WPTT_RELOAD_SYNC=1 bash "$ADMIN_BF_SCRIPT" "$DOM_A" off </dev/null
   wptt_assert_status 0
   [[ ! -f "$filter_a" ]]
   run ! grep -qF -- "[${jail_a}]" /etc/fail2ban/jail.local
+  run ! fail2ban-client status "$jail_a"
   # shellcheck disable=SC2016
   run ! grep -qF -- 'accesslog $VH_ROOT/logs/access.log' "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf"
 
@@ -292,32 +356,47 @@ setup() {
   fail2ban-client status "$jail_b" >/dev/null 2>&1
 }
 
-@test "E2E 5 [Delete-Website Auto-Cleanup & Fail2ban GC]: Xóa DOM_B tự gọi wptt-admin-bao-mat off gỡ sạch jail và kích hoạt remove-fail2ban khi 0 jail" {
-  local jail_b="" filter_b=""
+@test "E2E 5 [Delete-Website Auto-Cleanup & Fail2ban GC]: Xóa DOM_B tự gọi wptt-admin-bao-mat off gỡ jail khỏi RAM và kích hoạt remove-fail2ban khi 0 jail" {
+  local jail_b="" filter_b="" init_jails="0"
   jail_b="$(_jail_name_for_domain "$DOM_B")"
   filter_b="$(_filter_path_for_domain "$DOM_B")"
+  init_jails="$(cat "${STATE_DIR}/initial_jail_count" 2>/dev/null || printf '0')"
   [[ -f "$filter_b" ]]
 
-  # Xóa DOM_B bằng wptt-xoa-website (tự gọi wptt-admin-bao-mat "$DOM_B" off)
-  run wptt_run_close_fds timeout 90 env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$DOM_B" <<<$'1\n1\n1'
+  # Xóa DOM_B bằng wptt-xoa-website (tự gọi wptt-admin-bao-mat "$DOM_B" off -> remove-fail2ban)
+  run wptt_run_close_fds timeout 120 env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$DOM_B" <<<$'1\n1\n1'
   wptt_assert_status 0
 
-  # Filter & jail của DOM_B phải bị dọn sạch 100%
+  # Filter & jail của DOM_B phải bị dọn sạch 100% (cả file lẫn RAM)
   [[ ! -f "$filter_b" ]]
   if [[ -f /etc/fail2ban/jail.local ]]; then
     run ! grep -qF -- "[${jail_b}]" /etc/fail2ban/jail.local
   fi
+  if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
+    run ! fail2ban-client status "$jail_b"
+  fi
+
+  # Kiểm chứng Fail2ban Garbage Collector thực tế khi VPS ban đầu có 0 jail
+  if [[ "$init_jails" == "0" ]]; then
+    run ! systemctl is-active --quiet fail2ban
+    [[ ! -d /etc/fail2ban ]]
+  fi
 
   # DOM_A vẫn trả HTTP 200 bình thường & openlitespeed -t xanh
   /usr/local/lsws/bin/openlitespeed -t
-  local code_a=""
-  code_a="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' --resolve "${DOM_A}:80:127.0.0.1" "http://${DOM_A}/" 2>/dev/null || true)"
-  [[ "$code_a" == "200" ]]
+  _wait_http_200 "$DOM_A" "/"
 }
 
-@test "E2E 6 [System Integrity & Clean State]: openlitespeed -t PASS, lsws & mariadb active và .wptt.conf giữ quyền 600" {
+@test "E2E 6 [System Integrity & Clean State]: openlitespeed -t PASS, lsws & mariadb active, quyền 600 và 0 file tạm Fail2ban rò rỉ" {
   /usr/local/lsws/bin/openlitespeed -t
   systemctl is-active --quiet lsws || systemctl is-active --quiet lshttpd || pgrep -x openlitespeed >/dev/null 2>&1
   systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
+
+  local leaks=()
+  shopt -s nullglob
+  leaks=(/etc/wptt/tmp/wptt_f2b_* /etc/wptt/tmp/wptt_admin_bf_* /etc/wptt/tmp/fail2ban*)
+  shopt -u nullglob
+  [[ "${#leaks[@]}" -eq 0 ]]
 }

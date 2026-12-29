@@ -10,8 +10,19 @@ wptt_load_main_conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
 . /etc/wptt/echo-color 2>/dev/null
 
-# Dọn dẹp rác Staging nếu script bị hủy ngang
-trap "rm -rf /etc/wptt/tmp/wptt-core-clean-staging" EXIT
+# Dọn dẹp rác Staging & WP-CLI cache nếu script kết thúc hoặc bị hủy ngang
+CURRENT_WP_CACHE_DIR=""
+_wptt_clean_cleanup() {
+  rm -rf -- /etc/wptt/tmp/wptt-core-clean-staging 2>/dev/null || true
+  case "${CURRENT_WP_CACHE_DIR:-}" in
+  /etc/wptt/tmp/wptt_clean_wpcli_?* | /usr/local/lsws/?*.?*/.wptt_clean_wpcli_?* | /tmp/wp-cli-cache-?*)
+    rm -rf -- "${CURRENT_WP_CACHE_DIR:?}" 2>/dev/null || true
+    ;;
+  esac
+  CURRENT_WP_CACHE_DIR=""
+}
+trap _wptt_clean_cleanup EXIT
+trap '_wptt_clean_cleanup; exit 130' INT TERM HUP
 
 clear
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -82,11 +93,18 @@ function xuly_clean_website() {
   . /etc/wptt/php/php-cli-domain-config "$domain_clean"
   
   # ==============================================================================
-  # BẢO MẬT: Tạo thư mục cache ngẫu nhiên cho WP-CLI (Chống Symlink Attack)
+  # BẢO MẬT: Tạo thư mục cache ngẫu nhiên cô lập cho WP-CLI (Chống Symlink Attack & Zero Leak)
   # ==============================================================================
-  local wp_cache_dir
-  wp_cache_dir=$(mktemp -d -t "wp-cli-cache-${User_name_vhost}-XXXXXX")
-  chown -R "$User_name_vhost:$User_name_vhost" "$wp_cache_dir" 2>/dev/null
+  local wp_cache_dir=""
+  mkdir -p /etc/wptt/tmp 2>/dev/null || true
+  if /sbin/runuser -u "$User_name_vhost" -- test -x /etc/wptt/tmp 2>/dev/null; then
+    wp_cache_dir="$(mktemp -d -p /etc/wptt/tmp wptt_clean_wpcli_XXXXXX)"
+  else
+    wp_cache_dir="$(mktemp -d -p "/usr/local/lsws/${domain_clean}" .wptt_clean_wpcli_XXXXXX)"
+  fi
+  CURRENT_WP_CACHE_DIR="$wp_cache_dir"
+  chown -R -- "$User_name_vhost:$User_name_vhost" "$wp_cache_dir" 2>/dev/null
+  chmod 0700 -- "$wp_cache_dir" 2>/dev/null
 
   WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- env WP_CLI_CACHE_DIR="$wp_cache_dir" "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" -d memory_limit=512M /usr/local/bin/wp )
 
