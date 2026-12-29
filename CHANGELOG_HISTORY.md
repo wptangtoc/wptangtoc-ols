@@ -1,3 +1,17 @@
+## 🚀 Phiên bản 8.5.2.7
+
+## WPTangToc OLS v8.5.2.7
+
+### 🛠️ Tối ưu hệ thống
+- **Chống xung đột khi cập nhật hệ thống và thao tác MariaDB:** Bổ sung cơ chế khóa tiến trình độc quyền (`flock`) cho các tác vụ nhạy cảm, thời gian chạy lâu gồm cập nhật hệ thống (`wptt-update-he-thong`), nâng cấp MariaDB, biên dịch lại (rebuild) MariaDB và thay đổi phiên bản MariaDB (`wptt-thay-doi-phien-ban-mariadb`). Cơ chế này ngăn chặn tình trạng chạy chồng chéo nhiều tác vụ cùng lúc trên các phiên terminal khác nhau, hạn chế rủi ro hỏng dịch vụ cơ sở dữ liệu và bảo toàn dữ liệu an toàn hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.6
 
 ## WPTangToc OLS v8.5.2.6
