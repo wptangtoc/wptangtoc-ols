@@ -283,6 +283,25 @@ mock_default_system_cmds() {
   [ "$status" -ne 0 ]
 }
 
+@test "Update-OS 2B. [Cross-Lock MariaDB] Chặn wptt-update-he-thong khi MariaDB đang chạy upgrade/rebuild/đổi phiên bản (wptt_mariadb_ops.lock) và nhả sạch lock hệ thống" {
+  local mdb_lock="$FAKE_WPTT/tmp/wptt_mariadb_ops.lock"
+  exec 9>"$mdb_lock"
+  flock -n 9
+
+  run bash "$SANDBOX_SCRIPT"
+  local rc=$status
+
+  flock -u 9
+  exec 9>&-
+
+  status=$rc
+  wptt_assert_status 1
+  wptt_assert_runloi "MariaDB đang được nâng cấp/rebuild/đổi phiên bản bởi tiến trình khác! Vui lòng chờ"
+  assert_lock_released
+  run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
+  [ "$status" -ne 0 ]
+}
+
 # ==============================================================================
 # 3. LỚP KHIÊN 2: PRE-FLIGHT CHECKS (INTERNET, DISK, RAM, INODES)
 # ==============================================================================
@@ -299,7 +318,6 @@ mock_default_system_cmds() {
   run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
   [ "$status" -ne 0 ]
 }
-
 @test "Update-OS 4. [Pre-flight] Hủy cập nhật khi ổ cứng / trống dưới 2048MB" {
   mock_preflight_healthy 1024 2048 100000
 

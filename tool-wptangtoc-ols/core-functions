@@ -3507,3 +3507,81 @@ wptt_apply_db_credentials_naming() {
   fi
   return 0
 }
+
+# ==============================================================================
+# ENTERPRISE FLOCK HELPERS (METADATA + INTERRUPTIBLE CHILD + ZERO FD LEAK)
+# ==============================================================================
+# Ghi metadata của tiến trình đang giữ khóa (chỉ gọi SAU KHI flock -n thành công)
+wptt_flock_write_meta() {
+  local lock_file="${1:-}"
+  local task_name="${2:-unknown}"
+  local log_path="${3:-}"
+  [[ -n "$lock_file" && ! -L "$lock_file" ]] || return 0
+  local now_ts=0
+  printf -v now_ts '%(%s)T' -1 2>/dev/null || now_ts="$(date +%s 2>/dev/null || printf '0')"
+  printf 'PID=%s|TASK=%s|START=%s|LOG=%s\n' "$$" "$task_name" "$now_ts" "$log_path" >"$lock_file" 2>/dev/null || true
+}
+
+# Đọc thông tin tiến trình đang giữ khóa để báo lỗi rõ ràng cho người dùng
+wptt_flock_describe_holder() {
+  local lock_file="${1:-}"
+  [[ -r "$lock_file" && ! -L "$lock_file" ]] || return 0
+  local line=""
+  IFS= read -r line <"$lock_file" 2>/dev/null || return 0
+  [[ -n "$line" ]] || return 0
+
+  if [[ "$line" == *"|"* ]]; then
+    local pid="" task="" start_ts="" log_path="" part=""
+    local IFS='|'
+    for part in $line; do
+      case "$part" in
+        PID=*) pid="${part#PID=}" ;;
+        TASK=*) task="${part#TASK=}" ;;
+        START=*) start_ts="${part#START=}" ;;
+        LOG=*) log_path="${part#LOG=}" ;;
+      esac
+    done
+    local elapsed=""
+    if [[ "$start_ts" =~ ^[0-9]+$ && "$start_ts" -gt 0 ]]; then
+      local now_ts=0
+      printf -v now_ts '%(%s)T' -1 2>/dev/null || now_ts="$(date +%s 2>/dev/null || printf '0')"
+      if ((now_ts >= start_ts)); then
+        elapsed="đã chạy $((now_ts - start_ts))s"
+      fi
+    fi
+    local desc="PID ${pid:-?}"
+    [[ -n "$task" ]] && desc="${desc} • ${task}"
+    [[ -n "$elapsed" ]] && desc="${desc} • ${elapsed}"
+    [[ -n "$log_path" ]] && desc="${desc} • Log: ${log_path}"
+    printf '%s' "$desc"
+  else
+    printf '%s' "$line"
+  fi
+}
+
+# Dừng sạch tiến trình con đang chạy non-critical khi nhận SIGHUP / SIGINT / SIGTERM
+wptt_flock_kill_active_child() {
+  local cpid="${WPTT_ACTIVE_CHILD_PID:-}"
+  WPTT_ACTIVE_CHILD_PID=""
+  if [[ "$cpid" =~ ^[0-9]+$ && "$cpid" -gt 1 ]]; then
+    if kill -0 "$cpid" 2>/dev/null; then
+      kill -TERM "$cpid" 2>/dev/null || true
+      sleep 0.3 2>/dev/null || true
+      kill -KILL "$cpid" 2>/dev/null || true
+    fi
+    wait "$cpid" 2>/dev/null || true
+  fi
+}
+
+# Chạy tác vụ tải/kiểm tra non-critical có thể ngắt NGAY LẬP TỨC khi tắt terminal (SIGHUP) hoặc Ctrl+C (SIGINT)
+# Đồng thời đóng sạch FD 200/201 để tiến trình con không bao giờ kế thừa khóa flock.
+wptt_run_interruptible_no_fd200() {
+  local log_file="$1"
+  shift
+  local rc=0
+  "$@" </dev/null >>"$log_file" 2>&1 200>&- 201>&- &
+  WPTT_ACTIVE_CHILD_PID=$!
+  wait "$WPTT_ACTIVE_CHILD_PID" || rc=$?
+  WPTT_ACTIVE_CHILD_PID=""
+  return "$rc"
+}

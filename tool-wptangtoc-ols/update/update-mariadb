@@ -61,6 +61,8 @@ fi
 SESSION_ID="$(printf '%(%Y%m%d_%H%M%S)T' -1)_$$"
 LOG_DIR="/var/log/wptt"
 UPGRADE_LOG="${LOG_DIR}/update-mariadb.log"
+LOCK_FILE="/etc/wptt/tmp/wptt_mariadb_ops.lock"
+LOCK_ACQUIRED=0
 
 MENU_CALLER=""
 DRY_RUN=0
@@ -110,6 +112,9 @@ init_upgrade_log() {
       /bin/mv -f -- "$UPGRADE_LOG" "${UPGRADE_LOG}.1" 2>/dev/null || true
     fi
   fi
+  if [[ -L "$LOCK_FILE" ]]; then
+    /bin/rm -f -- "$LOCK_FILE"
+  fi
   (umask 077 && : >>"$UPGRADE_LOG")
   printf '\n==================== SESSION %s ====================\n' "$SESSION_ID" >>"$UPGRADE_LOG"
 }
@@ -138,6 +143,11 @@ cleanup_secrets_and_temp() {
     esac
     CFG_BACKUP_DIR=""
   fi
+  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&-
+    LOCK_ACQUIRED=0
+  fi
 }
 
 restore_apt_hold_if_needed() {
@@ -151,12 +161,12 @@ restore_apt_hold_if_needed() {
 
 restore_watchdogs_if_needed() {
   if [[ "$SOCKET_WAS_ACTIVE" -eq 1 && -n "$SOCKET_UNIT" ]]; then
-    systemctl start "$SOCKET_UNIT" >>"$UPGRADE_LOG" 2>&1 || true
+    systemctl start "$SOCKET_UNIT" >>"$UPGRADE_LOG" 2>&1 200>&- || true
     SOCKET_WAS_ACTIVE=0
   fi
   if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
     if ! systemctl is-active --quiet monit 2>/dev/null; then
-      systemctl start monit >>"$UPGRADE_LOG" 2>&1 || true
+      systemctl start monit >>"$UPGRADE_LOG" 2>&1 200>&- || true
     fi
     MONIT_WAS_RUNNING=0
   fi
@@ -185,6 +195,7 @@ wptt_safe_exit_menu() {
 on_preflight_exit() {
   local rc=$?
   trap - EXIT INT TERM HUP ERR
+  declare -F wptt_flock_kill_active_child >/dev/null 2>&1 && wptt_flock_kill_active_child
   restore_apt_hold_if_needed
   cleanup_secrets_and_temp
   exit "$rc"
@@ -226,7 +237,7 @@ stop_mariadb_cleanly() {
     fi
   fi
 
-  systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+  systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || true
 
   local i
   for i in {1..30}; do
@@ -306,7 +317,7 @@ auto_rollback() {
   printf '%b[*] Đang kích hoạt giao thức Tự Động Khôi Phục Nguyên Tử (Atomic Auto-Rollback)...%b\n' "${C_YELLOW}" "${C_RESET}"
 
   # 1. Dừng triệt để mọi tiến trình MariaDB đang treo để không làm hỏng tablespace khi khôi phục
-  systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+  systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || true
   local k
   for k in {1..10}; do
     if ! pgrep -x "mariadbd" >/dev/null 2>&1 && ! pgrep -x "mysqld" >/dev/null 2>&1; then
@@ -321,7 +332,7 @@ auto_rollback() {
   if [[ "$OS_FAMILY" == "debian" && "$APT_UNHELD" -eq 1 ]]; then
     DEBIAN_FRONTEND=noninteractive dpkg --configure -a \
       --force-confdef --force-confold >>"$UPGRADE_LOG" 2>&1 || true
-    systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+    systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || true
   fi
 
   restore_etc_configs
@@ -371,7 +382,7 @@ auto_rollback() {
   local task_revive="Khởi động lại và kiểm tra kết nối SQL của MariaDB sau khôi phục"
   _runing "$task_revive"
   systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
-  systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+  systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || true
 
   local revived_ok=0
   if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_mariadb_sql_ready 15; then
@@ -379,18 +390,18 @@ auto_rollback() {
   elif [[ "$PKG_TOUCHED" -eq 1 && "$CURRENT_SERVER_VER" != "none" ]]; then
     # Dự phòng tầng 2: Nếu gói nhị phân mới vừa cài bị lỗi ABI/Crash, tự động lùi gói nhị phân về phiên bản cũ
     log_detail "WARN" "Gói nhị phân mới không khởi động được với dữ liệu gốc, thử hạ cấp gói về ${CURRENT_SERVER_VER}..."
-    systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+    systemctl stop "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || true
     if [[ "$OS_FAMILY" == "debian" ]]; then
       LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages \
         -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
         "${SERVER_PKG}=${CURRENT_SERVER_VER}" >>"$UPGRADE_LOG" 2>&1 || true
     else
-      LC_ALL=C "$PKG_MGR" history undo last -y --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 ||
-        LC_ALL=C "$PKG_MGR" downgrade -y "${SERVER_PKG}-${CURRENT_SERVER_VER}" --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 || true
+      LC_ALL=C "$PKG_MGR" history undo last -y --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 200>&- ||
+        LC_ALL=C "$PKG_MGR" downgrade -y "${SERVER_PKG}-${CURRENT_SERVER_VER}" --disableexcludes=all >>"$UPGRADE_LOG" 2>&1 200>&- || true
     fi
     restore_etc_configs
     systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
-    systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || true
+    systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || true
     if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_mariadb_sql_ready 15; then
       revived_ok=1
     fi
@@ -556,6 +567,27 @@ main() {
   done
 
   init_upgrade_log
+
+  (umask 077 && : >>"$LOCK_FILE")
+  exec 200>>"$LOCK_FILE"
+  if ! flock -n 200; then
+    local _holder_info=""
+    if declare -F wptt_flock_describe_holder >/dev/null 2>&1; then
+      _holder_info="$(wptt_flock_describe_holder "$LOCK_FILE" 2>/dev/null || true)"
+    else
+      _holder_info="$(head -n 1 -- "$LOCK_FILE" 2>/dev/null || true)"
+    fi
+    _runloi "MariaDB đang được thao tác (cập nhật/rebuild/đổi phiên bản/cấp cứu) bởi tiến trình khác${_holder_info:+ (${_holder_info})}! Vui lòng chờ" || true
+    exec 200>&-
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  LOCK_ACQUIRED=1
+  if declare -F wptt_flock_write_meta >/dev/null 2>&1; then
+    wptt_flock_write_meta "$LOCK_FILE" "update-mariadb" "$UPGRADE_LOG"
+  else
+    printf 'PID=%s TASK=update-mariadb\n' "$$" >"$LOCK_FILE" 2>/dev/null || true
+  fi
+
   trap on_preflight_exit EXIT INT TERM HUP
 
   printf '%b[WPTangToc OLS] BẮT ĐẦU QUY TRÌNH NÂNG CẤP MARIADB AN TOÀN (ZERO DATA LOSS)...%b\n' "${C_GREEN}" "${C_RESET}"
@@ -667,7 +699,7 @@ main() {
   local candidate_pkg_ver="none"
 
   if [[ "$OS_FAMILY" == "debian" ]]; then
-    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$UPGRADE_LOG" 2>&1; then
+    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$UPGRADE_LOG" 2>&1 200>&-; then
       _runloi "$task_repo" || true
       printf '%b[LỖI] Không thể cập nhật danh sách gói (apt-get update thất bại). Kiểm tra kết nối mạng hoặc chữ ký GPG của Repository!%b\n' "${C_RED}" "${C_RESET}"
       wptt_safe_exit_menu 1 "enter"
@@ -702,13 +734,13 @@ main() {
       done
     fi
   else
-    "$PKG_MGR" clean expire-cache >>"$UPGRADE_LOG" 2>&1 || true
+    "$PKG_MGR" clean expire-cache >>"$UPGRADE_LOG" 2>&1 200>&- || true
     current_pkg_ver="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$SERVER_PKG" 2>/dev/null || printf 'none')"
     CURRENT_SERVER_VER="$current_pkg_ver"
 
     # Thu thập output check-update trong 1 lần gọi duy nhất (tránh gọi lại trong pipeline làm văng mã 100 dưới pipefail)
     local check_rc=0 check_out=""
-    check_out="$(LC_ALL=C "$PKG_MGR" -q check-update "${MARIADB_PKGS[@]}" --disableexcludes=all 2>&1)" || check_rc=$?
+    check_out="$(LC_ALL=C "$PKG_MGR" -q check-update "${MARIADB_PKGS[@]}" --disableexcludes=all 2>&1 200>&-)" || check_rc=$?
     printf '%s\n' "$check_out" >>"$UPGRADE_LOG"
 
     if [[ "$check_rc" -eq 100 ]]; then
@@ -803,14 +835,14 @@ main() {
 
   local dl_ok=0
   if [[ "$OS_FAMILY" == "debian" ]]; then
-    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    if wptt_run_interruptible_no_fd200 "$UPGRADE_LOG" env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
       --download-only --only-upgrade --allow-change-held-packages \
-      "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1; then
+      "${MARIADB_PKGS[@]}"; then
       dl_ok=1
     fi
   else
-    if LC_ALL=C "$PKG_MGR" update -y --downloadonly --disableexcludes=all \
-      "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1; then
+    if wptt_run_interruptible_no_fd200 "$UPGRADE_LOG" env LC_ALL=C "$PKG_MGR" update -y --downloadonly --disableexcludes=all \
+      "${MARIADB_PKGS[@]}"; then
       dl_ok=1
     fi
   fi
@@ -846,14 +878,14 @@ main() {
   CFG_BACKUP_READY=1
 
   if systemctl is-active --quiet monit 2>/dev/null; then
-    systemctl stop monit >>"$UPGRADE_LOG" 2>&1 || true
+    systemctl stop monit >>"$UPGRADE_LOG" 2>&1 200>&- || true
     MONIT_WAS_RUNNING=1
   fi
   local sock_candidate
   for sock_candidate in mariadb.socket mysql.socket; do
     if systemctl is-active --quiet "$sock_candidate" 2>/dev/null; then
       SOCKET_UNIT="$sock_candidate"
-      systemctl stop "$SOCKET_UNIT" >>"$UPGRADE_LOG" 2>&1 || true
+      systemctl stop "$SOCKET_UNIT" >>"$UPGRADE_LOG" 2>&1 200>&- || true
       SOCKET_WAS_ACTIVE=1
       break
     fi
@@ -898,13 +930,13 @@ main() {
       --only-upgrade --allow-change-held-packages \
       -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" \
-      "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1; then
+      "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1 200>&-; then
       pkg_ok=1
       restore_apt_hold_if_needed
     fi
   else
     if LC_ALL=C "$PKG_MGR" update -y --disableexcludes=all \
-      "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1; then
+      "${MARIADB_PKGS[@]}" >>"$UPGRADE_LOG" 2>&1 200>&-; then
       pkg_ok=1
     fi
   fi
@@ -920,7 +952,7 @@ main() {
   local task_schema="[4/5] Khởi động MariaDB và đồng bộ cấu trúc bảng hệ thống (Upgrade Schema)"
   _runing "$task_schema"
   systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
-  if ! systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 || ! wait_for_mariadb_sql_ready 30; then
+  if ! systemctl start "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- || ! wait_for_mariadb_sql_ready 30; then
     _runloi "$task_schema" || true
     auto_rollback "MariaDB phiên bản mới không khởi động được hoặc không phản hồi truy vấn SQL"
   fi
@@ -958,7 +990,7 @@ main() {
   local task_final="[5/5] Tải lại Systemd, khởi động lại MariaDB và kiểm tra sức khỏe lần cuối"
   _runing "$task_final"
   systemctl daemon-reload >>"$UPGRADE_LOG" 2>&1 || true
-  if ! systemctl restart "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 ||
+  if ! systemctl restart "$MARIADB_SVC" >>"$UPGRADE_LOG" 2>&1 200>&- ||
     ! systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null ||
     ! wait_for_mariadb_sql_ready 20; then
     _runloi "$task_final" || true

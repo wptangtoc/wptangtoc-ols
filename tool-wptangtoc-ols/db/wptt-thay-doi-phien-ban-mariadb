@@ -80,6 +80,8 @@ fi
 SESSION_ID="$(printf '%(%Y%m%d_%H%M%S)T' -1)_$$"
 LOG_DIR="/var/log/wptt"
 SWITCH_LOG="${LOG_DIR}/mariadb-version-switch.log"
+LOCK_FILE="/etc/wptt/tmp/wptt_mariadb_ops.lock"
+LOCK_ACQUIRED=0
 
 MENU_CALLER=""
 DRY_RUN=0
@@ -190,16 +192,21 @@ cleanup_ephemeral_secrets() {
     esac
     SESSION_TMP_DIR=""
   fi
+  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&-
+    LOCK_ACQUIRED=0
+  fi
 }
 
 restore_watchdogs() {
   if [[ "$SOCKET_WAS_ACTIVE" -eq 1 && -n "$SOCKET_UNIT" ]]; then
-    systemctl start "$SOCKET_UNIT" >>"$SWITCH_LOG" 2>&1 || true
+    systemctl start "$SOCKET_UNIT" >>"$SWITCH_LOG" 2>&1 200>&- || true
     SOCKET_WAS_ACTIVE=0
   fi
   if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
     if ! systemctl is-active --quiet monit 2>/dev/null; then
-      systemctl start monit >>"$SWITCH_LOG" 2>&1 || true
+      systemctl start monit >>"$SWITCH_LOG" 2>&1 200>&- || true
     fi
     MONIT_WAS_RUNNING=0
   fi
@@ -508,7 +515,7 @@ stop_mariadb_completely() {
     fi
   fi
 
-  systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+  systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
 
   local i
   for i in {1..30}; do
@@ -569,7 +576,7 @@ restore_repo_snapshot() {
     if [[ -d "${SESSION_TMP_DIR}/repo_bak/preferences.d" ]]; then
       /bin/cp -a -- "${SESSION_TMP_DIR}/repo_bak/preferences.d/." /etc/apt/preferences.d/ 2>/dev/null || true
     fi
-    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1 || true
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1 200>&- || true
   else
     /bin/rm -f -- /etc/yum.repos.d/MariaDB*.repo /etc/yum.repos.d/mariadb*.repo 2>/dev/null || true
     if [[ -d "${SESSION_TMP_DIR}/repo_bak/yum.repos.d" ]]; then
@@ -603,7 +610,7 @@ emergency_rollback() {
     local task_rb="Khôi phục nguyên tử Phiên bản MariaDB cũ (${CURRENT_SERIES}) và dữ liệu gốc"
     _runing "$task_rb"
 
-    systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+    systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
     pkill -TERM -x "mariadbd" 2>/dev/null || true
     pkill -TERM -x "mysqld" 2>/dev/null || true
     sleep 2
@@ -623,18 +630,18 @@ emergency_rollback() {
     if ! detect_installed_binary_series >/dev/null 2>&1 || [[ "$TARGET_INSTALLED" -eq 1 ]]; then
       if [[ "$OS_FAMILY" == "debian" ]]; then
         apt-mark unhold mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 || true
-        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get purge -y "mariadb-*" "galera-*" >>"$SWITCH_LOG" 2>&1 || true
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get purge -y "mariadb-*" "galera-*" >>"$SWITCH_LOG" 2>&1 200>&- || true
         LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
           -o Dpkg::Options::="--force-confdef" \
           -o Dpkg::Options::="--force-confold" \
           mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 || true
-        systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+        systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
       else
-        LC_ALL=C "$PKG_MGR" remove -y "mariadb*" "MariaDB*" "galera*" --disableexcludes=all >>"$SWITCH_LOG" 2>&1 || true
-        LC_ALL=C "$PKG_MGR" clean all >>"$SWITCH_LOG" 2>&1 || true
-        LC_ALL=C "$PKG_MGR" install -y MariaDB-server MariaDB-client --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 ||
-          LC_ALL=C "$PKG_MGR" install -y mariadb-server mariadb --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 || true
-        systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+        LC_ALL=C "$PKG_MGR" remove -y "mariadb*" "MariaDB*" "galera*" --disableexcludes=all >>"$SWITCH_LOG" 2>&1 200>&- || true
+        LC_ALL=C "$PKG_MGR" clean all >>"$SWITCH_LOG" 2>&1 200>&- || true
+        LC_ALL=C "$PKG_MGR" install -y MariaDB-server MariaDB-client --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 200>&- ||
+          LC_ALL=C "$PKG_MGR" install -y mariadb-server mariadb --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 200>&- || true
+        systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
       fi
     fi
 
@@ -654,7 +661,7 @@ emergency_rollback() {
     fi
 
     systemctl daemon-reload >>"$SWITCH_LOG" 2>&1 || true
-    systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+    systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
 
     if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_sql_ping "admin" 15; then
       _rundone "$task_rb"
@@ -675,7 +682,7 @@ emergency_rollback() {
       restore_repo_snapshot
     fi
     if ! systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null; then
-      systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+      systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
     fi
     printf '%b[*] Bản sao lưu SQL an toàn vẫn được giữ nguyên tại: %s%b\n' \
       "${C_YELLOW}" "${BACKUP_SESSION_DIR:-$BACKUP_BASE_DIR}" "${C_RESET}"
@@ -694,6 +701,7 @@ on_trap_signal_or_err() {
   else
     set +e
     trap - EXIT INT TERM HUP ERR
+    declare -F wptt_flock_kill_active_child >/dev/null 2>&1 && wptt_flock_kill_active_child
     log_detail "ERROR" "Dừng kịch bản ngoài giai đoạn lõi do ${sig_name} tại dòng ${line_no}"
     if [[ -n "$CURRENT_TASK" ]]; then
       local interrupted_task="$CURRENT_TASK"
@@ -834,7 +842,7 @@ EOF
       restore_repo_snapshot
       return 1
     fi
-    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1; then
+    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1 200>&-; then
       restore_repo_snapshot
       return 1
     fi
@@ -1373,6 +1381,31 @@ main() {
   done
 
   init_workspace_and_log
+
+  if [[ -L "$LOCK_FILE" ]]; then
+    /bin/rm -f -- "$LOCK_FILE"
+  fi
+  (umask 077 && : >>"$LOCK_FILE")
+  exec 200>>"$LOCK_FILE"
+  if ! flock -n 200; then
+    local _holder_info=""
+    if declare -F wptt_flock_describe_holder >/dev/null 2>&1; then
+      _holder_info="$(wptt_flock_describe_holder "$LOCK_FILE" 2>/dev/null || true)"
+    else
+      _holder_info="$(head -n 1 -- "$LOCK_FILE" 2>/dev/null || true)"
+    fi
+    _runloi "MariaDB đang được thao tác (cập nhật/rebuild/đổi phiên bản/cấp cứu) bởi tiến trình khác${_holder_info:+ (${_holder_info})}! Vui lòng chờ" || true
+    exec 200>&-
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  LOCK_ACQUIRED=1
+  if declare -F wptt_flock_write_meta >/dev/null 2>&1; then
+    wptt_flock_write_meta "$LOCK_FILE" "wptt-thay-doi-phien-ban-mariadb" "$SWITCH_LOG"
+  else
+    printf 'PID=%s TASK=wptt-thay-doi-phien-ban-mariadb\n' "$$" >"$LOCK_FILE" 2>/dev/null || true
+  fi
+
+  trap cleanup_ephemeral_secrets EXIT
   trap 'on_trap_signal_or_err ERR $LINENO' ERR
   trap 'on_trap_signal_or_err SIGINT $LINENO' INT
   trap 'on_trap_signal_or_err SIGTERM $LINENO' TERM
@@ -1610,7 +1643,7 @@ main() {
   # BƯỚC 1: TẠM DỪNG MONIT & SAO LƯU 100% DATABASE + USER/GRANTS
   # ============================================================================
   if systemctl is-active --quiet monit 2>/dev/null; then
-    systemctl stop monit >>"$SWITCH_LOG" 2>&1 || true
+    systemctl stop monit >>"$SWITCH_LOG" 2>&1 200>&- || true
     MONIT_WAS_RUNNING=1
   fi
 
@@ -1677,7 +1710,7 @@ main() {
   for sock_cand in mariadb.socket mysql.socket; do
     if systemctl is-active --quiet "$sock_cand" 2>/dev/null; then
       SOCKET_UNIT="$sock_cand"
-      systemctl stop "$SOCKET_UNIT" >>"$SWITCH_LOG" 2>&1 || true
+      systemctl stop "$SOCKET_UNIT" >>"$SWITCH_LOG" 2>&1 200>&- || true
       SOCKET_WAS_ACTIVE=1
       break
     fi
@@ -1729,20 +1762,20 @@ main() {
         awk '$2 ~ /^(ii|rc)/ && $1 ~ /^(mariadb-(server|client|common|backup)|galera-[0-9]+)/ {print $1}'
     )
     if ((${#old_deb_pkgs[@]} > 0)); then
-      LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get purge -y "${old_deb_pkgs[@]}" >>"$SWITCH_LOG" 2>&1 || true
+      LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get purge -y "${old_deb_pkgs[@]}" >>"$SWITCH_LOG" 2>&1 200>&- || true
     fi
-    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y >>"$SWITCH_LOG" 2>&1 || true
+    LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y >>"$SWITCH_LOG" 2>&1 200>&- || true
     /bin/rm -rf -- /etc/mysql /var/lib/mysql
   else
-    LC_ALL=C "$PKG_MGR" remove -y "mariadb*" "MariaDB*" "galera*" --disableexcludes=all >>"$SWITCH_LOG" 2>&1 || true
+    LC_ALL=C "$PKG_MGR" remove -y "mariadb*" "MariaDB*" "galera*" --disableexcludes=all >>"$SWITCH_LOG" 2>&1 200>&- || true
     /bin/rm -f -- /etc/my.cnf.d/server.cnf /etc/my.cnf.d/mariadb-server.cnf
     /bin/rm -f -- /etc/yum.repos.d/mariadb*.repo /etc/yum.repos.d/MariaDB*.repo
     wptt_atomic_write_file "/etc/yum.repos.d/MariaDB.repo" "${SESSION_TMP_DIR}/MariaDB.repo.new" "0644" ||
       emergency_rollback "Không thể ghi file cấu hình /etc/yum.repos.d/MariaDB.repo"
 
     if ((10#$OS_VER_MAJOR < 10)); then
-      "$PKG_MGR" module reset mariadb -y >>"$SWITCH_LOG" 2>&1 || true
-      "$PKG_MGR" module disable mariadb -y >>"$SWITCH_LOG" 2>&1 || true
+      "$PKG_MGR" module reset mariadb -y >>"$SWITCH_LOG" 2>&1 200>&- || true
+      "$PKG_MGR" module disable mariadb -y >>"$SWITCH_LOG" 2>&1 200>&- || true
     fi
   fi
   CURRENT_TASK=""
@@ -1754,17 +1787,17 @@ main() {
 
   local install_ok=0
   if [[ "$OS_FAMILY" == "debian" ]]; then
-    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1 &&
+    if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$SWITCH_LOG" 2>&1 200>&- &&
       LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
         -o Dpkg::Options::="--force-confmiss" \
         -o Dpkg::Options::="--force-confnew" \
-        mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1; then
-      apt-mark hold mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 || true
+        mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 200>&-; then
+      apt-mark hold mariadb-server mariadb-client >>"$SWITCH_LOG" 2>&1 200>&- || true
       install_ok=1
     fi
   else
-    "$PKG_MGR" clean all >>"$SWITCH_LOG" 2>&1 || true
-    if LC_ALL=C "$PKG_MGR" install -y MariaDB-server MariaDB-client --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1; then
+    "$PKG_MGR" clean all >>"$SWITCH_LOG" 2>&1 200>&- || true
+    if LC_ALL=C "$PKG_MGR" install -y MariaDB-server MariaDB-client --allowerasing --disableexcludes=all >>"$SWITCH_LOG" 2>&1 200>&-; then
       install_ok=1
     fi
   fi
@@ -1783,7 +1816,7 @@ main() {
   # ============================================================================
   # CẤU HÌNH TỐI ƯU MY.CNF, KHỞI TẠO SYSTEM DB & TÀI KHOẢN QUẢN TRỊ
   # ============================================================================
-  systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+  systemctl stop "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
 
   local task_tune="Thiết lập thông số tối ưu my.cnf theo phần cứng thực tế"
   CURRENT_TASK="$task_tune"
@@ -1834,7 +1867,7 @@ main() {
   _runing "$task_start"
   systemctl daemon-reload >>"$SWITCH_LOG" 2>&1 || true
   systemctl enable "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
-  if systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 &&
+  if systemctl start "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- &&
     systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
     wait_for_sql_ping "socket_root" 20; then
     CURRENT_TASK=""
@@ -1969,7 +2002,7 @@ SQL
   local task_final="Khởi động lại dịch vụ MariaDB lần cuối và kiểm tra kết nối"
   CURRENT_TASK="$task_final"
   _runing "$task_final"
-  systemctl restart "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 || true
+  systemctl restart "$MARIADB_SVC" >>"$SWITCH_LOG" 2>&1 200>&- || true
   if systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null && wait_for_sql_ping "admin" 20; then
     CURRENT_TASK=""
     _rundone "$task_final"

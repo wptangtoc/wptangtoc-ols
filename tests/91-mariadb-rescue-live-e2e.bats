@@ -33,10 +33,23 @@ setup() {
   export S_SWITCH="${WPTT_SRC_ROOT}/db/wptt-thay-doi-phien-ban-mariadb"
   export S_REBUILD="${WPTT_SRC_ROOT}/db/wptt-rebuild-mariadb"
   export S_UPDATE="${WPTT_SRC_ROOT}/update/update-mariadb"
+  export S_SYSUPD="${WPTT_SRC_ROOT}/update/wptt-update-he-thong"
   export S_REMOTE="${WPTT_SRC_ROOT}/db/wptt-remote-database"
+  export MDB_LOCK_FILE="/etc/wptt/tmp/wptt_mariadb_ops.lock"
+  export SYS_LOCK_FILE="/etc/wptt/tmp/wptt_update_system.lock"
+  export HOLDER_PID_FILE="${TEST_TMP}/mariadb-lock-holder.pid"
 }
 
 teardown() {
+  if [[ -f "${HOLDER_PID_FILE:-}" ]]; then
+    local pid=""
+    while IFS= read -r pid; do
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    done <"$HOLDER_PID_FILE"
+    /bin/rm -f -- "$HOLDER_PID_FILE" 2>/dev/null || true
+  fi
   wptt_test_cleanup
 }
 
@@ -347,4 +360,190 @@ SQL
     systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
   "
   wptt_assert_status 0
+}
+
+@test "5. [Live E2E — Unified MariaDB Flock Cross-Exclusion & Zero Deadlock] Chặn chạy chồng chéo giữa update/rebuild/đổi phiên bản/cấp cứu MariaDB & update hệ thống, tự hồi phục sau SIGKILL" {
+  (umask 077 && /bin/mkdir -p -- /etc/wptt/tmp)
+  local holder_pid=""
+
+  # 1. Giữ khóa thật trên /etc/wptt/tmp/wptt_mariadb_ops.lock (mô phỏng đang nâng cấp / rebuild MariaDB)
+  (
+    exec 200>"$MDB_LOCK_FILE"
+    flock -x 200
+    exec sleep 45
+  ) </dev/null >/dev/null 2>&1 3>&- &
+  holder_pid=$!
+  printf '%s\n' "$holder_pid" >"$HOLDER_PID_FILE"
+
+  local held=0 i=0
+  for ((i = 0; i < 20; i++)); do
+    if ! flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then
+      held=1
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$held" -eq 1 ]]
+
+  # 2. Cả 4 công cụ MariaDB + wptt-update-he-thong đều PHẢI fail-fast (exit 1, KHÔNG treo timeout 124)
+  run wptt_run_close_fds timeout 15 env CI=true bash "$S_UPDATE" --dry-run
+  [[ "$status" -eq 1 ]]
+  wptt_assert_output_contains "MariaDB đang được thao tác"
+
+  run wptt_run_close_fds timeout 15 env CI=true bash "$S_REBUILD" --dry-run
+  [[ "$status" -eq 1 ]]
+  wptt_assert_output_contains "MariaDB đang được thao tác"
+
+  run wptt_run_close_fds timeout 15 env CI=true bash "$S_SWITCH" --dry-run
+  [[ "$status" -eq 1 ]]
+  wptt_assert_output_contains "MariaDB đang được thao tác"
+
+  run wptt_run_close_fds timeout 15 env CI=true bash "$S_RESCUE" --dry-run
+  [[ "$status" -eq 1 ]]
+
+  run wptt_run_close_fds timeout 15 env CI=true bash "$S_SYSUPD" --dry-run
+  [[ "$status" -eq 1 ]]
+  wptt_assert_output_contains "MariaDB đang được nâng cấp/rebuild/đổi phiên bản"
+  # wptt-update-he-thong bị chặn chéo vẫn phải nhả sạch wptt_update_system.lock
+  flock -n "$SYS_LOCK_FILE" true
+
+  # Khóa của tiến trình đang giữ vẫn nguyên vẹn (tiến trình thua không được phá khóa)
+  run ! flock -n "$MDB_LOCK_FILE" true
+
+  # 3. Mô phỏng crash cứng SIGKILL (kill -9) -> kernel tự nhả khóa ngay dù file .lock còn trên đĩa
+  kill -9 "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  : >"$HOLDER_PID_FILE"
+  [[ -f "$MDB_LOCK_FILE" ]]
+  flock -n "$MDB_LOCK_FILE" true
+
+  # 4. Sau khi nhả khóa, update-mariadb --dry-run & rebuild-mariadb --dry-run chạy thành công và nhả khóa sạch
+  run wptt_run_close_fds timeout 60 env CI=true bash "$S_UPDATE" --dry-run
+  wptt_assert_status 0
+  flock -n "$MDB_LOCK_FILE" true
+
+  run wptt_run_close_fds timeout 60 env CI=true bash "$S_REBUILD" --dry-run
+  wptt_assert_status 0
+  flock -n "$MDB_LOCK_FILE" true
+
+  # 5. Đảm bảo không có daemon mariadbd/mysqld nào kế thừa FD khóa .lock
+  local leaked=""
+  leaked="$(
+    for p in /proc/[0-9]*; do
+      [[ -r "${p}/comm" && -d "${p}/fd" ]] || continue
+      local comm=""
+      IFS= read -r comm <"${p}/comm" 2>/dev/null || continue
+      case "$comm" in
+        mariadbd|mysqld)
+          local fd="" target=""
+          for fd in "${p}"/fd/*; do
+            target="$(readlink -- "$fd" 2>/dev/null || true)"
+            if [[ "$target" == /etc/wptt/tmp/*.lock* ]]; then
+              printf '%s(pid=%s)->%s\n' "$comm" "${p##*/}" "$target"
+            fi
+          done
+          ;;
+      esac
+    done
+  )"
+  [[ -z "$leaked" ]]
+}
+
+@test "6. [Live E2E — SIGHUP Terminal Drop & SIGINT Ctrl+C Recovery] Tắt ngang terminal (SIGHUP) & Ctrl+C (SIGINT) giữa tác vụ MariaDB không bao giờ treo khóa vô tận" {
+  (umask 077 && /bin/mkdir -p -- /etc/wptt/tmp)
+
+  # PHẦN A: Đóng terminal đột ngột (SIGHUP) khi wptt-rebuild-mariadb đang giữ khóa & hiển thị metadata PID/TASK/LOG
+  local fifo_in="${TEST_TMP}/rebuild_in.fifo"
+  mkfifo "$fifo_in"
+  exec 4<>"$fifo_in"
+
+  local r_pid=""
+  (
+    exec <"$fifo_in" >/dev/null 2>&1 3>&- 4>&-
+    exec env CI=false bash "$S_REBUILD"
+  ) &
+  r_pid=$!
+  printf '%s\n' "$r_pid" >>"$HOLDER_PID_FILE"
+
+  local locked=0 i=0
+  for ((i = 0; i < 40; i++)); do
+    if ! flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then
+      locked=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ "$locked" -eq 1 ]]
+
+  # Xác minh tiến trình thứ 2 bị chặn VÀ in rõ PID + tên tác vụ + đường dẫn log của tiến trình đang giữ khóa
+  run wptt_run_close_fds timeout 15 env CI=true bash "$S_SWITCH" --dry-run
+  [[ "$status" -eq 1 ]]
+  wptt_assert_output_contains "PID ${r_pid}"
+  wptt_assert_output_contains "wptt-rebuild-mariadb"
+  wptt_assert_output_contains "rebuild-mariadb.log"
+
+  # Bắn SIGHUP (tắt ngang cửa sổ terminal / rớt WiFi)
+  kill -HUP "$r_pid" 2>/dev/null || true
+  exec 4>&-
+  local freed=0
+  for ((i = 0; i < 20; i++)); do
+    if flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then
+      freed=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ "$freed" -eq 1 ]]
+  wait "$r_pid" 2>/dev/null || true
+
+  # Chạy lại ngay sau khi tắt terminal -> PHẢI thành công exit 0
+  run wptt_run_close_fds timeout 60 env CI=true bash "$S_REBUILD" --dry-run
+  wptt_assert_status 0
+  flock -n "$MDB_LOCK_FILE" true
+
+  # PHẦN B: Kiểm chứng wptt_run_interruptible_no_fd200 trên cả SIGHUP & SIGINT (Ctrl+C) khi gói tải bị treo mạng 60s
+  local sig="" child_pid_file="${TEST_TMP}/child.pid" sub_log="${TEST_TMP}/sub.log"
+  for sig in HUP INT; do
+    : >"$child_pid_file"
+    local p_pid=""
+    (
+      exec </dev/null >/dev/null 2>&1 3>&-
+      # shellcheck source=/dev/null
+      . /etc/wptt/core-functions
+      exec 200>>"$MDB_LOCK_FILE"
+      flock -n 200 || exit 99
+      wptt_flock_write_meta "$MDB_LOCK_FILE" "e2e-sig-${sig}" "$sub_log"
+      trap 'wptt_flock_kill_active_child; flock -u 200 2>/dev/null || true; exec 200>&-; exit 130' HUP INT TERM
+      wptt_run_interruptible_no_fd200 "$sub_log" bash -c 'printf "%s\n" "$$" >"$1"; exec sleep 60' _ "$child_pid_file"
+    ) &
+    p_pid=$!
+    printf '%s\n' "$p_pid" >>"$HOLDER_PID_FILE"
+
+    local c_pid=""
+    for ((i = 0; i < 30; i++)); do
+      if [[ -s "$child_pid_file" ]]; then
+        IFS= read -r c_pid <"$child_pid_file" || true
+        [[ "$c_pid" =~ ^[0-9]+$ ]] && break
+      fi
+      sleep 0.1
+    done
+    [[ "$c_pid" =~ ^[0-9]+$ ]]
+
+    # Tiến trình con (mô phỏng dnf/apt-get tải chậm) TUYỆT ĐỐI KHÔNG được kế thừa FD 200
+    [[ ! -e "/proc/${c_pid}/fd/200" ]]
+
+    # Bắn SIGHUP (tắt terminal) hoặc SIGINT (Ctrl+C) -> cả cha lẫn con phải dừng & nhả khóa trong <= 3s
+    kill "-${sig}" "$p_pid" 2>/dev/null || true
+    freed=0
+    for ((i = 0; i < 15; i++)); do
+      if flock -n "$MDB_LOCK_FILE" true 2>/dev/null && ! kill -0 "$c_pid" 2>/dev/null; then
+        freed=1
+        break
+      fi
+      sleep 0.2
+    done
+    [[ "$freed" -eq 1 ]]
+    wait "$p_pid" 2>/dev/null || true
+  done
+  : >"$HOLDER_PID_FILE"
 }

@@ -69,6 +69,8 @@ fi
 SESSION_ID="$(printf '%(%Y%m%d_%H%M%S)T' -1)_$$"
 LOG_DIR="/var/log/wptt"
 REBUILD_LOG="${LOG_DIR}/rebuild-mariadb.log"
+LOCK_FILE="/etc/wptt/tmp/wptt_mariadb_ops.lock"
+LOCK_ACQUIRED=0
 
 MENU_CALLER=""
 DRY_RUN=0
@@ -114,6 +116,9 @@ init_workspace_and_log() {
   /bin/mkdir -p -m 700 /etc/wptt/tmp "$LOG_DIR"
   /bin/chown root:root /etc/wptt/tmp "$LOG_DIR" 2>/dev/null || true
 
+  if [[ -L "$LOCK_FILE" ]]; then
+    /bin/rm -f -- "$LOCK_FILE"
+  fi
   if [[ -f "$REBUILD_LOG" && ! -L "$REBUILD_LOG" ]]; then
     local sz=0
     sz="$(/usr/bin/stat -c '%s' -- "$REBUILD_LOG" 2>/dev/null || printf '0')"
@@ -162,12 +167,12 @@ restore_apt_hold_if_needed() {
 
 restore_watchdogs() {
   if [[ "$SOCKET_WAS_ACTIVE" -eq 1 && -n "$SOCKET_UNIT" ]]; then
-    systemctl start "$SOCKET_UNIT" >>"$REBUILD_LOG" 2>&1 || true
+    systemctl start "$SOCKET_UNIT" >>"$REBUILD_LOG" 2>&1 200>&- || true
     SOCKET_WAS_ACTIVE=0
   fi
   if [[ "$MONIT_WAS_RUNNING" -eq 1 ]]; then
     if ! systemctl is-active --quiet monit 2>/dev/null; then
-      systemctl start monit >>"$REBUILD_LOG" 2>&1 || true
+      systemctl start monit >>"$REBUILD_LOG" 2>&1 200>&- || true
     fi
     MONIT_WAS_RUNNING=0
   fi
@@ -187,6 +192,11 @@ cleanup_ephemeral_files() {
       /etc/wptt/tmp/rebuild_mdb_*) /bin/rm -rf -- "${SESSION_TMP_DIR:?}" ;;
     esac
     SESSION_TMP_DIR=""
+  fi
+  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
+    flock -u 200 2>/dev/null || true
+    exec 200>&-
+    LOCK_ACQUIRED=0
   fi
 }
 
@@ -222,7 +232,7 @@ on_unexpected_exit() {
     _runloi "$interrupted_task" || true
   fi
   if [[ "$OS_FAMILY" == "debian" && "$APT_UNHELD" -eq 1 ]]; then
-    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 200>&- || true
   fi
   restore_apt_hold_if_needed
   restore_watchdogs
@@ -235,6 +245,7 @@ on_signal_abort() {
   local code="$2"
   set +e
   trap - EXIT INT TERM HUP ERR
+  declare -F wptt_flock_kill_active_child >/dev/null 2>&1 && wptt_flock_kill_active_child
   log_detail "WARN" "Tiến trình Rebuild MariaDB bị ngắt bởi tín hiệu ${sig_name}"
   if [[ -n "$CURRENT_TASK" ]]; then
     local interrupted_task="$CURRENT_TASK"
@@ -242,7 +253,7 @@ on_signal_abort() {
     _runloi "$interrupted_task" || true
   fi
   if [[ "$OS_FAMILY" == "debian" && "$APT_UNHELD" -eq 1 ]]; then
-    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 200>&- || true
   fi
   restore_apt_hold_if_needed
   restore_watchdogs
@@ -923,7 +934,7 @@ stop_mariadb_cleanly_or_reclaim() {
     fi
   fi
 
-  systemctl stop "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+  systemctl stop "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 200>&- || true
 
   local i
   for i in {1..25}; do
@@ -1081,6 +1092,27 @@ main() {
   done
 
   init_workspace_and_log
+
+  (umask 077 && : >>"$LOCK_FILE")
+  exec 200>>"$LOCK_FILE"
+  if ! flock -n 200; then
+    local _holder_info=""
+    if declare -F wptt_flock_describe_holder >/dev/null 2>&1; then
+      _holder_info="$(wptt_flock_describe_holder "$LOCK_FILE" 2>/dev/null || true)"
+    else
+      _holder_info="$(head -n 1 -- "$LOCK_FILE" 2>/dev/null || true)"
+    fi
+    _runloi "MariaDB đang được thao tác (cập nhật/rebuild/đổi phiên bản/cấp cứu) bởi tiến trình khác${_holder_info:+ (${_holder_info})}! Vui lòng chờ" || true
+    exec 200>&-
+    wptt_safe_exit_menu 1 "enter"
+  fi
+  LOCK_ACQUIRED=1
+  if declare -F wptt_flock_write_meta >/dev/null 2>&1; then
+    wptt_flock_write_meta "$LOCK_FILE" "wptt-rebuild-mariadb" "$REBUILD_LOG"
+  else
+    printf 'PID=%s TASK=wptt-rebuild-mariadb\n' "$$" >"$LOCK_FILE" 2>/dev/null || true
+  fi
+
   trap on_unexpected_exit EXIT
   trap 'on_signal_abort SIGINT 130' INT
   trap 'on_signal_abort SIGTERM 143' TERM
@@ -1211,24 +1243,24 @@ main() {
 
   local predl_ok=1
   if [[ "$OS_FAMILY" == "debian" ]]; then
-    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 || true
-    if ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update >>"$REBUILD_LOG" 2>&1 ||
-      ! LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 200>&- || true
+    if ! wptt_run_interruptible_no_fd200 "$REBUILD_LOG" env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get update ||
+      ! wptt_run_interruptible_no_fd200 "$REBUILD_LOG" env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install -y \
         --reinstall --download-only --allow-change-held-packages \
-        "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+        "${MARIADB_PKGS[@]}"; then
       predl_ok=0
     fi
   else
-    "$PKG_MGR" clean expire-cache >>"$REBUILD_LOG" 2>&1 || true
+    "$PKG_MGR" clean expire-cache >>"$REBUILD_LOG" 2>&1 200>&- || true
     if ((${#RHEL_REINSTALL_PKGS[@]} > 0)); then
-      if ! LC_ALL=C "$PKG_MGR" reinstall -y --downloadonly --disableexcludes=all \
-        "${RHEL_REINSTALL_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      if ! wptt_run_interruptible_no_fd200 "$REBUILD_LOG" env LC_ALL=C "$PKG_MGR" reinstall -y --downloadonly --disableexcludes=all \
+        "${RHEL_REINSTALL_PKGS[@]}"; then
         predl_ok=0
       fi
     fi
     if ((predl_ok == 1 && ${#RHEL_MISSING_PKGS[@]} > 0)); then
-      if ! LC_ALL=C "$PKG_MGR" install -y --downloadonly --disableexcludes=all \
-        "${RHEL_MISSING_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      if ! wptt_run_interruptible_no_fd200 "$REBUILD_LOG" env LC_ALL=C "$PKG_MGR" install -y --downloadonly --disableexcludes=all \
+        "${RHEL_MISSING_PKGS[@]}"; then
         predl_ok=0
       fi
     fi
@@ -1258,14 +1290,14 @@ main() {
   ETC_BACKUP_READY=1
 
   if systemctl is-active --quiet monit 2>/dev/null; then
-    systemctl stop monit >>"$REBUILD_LOG" 2>&1 || true
+    systemctl stop monit >>"$REBUILD_LOG" 2>&1 200>&- || true
     MONIT_WAS_RUNNING=1
   fi
   local sock_cand
   for sock_cand in mariadb.socket mysql.socket; do
     if systemctl is-active --quiet "$sock_cand" 2>/dev/null; then
       SOCKET_UNIT="$sock_cand"
-      systemctl stop "$SOCKET_UNIT" >>"$REBUILD_LOG" 2>&1 || true
+      systemctl stop "$SOCKET_UNIT" >>"$REBUILD_LOG" 2>&1 200>&- || true
       SOCKET_WAS_ACTIVE=1
       break
     fi
@@ -1307,22 +1339,22 @@ main() {
       -o Dpkg::Options::="--force-confmiss" \
       -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" \
-      "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+      "${MARIADB_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 200>&-; then
       reinstall_ok=0
     else
       restore_apt_hold_if_needed
     fi
-    systemctl stop "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+    systemctl stop "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 200>&- || true
   else
     if ((${#RHEL_REINSTALL_PKGS[@]} > 0)); then
       if ! ionice -c2 -n7 nice -n 10 env LC_ALL=C "$PKG_MGR" reinstall -y --disableexcludes=all \
-        "${RHEL_REINSTALL_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+        "${RHEL_REINSTALL_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 200>&-; then
         reinstall_ok=0
       fi
     fi
     if ((reinstall_ok == 1 && ${#RHEL_MISSING_PKGS[@]} > 0)); then
       if ! ionice -c2 -n7 nice -n 10 env LC_ALL=C "$PKG_MGR" install -y --disableexcludes=all \
-        "${RHEL_MISSING_PKGS[@]}" >>"$REBUILD_LOG" 2>&1; then
+        "${RHEL_MISSING_PKGS[@]}" >>"$REBUILD_LOG" 2>&1 200>&-; then
         reinstall_ok=0
       fi
     fi
@@ -1332,12 +1364,12 @@ main() {
     CURRENT_TASK=""
     _runloi "$task_reinstall" || true
     if [[ "$OS_FAMILY" == "debian" && "$APT_UNHELD" -eq 1 ]]; then
-      DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >>"$REBUILD_LOG" 2>&1 200>&- || true
       restore_apt_hold_if_needed
     fi
     rollback_etc_snapshot_if_needed
     systemctl daemon-reload >>"$REBUILD_LOG" 2>&1 || true
-    systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
+    systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 200>&- || true
     printf '%b❌ Lỗi khi cài đặt lại gói phần mềm MariaDB! Xem chi tiết tại: %s%b\n' "${C_RED}" "$REBUILD_LOG" "${C_RESET}"
     tail -n 12 "$REBUILD_LOG" 2>/dev/null || true
     wptt_safe_exit_menu 1 "enter"
@@ -1378,12 +1410,12 @@ main() {
   systemctl enable "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 || true
 
   local started_ok=0
-  if systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 &&
+  if systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 200>&- &&
     systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
     wait_for_sql_ready 20; then
     started_ok=1
   elif quarantine_corrupt_tclog_if_detected &&
-    systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 &&
+    systemctl start "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 200>&- &&
     systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
     wait_for_sql_ready 20; then
     started_ok=3
@@ -1391,7 +1423,7 @@ main() {
     log_detail "WARN" "MariaDB chưa khởi động được với cấu hình mới, thử khôi phục cấu hình /etc trước đó..."
     rollback_etc_snapshot_if_needed
     heal_mariadb_runtime_permissions
-    if systemctl restart "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 &&
+    if systemctl restart "$MARIADB_SVC" >>"$REBUILD_LOG" 2>&1 200>&- &&
       systemctl is-active --quiet "$MARIADB_SVC" 2>/dev/null &&
       wait_for_sql_ready 15; then
       started_ok=2

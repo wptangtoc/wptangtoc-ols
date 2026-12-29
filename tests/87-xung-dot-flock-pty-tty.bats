@@ -825,3 +825,109 @@ teardown() {
   grep -qF -- 'exec 201>&-' /etc/wptt/core-functions
   grep -qF -- '9>&- 200>&- 201>&-' /etc/wptt/core-functions
 }
+
+@test "E2E 7 [SIGHUP Terminal Drop / WiFi Cut & Flock v2 Metadata Audit]: Tắt ngang terminal giữa Backup/Restore nhả khóa tức thì, hiện rõ PID/TASK khi đụng độ & 100% script đạt chuẩn append-safe" {
+  local html_dir="/usr/local/lsws/${DOM_PTY}/html"
+  local user_v="" grp_v=""
+  user_v="$(_vhost_conf_val "$DOM_PTY" "User_name_vhost")"
+  grp_v="$(id -gn -- "$user_v" 2>/dev/null || printf '%s' "$user_v")"
+  local pad_file="${html_dir}/wp-content/uploads/wptt-pty-pad-87.bin"
+
+  dd if=/dev/urandom of="$pad_file" bs=1M count=20 2>/dev/null
+  /bin/chown -- "${user_v}:${grp_v}" "$pad_file"
+
+  # 1. Phóng wptt-saoluu thật -> chờ chiếm khóa -> xác minh terminal 2 thấy rõ PID + TASK -> bắn SIGHUP (tắt ngang terminal)
+  local bg_pid=""
+  (
+    exec </dev/null >/dev/null 2>&1 3>&-
+    exec env CI=true WPTT_RELOAD_SYNC=1 /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  ) &
+  bg_pid=$!
+  printf '%s\n' "$bg_pid" >>"$BG_PIDS_FILE"
+
+  local locked=0 i=0
+  for ((i = 0; i < 60; i++)); do
+    if [[ -f "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+      locked=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ "$locked" -eq 1 ]]
+
+  run wptt_run_close_fds timeout 15 env CI=true /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  [[ "$status" -ne 0 && "$status" -ne 124 ]]
+  wptt_assert_output_contains "PID ${bg_pid}"
+  wptt_assert_output_contains "wptt-saoluu:${DOM_PTY}"
+
+  # Bắn SIGHUP mô phỏng đóng cửa sổ terminal / rớt WiFi giữa lúc đang nén
+  kill -HUP "$bg_pid" 2>/dev/null || true
+  local released=0
+  for ((i = 0; i < 30; i++)); do
+    if [[ ! -e "$LOCK_FILE" ]] || flock -n "$LOCK_FILE" true 2>/dev/null; then
+      released=1
+      break
+    fi
+    sleep 0.25
+  done
+  [[ "$released" -eq 1 ]]
+  wait "$bg_pid" 2>/dev/null || true
+  /bin/rm -f -- "$pad_file"
+
+  # Chạy lại ngay sau SIGHUP -> PHẢI thành công exit 0
+  run wptt_run_close_fds timeout 90 env CI=true WPTT_RELOAD_SYNC=1 /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  wptt_assert_status 0
+  if [[ -e "$LOCK_FILE" ]]; then
+    flock -n "$LOCK_FILE" true
+  fi
+
+  # 2. Tắt ngang terminal (SIGHUP) khi wptt-khoiphuc-luy-tien-tung-phan đang chờ chọn bản backup (đang giữ khóa)
+  local fifo_kp="${STATE_DIR}/kp_in.fifo"
+  /bin/rm -f -- "$fifo_kp"
+  mkfifo "$fifo_kp"
+  exec 4<>"$fifo_kp"
+
+  local kp_pid=""
+  (
+    exec <"$fifo_kp" >/dev/null 2>&1 3>&- 4>&-
+    exec env CI=false /bin/bash /etc/wptt/backup-restore/wptt-khoiphuc-luy-tien-tung-phan "$DOM_PTY"
+  ) &
+  kp_pid=$!
+  printf '%s\n' "$kp_pid" >>"$BG_PIDS_FILE"
+
+  locked=0
+  for ((i = 0; i < 40; i++)); do
+    if [[ -f "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+      locked=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ "$locked" -eq 1 ]]
+
+  run wptt_run_close_fds timeout 15 env CI=true /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  [[ "$status" -ne 0 && "$status" -ne 124 ]]
+  wptt_assert_output_contains "PID ${kp_pid}"
+  wptt_assert_output_contains "wptt-khoiphuc-luy-tien:${DOM_PTY}"
+
+  kill -HUP "$kp_pid" 2>/dev/null || true
+  exec 4>&-
+  /bin/rm -f -- "$fifo_kp"
+
+  released=0
+  for ((i = 0; i < 20; i++)); do
+    if [[ ! -e "$LOCK_FILE" ]] || flock -n "$LOCK_FILE" true 2>/dev/null; then
+      released=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ "$released" -eq 1 ]]
+  wait "$kp_pid" 2>/dev/null || true
+  [[ ! -f "${html_dir}/.maintenance" ]]
+
+  # 3. Kiểm định tĩnh toàn hệ thống /etc/wptt/: 0 script nào mở khóa bằng truncate `exec 200>"$LOCK_FILE"` hay `exec 201>"$LOCK_FILE"`
+  # shellcheck disable=SC2016
+  run grep -rnE 'exec (200|201)>["'\'']?\$LOCK_FILE' /etc/wptt/
+  [[ "$status" -ne 0 ]]
+}
