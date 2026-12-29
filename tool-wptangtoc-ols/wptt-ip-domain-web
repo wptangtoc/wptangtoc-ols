@@ -9,7 +9,7 @@ ip=$(curl -sf --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com | gre
 
 if [[ -z $(echo "$ip" | grep -E -o '(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)') ]]; then #không xác định được ip nguồn của máy chủ
   echo 'Không xác định được ip của máy chủ'
-  exit
+  exit 1
 fi
 
 if sed -n -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/p' /usr/local/lsws/conf/httpd_config.conf | grep -E '^[[:space:]]*map[[:space:]]+' | grep -q -F -- "$ip"; then
@@ -18,20 +18,49 @@ if sed -n -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:
 fi
 
 _runing "Thiết lập domain $ip của website $NAME"
-sed -i "/$NAME $NAME/d" /usr/local/lsws/conf/httpd_config.conf
-sed -i -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/a \  map                     '"$NAME $ip, $NAME" /usr/local/lsws/conf/httpd_config.conf
-sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/ {
-  /^[[:space:]]*(keyFile|certFile|CACertFile)[[:space:]]+/d
-}' /usr/local/lsws/conf/httpd_config.conf
-sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/a \  keyFile                 /usr/local/lsws/'"${NAME}"'/ssl/'"${NAME}"'.key\n  certFile                /usr/local/lsws/'"${NAME}"'/ssl/cert.crt\n  CACertFile              /usr/local/lsws/'"${NAME}"'/ssl/ca_bundle.crt' /usr/local/lsws/conf/httpd_config.conf
 
-sed -i -e '/^vhssl /,/^}$/d' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
+httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+vhost_conf="/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
+/bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
 
-echo "vhssl  {
-  keyFile                 /usr/local/lsws/$NAME/ssl/$NAME.key
-  certFile                /usr/local/lsws/$NAME/ssl/cert.crt
+bak_httpd="$(mktemp -p /etc/wptt/tmp wptt_ipdom_httpd_bak_XXXXXX.conf)"
+tmp_httpd="$(mktemp -p /etc/wptt/tmp wptt_ipdom_httpd_cand_XXXXXX.conf)"
+bak_vhost="$(mktemp -p /etc/wptt/tmp wptt_ipdom_vhost_bak_XXXXXX.conf)"
+tmp_vhost="$(mktemp -p /etc/wptt/tmp wptt_ipdom_vhost_cand_XXXXXX.conf)"
+
+_wptt_ipdom_cleanup() {
+  /bin/rm -f -- "${bak_httpd:-}" "${tmp_httpd:-}" "${bak_vhost:-}" "${tmp_vhost:-}" 2>/dev/null || true
+}
+trap _wptt_ipdom_cleanup EXIT INT TERM HUP
+
+/bin/cp -fp -- "$httpd_conf" "$bak_httpd"
+/bin/cp -fp -- "$httpd_conf" "$tmp_httpd"
+[[ -f "$vhost_conf" ]] && /bin/cp -fp -- "$vhost_conf" "$bak_vhost" && /bin/cp -fp -- "$vhost_conf" "$tmp_vhost"
+
+name_sed_esc="${NAME//./\\.}"
+sed -i "/${name_sed_esc} ${name_sed_esc}/d" "$tmp_httpd"
+sed -i -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/a \  map                     '"$NAME $ip, $NAME" "$tmp_httpd"
+
+# Chỉ chuyển chứng chỉ SSL sang bộ ZeroSSL IP khi cả 3 file thực sự tồn tại & khác rỗng;
+# nếu chưa upload, giữ nguyên chứng chỉ tự ký/hợp lệ hiện có để openlitespeed -t luôn PASS.
+ssl_key_ip="/usr/local/lsws/${NAME}/ssl/${NAME}.key"
+ssl_cert_ip="/usr/local/lsws/${NAME}/ssl/cert.crt"
+ssl_ca_ip="/usr/local/lsws/${NAME}/ssl/ca_bundle.crt"
+
+if [[ -s "$ssl_key_ip" && -s "$ssl_cert_ip" && -s "$ssl_ca_ip" ]]; then
+  sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/,/^[[:space:]]*\}/ {
+    /^[[:space:]]*(keyFile|certFile|CACertFile)[[:space:]]+/d
+  }' "$tmp_httpd"
+  sed -i -E '/^[[:space:]]*listener[[:space:]]+(https|HTTPS)[[:space:]]*\{/a \  keyFile                 '"${ssl_key_ip}"'\n  certFile                '"${ssl_cert_ip}"'\n  CACertFile              '"${ssl_ca_ip}" "$tmp_httpd"
+
+  if [[ -f "$tmp_vhost" ]]; then
+    sed -i -e '/^vhssl /,/^}$/d' "$tmp_vhost"
+    cat >>"$tmp_vhost" <<EOF
+vhssl  {
+  keyFile                 ${ssl_key_ip}
+  certFile                ${ssl_cert_ip}
   certChain               0
-  CACertFile              /usr/local/lsws/$NAME/ssl/ca_bundle.crt
+  CACertFile              ${ssl_ca_ip}
   sslProtocol             24
   renegProtection         1
   sslSessionCache         1
@@ -40,7 +69,21 @@ echo "vhssl  {
   enableQuic              1
 }
 
-" >>/usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
+EOF
+  fi
+fi
+
+# Commit nguyên tử và kiểm định cấu hình OpenLiteSpeed (tự rollback nếu openlitespeed -t fail)
+/bin/mv -fT -- "$tmp_httpd" "$httpd_conf"
+[[ -f "$tmp_vhost" ]] && /bin/mv -fT -- "$tmp_vhost" "$vhost_conf"
+
+if ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+  /bin/cp -fp -- "$bak_httpd" "$httpd_conf" 2>/dev/null || true
+  [[ -f "$bak_vhost" ]] && /bin/cp -fp -- "$bak_vhost" "$vhost_conf" 2>/dev/null || true
+  _runloi "Thiết lập domain $ip của website $NAME"
+  wptt_logs "ERROR" "Thiết lập IP domain $ip thất bại: openlitespeed -t lỗi, đã rollback."
+  exit 1
+fi
 
 if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
   wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."

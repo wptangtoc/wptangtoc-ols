@@ -114,8 +114,22 @@ TMP_CRON=$(mktemp -p "/etc/wptt/tmp" "crontab_${SAFE_NAME}.XXXXXX") || {
   exit 1
 }
 
-# Lấy crontab hiện tại một cách an toàn và loại bỏ các dòng cũ của domain này
-crontab -l 2>/dev/null | grep -Fv "$NAME" > "$TMP_CRON" || true
+# Lấy crontab hiện tại và CHỈ loại bỏ đúng các dòng preload của chính domain $NAME
+# (bảo toàn 100% cron của subdomain sub.$NAME và các cron khác như wptt-saoluu)
+crontab -l 2>/dev/null | awk -v dom="$NAME" '
+  {
+    is_preload = ($0 ~ /\/etc\/wptt\/(wptt-preload-cache2|preload-wptangtoc-api|cache\/php-cache-preload-wptangtoc\.sh)[[:space:]]/)
+    if (is_preload) {
+      n = split($0, f, /[[:space:]]+/)
+      matched = 0
+      for (i = 1; i <= n; i++) {
+        if (f[i] == dom) { matched = 1; break }
+      }
+      if (matched) next
+    }
+    print
+  }
+' > "$TMP_CRON" || true
 
 # Bổ sung các tiến trình cronjob mới cho website
 cat <<EOF >> "$TMP_CRON"
@@ -155,11 +169,16 @@ EOF
 
 chmod 644 "$cron_expire_file"
 
-# Khởi động lại service cron nếu cần
-if grep -qi "ubuntu" /etc/*release 2>/dev/null; then
-  systemctl restart cron.service >/dev/null 2>&1 || true
+# Nạp lại service cron an toàn (tránh restart lặp gây systemd start-limit-hit)
+cron_svc="crond.service"
+if grep -qiE "Ubuntu|Debian" /etc/os-release 2>/dev/null; then
+  cron_svc="cron.service"
+fi
+if systemctl is-active --quiet "$cron_svc" 2>/dev/null; then
+  systemctl reload "$cron_svc" >/dev/null 2>&1 || true
 else
-  systemctl restart crond.service >/dev/null 2>&1 || true
+  systemctl reset-failed "$cron_svc" >/dev/null 2>&1 || true
+  systemctl start "$cron_svc" >/dev/null 2>&1 || true
 fi
 
 wptt_logs "INFO" "Setup API preload thành công cho $NAME" 2>/dev/null || true

@@ -1,29 +1,66 @@
 #!/bin/bash
 . /etc/wptt/core-functions 2>/dev/null
+. /etc/wptt/echo-color 2>/dev/null
 
-NAME=$1
+NAME="${1:-}"
 
-if [[ "$NAME" = "0" || -z "$NAME" ]]; then
-  exit
+if [[ "$NAME" == "0" || -z "$NAME" ]]; then
+  exit 0
 fi
 
-. /etc/wptt/echo-color
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ || "$NAME" == *..* ]]; then
+  echoDo "Tên miền không hợp lệ."
+  exit 1
+fi
+
 path="/etc/wptt/vhost/.$NAME.conf"
 if [[ ! -f "$path" ]]; then
   clear
   echoDo "Domain khong ton tai tren VPS."
-  exit
+  exit 1
 fi
 
-cat <(crontab -l) | sed "/$NAME/d" | crontab -
-rm -f /etc/cron.d/"${NAME:?}"-api-wptt-pre.cron
-rm -f /etc/cron.d/"${NAME:?}"-api-wptt-pre-du-phong.cron
+TMP_CRON=""
+_wptt_del_preload_cleanup() {
+  [[ -n "${TMP_CRON:-}" && -f "$TMP_CRON" ]] && /bin/rm -f -- "${TMP_CRON:?}" 2>/dev/null || true
+}
+trap _wptt_del_preload_cleanup EXIT INT TERM HUP
 
-if grep -q "Ubuntu" /etc/*release 2>/dev/null; then
-  NAME_CRON_ubuntu=${NAME//[.]/_}
-  rm -f /etc/cron.d/"${NAME_CRON_ubuntu:?}"-api-wptt-pre_cron
-  rm -f /etc/cron.d/"${NAME_CRON_ubuntu:?}"-api-wptt-pre-du-phong_cron
-  service cron restart
-else
-  service crond restart
+/bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
+TMP_CRON="$(mktemp -p /etc/wptt/tmp wptt_del_preload_XXXXXX 2>/dev/null || mktemp)"
+
+# Chỉ xóa đúng các dòng preload của chính domain $NAME (bảo toàn 100% cron của subdomain & auto-backup)
+crontab -l 2>/dev/null | awk -v dom="$NAME" '
+  {
+    is_preload = ($0 ~ /\/etc\/wptt\/(wptt-preload-cache2|preload-wptangtoc-api|cache\/php-cache-preload-wptangtoc\.sh)[[:space:]]/)
+    if (is_preload) {
+      n = split($0, f, /[[:space:]]+/)
+      matched = 0
+      for (i = 1; i <= n; i++) {
+        if (f[i] == dom) { matched = 1; break }
+      }
+      if (matched) next
+    }
+    print
+  }
+' > "$TMP_CRON" || true
+crontab "$TMP_CRON" 2>/dev/null || true
+/bin/rm -f -- "${TMP_CRON:?}" 2>/dev/null || true
+TMP_CRON=""
+
+# Xóa file cron tự hủy hiện hành (/etc/cron.d/wptt_preload_expire_<SAFE_NAME>) và các tên legacy cũ
+SAFE_NAME="${NAME//./_}"
+/bin/rm -f -- \
+  "/etc/cron.d/wptt_preload_expire_${SAFE_NAME}" \
+  "/etc/cron.d/${NAME}-api-wptt-pre.cron" \
+  "/etc/cron.d/${NAME}-api-wptt-pre-du-phong.cron" \
+  "/etc/cron.d/${SAFE_NAME}-api-wptt-pre_cron" \
+  "/etc/cron.d/${SAFE_NAME}-api-wptt-pre-du-phong_cron" 2>/dev/null || true
+
+cron_svc="crond.service"
+if grep -qiE "Ubuntu|Debian" /etc/os-release 2>/dev/null; then
+  cron_svc="cron.service"
+fi
+if systemctl is-active --quiet "$cron_svc" 2>/dev/null; then
+  systemctl reload "$cron_svc" >/dev/null 2>&1 || true
 fi

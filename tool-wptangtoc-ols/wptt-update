@@ -347,6 +347,34 @@ print_line "${C_BOLD_WHITE}Phiên bản hiện tại:${C_RESET} ${C_YELLOW}${ver
 print_line "${C_CYAN}Đang kết nối máy chủ để kiểm tra phiên bản mới nhất...${C_RESET}"
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
 
+# ==============================================================================
+# KHÓA GLOBAL CỤM UPDATE (FAIL-FAST CHỐNG 2 PHIÊN UPDATE CHẠY CHỒNG NHAU)
+# Lưu ý: Cho phép chạy song song với backup/restore nhờ cơ chế tráo inode nguyên tử
+# (--remove-destination), không chặn backup và không chạm vào /etc/wptt/tmp/*.
+# ==============================================================================
+if declare -F wptt_update_acquire_lock >/dev/null 2>&1; then
+  if ! wptt_update_acquire_lock "wptt-update"; then
+    echo -e "\n${C_RED}❌ Một phiên cập nhật WPTangToc OLS khác đang chạy (${WPTT_UPDATE_LOCK_HOLDER:-tiến trình cập nhật khác}). Vui lòng chờ hoàn tất!${C_RESET}"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+    exit 1
+  fi
+  trap 'wptt_update_release_lock 2>/dev/null || true' EXIT
+  trap 'wptt_update_release_lock 2>/dev/null || true; exit 130' INT
+  trap 'wptt_update_release_lock 2>/dev/null || true; exit 143' TERM HUP
+fi
+
+# Nhánh kiểm thử gói cục bộ Zero-Trust (chỉ dùng cho E2E offline, dùng chung wptt_update_apply_core_dir với nhánh production)
+if [[ -n "${WPTT_UPDATE_LOCAL_DIR:-}" ]] && declare -F wptt_update_validate_local_dir >/dev/null 2>&1 && wptt_update_validate_local_dir "$WPTT_UPDATE_LOCAL_DIR"; then
+  OLD_PWD="$(pwd)"
+  if ! wptt_update_apply_core_dir "${WPTT_UPDATE_LOCAL_DIR}/tool-wptangtoc-ols"; then
+    wptt_update_release_lock
+    exit 1
+  fi
+  cd "$OLD_PWD" || cd /root || true
+  wptt_update_release_lock
+  exit 0
+fi
+
 # Lấy phiên bản mới nhất từ máy chủ chính (Có Retry)
 wptangtocols_version=$(get_version_safe "https://wptangtoc.com/share/version-wptangtoc-ols.txt?domain-update=${Website_chinh:-}")
 
@@ -504,16 +532,10 @@ else
     ls -dt /etc/wptt/wptt-backup-system/*.zip 2>/dev/null | tail -n +11 | xargs -r rm -f
 
     unzip -oq wptangtoc-ols.zip
-    if ! \cp -rf --remove-destination tool-wptangtoc-ols/* /etc/wptt/ 2>/dev/null; then
+    if ! wptt_update_apply_core_dir "tool-wptangtoc-ols"; then
       umask "${OLD_UMASK:-0022}"
       echo -e "\n${C_RED}❌ Lỗi chép file! Đang tự động khôi phục lại phiên bản cũ...${C_RESET}"
-      unzip -oq "$BACKUP_FILE" -d /etc/wptt/
-      \cp -f --remove-destination /etc/wptt/wptangtoc /usr/bin
-      rm -f /etc/wptt/wptangtoc
-      \cp -f --remove-destination /etc/wptt/wptt /usr/bin
-      rm -f /etc/wptt/wptt
-
-      \cp -f --remove-destination /etc/wptt/tai-nguyen-server/wtop /usr/bin
+      wptt_update_rollback_zip_atomic "$BACKUP_FILE" /etc/wptt || true
 
       cd "$OLD_PWD" || cd /root || true
       rm -rf "${TMP_DIR:?}"
@@ -531,22 +553,12 @@ else
     rm -f wptangtoc-ols.zip wptangtoc-ols.zip.sig
     rm -rf tool-wptangtoc-ols
 
-    [[ -d /etc/wptt/wptt-child ]] && \cp -rf --remove-destination /etc/wptt/wptt-child/* /etc/wptt
-
-    chmod -R 700 /etc/wptt
     if [[ -n "$kiem_tra_ton_tai_nhom" ]]; then
       chown root:wptangtoc-ols /etc/wptt /etc/wptt/vhost
       chmod 750 /etc/wptt /etc/wptt/vhost
     else
       chown root:root /etc/wptt /etc/wptt/vhost
     fi
-
-    \cp -f --remove-destination /etc/wptt/wptangtoc /usr/bin
-    rm -f /etc/wptt/wptangtoc
-    \cp -f --remove-destination /etc/wptt/wptt /usr/bin
-    rm -f /etc/wptt/wptt
-
-    \cp -f --remove-destination /etc/wptt/tai-nguyen-server/wtop /usr/bin
 
     # ==========================================================================
     # CẬP NHẬT PHÂN QUYỀN VHOST THEO CƠ CHẾ BẢO MẬT (ZERO TRUST)
@@ -661,12 +673,13 @@ else
     rm -f -- /etc/wptt/tmp/wptt_search_*.tsv 2>/dev/null || true
     rm -f -- /etc/wptt/tmp/wptt_search_*.idx 2>/dev/null || true
     (
-      nohup setsid /etc/wptt/search-wptangtoc --preload-cache </dev/null >/dev/null 2>&1 &
+      nohup setsid /etc/wptt/search-wptangtoc --preload-cache </dev/null >/dev/null 2>&1 205>&- &
     ) 2>/dev/null
 
     # Dọn dẹp
     cd "$OLD_PWD" || cd /root || exit 0
     rm -rf "${TMP_DIR:?}"
+    wptt_update_release_lock
 
     # Thông báo hoàn tất
     _rundone "Cập nhật WPTangToc OLS lên phiên bản $wptangtocols_version"

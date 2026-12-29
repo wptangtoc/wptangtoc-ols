@@ -3579,9 +3579,180 @@ wptt_run_interruptible_no_fd200() {
   local log_file="$1"
   shift
   local rc=0
-  "$@" </dev/null >>"$log_file" 2>&1 200>&- 201>&- &
+  "$@" </dev/null >>"$log_file" 2>&1 200>&- 201>&- 205>&- &
   WPTT_ACTIVE_CHILD_PID=$!
   wait "$WPTT_ACTIVE_CHILD_PID" || rc=$?
   WPTT_ACTIVE_CHILD_PID=""
   return "$rc"
+}
+
+# ==============================================================================
+# ENTERPRISE UPDATE CONCURRENCY & ATOMIC INODE-SWAP HELPERS
+# ==============================================================================
+# Quét khóa flock của các tiến trình backup/restore đang chạy trên VPS.
+# Trả 0 nếu an toàn (không có backup/restore nào giữ khóa); trả 1 và in thông tin
+# tiến trình đang giữ khóa nếu phát hiện đụng độ (fail-fast).
+wptt_update_check_backup_locks() {
+  local lf="" dom="" holder=""
+  shopt -s nullglob
+  for lf in /etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_*.lock; do
+    [[ -f "$lf" ]] || continue
+    if ! flock -n "$lf" true 2>/dev/null; then
+      dom="${lf##*/wptt_lock_sao_luu_khoi_phuc_}"
+      dom="${dom%.lock}"
+      holder=""
+      declare -F wptt_flock_describe_holder >/dev/null 2>&1 && holder="$(wptt_flock_describe_holder "$lf" 2>/dev/null || true)"
+      printf '%s%s' "$dom" "${holder:+ (${holder})}"
+      shopt -u nullglob
+      return 1
+    fi
+  done
+  shopt -u nullglob
+  return 0
+}
+
+# Khóa global cho cụm cập nhật lõi WPTangToc OLS trên FD 205 (fail-fast, chống 2 phiên update chồng nhau).
+# QUAN TRỌNG: Gọi trực tiếp (KHÔNG bọc trong $(...)) để FD 205 & flock được giữ trong shell chính;
+# nếu bị khóa sẽ gán mô tả tiến trình giữ khóa vào biến toàn cục WPTT_UPDATE_LOCK_HOLDER và trả 1.
+wptt_update_acquire_lock() {
+  local task_label="${1:-wptt-update}"
+  local lock_file="/etc/wptt/tmp/wptt_update_core.lock"
+  WPTT_UPDATE_LOCK_HOLDER=""
+  /bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
+  exec 205>>"$lock_file"
+  if ! flock -n 205; then
+    local holder=""
+    declare -F wptt_flock_describe_holder >/dev/null 2>&1 && holder="$(wptt_flock_describe_holder "$lock_file" 2>/dev/null || true)"
+    exec 205>&-
+    WPTT_UPDATE_LOCK_HOLDER="${holder:-tiến trình cập nhật khác}"
+    return 1
+  fi
+  declare -F wptt_flock_write_meta >/dev/null 2>&1 && wptt_flock_write_meta "$lock_file" "$task_label" "/var/log/wptangtoc-ols.log"
+  WPTT_UPDATE_LOCK_HELD=1
+  return 0
+}
+
+# Nhả khóa global FD 205 an toàn (không xóa file .lock để tránh Split-Brain)
+wptt_update_release_lock() {
+  if [[ "${WPTT_UPDATE_LOCK_HELD:-0}" == "1" ]] || [[ -e /proc/self/fd/205 ]]; then
+    flock -u 205 2>/dev/null || true
+    exec 205>&- 2>/dev/null || true
+  fi
+  WPTT_UPDATE_LOCK_HELD=0
+}
+
+# Cài đặt nguyên tử 1 file binary/script bằng staging + rename(2) (đổi inode mới, 0 ENOENT, 0 half-written)
+_wptt_update_atomic_install_bin() {
+  local src_file="${1:-}" dest_file="${2:-}" owner="${3:-root:root}" mode="${4:-700}"
+  [[ -f "$src_file" ]] || return 1
+  local dest_dir="" tmp_f=""
+  dest_dir="$(dirname -- "$dest_file")"
+  [[ -d "$dest_dir" ]] || /bin/mkdir -p -- "$dest_dir" || return 1
+  tmp_f="$(mktemp -p "$dest_dir" ".wptt_bin_swap_XXXXXX" 2>/dev/null || true)"
+  [[ -n "$tmp_f" ]] || return 1
+  if ! \cp -f --remove-destination -- "$src_file" "$tmp_f" 2>/dev/null; then
+    /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+    return 1
+  fi
+  chown -- "$owner" "$tmp_f" 2>/dev/null || true
+  chmod -- "$mode" "$tmp_f" 2>/dev/null || true
+  if ! /bin/mv -f -- "$tmp_f" "$dest_file" 2>/dev/null; then
+    /bin/rm -f -- "$tmp_f" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
+# Hàm dùng chung cho cả nhánh Production thật lẫn nhánh WPTT_UPDATE_LOCAL_DIR:
+# Tráo inode toàn bộ mã nguồn vào /etc/wptt/ (--remove-destination), áp wptt-child (nếu có),
+# phân quyền an toàn (loại trừ /etc/wptt/tmp, .wptt.conf, vhost/.*.conf), và cài đặt nguyên tử
+# /usr/bin/wptangtoc, /usr/bin/wptt, /usr/bin/wtop (root:root, mode 700, đổi inode mới).
+wptt_update_apply_core_dir() {
+  local src_dir="${1:-}"
+  [[ -n "$src_dir" && -d "$src_dir" && ! -L "$src_dir" ]] || return 1
+
+  if ! \cp -rf --remove-destination "$src_dir"/* /etc/wptt/ 2>/dev/null; then
+    return 1
+  fi
+
+  if [[ -d /etc/wptt/wptt-child ]]; then
+    \cp -rf --remove-destination /etc/wptt/wptt-child/* /etc/wptt/ 2>/dev/null || true
+  fi
+
+  wptt_update_safe_chmod_wptt
+
+  if [[ -f /etc/wptt/wptangtoc ]]; then
+    _wptt_update_atomic_install_bin /etc/wptt/wptangtoc /usr/bin/wptangtoc "root:root" "700" || return 1
+    /bin/rm -f -- /etc/wptt/wptangtoc 2>/dev/null || true
+  fi
+  if [[ -f /etc/wptt/wptt ]]; then
+    _wptt_update_atomic_install_bin /etc/wptt/wptt /usr/bin/wptt "root:root" "700" || return 1
+    /bin/rm -f -- /etc/wptt/wptt 2>/dev/null || true
+  fi
+  /bin/rm -f -- /etc/wptt/wtop 2>/dev/null || true
+  if [[ -f /etc/wptt/tai-nguyen-server/wtop ]]; then
+    _wptt_update_atomic_install_bin /etc/wptt/tai-nguyen-server/wtop /usr/bin/wtop "root:root" "700" || true
+  fi
+  return 0
+}
+
+# Giải nén gói backup rollback qua thư mục staging rồi copy đổi inode (--remove-destination),
+# tuyệt đối KHÔNG dùng `unzip -oq ... -d /etc/wptt/` ghi đè in-place lên cùng inode.
+wptt_update_rollback_zip_atomic() {
+  local backup_zip="$1"
+  local dest_dir="${2:-/etc/wptt}"
+  [[ -s "$backup_zip" && -d "$dest_dir" ]] || return 1
+  local rb_dir="" rc=0
+  rb_dir="$(mktemp -d -p /etc/wptt/tmp wptt_rb_XXXXXX 2>/dev/null || true)"
+  [[ -n "$rb_dir" && -d "$rb_dir" ]] || return 1
+  if unzip -oq "$backup_zip" -d "$rb_dir" 2>/dev/null; then
+    if [[ "$dest_dir" == "/etc/wptt" ]]; then
+      wptt_update_apply_core_dir "$rb_dir" || rc=1
+    else
+      \cp -rf --remove-destination "$rb_dir"/* "$dest_dir"/ 2>/dev/null || rc=1
+    fi
+  else
+    rc=1
+  fi
+  case "$rb_dir" in
+    /etc/wptt/tmp/wptt_rb_?*) /bin/rm -rf -- "${rb_dir:?}" 2>/dev/null || true ;;
+  esac
+  return "$rc"
+}
+
+# Phân quyền 700 cho mã nguồn /etc/wptt nhưng LOẠI TRỪ /etc/wptt/tmp, .wptt.conf và vhost/.*.conf
+# để không bao giờ tạo cửa sổ quyền 700 cho file bí mật (600) hoặc file tạm của backup.
+wptt_update_safe_chmod_wptt() {
+  [[ -d /etc/wptt ]] || return 1
+  find /etc/wptt -mindepth 1 \
+    ! -path '/etc/wptt/tmp' \
+    ! -path '/etc/wptt/tmp/*' \
+    ! -name '.wptt.conf' \
+    ! -path '/etc/wptt/vhost/.*.conf' \
+    ! -type l \
+    -exec chmod 700 -- {} + 2>/dev/null || true
+  [[ -d /etc/wptt/tmp ]] && chmod 700 -- /etc/wptt/tmp 2>/dev/null || true
+  [[ -f /etc/wptt/.wptt.conf ]] && chmod 600 -- /etc/wptt/.wptt.conf 2>/dev/null || true
+  return 0
+}
+
+# Kiểm tra đường dẫn gói cập nhật cục bộ cho E2E (Zero-Trust: thư mục thật không phải symlink,
+# sở hữu root:root, quyền không cho group/other ghi: 700 hoặc 755)
+wptt_update_validate_local_dir() {
+  local dir="${1:-}"
+  [[ -n "$dir" && -d "$dir" && ! -L "$dir" ]] || return 1
+  case "$dir" in
+    /etc/wptt/tmp/wptt_e2e_upd_?* | /tmp/wptt_e2e_upd_?*) ;;
+    *) return 1 ;;
+  esac
+  [[ "$(stat -c '%u:%g' -- "$dir" 2>/dev/null)" == "0:0" ]] || return 1
+  local mode=""
+  mode="$(stat -c '%a' -- "$dir" 2>/dev/null || true)"
+  case "$mode" in
+    700 | 755) ;;
+    *) return 1 ;;
+  esac
+  [[ -d "${dir}/tool-wptangtoc-ols" && ! -L "${dir}/tool-wptangtoc-ols" ]] || return 1
+  [[ "$(stat -c '%u:%g' -- "${dir}/tool-wptangtoc-ols" 2>/dev/null)" == "0:0" ]] || return 1
+  return 0
 }
