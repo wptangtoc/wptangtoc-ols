@@ -35,6 +35,7 @@ DOM_PTY="pty-flock-87.test"
 BACKUP_ROOT="/usr/local/backup-website"
 LOCK_FILE="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_PTY}.lock"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e-pty-flock-87"
+BG_PIDS_FILE="${STATE_DIR}/bg-pids.list"
 PROMPT_MARK="WPTT_PTY_READY_87> "
 
 _sync_reload_ols() {
@@ -80,13 +81,50 @@ _get_site_php_bin() {
   command -v php
 }
 
+_ensure_wp_cli() {
+  if [[ -x /usr/local/bin/wp ]]; then
+    return 0
+  fi
+  if [[ -f /etc/wptt/update/wptt-wp-cli ]]; then
+    wptt_run_detached env CI=true bash /etc/wptt/update/wptt-wp-cli || true
+  fi
+  [[ -x /usr/local/bin/wp ]]
+}
+
 _wp_site() {
   local dom="$1"
   shift
-  local user_vhost="" php_bin=""
-  user_vhost="$(_vhost_conf_val "$dom" "User_name_vhost")"
-  php_bin="$(_get_site_php_bin "$dom")"
-  /sbin/runuser -u "$user_vhost" -- "$php_bin" /usr/local/bin/wp --path="/usr/local/lsws/${dom}/html" "$@"
+  local user_vhost="" php_bin="" runuser_bin="" wp_root="/usr/local/lsws/${dom}/html"
+  user_vhost="$(_vhost_conf_val "$dom" "User_name_vhost" || true)"
+  php_bin="$(_get_site_php_bin "$dom" || true)"
+  runuser_bin="$(command -v runuser 2>/dev/null || true)"
+  [[ -z "$runuser_bin" && -x /sbin/runuser ]] && runuser_bin="/sbin/runuser"
+  [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]] && runuser_bin="/usr/sbin/runuser"
+  if [[ -z "$user_vhost" || ! -x "$php_bin" || ! -x "$runuser_bin" || ! -x /usr/local/bin/wp || ! -d "$wp_root" ]]; then
+    printf '[E2E _wp_site ERROR] domain=%s user=%s php_bin=%s runuser=%s wp_bin=%s wp_root=%s\n' \
+      "$dom" "${user_vhost:-MISSING}" "${php_bin:-MISSING}" "${runuser_bin:-MISSING}" \
+      "$(test -x /usr/local/bin/wp && echo OK || echo MISSING)" \
+      "$(test -d "$wp_root" && echo OK || echo MISSING)" >&2
+    return 1
+  fi
+  "$runuser_bin" -u "$user_vhost" -- "$php_bin" /usr/local/bin/wp --path="$wp_root" "$@"
+}
+
+_drop_db_as_root() {
+  local db_name="$1"
+  [[ "$db_name" =~ ^[a-zA-Z0-9_]+$ ]] || return 0
+  local db_user="" db_pass="" cnf="" decoded=""
+  db_user="$(awk -F'=' '/^[[:space:]]*database_admin_username=/{v=substr($0,index($0,"=")+1); gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/,"",v); out=v} END{print out}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+  db_pass="$(awk -F'=' '/^[[:space:]]*database_admin_password=/{v=substr($0,index($0,"=")+1); gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/,"",v); out=v} END{print out}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+  [[ -n "$db_user" && -n "$db_pass" ]] || return 0
+  decoded="$(bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_giai_ma "$1"' _ "$db_pass" 2>/dev/null || true)"
+  [[ -n "$decoded" ]] && db_pass="$decoded"
+  cnf="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_e2e87_drop_XXXXXX.cnf)" || return 0
+  db_pass="${db_pass//\\/\\\\}"
+  db_pass="${db_pass//\"/\\\"}"
+  printf '[client]\nuser="%s"\npassword="%s"\nhost=localhost\n' "$db_user" "$db_pass" >"$cnf"
+  wptt_run_detached mariadb --defaults-extra-file="$cnf" -e "DROP DATABASE IF EXISTS \`${db_name}\`;" || true
+  /bin/rm -f -- "$cnf" 2>/dev/null || true
 }
 
 _find_local_wp_source() {
@@ -103,13 +141,26 @@ _find_local_wp_source() {
 _cleanup_domain() {
   local dom="$1"
   if [[ -f "/etc/wptt/vhost/.${dom}.conf" || -d "/usr/local/lsws/${dom}" ]]; then
-    wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$dom" <<<$'y\ny' || true
+    wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$dom" <<<$'1\n1\n1' || true
   fi
+  local trash_dir="" trash_db=""
+  shopt -s nullglob
+  for trash_dir in /usr/local/.wptt_trash/"${dom}"_*; do
+    [[ -d "$trash_dir" ]] || continue
+    if [[ -f "${trash_dir}/.trash_db_name" ]]; then
+      trash_db="$(head -n 1 "${trash_dir}/.trash_db_name" 2>/dev/null | tr -d '[:space:]')"
+      [[ -n "$trash_db" ]] && _drop_db_as_root "$trash_db"
+    fi
+    /bin/rm -rf -- "$trash_dir" 2>/dev/null || true
+  done
+  shopt -u nullglob
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${dom:?}" 2>/dev/null || true
-  /bin/rm -f -- "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${dom}.lock" 2>/dev/null || true
+  /bin/rm -f -- "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${dom}.lock" \
+    "/etc/wptt/tmp/wptt_lock_phan_quyen_${dom}.lock" 2>/dev/null || true
 }
 
 _provision_pty_wp_site() {
+  _ensure_wp_cli
   _cleanup_domain "$DOM_PTY"
   wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_PTY"
   [[ -f "/etc/wptt/vhost/.${DOM_PTY}.conf" ]]
@@ -195,14 +246,84 @@ _find_tenmien_index() {
 }
 
 # Lệnh kiểm chứng toàn diện ngay trong Bash CLI thật trên PTY:
-# 1) Echo & chạy lệnh thật, 2) stty -a còn echo & icanon,
+# 1) Echo & chạy lệnh thật (tách mọi token bằng printf chống false-positive do PTY echo lệnh),
+# 2) stty -a còn echo & icanon (báo STTY_BAD nếu hỏng),
 # 3) KHÔNG rò FD flock (200/201/9) trong /proc/$$/fd,
-# 4) flock -n trên LOCK_FILE thành công (không tiến trình nào giữ khóa),
+# 4) Không tự tạo lại .lock rỗng: [ ! -e LOCK_FILE ] || flock -n LOCK_FILE true,
 # 5) ps -t có 0 tiến trình mồ côi bám TTY.
 _tty_flock_verify_cmd() {
   local tag="$1"
-  printf 'printf "%s\\n"; stty -a | tr "\\n" " " | grep -Eq "(^| )echo( |$)" && stty -a | tr "\\n" " " | grep -Eq "(^| )icanon( |$)" && ! stty -a | tr "\\n" " " | grep -Eq "(^| )-echo( |$)|(^| )-icanon( |$)" && echo "STTY_CLEAN_%s"; if [ ! -e "/proc/$$/fd/200" ] && [ ! -e "/proc/$$/fd/201" ] && [ ! -e "/proc/$$/fd/9" ]; then echo "FD_CLEAN_%s"; else printf "FD_%%s:%%s\\n" "LEAK" "$(ls -l /proc/$$/fd/200 /proc/$$/fd/201 /proc/$$/fd/9 2>/dev/null)"; fi; if flock -n "%s" true 2>/dev/null; then echo "FLOCK_FREE_%s"; else printf "FLOCK_%%s\\n" "HELD"; fi; _t="$(tty | sed "s|^/dev/||")"; _o="$(ps -t "$_t" -o comm= 2>/dev/null | grep -Ev "^(bash|ps|sed|grep|tty|flock)$" || true)"; if [ -z "$_o" ]; then echo "TTY_ZERO_ORPHAN_%s"; else printf "TTY_%%s:%%s\\n" "LEAK" "$_o"; fi' \
-    "$tag" "$tag" "$tag" "$LOCK_FILE" "$tag" "$tag"
+  # shellcheck disable=SC2016
+  printf 'printf "OUT_%%s\\n" "%s"; if stty -a | tr "\\n" " " | grep -Eq "(^| )echo( |$)" && stty -a | tr "\\n" " " | grep -Eq "(^| )icanon( |$)" && ! stty -a | tr "\\n" " " | grep -Eq "(^| )-echo( |$)|(^| )-icanon( |$)"; then printf "STTY_%%s_%s\\n" "CLEAN"; else printf "STTY_%%s\\n" "BAD"; fi; if [ ! -e "/proc/$$/fd/200" ] && [ ! -e "/proc/$$/fd/201" ] && [ ! -e "/proc/$$/fd/9" ]; then printf "FD_%%s_%s\\n" "CLEAN"; else printf "FD_%%s:%%s\\n" "LEAK" "$(ls -l /proc/$$/fd/200 /proc/$$/fd/201 /proc/$$/fd/9 2>/dev/null)"; fi; if [ ! -e "%s" ] || flock -n "%s" true 2>/dev/null; then printf "FLOCK_%%s_%s\\n" "FREE"; else printf "FLOCK_%%s\\n" "HELD"; fi; _t="$(tty | sed "s|^/dev/||")"; _o="$(ps -t "$_t" -o comm= 2>/dev/null | grep -Ev "^(bash|ps|sed|grep|tty|flock)$" || true)"; if [ -z "$_o" ]; then printf "TTY_ZERO_%%s_%s\\n" "ORPHAN"; else printf "TTY_%%s:%%s\\n" "LEAK" "$_o"; fi' \
+    "$tag" "$tag" "$tag" "$LOCK_FILE" "$LOCK_FILE" "$tag" "$tag"
+}
+
+# Trên GitHub Actions CI, ci.yml stub /usr/bin/wptangtoc, /etc/wptt/wptt-status* và wptt-*-main thành "exit 0"
+# để chống treo các bài test Tier 2 phi-PTY. Khi chạy bài 87 PTY thật, tự động sao lưu stub CI,
+# nạp lại bản menu THẬT từ repo hiện tại rồi hoàn nguyên nguyên trạng stub trong teardown_file().
+_is_ci_menu_stub() {
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  local lines=0
+  lines="$(wc -l < "$f" 2>/dev/null || printf '0')"
+  (( lines <= 5 )) && grep -qxF 'exit 0' "$f" 2>/dev/null
+}
+
+_restore_ci_stubbed_menus() {
+  local bak_root="${STATE_DIR}/ci_menu_stubs"
+  local manifest="${bak_root}/manifest.tsv"
+  if [[ -f "$manifest" ]]; then
+    local orig_path="" rel_bak=""
+    while IFS=$'\t' read -r orig_path rel_bak; do
+      [[ -n "$orig_path" && -n "$rel_bak" && -f "${bak_root}/${rel_bak}" ]] || continue
+      /bin/cp -a -- "${bak_root}/${rel_bak}" "$orig_path" 2>/dev/null || true
+    done < "$manifest"
+    /bin/rm -rf -- "$bak_root" 2>/dev/null || true
+  fi
+}
+
+_unmask_ci_stubbed_menus() {
+  local repo_root=""
+  repo_root="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." 2>/dev/null && pwd)" || return 0
+  local src_admin="${repo_root}/tool-wptangtoc-ols"
+  [[ -d "$src_admin" ]] || return 0
+
+  if ! _is_ci_menu_stub /usr/bin/wptangtoc \
+    && ! _is_ci_menu_stub /etc/wptt/wptt-status \
+    && ! _is_ci_menu_stub /etc/wptt/wptt-status2 \
+    && ! _is_ci_menu_stub /etc/wptt/wptt-backup-restore-main; then
+    return 0
+  fi
+
+  local bak_root="${STATE_DIR}/ci_menu_stubs"
+  local manifest="${bak_root}/manifest.tsv"
+  /bin/mkdir -p -- "$bak_root"
+  /bin/chmod 700 -- "$bak_root"
+  : > "$manifest"
+
+  local idx=0
+  _backup_and_install_menu() {
+    local src="$1" dst="$2"
+    [[ -f "$src" ]] || return 0
+    idx=$((idx + 1))
+    if [[ -f "$dst" ]]; then
+      /bin/cp -a -- "$dst" "${bak_root}/f_${idx}"
+      printf '%s\t%s\n' "$dst" "f_${idx}" >> "$manifest"
+    fi
+    /bin/cp -f -- "$src" "$dst"
+    /bin/chown root:root -- "$dst"
+    /bin/chmod 700 -- "$dst"
+  }
+
+  _backup_and_install_menu "${src_admin}/wptangtoc" /usr/bin/wptangtoc
+  _backup_and_install_menu "${src_admin}/wptt-status" /etc/wptt/wptt-status
+  _backup_and_install_menu "${src_admin}/wptt-status2" /etc/wptt/wptt-status2
+  local mfile="" rel=""
+  while IFS= read -r mfile; do
+    [[ -f "$mfile" ]] || continue
+    rel="${mfile#"${src_admin}/"}"
+    _backup_and_install_menu "$mfile" "/etc/wptt/${rel}"
+  done < <(find "$src_admin" -maxdepth 2 -type f -name 'wptt-*-main' 2>/dev/null | sort)
 }
 
 setup_file() {
@@ -210,10 +331,12 @@ setup_file() {
     return 0
   fi
   if [[ -d "$STATE_DIR" ]]; then
+    _restore_ci_stubbed_menus
     _cleanup_domain "$DOM_PTY"
     /bin/rm -rf -- "${STATE_DIR:?}"
   fi
   (umask 077 && /bin/mkdir -p -- "$STATE_DIR")
+  _unmask_ci_stubbed_menus
   _provision_pty_wp_site
 }
 
@@ -222,6 +345,7 @@ teardown_file() {
     return 0
   fi
   _cleanup_domain "$DOM_PTY"
+  _restore_ci_stubbed_menus
   /bin/rm -rf -- "${STATE_DIR:?}"
   _sync_reload_ols
 }
@@ -232,6 +356,24 @@ setup() {
   [[ -f "$PTY_DRIVER" ]] || skip "Thiếu $PTY_DRIVER"
 }
 
+teardown() {
+  if [[ -f "$BG_PIDS_FILE" ]]; then
+    local pid=""
+    while IFS= read -r pid; do
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+      wait "$pid" 2>/dev/null || true
+    done <"$BG_PIDS_FILE"
+    /bin/rm -f -- "$BG_PIDS_FILE" 2>/dev/null || true
+  fi
+  /bin/rm -f -- \
+    "/usr/local/lsws/${DOM_PTY}/html/wp-content/uploads/wptt-pty-pad-87.bin" \
+    "/usr/local/lsws/${DOM_PTY}/html/wp-content/uploads/wptt-sigkill-pad-87.bin" \
+    "/etc/wptt/tmp/wptt_lock_phan_quyen_${DOM_PTY}.lock" 2>/dev/null || true
+}
+
 @test "E2E 1 [PTY Full Backup -> Menu -> Dashboard -> 0 -> CLI]: Sao lưu Full qua menu, thoát qua wptangtoc & wptt-status2 về CLI sạch FD/flock/stty & exit EOF" {
   local idx=""
   idx="$(_find_tenmien_index "$DOM_PTY" "all")"
@@ -240,7 +382,8 @@ setup() {
   local verify_cmd=""
   verify_cmd="$(_tty_flock_verify_cmd "AFTER_FULL_BK")"
 
-  run env PS1="$PROMPT_MARK" WPTT_RELOAD_SYNC=1 python3 "$PTY_DRIVER" \
+  run env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR -u WPTT_BYPASS \
+    PYTHONDONTWRITEBYTECODE=1 PS1="$PROMPT_MARK" WPTT_RELOAD_SYNC=1 python3 -B "$PTY_DRIVER" \
     --timeout 120 \
     --max-bytes 4194304 \
     --term xterm-256color \
@@ -276,11 +419,12 @@ setup() {
     -- bash --norc --noprofile -i
 
   wptt_assert_status 0
-  wptt_assert_output_contains "AFTER_FULL_BK"
+  wptt_assert_output_contains "OUT_AFTER_FULL_BK"
   wptt_assert_output_contains "STTY_CLEAN_AFTER_FULL_BK"
   wptt_assert_output_contains "FD_CLEAN_AFTER_FULL_BK"
   wptt_assert_output_contains "FLOCK_FREE_AFTER_FULL_BK"
   wptt_assert_output_contains "TTY_ZERO_ORPHAN_AFTER_FULL_BK"
+  wptt_assert_output_not_contains "STTY_BAD"
   wptt_assert_output_not_contains "FD_LEAK:"
   wptt_assert_output_not_contains "FLOCK_HELD"
   wptt_assert_output_not_contains "TTY_LEAK:"
@@ -294,7 +438,8 @@ setup() {
   local verify_cmd=""
   verify_cmd="$(_tty_flock_verify_cmd "AFTER_INC_BK")"
 
-  run env PS1="$PROMPT_MARK" WPTT_RELOAD_SYNC=1 python3 "$PTY_DRIVER" \
+  run env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR -u WPTT_BYPASS \
+    PYTHONDONTWRITEBYTECODE=1 PS1="$PROMPT_MARK" WPTT_RELOAD_SYNC=1 python3 -B "$PTY_DRIVER" \
     --timeout 120 \
     --max-bytes 4194304 \
     --term xterm-256color \
@@ -330,11 +475,12 @@ setup() {
     -- bash --norc --noprofile -i
 
   wptt_assert_status 0
-  wptt_assert_output_contains "AFTER_INC_BK"
+  wptt_assert_output_contains "OUT_AFTER_INC_BK"
   wptt_assert_output_contains "STTY_CLEAN_AFTER_INC_BK"
   wptt_assert_output_contains "FD_CLEAN_AFTER_INC_BK"
   wptt_assert_output_contains "FLOCK_FREE_AFTER_INC_BK"
   wptt_assert_output_contains "TTY_ZERO_ORPHAN_AFTER_INC_BK"
+  wptt_assert_output_not_contains "STTY_BAD"
   wptt_assert_output_not_contains "FD_LEAK:"
   wptt_assert_output_not_contains "FLOCK_HELD"
   wptt_assert_output_not_contains "TTY_LEAK:"
@@ -353,7 +499,8 @@ setup() {
   # bash -c 'exec /etc/wptt/wptt-status' (cha KHÔNG phải interactive shell -> ép nhánh 3 `exec bash --login`)
   # -> [ENTER] Menu chính -> [5] Sao lưu & Khôi phục -> [2] Khôi phục website (wptt-khoiphuc)
   # -> Khôi phục xong -> Nhấn phím -> [0] Menu chính -> [0] wptt-status2 Dashboard -> [0] Thoát ra Bash CLI!
-  run env WPTT_RELOAD_SYNC=1 python3 "$PTY_DRIVER" \
+  run env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR -u WPTT_BYPASS \
+    PYTHONDONTWRITEBYTECODE=1 WPTT_RELOAD_SYNC=1 python3 -B "$PTY_DRIVER" \
     --timeout 180 \
     --max-bytes 4194304 \
     --term xterm-256color \
@@ -401,17 +548,19 @@ setup() {
     -- bash -c "exec ${STATUS_LOGIN}"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "AFTER_SSH_CHAIN_RS"
+  wptt_assert_output_contains "OUT_AFTER_SSH_CHAIN_RS"
   wptt_assert_output_contains "STTY_CLEAN_AFTER_SSH_CHAIN_RS"
   wptt_assert_output_contains "FD_CLEAN_AFTER_SSH_CHAIN_RS"
   wptt_assert_output_contains "FLOCK_FREE_AFTER_SSH_CHAIN_RS"
   wptt_assert_output_contains "TTY_ZERO_ORPHAN_AFTER_SSH_CHAIN_RS"
+  wptt_assert_output_not_contains "STTY_BAD"
   wptt_assert_output_not_contains "FD_LEAK:"
   wptt_assert_output_not_contains "FLOCK_HELD"
   wptt_assert_output_not_contains "TTY_LEAK:"
 
   # PHẦN B — Incremental Restore ([13]) qua Menu -> Menu chính -> wptt-status2 Dashboard -> [0] -> CLI
-  run env PS1="$PROMPT_MARK" WPTT_RELOAD_SYNC=1 python3 "$PTY_DRIVER" \
+  run env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR -u WPTT_BYPASS \
+    PYTHONDONTWRITEBYTECODE=1 PS1="$PROMPT_MARK" WPTT_RELOAD_SYNC=1 python3 -B "$PTY_DRIVER" \
     --timeout 180 \
     --max-bytes 4194304 \
     --term xterm-256color \
@@ -453,11 +602,12 @@ setup() {
     -- bash --norc --noprofile -i
 
   wptt_assert_status 0
-  wptt_assert_output_contains "AFTER_MENU_INC_RS"
+  wptt_assert_output_contains "OUT_AFTER_MENU_INC_RS"
   wptt_assert_output_contains "STTY_CLEAN_AFTER_MENU_INC_RS"
   wptt_assert_output_contains "FD_CLEAN_AFTER_MENU_INC_RS"
   wptt_assert_output_contains "FLOCK_FREE_AFTER_MENU_INC_RS"
   wptt_assert_output_contains "TTY_ZERO_ORPHAN_AFTER_MENU_INC_RS"
+  wptt_assert_output_not_contains "STTY_BAD"
   wptt_assert_output_not_contains "FD_LEAK:"
   wptt_assert_output_not_contains "FLOCK_HELD"
   wptt_assert_output_not_contains "TTY_LEAK:"
@@ -478,7 +628,8 @@ setup() {
   verify_c0="$(_tty_flock_verify_cmd "AFTER_CANCEL_0")"
   verify_sig="$(_tty_flock_verify_cmd "AFTER_CTRL_C")"
 
-  run env PS1="$PROMPT_MARK" python3 "$PTY_DRIVER" \
+  run env -u BATS_TEST_FILENAME -u BATS_TMPDIR -u BATS_TEST_TMPDIR -u WPTT_BYPASS \
+    PYTHONDONTWRITEBYTECODE=1 PS1="$PROMPT_MARK" python3 -B "$PTY_DRIVER" \
     --timeout 90 \
     --max-bytes 4194304 \
     --term xterm-256color \
@@ -506,17 +657,171 @@ setup() {
   /bin/rm -f -- "$pad_file"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "AFTER_CANCEL_0"
+  wptt_assert_output_contains "OUT_AFTER_CANCEL_0"
   wptt_assert_output_contains "STTY_CLEAN_AFTER_CANCEL_0"
   wptt_assert_output_contains "FD_CLEAN_AFTER_CANCEL_0"
   wptt_assert_output_contains "FLOCK_FREE_AFTER_CANCEL_0"
   wptt_assert_output_contains "TTY_ZERO_ORPHAN_AFTER_CANCEL_0"
-  wptt_assert_output_contains "AFTER_CTRL_C"
+  wptt_assert_output_contains "OUT_AFTER_CTRL_C"
   wptt_assert_output_contains "STTY_CLEAN_AFTER_CTRL_C"
   wptt_assert_output_contains "FD_CLEAN_AFTER_CTRL_C"
   wptt_assert_output_contains "FLOCK_FREE_AFTER_CTRL_C"
   wptt_assert_output_contains "TTY_ZERO_ORPHAN_AFTER_CTRL_C"
+  wptt_assert_output_not_contains "STTY_BAD"
   wptt_assert_output_not_contains "FD_LEAK:"
   wptt_assert_output_not_contains "FLOCK_HELD"
   wptt_assert_output_not_contains "TTY_LEAK:"
+}
+
+@test "E2E 5 [Stale Lock Recovery After SIGKILL (kill -9) — Zero Infinite Deadlock]: Giết cứng SIGKILL giữa lúc giữ flock không treo khóa vô tận, chạy lại thành công ngay" {
+  local html_dir="/usr/local/lsws/${DOM_PTY}/html"
+  local user_v="" grp_v=""
+  user_v="$(_vhost_conf_val "$DOM_PTY" "User_name_vhost")"
+  grp_v="$(id -gn -- "$user_v" 2>/dev/null || printf '%s' "$user_v")"
+  local pad_file="${html_dir}/wp-content/uploads/wptt-sigkill-pad-87.bin"
+
+  dd if=/dev/urandom of="$pad_file" bs=1M count=20 2>/dev/null
+  /bin/chown -- "${user_v}:${grp_v}" "$pad_file"
+
+  # 1. Phóng wptt-saoluu thật (exec trực tiếp + đóng FD 3) và chờ đến khi chiếm khóa kernel flock trên $LOCK_FILE
+  local bg_pid=""
+  (
+    exec </dev/null >/dev/null 2>&1 3>&-
+    exec env CI=true WPTT_RELOAD_SYNC=1 /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  ) &
+  bg_pid=$!
+  printf '%s\n' "$bg_pid" >>"$BG_PIDS_FILE"
+
+  local locked=0 i=0
+  for ((i = 0; i < 60; i++)); do
+    if [[ -f "$LOCK_FILE" ]] && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+      locked=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ "$locked" -eq 1 ]]
+
+  # 2. Mô phỏng OOM Killer / sập cứng bằng SIGKILL (kill -9 — trap KHÔNG thể chạy!)
+  kill -9 "$bg_pid" 2>/dev/null || true
+  wait "$bg_pid" 2>/dev/null || true
+  /bin/rm -f -- "$pad_file"
+
+  # Đảm bảo file .lock mồ côi vẫn còn trên đĩa (giả lập stale lockfile sau crash)
+  [[ -f "$LOCK_FILE" ]] || : >"$LOCK_FILE"
+
+  # 3. Kernel PHẢI tự nhả khóa ngay (không có tiến trình con/spinner/zip nào kế thừa FD 200!)
+  local released=0
+  for ((i = 0; i < 20; i++)); do
+    if flock -n "$LOCK_FILE" true 2>/dev/null; then
+      released=1
+      break
+    fi
+    sleep 0.25
+  done
+  [[ "$released" -eq 1 ]]
+
+  # 4. Chạy lại wptt-saoluu ngay khi stale lockfile còn trên đĩa -> PHẢI thành công exit 0
+  run wptt_run_close_fds timeout 90 env CI=true WPTT_RELOAD_SYNC=1 /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  wptt_assert_status 0
+  flock -n "$LOCK_FILE" true
+
+  # 5. Kiểm chứng tương tự với wptt-phanquyen (stale lockfile FD 201 trên đĩa -> vẫn chạy exit 0)
+  local pq_lock="/etc/wptt/tmp/wptt_lock_phan_quyen_${DOM_PTY}.lock"
+  : >"$pq_lock"
+  run wptt_run_close_fds timeout 60 env CI=true WPTT_RELOAD_SYNC=1 /bin/bash /etc/wptt/wptt-phanquyen "$DOM_PTY"
+  wptt_assert_status 0
+  flock -n "$pq_lock" true
+  /bin/rm -f -- "$pq_lock"
+}
+
+@test "E2E 6 [Zero Daemon FD-200/201 Leak & Fast-Fail Contention Guard]: Không daemon nào giữ FD khóa .lock, đụng độ khóa thoát nhanh (không deadlock)" {
+  # 1. Quét toàn bộ tiến trình daemon đang chạy (openlitespeed/litespeed/mariadbd) -> 0 tiến trình giữ FD tới /etc/wptt/tmp/*.lock
+  local leaked_daemons=""
+  leaked_daemons="$(
+    for p in /proc/[0-9]*; do
+      [[ -r "${p}/comm" && -d "${p}/fd" ]] || continue
+      local comm=""
+      IFS= read -r comm <"${p}/comm" 2>/dev/null || continue
+      case "$comm" in
+        openlitespeed|litespeed|mariadbd|mysqld|crond|cron)
+          local fd="" target=""
+          for fd in "${p}"/fd/*; do
+            target="$(readlink -- "$fd" 2>/dev/null || true)"
+            if [[ "$target" == /etc/wptt/tmp/*.lock* ]]; then
+              printf '%s(pid=%s)->%s\n' "$comm" "${p##*/}" "$target"
+            fi
+          done
+          ;;
+      esac
+    done
+  )"
+  [[ -z "$leaked_daemons" ]]
+
+  # 2. Giữ khóa backup/restore (FD 200, đóng FD 3) -> gọi wptt-saoluu & wptt-saoluu-database phải fail-fast (exit != 0, KHÔNG timeout 124)
+  local holder_pid=""
+  (
+    exec 200>"$LOCK_FILE"
+    flock -x 200
+    exec sleep 30
+  ) </dev/null >/dev/null 2>&1 3>&- &
+  holder_pid=$!
+  printf '%s\n' "$holder_pid" >>"$BG_PIDS_FILE"
+
+  local held=0 i=0
+  for ((i = 0; i < 20; i++)); do
+    if ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+      held=1
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$held" -eq 1 ]]
+
+  run wptt_run_close_fds timeout 15 env CI=true /bin/bash "$SAOLUU_SCRIPT" "$DOM_PTY"
+  [[ "$status" -ne 0 && "$status" -ne 124 ]]
+  # Khóa của tiến trình giữ vẫn phải nguyên vẹn
+  run ! flock -n "$LOCK_FILE" true
+
+  run wptt_run_close_fds timeout 15 env CI=true /bin/bash /etc/wptt/db/wptt-saoluu-database "$DOM_PTY"
+  [[ "$status" -ne 0 && "$status" -ne 124 ]]
+  run ! flock -n "$LOCK_FILE" true
+
+  kill "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  flock -n "$LOCK_FILE" true
+
+  # 3. Giữ khóa phân quyền (FD 201, đóng FD 3) -> gọi wptt-phanquyen phải fail-fast (exit != 0, KHÔNG timeout 124)
+  local pq_lock="/etc/wptt/tmp/wptt_lock_phan_quyen_${DOM_PTY}.lock"
+  (
+    exec 201>"$pq_lock"
+    flock -x 201
+    exec sleep 30
+  ) </dev/null >/dev/null 2>&1 3>&- &
+  holder_pid=$!
+  printf '%s\n' "$holder_pid" >>"$BG_PIDS_FILE"
+
+  held=0
+  for ((i = 0; i < 20; i++)); do
+    if ! flock -n "$pq_lock" true 2>/dev/null; then
+      held=1
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$held" -eq 1 ]]
+
+  run wptt_run_close_fds timeout 15 env CI=true /bin/bash /etc/wptt/wptt-phanquyen "$DOM_PTY"
+  [[ "$status" -ne 0 && "$status" -ne 124 ]]
+  run ! flock -n "$pq_lock" true
+
+  kill "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  flock -n "$pq_lock" true
+  /bin/rm -f -- "$pq_lock"
+
+  # 4. Kiểm tra chốt phòng thủ trong core-functions: wptt_quay_ve_menu đóng FD 200/201 trước exec & lswsctrl reload đóng 200>&- 201>&-
+  grep -qF -- 'exec 200>&-' /etc/wptt/core-functions
+  grep -qF -- 'exec 201>&-' /etc/wptt/core-functions
+  grep -qF -- '9>&- 200>&- 201>&-' /etc/wptt/core-functions
 }
