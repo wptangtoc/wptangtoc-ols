@@ -1,3 +1,23 @@
+## 🚀 Phiên bản 8.5.2.6
+
+## WPTangToc OLS v8.5.2.6
+
+### 🚀 Tính năng mới
+- **Tự động cài đặt Plugin & Theme mặc định (`wp_default_plugins` / `wp_default_themes`):** Bổ sung hook cho phép tự động cài đặt, kích hoạt hoặc dọn dẹp sẵn các plugin và theme (hỗ trợ cả gói nội bộ qua HTTPS hoặc từ kho WordPress) ngay khi khởi tạo website WordPress mới và website giả lập. Tác vụ chạy cô lập dưới đúng quyền user Linux của từng website, có cơ chế chống xóa nhầm theme đang hoạt động và không tiêu tốn tài nguyên nếu không đăng ký sử dụng.
+
+### 🐛 Sửa lỗi
+- **Khắc phục lỗi rò rỉ tài nguyên trên các tiến trình chạy ngầm (`wptt-status-engine`):** Đóng triệt để các file descriptor (FD 200/201/9) trước khi tách tiến trình nền trong bảng trạng thái hệ thống, loại bỏ tình trạng giữ khóa file ngoài ý muốn khi kiểm tra phiên bản hoặc tự động khôi phục dịch vụ LSWS/MariaDB.
+
+### 🛠️ Tối ưu hệ thống
+- **Cải tiến cơ chế khóa tiến trình (`flock`):** Giảm thiểu xung đột và kẹt tiến trình khi quản trị viên mở nhiều phiên bảng điều khiển hoặc chạy đồng thời các tác vụ hệ thống trên máy chủ.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.5
 
 ## WPTangToc OLS v8.5.2.5
