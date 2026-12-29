@@ -162,11 +162,15 @@ teardown_file() {
   _sync_reload_ols
   sleep 1
 
-  local code_self="" code_evil="" code_suffix="" code_dot=""
-  code_self="$(curl -sS -o /dev/null -w '%{http_code}' -H "Referer: https://${DOM}/bai-viet/" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png")"
-  code_evil="$(curl -sS -o /dev/null -w '%{http_code}' -H "Referer: https://evil.com/page" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png")"
-  code_suffix="$(curl -sS -o /dev/null -w '%{http_code}' -H "Referer: https://${DOM}.attacker.com/page" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png")"
-  code_dot="$(curl -sS -o /dev/null -w '%{http_code}' -H "Referer: https://sec-reg-78Xtest/page" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png")"
+  local code_self="000" code_evil="" code_suffix="" code_dot="" _
+  for _ in 1 2 3 4 5 6; do
+    code_self="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -H "Referer: https://${DOM}/bai-viet/" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png" 2>/dev/null || printf '000')"
+    [[ "$code_self" == "200" ]] && break
+    sleep 1
+  done
+  code_evil="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -H "Referer: https://evil.com/page" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png" 2>/dev/null || printf '000')"
+  code_suffix="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -H "Referer: https://${DOM}.attacker.com/page" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png" 2>/dev/null || printf '000')"
+  code_dot="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 -H "Referer: https://sec-reg-78Xtest/page" --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/wp-content/uploads/logo.png" 2>/dev/null || printf '000')"
 
   [[ "$code_self" == "200" ]]
   [[ "$code_evil" == "403" ]]
@@ -200,10 +204,16 @@ EOF
   wptt_assert_status 0
 
   _sync_reload_ols
-  sleep 1
-  run curl -skI --max-time 10 --resolve "${DOM}:443:127.0.0.1" "https://${DOM}/"
-  wptt_assert_status 0
-  printf '%s\n' "$output" | grep -qi 'strict-transport-security:.*max-age=31536000'
+  local hsts_ok=0 _
+  for _ in 1 2 3 4 5 6; do
+    run curl -skI --max-time 10 --resolve "${DOM}:443:127.0.0.1" "https://${DOM}/"
+    if [[ "$status" -eq 0 ]] && printf '%s\n' "$output" | grep -qi 'strict-transport-security:.*max-age=31536000'; then
+      hsts_ok=1
+      break
+    fi
+    sleep 1
+  done
+  [[ "$hsts_ok" -eq 1 ]]
 
   mv -f "${vhost}.bak3" "$vhost"
   _sync_reload_ols
@@ -243,4 +253,33 @@ EOF
   leaks=(/tmp/wp-cli-cache-* /etc/wptt/tmp/wptt_clean_wpcli_* "/usr/local/lsws/${DOM}"/.wptt_clean_wpcli_*)
   shopt -u nullglob
   [[ "${#leaks[@]}" -eq 0 ]]
+}
+
+@test "E2E 6 [Fix proxy-setup & wptt-webp]: proxy-setup giữ .htaccess 644 đúng owner (OLS & user đọc được) và wptt-webp trả exit 1 khi domain sai" {
+  local ht="/usr/local/lsws/${DOM}/html/.htaccess"
+  local ols_conf="/usr/local/lsws/conf/httpd_config.conf"
+  local user_v=""
+  user_v="$(_vhost_conf_val "$DOM" "User_name_vhost")"
+  cp -a "$ols_conf" "${ols_conf}.bak6"
+  cp -a "$ht" "${ht}.bak6"
+
+  # 1. proxy-setup bật Reverse Proxy -> .htaccess phải giữ 644 đúng owner, cả user vhost và nobody đều đọc được
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/proxy-setup "$DOM" "127.0.0.1"
+  wptt_assert_status 0
+  wptt_assert_file_mode "$ht" "644"
+  [[ "$(stat -c '%U' -- "$ht")" == "$user_v" ]]
+  run runuser -u "$user_v" -- cat "$ht"
+  wptt_assert_status 0
+  run runuser -u nobody -- cat "$ht"
+  wptt_assert_status 0
+
+  # Gỡ proxy & khôi phục
+  wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/proxy-setup "$DOM" || true
+  mv -f "${ols_conf}.bak6" "$ols_conf"
+  mv -f "${ht}.bak6" "$ht"
+  _sync_reload_ols
+
+  # 2. wptt-webp với domain không tồn tại -> phải trả exit != 0 (không thành công giả)
+  run wptt_run_close_fds env CI=true bash /etc/wptt/wptt-webp "khong-ton-tai-webp78.test"
+  [[ "$status" -ne 0 ]]
 }

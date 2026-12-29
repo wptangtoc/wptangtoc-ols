@@ -98,10 +98,10 @@ if [[ -n "$check_proxy" ]]; then
     sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' /usr/local/lsws/"$NAME"/html/.htaccess
   fi
 
-  # [MODULE MỚI] Dọn dẹp chứng chỉ tự ký đã nạp vào HĐH
-  if [[ -f "/etc/pki/ca-trust/source/anchors/${NAME}_wptt_proxy.crt" ]]; then
-    rm -f "/etc/pki/ca-trust/source/anchors/${NAME}_wptt_proxy.crt"
-    update-ca-trust
+  # [MODULE MỚI] Dọn dẹp chứng chỉ tự ký đã nạp vào HĐH (tương thích cả RHEL & Ubuntu/Debian)
+  if [[ -f "${TRUST_DIR}/${NAME}_wptt_proxy.crt" ]]; then
+    rm -f -- "${TRUST_DIR}/${NAME}_wptt_proxy.crt"
+    "$UPDATE_CMD" >/dev/null 2>&1 || true
   fi
 
   wptt_smart_reload_lsws >/dev/null 2>&1
@@ -193,20 +193,32 @@ echo "  respBuffer              0" >>/usr/local/lsws/conf/httpd_config.conf
 echo "  secure                  1" >>/usr/local/lsws/conf/httpd_config.conf
 echo "}" >>/usr/local/lsws/conf/httpd_config.conf
 
-# 4. Xử lý file .htaccess của tên miền
-mkdir -p "/usr/local/lsws/$NAME/html"
-touch "/usr/local/lsws/$NAME/html/.htaccess"
-sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' /usr/local/lsws/"$NAME"/html/.htaccess
+# 4. Xử lý file .htaccess của tên miền (chống symlink & bảo toàn quyền đọc cho OLS + User Vhost)
+mkdir -p "/usr/local/lsws/$NAME/html" /etc/wptt/tmp
+ht_file="/usr/local/lsws/$NAME/html/.htaccess"
+if [[ -L "$ht_file" ]]; then
+  rm -f -- "$ht_file"
+fi
+touch "$ht_file"
+sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$ht_file"
 
-tmp_hta=$(mktemp)
+unset User_name_vhost
+wptt_load_vhost_conf "$NAME" 2>/dev/null || true
+
+tmp_hta=$(mktemp -p /etc/wptt/tmp wptt_proxy_hta_XXXXXX 2>/dev/null || mktemp)
 cat <<EOF > "$tmp_hta"
 #begin-proxy-wptangtoc
 RewriteCond %{REQUEST_URI} !.*well-known.*\$ [NC]
 RewriteRule ^(.*)\$ https://${NAME}proxy/\$1 [P,L,E=PROXY-HOST:${NAME}]
 #end-proxy-wptangtoc
 EOF
-cat "/usr/local/lsws/$NAME/html/.htaccess" >> "$tmp_hta"
-mv "$tmp_hta" "/usr/local/lsws/$NAME/html/.htaccess"
+cat "$ht_file" >> "$tmp_hta"
+chmod 644 -- "$tmp_hta"
+if [[ -n "${User_name_vhost:-}" ]]; then
+  grp_v="$(id -gn -- "$User_name_vhost" 2>/dev/null || printf '%s' "$User_name_vhost")"
+  chown -- "${User_name_vhost}:${grp_v}" "$tmp_hta" 2>/dev/null || true
+fi
+mv -f -- "$tmp_hta" "$ht_file"
 
 _rundone "Thiết lập Động cơ Bóng ma (Port 443) vào máy chủ"
 
