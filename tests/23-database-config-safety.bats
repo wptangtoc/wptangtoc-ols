@@ -162,7 +162,7 @@ EOF
   run env PATH="$SANDBOX_DIR/bin:$PATH" MOCK_DOMAIN="$domain" bash "$sb_script"
   in_log_neu_loi 1
   [ "$status" -eq 1 ]
-  ! grep -q '^DB_Name_web=' "$conf"
+  run ! grep -q '^DB_Name_web=' "$conf"
 
   local leftover_cnf
   leftover_cnf="$(find "$SANDBOX_DIR/wptt/tmp" -name 'wptt_db_*.cnf' | wc -l)"
@@ -182,9 +182,67 @@ EOF
   for f in "${files[@]}"; do
     [ -f "$f" ]
     # Tuyệt đối không còn mktemp -p "/etc/wptt/tmp" (root-only) trong User Panel
-    ! grep -q 'mktemp -p "/etc/wptt/tmp"' "$f"
+    run ! grep -q 'mktemp -p "/etc/wptt/tmp"' "$f"
     # Bắt buộc có umask 077 và password được bọc ngoặc kép để chống ký tự '#'
     grep -q 'umask 077' "$f"
     grep -q 'password="${password_database_website_giai_ma}"' "$f"
   done
+}
+
+@test "E2E 5. [Special Chars in DB Password] Mật khẩu DB chứa '#', '\"', '\\', '\$' được bọc an toàn trong .cnf (mode 600) và không rò qua CLI args" {
+  local domain="special-pass-23.com"
+  local conf="$SANDBOX_DIR/wptt/vhost/.${domain}.conf"
+  printf 'NAME=%s\n' "$domain" >"$conf"
+
+  local args_log="$SANDBOX_DIR/mariadb_args.log"
+  local cnf_dump="$SANDBOX_DIR/mariadb_cnf.dump"
+  rm -f "$args_log" "$cnf_dump"
+
+  cat >"$SANDBOX_DIR/bin/mariadb" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$args_log"
+for arg in "\$@"; do
+  case "\$arg" in
+    --defaults-extra-file=*)
+      cnf="\${arg#*=}"
+      cat -- "\$cnf" >>"$cnf_dump"
+      ;;
+  esac
+done
+exit 0
+EOF
+  chmod +x "$SANDBOX_DIR/bin/mariadb"
+
+  # Dùng mật khẩu root giả lập chứa ký tự '#' và '$' (thường làm vỡ file .cnf nếu không bọc ngoặc kép)
+  local special_root_pass='P@ss#Word$2026!'
+  local sb_script="$SANDBOX_DIR/wptt-them-database-special.sandbox"
+  cat >"$SANDBOX_DIR/wptt/core-functions" <<EOF
+wptt_load_main_conf() { database_admin_username="root"; database_admin_password='${special_root_pass}'; ngon_ngu="vi"; }
+wptt_check_mariadb() { return 0; }
+wptt_giai_ma() { printf '%s' "\$1"; }
+wptt_ma_hoa() { printf 'U2FsdGVkX1_MOCK_%s' "\$1"; }
+wptt_logs() { :; }
+wptt_xac_nhan() { return 0; }
+wptt_quay_ve_menu() { exit "\${2:-0}"; }
+EOF
+  sed \
+    -e "s|/etc/wptt/tmp|${SANDBOX_DIR}/wptt/tmp|g" \
+    -e "s|/etc/wptt/vhost|${SANDBOX_DIR}/wptt/vhost|g" \
+    -e "s|/etc/wptt/core-functions|${SANDBOX_DIR}/wptt/core-functions|g" \
+    -e "s|/etc/wptt/echo-color|${SANDBOX_DIR}/wptt/echo-color|g" \
+    -e "s|/etc/wptt/tenmien|${SANDBOX_DIR}/wptt/tenmien|g" \
+    -e "s|/etc/wptt/lang|${SANDBOX_DIR}/wptt/lang|g" \
+    -e "s|exec /etc/wptt/wptt-db-main 1|exit 0|g" \
+    -e "s|^clear$|:|" \
+    "$THEM_DB_SRC" >"$sb_script"
+  chmod +x "$sb_script"
+
+  run env PATH="$SANDBOX_DIR/bin:$PATH" MOCK_DOMAIN="$domain" bash "$sb_script"
+  in_log_neu_loi 0
+  [ "$status" -eq 0 ]
+
+  # Mật khẩu chứa '#' phải được bọc ngoặc kép trong file .cnf và KHÔNG bao giờ truyền qua tham số dòng lệnh
+  grep -qF "password=\"${special_root_pass}\"" "$cnf_dump"
+  run ! grep -qF "$special_root_pass" "$args_log"
+  [ "$(find "$SANDBOX_DIR/wptt/tmp" -name 'wptt_db_*.cnf' | wc -l)" -eq 0 ]
 }

@@ -156,3 +156,41 @@ teardown_file() {
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
 }
+
+@test "E2E 5. [Security — Symlink Escape] Archive chứa symlink trỏ ra ngoài docroot KHÔNG ghi đè file bí mật ngoài site và dọn sạch .wptt_extract_*" {
+  local build_dir="$SANDBOX_DIR/build_sym"
+  local site_root="$SANDBOX_DIR/site_sym"
+  local target_html="$site_root/html"
+  local outside_secret="$SANDBOX_DIR/outside_host_secret.txt"
+  mkdir -p "$build_dir/public_html" "$target_html"
+
+  printf 'HOST_SECRET_UNTOUCHED_22\n' >"$outside_secret"
+  chmod 600 "$outside_secret"
+
+  printf '<?php // wp-load\n' >"$build_dir/public_html/wp-load.php"
+  ln -s "$outside_secret" "$build_dir/public_html/escape_link.txt"
+
+  local archive="$SANDBOX_DIR/symlink_escape.tar.gz"
+  tar -czf "$archive" -C "$build_dir" public_html
+
+  run bash -c '
+    set -e
+    wptt_logs() { :; }
+    pv() { cat "${@: -1}"; }
+    duong_dan_thu_muc_ma_nguon="$1"
+    source "$2"
+    thuc_thi_giai_nen "$3"
+  ' _ "$archive" "$EXTRACT_LIB" "$target_html"
+  in_log_neu_loi 0
+  [ "$status" -eq 0 ]
+
+  # File bí mật nằm ngoài docroot phải còn nguyên vẹn 100% nội dung và quyền 600
+  [ "$(cat -- "$outside_secret")" = "HOST_SECRET_UNTOUCHED_22" ]
+  [ "$(stat -c '%a' -- "$outside_secret")" = "600" ]
+  [ -f "$target_html/wp-load.php" ]
+
+  # Không để sót thư mục tạm .wptt_extract_*
+  local leftover
+  leftover="$(find "$site_root" -maxdepth 1 -name '.wptt_extract_*' | wc -l)"
+  [ "$leftover" -eq 0 ]
+}

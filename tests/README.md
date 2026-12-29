@@ -187,7 +187,7 @@ bash ./tests/ci-run-tier2-bats.sh --sudo --log /tmp/wptt-e2e.log --label "My Ubu
 | **Database, Object Cache & PHP Engine** | `63-clear-opcache-e2e.bats`, `68-object-cache-valkey-e2e.bats`, `72-database-lifecycle-e2e.bats`, `77-php-lsphp-tuning-e2e.bats`, `91-mariadb-rescue-live-e2e.bats`, `92-php-engine-live-e2e.bats` |
 | **Backup, Restore, Migration & Thùng rác** | `64-auto-backup-rclone-retention-e2e.bats`, `65-download-rclone-e2e.bats`, `69-backup-restore-full-e2e.bats`, `70-trash-delete-restore-e2e.bats`, `71-incremental-backup-restore-e2e.bats`, `75-migration-rsync-e2e.bats` |
 | **Bảo mật, Firewall, YARA, Web Tools & SSL** | `13-security-isolation.bats`, `18-ssl-security-labs.bats`, `62-ip-scan-block-e2e.bats`, `66-ssl-letsencrypt-caissl-e2e.bats`, `67-ssl-auto-renew-all-providers-e2e.bats`, `78-security-hardening-permissions-e2e.bats`, `82-malware-yara-scan-e2e.bats`, `82-web-tools-phpmyadmin-filemanager-e2e.bats`, `83-ssl-paid-lifecycle-e2e.bats` |
-| **Menu tương tác PTY, UI & Cập nhật** | `85-logs-management-e2e.bats`, `87-menu-interactive-pty-e2e.bats`, `88-tenmien-selector-real-e2e.bats`, `89-echo-color-spinner-real-e2e.bats`, `90-menu-callback-main-real-e2e.bats`, `61-wptt-rollback-update-e2e.bats`, `98-wptt-chuyen-branch.bats`, `99-wptt-update.bats` |
+| **Menu tương tác PTY, UI & Cập nhật** | `85-logs-management-e2e.bats`, `87-menu-interactive-pty-e2e.bats`, `87-xung-dot-flock-pty-tty.bats`, `88-tenmien-selector-real-e2e.bats`, `89-echo-color-spinner-real-e2e.bats`, `90-menu-callback-main-real-e2e.bats`, `61-wptt-rollback-update-e2e.bats`, `98-wptt-chuyen-branch.bats`, `99-wptt-update.bats` |
 
 > [!WARNING]
 > **Các bài test can thiệp hạ tầng sâu (chỉ chạy trên VPS test có console/VNC cứu hộ):**

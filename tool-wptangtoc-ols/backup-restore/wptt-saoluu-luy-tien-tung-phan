@@ -51,10 +51,129 @@ echo -e "${C_CYAN}╰───────────────────�
 
 MENU_ROUTE="${1:-}"
 LOCK_FILE=""
+WPTT_INC_LOCK_HELD=0
+WPTT_INC_SIGNALED=0
+TEMP_CNF=""
+FILE_TEMP_CLOUD_SIZE=""
+START_TIMESTAMP_FILE=""
+END_TIMESTAMP_FILE=""
+DB_OUTPUT=""
+CORE_ZIP_PATH=""
+UPLOADS_FULL_ZIP=""
+tao_file_dir_uploads_full=""
+times=""
+
+_wptt_inc_rm_safe_tmp() {
+  local f="${1:-}"
+  [[ -n "$f" && -f "$f" ]] || return 0
+  case "$f" in
+    /etc/wptt/tmp/* | /tmp/*)
+      /bin/rm -f -- "$f" 2>/dev/null || true
+      ;;
+  esac
+}
+
+_wptt_inc_collect_descendants() {
+  local parent="${1:-}" child="" kids="" f="" chunk=""
+  [[ "$parent" =~ ^[0-9]+$ ]] || return 0
+  if [[ -d "/proc/${parent}/task" ]]; then
+    for f in "/proc/${parent}/task"/*/children; do
+      [[ -r "$f" ]] || continue
+      chunk="$(<"$f")" 2>/dev/null || chunk=""
+      [[ -n "$chunk" ]] && kids+="${kids:+ }${chunk}"
+    done
+  fi
+  if [[ -z "$kids" ]] && command -v pgrep >/dev/null 2>&1; then
+    kids="$(pgrep -P "$parent" 2>/dev/null | tr '\n' ' ' || true)"
+  fi
+  for child in $kids; do
+    [[ "$child" =~ ^[0-9]+$ ]] || continue
+    _wptt_inc_collect_descendants "$child"
+    printf '%s\n' "$child"
+  done
+}
+
+_wptt_inc_kill_tree() {
+  local root_pid="${1:-$$}" p=""
+  local -a pids=()
+  mapfile -t pids < <(_wptt_inc_collect_descendants "$root_pid")
+  ((${#pids[@]} == 0)) && return 0
+  for p in "${pids[@]}"; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  sleep 0.2
+  for p in "${pids[@]}"; do
+    kill -KILL "$p" 2>/dev/null || true
+  done
+}
+
+_wptt_inc_release_resources() {
+  if ((WPTT_INC_SIGNALED == 1)); then
+    _wptt_inc_kill_tree "$$"
+    if [[ -n "${NAME:-}" && -n "${times:-}" && -d "${BACKUP_ROOT}/${NAME}" ]]; then
+      local _f=""
+      shopt -s nullglob
+      for _f in "${BACKUP_ROOT}/${NAME}/${NAME}${times}"*; do
+        /bin/rm -f -- "$_f" 2>/dev/null || true
+      done
+      shopt -u nullglob
+    fi
+    if [[ -n "${tao_file_dir_uploads_full:-}" && -n "${UPLOADS_FULL_ZIP:-}" && -f "${UPLOADS_FULL_ZIP}" ]]; then
+      /bin/rm -f -- "${UPLOADS_FULL_ZIP}" 2>/dev/null || true
+    fi
+  fi
+
+  _wptt_inc_rm_safe_tmp "${TEMP_CNF:-}"
+  _wptt_inc_rm_safe_tmp "${FILE_TEMP_CLOUD_SIZE:-}"
+  _wptt_inc_rm_safe_tmp "${START_TIMESTAMP_FILE:-}"
+  _wptt_inc_rm_safe_tmp "${END_TIMESTAMP_FILE:-}"
+  TEMP_CNF=""
+  FILE_TEMP_CLOUD_SIZE=""
+  START_TIMESTAMP_FILE=""
+  END_TIMESTAMP_FILE=""
+
+  if ((WPTT_INC_LOCK_HELD == 1)); then
+    flock -u 200 2>/dev/null || true
+    exec 200>&-
+    if [[ -n "${LOCK_FILE:-}" ]]; then
+      /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
+    fi
+    WPTT_INC_LOCK_HELD=0
+    LOCK_FILE=""
+  fi
+}
+
+# shellcheck disable=SC2317
+_wptt_inc_on_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  _wptt_inc_release_resources
+  exit "$rc"
+}
+
+# shellcheck disable=SC2317
+_wptt_inc_on_signal() {
+  local sig_rc="${1:-143}"
+  trap - EXIT INT TERM HUP
+  WPTT_INC_SIGNALED=1
+  if ((sig_rc == 130)); then
+    printf '\n\n%b Tiến trình sao lưu bị hủy đột ngột bởi người dùng (Ctrl+C)!%b\n' "${C_RED:-}" "${C_RESET:-}"
+  else
+    printf '\n\n%b Tiến trình sao lưu lũy tiến nhận tín hiệu dừng (%s), đang dọn dẹp tài nguyên an toàn...%b\n' "${C_RED:-}" "$sig_rc" "${C_RESET:-}" >&2
+  fi
+  _wptt_inc_release_resources
+  if [[ -t 0 ]]; then stty echo icanon 2>/dev/null || true; fi
+  if [[ -t 1 ]]; then printf '\033[?25h' 2>/dev/null || true; fi
+  exit "$sig_rc"
+}
+
+trap '_wptt_inc_on_exit' EXIT
+trap '_wptt_inc_on_signal 130' INT
+trap '_wptt_inc_on_signal 143' TERM HUP
+
 thoat_ve_menu() {
-  # Tuyệt đối không gắn 2>/dev/null lên lệnh exec (sẽ ghi đè vĩnh viễn FD 2 sang /dev/null)
-  exec 200>&-
-  [[ -n "${LOCK_FILE:-}" ]] && /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
+  _wptt_inc_release_resources
+  trap - EXIT INT TERM HUP
   wptt_quay_ve_menu "$MENU_ROUTE" "$@"
 }
 
@@ -185,7 +304,7 @@ if [[ $NAME = 'Tất cả website' ]]; then
   # [UX ĐỈNH CAO] - ĐÁ CHẠY NỀN LẤY DUNG LƯỢNG ALL BẤT ĐỒNG BỘ
   if [[ $ggdriver = '1998' ]]; then
     FILE_TEMP_CLOUD_SIZE_ALL=$(mktemp -p "/etc/wptt/tmp" wptt_rclone_XXXXXX.cnf)
-    (rclone about wptangtoc: 2>/dev/null >"$FILE_TEMP_CLOUD_SIZE_ALL") &
+    (rclone about wptangtoc: </dev/null 2>/dev/null >"$FILE_TEMP_CLOUD_SIZE_ALL") 200>&- &
     PID_CLOUD_SIZE_ALL=$!
   fi
 
@@ -287,6 +406,9 @@ fi
 # BẮT ĐẦU CƠ CHẾ LOCKING (CHỐNG ĐỤNG ĐỘ TIẾN TRÌNH BACKUP)
 # ==============================================================================
 if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
+  if [[ ! -d /etc/wptt/tmp ]]; then
+    /bin/mkdir -p -- /etc/wptt/tmp && /bin/chmod 700 -- /etc/wptt/tmp
+  fi
   # 1. Định nghĩa file khóa riêng biệt cho từng domain
   LOCK_FILE="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME}.lock"
 
@@ -295,6 +417,8 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
 
   # 3. Thử lấy khóa (Non-blocking với -n)
   if ! flock -n 200; then
+    exec 200>&-
+    LOCK_FILE=""
     echo ""
     echo "========================================================================="
     _runloi "Lỗi Đụng Độ Tiến Trình"
@@ -303,9 +427,10 @@ if [[ -n "$NAME" && "$NAME" != "Tất cả website" && "$NAME" != "98" ]]; then
     wptt_logs "INFO" "Sao lưu website $NAME luỹ tiến nhưng bị xung đột"
     echo "========================================================================="
 
-    exec 200>&-
+    trap - EXIT INT TERM HUP
     wptt_quay_ve_menu "$MENU_ROUTE" 1 "enter"
   fi
+  WPTT_INC_LOCK_HELD=1
 fi
 # ==============================================================================
 # KẾT THÚC CƠ CHẾ LOCKING
@@ -316,13 +441,6 @@ if declare -F wptt_format_backup_timestamp >/dev/null 2>&1; then
 else
   times=$(date +%Hgio\_%d\_%m\_%Y)
 fi
-
-# LỚP KHIÊN BẢO VỆ: Bắt sự kiện Ctrl+C để dọn rác và thoát ngay lập tức
-trap 'echo -e "\n\n${C_RED} Tiến trình sao lưu bị hủy đột ngột bởi người dùng (Ctrl+C)!${C_RESET}"; \
-      rm -f "${BACKUP_ROOT:?}/${NAME:?}/${NAME:?}${times:?}"* 2>/dev/null; \
-      exec 200>&-; \
-      rm -f /etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${NAME:?}.lock 2>/dev/null; \
-      exit 130' SIGINT
 
 
 pathcheckwp="/usr/local/lsws/$NAME/html/wp-load.php"
@@ -754,7 +872,7 @@ if [[ $checkdathietlap ]]; then
 
         # CHẠY NỀN LẤY DUNG LƯỢNG NGAY SAU KHI UPLOAD XONG
         FILE_TEMP_CLOUD_SIZE=$(mktemp -p "/etc/wptt/tmp" wptt_rclone_XXXXXX.cnf)
-        (rclone about wptangtoc: 2>/dev/null >"$FILE_TEMP_CLOUD_SIZE") &
+        (rclone about wptangtoc: </dev/null 2>/dev/null >"$FILE_TEMP_CLOUD_SIZE") 200>&- &
         PID_CLOUD_SIZE=$!
       else
         kiem_tra_xem_file_da_uploads=""
@@ -892,12 +1010,13 @@ fi
 
 
 # 1. Báo cho Kernel mở khóa đồng bộ và chờ xác nhận (Synchronous)
-if [[ -e /proc/self/fd/200 ]]; then
+if ((WPTT_INC_LOCK_HELD == 1)); then
   flock -u 200 2>/dev/null || true
   exec 200>&-
+  [[ -n "${LOCK_FILE:-}" ]] && /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
+  WPTT_INC_LOCK_HELD=0
+  LOCK_FILE=""
 fi
-[[ -n "${LOCK_FILE:-}" ]] && /bin/rm -f -- "$LOCK_FILE" 2>/dev/null || true
-LOCK_FILE=""
 
 if declare -F wptt_hook_action >/dev/null 2>&1; then
   if [[ "${tuanxacnhan:-0}" != "1" || "${tuanxacnhandb:-0}" != "1" ]]; then

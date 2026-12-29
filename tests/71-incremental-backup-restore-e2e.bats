@@ -19,10 +19,13 @@
 #   6. Chạy "Tất cả website" trong môi trường crond (PATH tối giản, không TTY)
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 INC_BACKUP="/etc/wptt/backup-restore/wptt-saoluu-luy-tien-tung-phan"
 INC_RESTORE="/etc/wptt/backup-restore/wptt-khoiphuc-luy-tien-tung-phan"
+FULL_BACKUP="/etc/wptt/backup-restore/wptt-saoluu"
+FULL_RESTORE="/etc/wptt/backup-restore/wptt-khoiphuc"
 THEM_SCRIPT="/etc/wptt/domain/wptt-themwebsite"
 XOA_SCRIPT="/etc/wptt/domain/wptt-xoa-website"
 
@@ -368,9 +371,9 @@ setup() {
 
   grep -qxF "wp-load.php" <<<"$core_list"
   grep -qF "wp-content/uploads/${yyyy}/${mm}/m1-photo.txt" <<<"$core_list"
-  ! grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$core_list"
-  ! grep -qF "wp-content/cache/junk.tmp" <<<"$core_list"
-  ! grep -qF "wp-content/debug.log" <<<"$core_list"
+  run ! grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$core_list"
+  run ! grep -qF "wp-content/cache/junk.tmp" <<<"$core_list"
+  run ! grep -qF "wp-content/debug.log" <<<"$core_list"
 
   # Monthly Uploads ZIP: chứa kho ảnh cũ 2024/01
   grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$uploads_list"
@@ -466,6 +469,88 @@ setup() {
 }
 
 # ==============================================================================
+# TEST 5B: TOÀN VẸN ĐA MỐC THỜI GIAN (POINT-IN-TIME) & XÓA MỐC CŨ GIỮ VẸN MỐC MỚI
+# ==============================================================================
+@test "E2E 5B [Point-in-Time Multi-Snapshot]: Khôi phục về Mốc 1 (owner uploads chuẩn + ghi được), xóa Mốc 1 -> Mốc 2 vẫn khôi phục nguyên vẹn 100%" {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  local user_b="" grp_b="" cur_y="" cur_m=""
+  user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
+  grp_b="$(id -gn -- "$user_b")"
+  cur_y="$(date +%Y)"
+  cur_m="$(date +%m)"
+
+  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
+
+  # --- Tạo MỐC 1 (M1) ---
+  _wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Inc PIT Snapshot M1" --post_content="m1" >/dev/null
+  printf 'pit-file-m1\n' >"${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m1.txt"
+  /bin/chown "${user_b}:${grp_b}" -- "${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m1.txt"
+
+  run wptt_run_close_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
+  wptt_assert_status 0
+
+  # Đổi tên bộ M1 sang mốc giờ trước (01gio_01_MM_YYYY) để M2 trong cùng giờ không ghi đè cùng tên file
+  local m1_core_orig="" m1_db_orig="" m1_core="" m1_db=""
+  m1_core_orig="$(_latest_backup_file "$DOM_B" "${DOM_B}*-wptt-luy-tien-tung-phan-core.zip")"
+  m1_db_orig="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql*")"
+  [[ -s "$m1_core_orig" && -s "$m1_db_orig" ]]
+  local db_ext="${m1_db_orig#*"${DOM_B}"}"
+  db_ext=".${db_ext#*.}"
+  m1_core="${BACKUP_ROOT}/${DOM_B}/${DOM_B}01gio_01_${cur_m}_${cur_y}-wptt-luy-tien-tung-phan-core.zip"
+  m1_db="${BACKUP_ROOT}/${DOM_B}/${DOM_B}01gio_01_${cur_m}_${cur_y}${db_ext}"
+  /bin/mv -f -- "$m1_core_orig" "$m1_core"
+  /bin/mv -f -- "$m1_db_orig" "$m1_db"
+  touch -d "2 hours ago" -- "$m1_core" "$m1_db"
+
+  # --- Biến đổi dữ liệu & tạo MỐC 2 (M2) ---
+  _wp_site "$DOM_B" post create --post_type=post --post_status=publish --post_title="Inc PIT Snapshot M2" --post_content="m2" >/dev/null
+  printf 'pit-file-m2\n' >"${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m2.txt"
+  /bin/chown "${user_b}:${grp_b}" -- "${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m2.txt"
+
+  run wptt_run_close_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
+  wptt_assert_status 0
+
+  local m2_core="" m2_db=""
+  m2_core="$(_latest_backup_file "$DOM_B" "${DOM_B}*-wptt-luy-tien-tung-phan-core.zip")"
+  m2_db="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql*")"
+  [[ -s "$m2_core" && "$m2_core" != "$m1_core" ]]
+  [[ -s "$m2_db" && "$m2_db" != "$m1_db" ]]
+
+  # --- Khôi phục về MỐC 1 (mục số 2 trong danh sách sort mới nhất trước) ---
+  run wptt_run_close_fds bash -c 'printf "2\n2\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
+  wptt_assert_status 0
+
+  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
+  wptt_assert_status 0
+  grep -qF "Inc PIT Snapshot M1" <<<"$output"
+  run ! grep -qF "Inc PIT Snapshot M2" <<<"$output"
+  [[ -f "${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m1.txt" ]]
+  [[ ! -f "${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m2.txt" ]]
+
+  # Kiểm chứng owner uploads/ chuẩn User_name_vhost & ghi được file mới + HTTP 200
+  [[ "$(stat -c '%U' -- "${html_b}/wp-content/uploads")" == "$user_b" ]]
+  run /sbin/runuser -u "$user_b" -- tee "${html_b}/wp-content/uploads/wptt-inc-write-71.txt" <<< "inc-write-ok"
+  wptt_assert_status 0
+  /bin/rm -f -- "${html_b}/wp-content/uploads/wptt-inc-write-71.txt"
+  run _curl_site_http "$DOM_B" "WPTT Inc Beta"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+
+  # --- Xóa MỐC 1 -> Khôi phục sang MỐC 2 (giờ là mục số 1) phải còn nguyên vẹn 100% ---
+  /bin/rm -f -- "$m1_core" "$m1_db"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
+  wptt_assert_status 0
+
+  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
+  wptt_assert_status 0
+  grep -qF "Inc PIT Snapshot M2" <<<"$output"
+  [[ -f "${html_b}/wp-content/uploads/${cur_y}/${cur_m}/pit-m2.txt" ]]
+  run _curl_site_http "$DOM_B" "WPTT Inc Beta"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
 # TEST 6: HỦY BẰNG PHÍM 0 & CHẶN CORE ZIP HỎNG (ZERO SPLIT-BRAIN)
 # ==============================================================================
 @test "E2E 6 [Cancel 0 & Anti-Corrupt Zero Split-Brain]: Bấm 0 thoát sạch; Core ZIP hỏng bị chặn TRƯỚC khi đổi DB" {
@@ -500,6 +585,210 @@ setup() {
   wptt_assert_status 0
   grep -qF "Inc Live Must Survive" <<<"$output"
   [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
+}
+
+# ==============================================================================
+# TEST 6B: XUNG ĐỘT THẬT INC BACKUP/RESTORE + MA TRẬN CHÉO FULL <-> INCREMENTAL + CÔ LẬP DOMAIN
+# ==============================================================================
+@test "E2E 6B [Concurrent Inc & Full<->Inc Cross-Lock Matrix]: Chặn đụng độ cùng loại & chéo Full<->Inc, không xóa .lock/.maintenance, cô lập siteA" {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  local user_b="" grp_b="" cur_y="" cur_m=""
+  user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
+  grp_b="$(id -gn -- "$user_b")"
+  cur_y="$(date +%Y)"
+  cur_m="$(date +%m)"
+  local pad_file="${html_b}/wp-content/uploads/${cur_y}/${cur_m}/wptt-inc-pad-71.bin"
+  local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
+
+  # Cấy 20MB ngẫu nhiên vào uploads tháng hiện tại để tiến trình zip/unzip lũy tiến kéo dài vài giây
+  dd if=/dev/urandom of="$pad_file" bs=1M count=20 2>/dev/null
+  /bin/chown "${user_b}:${grp_b}" -- "$pad_file"
+  /bin/chmod 644 -- "$pad_file"
+
+  # Tạo sẵn 1 bản Full backup hợp lệ cho DOM_B để phục vụ kiểm chứng ma trận chéo với Full Restore
+  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}" "${BACKUP_ROOT:?}/${DOM_A:?}"
+  run wptt_run_close_fds env CI=true bash "$FULL_BACKUP" "$DOM_B"
+  wptt_assert_status 0
+
+  # --- 1. Inc Backup vs Inc Backup + Chéo (Inc Restore, Full Backup, Full Restore) + Cô lập siteA ---
+  local out1="${STATE_DIR}/inc_bk_1.out" rc1_f="${STATE_DIR}/inc_bk_1.rc"
+  /bin/rm -f -- "$out1" "$rc1_f"
+  wptt_run_detached bash -c 'CI=true bash "$1" "$2" >"$3" 2>&1; printf "%s" "$?" >"$4"' _ "$INC_BACKUP" "$DOM_B" "$out1" "$rc1_f" </dev/null &
+  local pid_inc_bk=$!
+
+  local waited=0
+  while ((waited < 60)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  # 1a. Inc Backup thứ 2 -> thua (exit 1)
+  run wptt_run_close_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
+  local rc_inc_bk2="$status"
+  # 1b. Chéo: Inc Restore -> bị chặn (exit 1)
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
+  local rc_cross_inc_rs="$status"
+  # 1c. Chéo: Full Backup -> bị chặn (exit 1)
+  run wptt_run_close_fds env CI=true bash "$FULL_BACKUP" "$DOM_B"
+  local rc_cross_full_bk="$status"
+  # 1d. Chéo: Full Restore -> bị chặn (exit 1)
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$FULL_RESTORE" "$DOM_B"
+  local rc_cross_full_rs="$status"
+
+  # Trong lúc tiến trình thắng còn chạy: file .lock phải còn nguyên và đang bị giữ khóa
+  if kill -0 "$pid_inc_bk" 2>/dev/null; then
+    [[ -f "$lock_b" ]]
+    run ! flock -n "$lock_b" true
+  fi
+
+  # Cô lập domain: khóa siteB KHÔNG chặn Inc Backup trên siteA
+  run wptt_run_close_fds env CI=true bash "$INC_BACKUP" "$DOM_A"
+  local rc_site_a="$status"
+
+  wait "$pid_inc_bk" 2>/dev/null || true
+  local rc_inc_bk1=""
+  [[ -f "$rc1_f" ]] && rc_inc_bk1="$(cat -- "$rc1_f")"
+
+  [[ "$rc_inc_bk1" -eq 0 ]]
+  [[ "$rc_inc_bk2" -eq 1 ]]
+  [[ "$rc_cross_inc_rs" -eq 1 ]]
+  [[ "$rc_cross_full_bk" -eq 1 ]]
+  [[ "$rc_cross_full_rs" -eq 1 ]]
+  [[ "$rc_site_a" -eq 0 ]]
+  [[ ! -e "$lock_b" ]]
+
+  # --- 2. Inc Restore vs Inc Restore + Chéo (Inc Backup, Full Backup, Full Restore) ---
+  local r_out1="${STATE_DIR}/inc_rs_1.out" r_rc1_f="${STATE_DIR}/inc_rs_1.rc"
+  /bin/rm -f -- "$r_out1" "$r_rc1_f"
+  wptt_run_detached bash -c 'printf "1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2" >"$3" 2>&1; printf "%s" "$?" >"$4"' _ "$INC_RESTORE" "$DOM_B" "$r_out1" "$r_rc1_f" </dev/null &
+  local pid_inc_rs=$!
+
+  waited=0
+  while ((waited < 80)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
+  local rc_inc_rs2="$status"
+  run wptt_run_close_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
+  local rc_rs_blk_inc_bk="$status"
+  run wptt_run_close_fds env CI=true bash "$FULL_BACKUP" "$DOM_B"
+  local rc_rs_blk_full_bk="$status"
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$FULL_RESTORE" "$DOM_B"
+  local rc_rs_blk_full_rs="$status"
+
+  if kill -0 "$pid_inc_rs" 2>/dev/null; then
+    [[ -f "$lock_b" ]]
+    run ! flock -n "$lock_b" true
+  fi
+
+  wait "$pid_inc_rs" 2>/dev/null || true
+  local rc_inc_rs1=""
+  [[ -f "$r_rc1_f" ]] && rc_inc_rs1="$(cat -- "$r_rc1_f")"
+
+  [[ "$rc_inc_rs1" -eq 0 ]]
+  [[ "$rc_inc_rs2" -eq 1 ]]
+  [[ "$rc_rs_blk_inc_bk" -eq 1 ]]
+  [[ "$rc_rs_blk_full_bk" -eq 1 ]]
+  [[ "$rc_rs_blk_full_rs" -eq 1 ]]
+  [[ ! -e "$lock_b" ]]
+  [[ ! -e "${html_b}/.maintenance" ]]
+  [[ "$(stat -c '%U' -- "${html_b}/wp-content/uploads")" == "$user_b" ]]
+
+  # --- 3. Full Restore đang chạy -> chặn Inc Restore trên cùng domain ---
+  wptt_run_detached bash -c 'printf "1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2" >/dev/null 2>&1' _ "$FULL_RESTORE" "$DOM_B" </dev/null &
+  local pid_full_rs=$!
+  waited=0
+  while ((waited < 80)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
+  local rc_full_rs_blk_inc="$status"
+  wait "$pid_full_rs" 2>/dev/null || true
+  [[ "$rc_full_rs_blk_inc" -eq 1 ]]
+  [[ ! -e "$lock_b" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Inc Beta"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
+# TEST 6C: NGẮT SIGTERM INCREMENTAL & CHẶN SQL HỎNG (ZERO SPLIT-BRAIN)
+# ==============================================================================
+@test "E2E 6C [Incremental SIGTERM & Corrupt SQL Guard]: SIGTERM không kẹt .lock/snapshot dở dang; SQL hỏng bị chặn sạch" {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  local cur_y="" cur_m=""
+  cur_y="$(date +%Y)"
+  cur_m="$(date +%m)"
+  local pad_file="${html_b}/wp-content/uploads/${cur_y}/${cur_m}/wptt-inc-pad-71.bin"
+  local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
+
+  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
+
+  # 1. Phóng Inc Backup thật và gửi SIGTERM giữa chừng
+  local sig_pid_file="${STATE_DIR}/sig_inc_71.pid"
+  /bin/rm -f -- "$sig_pid_file"
+  wptt_run_detached bash -c 'printf "%s\n" "$$" >"$3"; exec env CI=true bash "$1" "$2" >/dev/null 2>&1' _ "$INC_BACKUP" "$DOM_B" "$sig_pid_file" </dev/null &
+  local sig_wrap=$!
+
+  local waited=0
+  while ((waited < 60)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+  sleep 0.4
+  local sig_pid=""
+  [[ -f "$sig_pid_file" ]] && sig_pid="$(cat -- "$sig_pid_file")"
+  [[ -n "$sig_pid" ]] && kill -TERM "$sig_pid" 2>/dev/null || true
+  wait "$sig_wrap" 2>/dev/null || true
+
+  # Phải dọn sạch .lock, wptt_db_*.cnf và KHÔNG để sót snapshot dở dang
+  [[ ! -e "$lock_b" ]]
+  run bash -c 'shopt -s nullglob; f=(/etc/wptt/tmp/wptt_db_*.cnf); (( ${#f[@]} == 0 ))'
+  wptt_assert_status 0
+  run bash -c '
+    shopt -s nullglob
+    for z in "$1"/*.zip; do
+      unzip -t "$z" >/dev/null 2>&1 || exit 1
+    done
+  ' _ "${BACKUP_ROOT}/${DOM_B}"
+  wptt_assert_status 0
+
+  # Dọn file pad 20MB và chạy lại Inc Backup phải thành công 100%
+  /bin/rm -f -- "$pad_file"
+  run wptt_run_close_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
+  wptt_assert_status 0
+
+  # 2. Thay file SQL backup bằng file rác nhỏ (<3KB) -> Inc Restore phải chặn (exit 1) và giữ nguyên site sống
+  local db_f=""
+  db_f="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql*")"
+  [[ -n "$db_f" ]]
+  printf 'CORRUPT_SQL_71\n' >"$db_f"
+  /bin/chmod 600 -- "$db_f"
+
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
+  wptt_assert_status 1
+  [[ ! -e "$lock_b" ]]
+
+  run _curl_site_http "$DOM_B" "WPTT Inc Beta"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
 }
 
 # ==============================================================================

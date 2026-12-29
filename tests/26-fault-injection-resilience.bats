@@ -297,3 +297,77 @@ EOF
     wptt_assert_output_contains "Tên miền không hợp lệ"
   done
 }
+
+@test "Fault 10. [SIGTERM Cleanup] wptt-feedback bị SIGTERM giữa chừng vẫn tự dọn sạch file tạm wptt_feedback_*.log" {
+  local fb_script="$TEST_TMP/wptt-feedback"
+  local fake_cli="$TEST_TMP/fake-wptt-cli"
+  cat >"$fake_cli" <<'EOF'
+#!/bin/bash
+sleep 10
+EOF
+  chmod 755 "$fake_cli"
+
+  sed \
+    -e "s|/etc/wptt/|${TEST_TMP}/etc/wptt/|g" \
+    -e "s|/usr/bin/wptt|${fake_cli}|g" \
+    "$REPO_ROOT/tool-wptangtoc-ols/wptt-feedback" >"$fb_script"
+  chmod 755 "$fb_script"
+
+  # Chạy wptt-feedback --server nền, đợi sinh file tạm rồi gửi SIGTERM
+  bash "$fb_script" --server >/dev/null 2>&1 &
+  local fb_pid=$!
+  local wait_i=0
+  while ((wait_i < 20)); do
+    if compgen -G "${TEST_TMP}/etc/wptt/tmp/wptt_feedback_*.log" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.1
+    ((++wait_i))
+  done
+  kill -TERM "$fb_pid" 2>/dev/null || true
+  wait "$fb_pid" 2>/dev/null || true
+
+  local leftover
+  leftover="$(find "$TEST_TMP/etc/wptt/tmp" -maxdepth 1 -name 'wptt_feedback_*.log' | wc -l)"
+  [ "$leftover" -eq 0 ]
+}
+
+@test "Fault 11. [Secret Redaction] wptt-feedback (khi lỗi) & luồng cảnh báo Telegram KHÔNG rò pass DB, BOT_TOKEN hay AES secret ra stdout/log" {
+  local fb_script="$TEST_TMP/wptt-feedback-redact"
+  local fake_cli="$TEST_TMP/fake-wptt-cli-leak"
+  cat >"$fake_cli" <<'EOF'
+#!/bin/bash
+printf 'ERROR DB connect failed: password="SuperSecret#DB99" token=ghp_1234567890abcdef api_key=cf_key_999999\n'
+printf 'Telegram URL: https://api.telegram.org/bot123456789:AAFakeSecretTokenValue1234567890/sendMessage\n'
+printf 'Encrypted: U2FsdGVkX1+FakeAesCipherPayload999==\n'
+exit 1
+EOF
+  chmod 755 "$fake_cli"
+
+  sed \
+    -e "s|/etc/wptt/|${TEST_TMP}/etc/wptt/|g" \
+    -e "s|/usr/bin/wptt|${fake_cli}|g" \
+    "$REPO_ROOT/tool-wptangtoc-ols/wptt-feedback" >"$fb_script"
+  chmod 755 "$fb_script"
+
+  run bash "$fb_script" --server
+  wptt_assert_status 1
+  wptt_assert_output_contains "[REDACTED]"
+  wptt_assert_output_not_contains "SuperSecret#DB99"
+  wptt_assert_output_not_contains "ghp_1234567890abcdef"
+  wptt_assert_output_not_contains "cf_key_999999"
+  wptt_assert_output_not_contains "AAFakeSecretTokenValue1234567890"
+  wptt_assert_output_not_contains "FakeAesCipherPayload999"
+
+  # Không rò secret ra /var/log/wptangtoc-ols.log
+  if [[ -f "$TEST_TMP/var/log/wptangtoc-ols.log" ]]; then
+    run ! grep -qE "SuperSecret#DB99|AAFakeSecretTokenValue1234567890|cf_key_999999" "$TEST_TMP/var/log/wptangtoc-ols.log"
+  fi
+
+  # Kiểm chứng tĩnh luồng cảnh báo tài nguyên & hết hạn SSL/Domain: giải mã token SAU bước wptt_hook_action (không rò vào hook) và không in token ra stdout
+  local alert_script="$REPO_ROOT/tool-wptangtoc-ols/bao-mat/wptt-thong-bao-het-tai-nguyen"
+  local line_hook line_decrypt
+  line_hook="$(grep -n 'wptt_hook_action "on_resource_alert"' "$alert_script" | head -n 1 | cut -d: -f1)"
+  line_decrypt="$(grep -n 'wptt_giai_ma "\$telegram_api"' "$alert_script" | head -n 1 | cut -d: -f1)"
+  [[ -n "$line_hook" && -n "$line_decrypt" && "$line_hook" -lt "$line_decrypt" ]]
+}

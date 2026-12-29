@@ -836,6 +836,211 @@ teardown() {
 }
 
 # ==============================================================================
+# TEST 7B: XUNG ĐỘT THẬT BACKUP VS BACKUP & NGẮT SIGTERM GIỮA CHỪNG
+# ==============================================================================
+@test "E2E 7B [Concurrent Backup vs Backup & SIGTERM]: 2 wptt-saoluu thật tranh khóa (1 thắng, 1 thua không xóa .lock) & SIGTERM dọn sạch rác" {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  local user_b="" grp_b=""
+  user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
+  grp_b="$(id -gn -- "$user_b")"
+  local pad_file="${html_b}/wp-content/uploads/wptt-pad-69.bin"
+  local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
+
+  # Cấy 20MB dữ liệu ngẫu nhiên không nén được để tiến trình backup kéo dài vài giây tạo đụng độ thật
+  dd if=/dev/urandom of="$pad_file" bs=1M count=20 2>/dev/null
+  /bin/chown "${user_b}:${grp_b}" -- "$pad_file"
+  /bin/chmod 644 -- "$pad_file"
+
+  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
+  local out1="${STATE_DIR}/conc_bk_1.out" out2="${STATE_DIR}/conc_bk_2.out"
+  local rc1_f="${STATE_DIR}/conc_bk_1.rc" rc2_f="${STATE_DIR}/conc_bk_2.rc"
+  /bin/rm -f -- "$out1" "$out2" "$rc1_f" "$rc2_f"
+
+  # Phóng tiến trình 1 thật và đợi khóa flock thực sự được giữ
+  wptt_run_detached bash -c 'CI=true bash "$1" "$2" >"$3" 2>&1; printf "%s" "$?" >"$4"' _ "$SAOLUU_SCRIPT" "$DOM_B" "$out1" "$rc1_f" </dev/null &
+  local pid1=$!
+  local waited=0
+  while ((waited < 50)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  # Phóng tiến trình 2 thật cùng lúc trên cùng domain -> phải thua (exit 1)
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  local rc2="$status"
+  local out2_txt="$output"
+
+  # Ngay sau khi tiến trình thua thoát, nếu tiến trình 1 vẫn đang chạy thì file .lock phải CÒN NGUYÊN và ĐANG BỊ GIỮ KHÓA
+  if kill -0 "$pid1" 2>/dev/null; then
+    [[ -f "$lock_b" ]]
+    run ! flock -n "$lock_b" true
+  fi
+
+  wait "$pid1" 2>/dev/null || true
+  local rc1=""
+  [[ -f "$rc1_f" ]] && rc1="$(cat -- "$rc1_f")"
+
+  [[ "$rc1" -eq 0 ]]
+  [[ "$rc2" -eq 1 ]]
+  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình" "$out2_txt"
+
+  local src_f="" db_f=""
+  src_f="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.zst")"
+  db_f="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql.zst")"
+  [[ -s "$src_f" && -s "$db_f" ]]
+  wptt_assert_file_mode "$src_f" "600"
+  wptt_assert_file_mode "$db_f" "600"
+  run zstd -t "$src_f"
+  wptt_assert_status 0
+  [[ ! -e "$lock_b" ]]
+
+  # Ngắt SIGTERM giữa chừng khi đang backup -> dọn sạch .lock, wptt_db_*.cnf và không kẹt cho lần chạy kế tiếp
+  local sig_pid_file="${STATE_DIR}/sig_bk_69.pid"
+  /bin/rm -f -- "$sig_pid_file"
+  wptt_run_detached bash -c 'printf "%s\n" "$$" >"$3"; exec env CI=true bash "$1" "$2" >/dev/null 2>&1' _ "$SAOLUU_SCRIPT" "$DOM_B" "$sig_pid_file" </dev/null &
+  local sig_wrap=$!
+  waited=0
+  while ((waited < 50)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+  local sig_pid=""
+  [[ -f "$sig_pid_file" ]] && sig_pid="$(cat -- "$sig_pid_file")"
+  [[ -n "$sig_pid" ]] && kill -TERM "$sig_pid" 2>/dev/null || true
+  wait "$sig_wrap" 2>/dev/null || true
+
+  [[ ! -e "$lock_b" ]]
+  run bash -c 'shopt -s nullglob; f=(/etc/wptt/tmp/wptt_db_*.cnf); (( ${#f[@]} == 0 ))'
+  wptt_assert_status 0
+
+  # Chạy lại wptt-saoluu lần 2 sau SIGTERM phải thành công 100%
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  wptt_assert_status 0
+  wptt_assert_no_runloi
+}
+
+# ==============================================================================
+# TEST 7C: XUNG ĐỘT THẬT RESTORE VS RESTORE + CHỦ SỞ HỮU & QUYỀN GHI UPLOADS SAU RESTORE
+# ==============================================================================
+@test "E2E 7C [Concurrent Restore vs Restore & Uploads Ownership]: 2 wptt-khoiphuc thật tranh khóa, không xóa nhầm .lock/.maintenance & uploads ghi được" {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  local user_b="" grp_b=""
+  user_b="$(_read_vhost_field "$DOM_B" "User_name_vhost")"
+  grp_b="$(id -gn -- "$user_b")"
+  local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
+  local out1="${STATE_DIR}/conc_rs_1.out" rc1_f="${STATE_DIR}/conc_rs_1.rc"
+  /bin/rm -f -- "$out1" "$rc1_f"
+
+  # Phóng tiến trình wptt-khoiphuc 1 thật (bản backup đang có file pad 20MB để giải nén kéo dài đủ lâu)
+  wptt_run_detached bash -c 'printf "1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2" >"$3" 2>&1; printf "%s" "$?" >"$4"' _ "$KHOIPHUC_SCRIPT" "$DOM_B" "$out1" "$rc1_f" </dev/null &
+  local pid1=$!
+
+  local waited=0
+  while ((waited < 80)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  # Phóng tiến trình wptt-khoiphuc 2 thật cùng lúc trên cùng domain -> phải thua (exit 1)
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  local rc2="$status"
+  local out2_txt="$output"
+
+  # Khi tiến trình 1 còn chạy: file .lock phải còn nguyên và đang bị giữ khóa
+  if kill -0 "$pid1" 2>/dev/null; then
+    [[ -f "$lock_b" ]]
+    run ! flock -n "$lock_b" true
+  fi
+
+  wait "$pid1" 2>/dev/null || true
+  local rc1=""
+  [[ -f "$rc1_f" ]] && rc1="$(cat -- "$rc1_f")"
+
+  [[ "$rc1" -eq 0 ]]
+  [[ "$rc2" -eq 1 ]]
+  [[ "$out2_txt" == *"LỖI ĐỤNG ĐỘ TIẾN TRÌNH"* ]]
+
+  # Sau khi tiến trình thắng xong: không sót .lock, .maintenance, wptt_db_*.cnf
+  [[ ! -e "$lock_b" ]]
+  [[ ! -e "${html_b}/.maintenance" ]]
+  run bash -c 'shopt -s nullglob; f=(/etc/wptt/tmp/wptt_db_*.cnf); (( ${#f[@]} == 0 ))'
+  wptt_assert_status 0
+
+  # Kiểm chứng owner wp-config.php & wp-content/uploads/ đúng User_name_vhost (không dính root) và user ghi được file mới
+  [[ "$(stat -c '%U' -- "${html_b}/wp-config.php")" == "$user_b" ]]
+  [[ "$(stat -c '%U' -- "${html_b}/wp-content/uploads")" == "$user_b" ]]
+  run /sbin/runuser -u "$user_b" -- tee "${html_b}/wp-content/uploads/wptt-writable-check-69.txt" <<< "writable-ok-69"
+  wptt_assert_status 0
+  [[ "$(stat -c '%U' -- "${html_b}/wp-content/uploads/wptt-writable-check-69.txt")" == "$user_b" ]]
+  /bin/rm -f -- "${html_b}/wp-content/uploads/wptt-writable-check-69.txt"
+
+  run _curl_site_http "$DOM_B" "WPTT Backup Beta"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
+# TEST 7D: XUNG ĐỘT CHÉO THẬT FULL BACKUP <-> FULL RESTORE
+# ==============================================================================
+@test "E2E 7D [Cross-Conflict Full Backup <-> Full Restore]: Đang backup chặn restore; đang restore chặn backup" {
+  local html_b="/usr/local/lsws/${DOM_B}/html"
+  local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
+  local pad_file="${html_b}/wp-content/uploads/wptt-pad-69.bin"
+
+  # 1. Đang chạy wptt-saoluu thật trên DOM_B -> gọi wptt-khoiphuc cùng site phải bị chặn (exit 1)
+  wptt_run_detached bash -c 'CI=true bash "$1" "$2" >/dev/null 2>&1' _ "$SAOLUU_SCRIPT" "$DOM_B" </dev/null &
+  local pid_bk=$!
+  local waited=0
+  while ((waited < 50)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
+  local rc_rs_blocked="$status"
+  local out_rs_blocked="$output"
+  wait "$pid_bk" 2>/dev/null || true
+
+  [[ "$rc_rs_blocked" -eq 1 ]]
+  [[ "$out_rs_blocked" == *"LỖI ĐỤNG ĐỘ TIẾN TRÌNH"* ]]
+
+  # 2. Đang chạy wptt-khoiphuc thật trên DOM_B -> gọi wptt-saoluu cùng site phải bị chặn (exit 1)
+  wptt_run_detached bash -c 'printf "1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2" >/dev/null 2>&1' _ "$KHOIPHUC_SCRIPT" "$DOM_B" </dev/null &
+  local pid_rs=$!
+  waited=0
+  while ((waited < 80)); do
+    if [[ -f "$lock_b" ]] && ! flock -n "$lock_b" true 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+    ((++waited))
+  done
+
+  run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
+  local rc_bk_blocked="$status"
+  local out_bk_blocked="$output"
+  wait "$pid_rs" 2>/dev/null || true
+
+  [[ "$rc_bk_blocked" -eq 1 ]]
+  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình" "$out_bk_blocked"
+
+  # Dọn sạch file pad 20MB sau bộ test xung đột
+  /bin/rm -f -- "$pad_file"
+}
+
+# ==============================================================================
 # TEST 8: CHẠY SAO LƯU "Tất cả website" TRONG MÔI TRƯỜNG CROND (PATH TỐI GIẢN, KHÔNG TTY)
 # ==============================================================================
 @test "E2E 8 [Cron Environment Backup All]: Chạy wptt-saoluu 'Tất cả website' với PATH tối giản & không TTY tạo đủ backup 600 cho cả 2 site" {

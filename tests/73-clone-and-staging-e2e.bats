@@ -432,6 +432,29 @@ setup() {
 }
 
 # ==============================================================================
+# TEST 4B: AN TOÀN SYMLINK THOÁT DOCROOT KHI CLONE
+# ==============================================================================
+@test "E2E 4B [Symlink Escape Safety on Clone]: Symlink trên site nguồn trỏ ra ngoài docroot KHÔNG làm hỏng hay đổi quyền file host ngoài" {
+  local outside_secret="${STATE_DIR}/clone_outside_secret.txt"
+  local src_link="/usr/local/lsws/${DOM_SRC}/html/wp-content/uploads/outside-sym-73.txt"
+  printf 'CLONE_HOST_SECRET_73\n' >"$outside_secret"
+  chmod 600 -- "$outside_secret"
+  ln -sfn -- "$outside_secret" "$src_link"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CLONE_SCRIPT" "$DOM_SRC" "$DOM_DST" "no-config"
+  wptt_assert_status 0
+
+  # File bí mật ngoài docroot phải giữ nguyên 100% nội dung và quyền 600 (không bị chown/chmod xuyên symlink)
+  [[ "$(cat -- "$outside_secret")" == "CLONE_HOST_SECRET_73" ]]
+  wptt_assert_file_mode "$outside_secret" "600"
+
+  /bin/rm -f -- "$src_link" "/usr/local/lsws/${DOM_DST}/html/wp-content/uploads/outside-sym-73.txt" "$outside_secret"
+  run _curl_site_http "$DOM_DST" "WPTT Clone Source"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
 # TEST 5: TOÀN VẸN HỆ THỐNG, OLS EXTUSER CÔ LẬP, QUYỀN 600 & KHÔNG RÒ FILE TẠM
 # ==============================================================================
 @test "E2E 5 [System Integrity & Zero Leaks]: OLS extUser tách biệt, openlitespeed -t pass, quyền 600, không sót file tạm" {
