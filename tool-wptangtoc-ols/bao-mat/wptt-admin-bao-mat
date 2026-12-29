@@ -76,7 +76,7 @@ function lua_chon_NAME() {
   if [[ ${#selects[@]} -eq 0 ]]; then
     echo -e "\n${C_RED}❌ Lỗi: Hệ thống chưa có Website WordPress nào để cấu hình!${C_RESET}"
     sleep 3
-    exec /etc/wptt/wptt-bao-mat-main 1
+    wptt_quay_ve_menu "${SCRIPT_ROUTE:-}" 1
   fi
 
   mapfile -t selects < <(printf "%s\n" "${selects[@]}" | sort -uV)
@@ -139,7 +139,7 @@ function lua_chon_NAME() {
     REPLY="${REPLY,,}"
 
     case "$REPLY" in
-    0) exec /etc/wptt/wptt-bao-mat-main 1 ;;
+    0) wptt_quay_ve_menu "${SCRIPT_ROUTE:-}" 0 ;;
     00)
       if $fzf_installed; then
         local fzf_list=()
@@ -283,9 +283,13 @@ accesslog \$VH_ROOT/logs/access.log {
 EOF
     fi
 
+    local lsws_log_user="nobody"
+    id -u lswrkr >/dev/null 2>&1 && lsws_log_user="lswrkr"
     mkdir -p "/usr/local/lsws/$target_domain/logs"
-    chown -hR nobody:$tuong_thich_nhom_litespeed "/usr/local/lsws/$target_domain/logs"
-    chmod 700 "/usr/local/lsws/$target_domain/logs"
+    touch "/usr/local/lsws/$target_domain/logs/access.log"
+    chown -hR "${lsws_log_user}:${tuong_thich_nhom_litespeed}" "/usr/local/lsws/$target_domain/logs"
+    chmod 770 "/usr/local/lsws/$target_domain/logs"
+    chmod 660 "/usr/local/lsws/$target_domain/logs/access.log"
 
     # 2. Xử lý logic tên Rule (chống đụng độ khi cắt 20 ký tự bằng short hash)
     local rule_fail2ban_name="wp-admin-$domain_fail2ban"
@@ -310,7 +314,11 @@ EOF
           iptables-multiport[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
     fi
 
-    # 4. Ghi cấu hình Fail2ban
+    # 4. Ghi cấu hình Fail2ban (tự chọn pyinotify nếu sẵn sàng, fallback auto trên Python 3.12+/Ubuntu 24+)
+    local f2b_backend="auto"
+    if python3 -c 'import pyinotify' >/dev/null 2>&1; then
+      f2b_backend="pyinotify"
+    fi
     cat <<EOF >>"/etc/fail2ban/jail.local"
 
 #begin-wordpress-dangnhap-$domain_fail2ban
@@ -319,7 +327,7 @@ enabled = true
 action = $action_thuc_thi_block
 filter = wordpress-dangnhap-$domain_fail2ban
 logpath = /usr/local/lsws/$target_domain/logs/access.log
-backend = pyinotify
+backend = $f2b_backend
 bantime = 7200
 maxretry = 3
 findtime = 300
@@ -343,8 +351,10 @@ failregex = ^<HOST> .* "POST \/+wp-login\.php HTTP\/.*" 200' >"$filter_path"
     [[ -f "/etc/wptt/vhost/.$target_domain.conf" ]] && wptt_load_vhost_conf $target_domain
 
     if [[ -z "$bat_log_domain" ]]; then
-      sed -i '/^errorlog /,/^}$/d' "$vhost_conf"
-      sed -i '/^accesslog /,/^}$/d' "$vhost_conf"
+      if [[ -f "$vhost_conf" ]]; then
+        sed -i '/^errorlog /,/^}$/d' "$vhost_conf"
+        sed -i '/^accesslog /,/^}$/d' "$vhost_conf"
+      fi
       rm -rf "/usr/local/lsws/${target_domain:?}/logs"
     fi
 
@@ -411,7 +421,7 @@ if [[ "$NAME" == "TẤT CẢ WEBSITE (Thao tác đồng loạt)" || "$NAME" == "
       action_text="TẮT bảo vệ Brute Force"
     else
       echo -e "${C_YELLOW}Đã hủy thao tác.${C_RESET}" && sleep 1
-      exec /etc/wptt/wptt-bao-mat-main 1
+      wptt_quay_ve_menu "${SCRIPT_ROUTE:-}" 0
     fi
   fi
 
@@ -436,12 +446,19 @@ else
   # XỬ LÝ 1 DOMAIN ĐƠN LẺ
   # ============================================================================
   pathcheck="/etc/wptt/vhost/.$NAME.conf"
-
-  [[ ! -f "$pathcheck" ]] && echo -e "\n${C_RED}❌ Tên miền không tồn tại trên hệ thống này${C_RESET}" && sleep 2 && exec /etc/wptt/wptt-bao-mat-main 1
-
-  DOMAIN_LIST=("$NAME")
   domain_fail2ban="${NAME//[-._]/wp}"
   filter_path="/etc/fail2ban/filter.d/wordpress-dangnhap-$domain_fail2ban.conf"
+
+  # Khi wptt-xoa-website gọi `wptt-admin-bao-mat <domain> off`, file vhost .conf có thể đã bị xóa trước -> vẫn cho phép dọn jail/filter
+  if [[ ! -f "$pathcheck" ]]; then
+    if ! [[ $CLI_MODE -eq 1 && "$CLI_ACTION" == "tat" && -f "$filter_path" ]]; then
+      echo -e "\n${C_RED}❌ Tên miền không tồn tại trên hệ thống này${C_RESET}"
+      sleep 2
+      wptt_quay_ve_menu "${SCRIPT_ROUTE:-}" 1
+    fi
+  fi
+
+  DOMAIN_LIST=("$NAME")
 
   # NẾU TRUYỀN CLI_MODE -> BỎ QUA BOX UI
   if [[ $CLI_MODE -eq 1 ]]; then
