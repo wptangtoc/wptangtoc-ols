@@ -1,3 +1,23 @@
+## 🚀 Phiên bản 8.5.2.8
+
+## WPTangToc OLS v8.5.2.8
+
+### 🐛 Sửa lỗi
+- **Khắc phục lỗi mất quyền đọc `.htaccess` khi bật Reverse Proxy:** Sửa lỗi khiến tiến trình OpenLiteSpeed (`nobody`) mất quyền đọc tệp `.htaccess` ngay sau khi kích hoạt cấu hình Proxy ngược, giúp các quy tắc điều hướng và cấu hình website tiếp tục hoạt động bình thường.
+- **Tương thích `wp-debug` và thay Salt WordPress với chế độ Lockdown:** Khắc phục sự cố khi quản trị viên bật/tắt gỡ lỗi (`wp-debug`) hoặc làm mới khóa bảo mật (Salt) WordPress trong lúc máy chủ đang kích hoạt chế độ khóa bảo vệ (Lockdown).
+- **Đồng bộ hai chiều giữa Hotlinking, HSTS và `.htaccess`:** Sửa lỗi xung đột khi sử dụng tính năng chống lấy cắp băng thông (`wptt-hotlinking`) và HSTS song song với các header do người dùng tự khai báo trong tệp `.htaccess`, giúp giữ nguyên cấu hình tùy chỉnh.
+
+### 🛠️ Tối ưu hệ thống
+- **Cập nhật WPTangToc OLS an toàn khi đang chạy tác vụ nặng:** Cải tiến cơ chế thay thế tệp nguyên tử để các tiến trình sao lưu (Backup) hoặc khôi phục (Restore) dữ liệu lớn không bị gián đoạn hay phát sinh lỗi nếu hệ thống được nâng cấp đột ngột; các thao tác tiếp theo sẽ chuyển sang phiên bản mới mượt mà ngay sau khi phiên hiện tại kết thúc.
+- **Tăng cường bảo mật hệ thống:** Cải tiến các thiết lập bảo mật nhằm nâng cao độ an toàn chung cho máy chủ.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.7
 
 ## WPTangToc OLS v8.5.2.7
