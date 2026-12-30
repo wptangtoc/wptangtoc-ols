@@ -560,10 +560,14 @@ EOF
   run wptt_run_close_fds env CI=true bash "$timeout_script"
   wptt_assert_status 0
 
-  # Xác minh global sshd -T nhận đúng 28800 & 3 (không bị nuốt vào Match User)
+  # Xác minh global sshd -T nhận đúng 28800 & 3 (không bị nuốt vào Match User và thắng drop-in sshd_config.d)
   local global_cai="" global_cac=""
   global_cai="$(sshd -T 2>/dev/null | awk '$1=="clientaliveinterval"{print $2; exit}')"
   global_cac="$(sshd -T 2>/dev/null | awk '$1=="clientalivecountmax"{print $2; exit}')"
+  if [[ "$global_cai" != "28800" || "$global_cac" != "3" ]]; then
+    echo "DEBUG global_cai='$global_cai' global_cac='$global_cac'" >&3
+    grep -nE 'Include|Match|ClientAlive' "$SSHD_CONFIG" /etc/ssh/sshd_config.d/*.conf 2>/dev/null >&3 || true
+  fi
   [[ "$global_cai" == "28800" ]]
   [[ "$global_cac" == "3" ]]
 }

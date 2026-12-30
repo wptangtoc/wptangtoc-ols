@@ -56,7 +56,11 @@ wptt_logs "INFO" "Thiết lập SSH TIME OUT"
 sshd_file="/etc/ssh/sshd_config"
 is_active=false
 
-if grep -q "^[[:space:]]*ClientAliveInterval[[:space:]]\+[1-9]" "$sshd_file"; then
+if awk '
+  /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]+/ { exit }
+  /^[[:space:]]*[Cc][Ll][Ii][Ee][Nn][Tt][Aa][Ll][Ii][Vv][Ee][Ii][Nn][Tt][Ee][Rr][Vv][Aa][Ll][[:space:]]+[1-9][0-9]*/ { found = 1; exit }
+  END { exit (found ? 0 : 1) }
+' "$sshd_file"; then
   is_active=true
 fi
 
@@ -138,7 +142,8 @@ else
     # Giữ thêm 1 bản backup dự phòng hệ thống
     /bin/cp -fp "$sshd_file" "$TMP_WORKSPACE/sshd_config.bkwptt"
 
-    # Ghi đè hoặc chèn vào phần GLOBAL (luôn nằm TRƯỚC khối Match User đầu tiên để không bị nuốt vào WPTT_JAIL)
+    # Ghi đè hoặc chèn vào phần GLOBAL (luôn nằm TRƯỚC Include sshd_config.d và TRƯỚC khối Match User đầu tiên
+    # để tuân thủ first-match-wins của OpenSSH trên Ubuntu/cloud-init và không bị nuốt vào WPTT_JAIL)
     _wptt_sshd_set_global_opt() {
       local file="$1" key="$2" val="$3"
       local out="${file}.awk.$$"
@@ -151,6 +156,9 @@ else
               replaced = 1
             }
             in_match = 1
+          } else if (!in_match && !replaced && $0 ~ /^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][[:space:]]+/) {
+            print k " " v
+            replaced = 1
           }
           if (!in_match && tolower($0) ~ "^[[:space:]]*#?[[:space:]]*" kl "([[:space:]]|$)") {
             if (!replaced) {
@@ -166,11 +174,19 @@ else
             print k " " v
           }
         }
-      ' "$file" >"$out" && /bin/chmod --reference="$file" -- "$out" 2>/dev/null && /bin/mv -fT -- "$out" "$file"
+      ' "$file" >"$out" \
+        && /bin/chmod --reference="$file" -- "$out" 2>/dev/null \
+        && /bin/mv -fT -- "$out" "$file"
     }
 
-    _wptt_sshd_set_global_opt "$TMP_SSHD_CONF" "ClientAliveInterval" "28800"
-    _wptt_sshd_set_global_opt "$TMP_SSHD_CONF" "ClientAliveCountMax" "3"
+    if ! _wptt_sshd_set_global_opt "$TMP_SSHD_CONF" "ClientAliveInterval" "28800" ||
+       ! _wptt_sshd_set_global_opt "$TMP_SSHD_CONF" "ClientAliveCountMax" "3"; then
+      echo -en "\033[1A\033[2K\r"
+      _runloi "Thiết lập thông số và kiểm tra SSHD"
+      echo -e "${C_RED}Không thể cập nhật thông số ClientAlive trên file tạm!${C_RESET}"
+      sleep 3
+      _cleanup_and_menu 1
+    fi
 
     # 2. Kiểm thử cô lập bằng file nháp
     [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true

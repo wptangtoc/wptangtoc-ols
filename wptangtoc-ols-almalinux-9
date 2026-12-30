@@ -137,10 +137,51 @@ wptt_run() {
         ((n++))
       else
         printf "\e[1A\r\033[K${C_CYAN} ➜ %s... ${C_RESET}\n" "$CURRENT_STEP"
-        return $exit_code
+        printf '[ERROR] wptt_run thất bại (mã %d) sau %d lần thử: %s\n' "$exit_code" "$max" "$*" >>"$LOG_FILE"
+        return "$exit_code"
       fi
     fi
   done
+}
+
+_wptt_download_mirror() {
+  local dest="${1:-}"
+  local ua="${2:-}"
+  if [[ -z "$dest" || $# -lt 3 ]]; then
+    printf '[ERROR] _wptt_download_mirror: thiếu tham số (dest, ua, urls...)\n' >&2
+    return 2
+  fi
+  shift 2
+
+  local -a base_opts=(--fail --silent --show-error --location --connect-timeout 15 --max-time 120)
+  if [[ -n "$ua" ]]; then
+    base_opts+=(-A "$ua")
+  fi
+
+  local url="" rc=1
+  for url in "$@"; do
+    /bin/rm -f -- "$dest"
+    rc=0
+    curl "${base_opts[@]}" -o "$dest" -- "$url" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+      return 0
+    fi
+
+    if [[ $rc -eq 28 || $rc -eq 7 ]]; then
+      printf '[WARN] Tải thất bại (mã %d): %s -> thử lại với IPv4 (-4)...\n' "$rc" "$url" >&2
+      /bin/rm -f -- "$dest"
+      rc=0
+      curl -4 "${base_opts[@]}" -o "$dest" -- "$url" || rc=$?
+      if [[ $rc -eq 0 ]]; then
+        return 0
+      fi
+    fi
+
+    printf '[WARN] Tải thất bại (mã %d): %s -> chuyển mirror dự phòng...\n' "$rc" "$url" >&2
+    /bin/rm -f -- "$dest"
+  done
+
+  return "$rc"
 }
 
 # ==============================================================================
@@ -1876,8 +1917,14 @@ _success "Áp dụng cấu hình Tuning Database & PHP hoàn tất"
 _step "Tải và xác thực chữ ký GPG cho WPTangToc Core/User"
 cd "$WPTT_SECURE_TMP" || exit
 
-wptt_run curl -sLfo wptangtoc-ols.zip "https://wptangtoc.com/share/wptangtoc-ols.zip"
-wptt_run curl -sLfo wptangtoc-ols.zip.sig -A "checksum wptangtoc ols" "https://hub.wptangtoc.com/wptangtoc-ols.zip.sig"
+wptt_run _wptt_download_mirror "wptangtoc-ols.zip" "" \
+  "https://wptangtoc.com/share/wptangtoc-ols.zip" \
+  "https://github.com/wptangtoc/wptangtoc-ols/releases/latest/download/wptangtoc-ols.zip" \
+  "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/wptangtoc-ols.zip"
+wptt_run _wptt_download_mirror "wptangtoc-ols.zip.sig" "checksum wptangtoc ols" \
+  "https://hub.wptangtoc.com/wptangtoc-ols.zip.sig" \
+  "https://github.com/wptangtoc/wptangtoc-ols/releases/latest/download/wptangtoc-ols.zip.sig" \
+  "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/wptangtoc-ols.zip.sig"
 
 EXPECTED_FP="EE091EEB9A5189BC80837C059AA528D37B902267"
 KEY_EMAIL="giatuan@wptangtoc.com"
@@ -1897,8 +1944,14 @@ mv tool-wptangtoc-ols/* /etc/wptt/
 chown -R root:root /etc/wptt /etc/wptt/vhost
 chmod -R 700 /etc/wptt /etc/wptt/vhost
 
-wptt_run curl -sLfo wptangtoc-ols-user.zip "https://wptangtoc.com/share/wptangtoc-ols-user.zip"
-wptt_run curl -sLfo wptangtoc-ols-user.zip.sig -A "checksum wptangtoc ols" "https://hub.wptangtoc.com/wptangtoc-ols-user.zip.sig"
+wptt_run _wptt_download_mirror "wptangtoc-ols-user.zip" "" \
+  "https://wptangtoc.com/share/wptangtoc-ols-user.zip" \
+  "https://github.com/wptangtoc/wptangtoc-ols/releases/latest/download/wptangtoc-ols-user.zip" \
+  "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/wptangtoc-ols-user.zip"
+wptt_run _wptt_download_mirror "wptangtoc-ols-user.zip.sig" "checksum wptangtoc ols" \
+  "https://hub.wptangtoc.com/wptangtoc-ols-user.zip.sig" \
+  "https://github.com/wptangtoc/wptangtoc-ols/releases/latest/download/wptangtoc-ols-user.zip.sig" \
+  "https://raw.githubusercontent.com/wptangtoc/wptangtoc-ols/refs/heads/main/wptangtoc-ols-user.zip.sig"
 
 gpg_status_user=$(gpg --status-fd 1 --batch --verify wptangtoc-ols-user.zip.sig wptangtoc-ols-user.zip 2>>"$LOG_FILE" || true)
 if ! (grep -q '\[GNUPG:\] GOODSIG' <<<"$gpg_status_user" &&
