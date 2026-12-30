@@ -109,7 +109,7 @@ wptt_load_vhost_conf "$path_conf"
 wp_config_path="$path/wp-config.php"
 
 # KIỂM TRA SYMLINK TRƯỚC KHI MỞ KHÓA CHATTR
-if [[ -L "$wp_config_path" ]]; then #xác định wp-config.php có phải symlink không?
+if [[ -L "$path" || -L "$wp_config_path" ]]; then #xác định html hoặc wp-config.php có phải symlink không?
   _runloi "Thay đổi salt cookie cho $NAME"
   echo -e "\n${C_RED}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   echo -e "${C_RED}│   CẢNH BÁO BẢO MẬT: PHÁT HIỆN SYMLINK TẠI WP-CONFIG.PHP                   │${C_RESET}"
@@ -168,20 +168,21 @@ if ! "${WP_EXEC[@]}" config shuffle-salts --path="$path" >/dev/null 2>&1; then
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
-# Xử lý WP_CACHE_KEY_SALT (Đảm bảo chỉ tồn tại 1 dòng duy nhất)
-# Xóa các dòng trùng lặp nếu có
-for line_num in $(grep -n "define( 'WP_CACHE_KEY_SALT'" "$wp_config_path" | head -n -1 | cut -d: -f1 | tac); do
-  sed -i "${line_num}d" "$wp_config_path"
-done
+# Xử lý WP_CACHE_KEY_SALT nguyên tử (Đảm bảo chỉ tồn tại 1 dòng duy nhất, giữ nguyên owner/mode 600)
+tmp_salt_cfg="$(wptt_atomic_begin "$wp_config_path" 2>/dev/null || true)"
+if [[ -n "$tmp_salt_cfg" && -f "$tmp_salt_cfg" ]]; then
+  for line_num in $(grep -n "define( 'WP_CACHE_KEY_SALT'" "$tmp_salt_cfg" | head -n -1 | cut -d: -f1 | tac); do
+    sed -i "${line_num}d" "$tmp_salt_cfg"
+  done
 
-# Kiểm tra nếu chưa có thì thêm mới
-if ! grep -q "WP_CACHE_KEY_SALT" "$wp_config_path"; then
-  # Tối ưu dùng Regex chèn an toàn tránh lỗi extra characters
-  sed -i "s|^define( 'NONCE_SALT'.*|&\ndefine( 'WP_CACHE_KEY_SALT', '$NAME' );|" "$wp_config_path"
+  if ! grep -q "WP_CACHE_KEY_SALT" "$tmp_salt_cfg"; then
+    sed -i "s|^define( 'NONCE_SALT'.*|&\ndefine( 'WP_CACHE_KEY_SALT', '$NAME' );|" "$tmp_salt_cfg"
+  fi
+  wptt_atomic_commit "$tmp_salt_cfg" "$wp_config_path" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_salt_cfg" 2>/dev/null || true
 fi
 
-# Khôi phục chủ sở hữu sau sed -i (tránh đổi về root:root làm WP-CLI không ghi được)
-chown "${User_name_vhost}:${User_name_vhost}" "$wp_config_path" 2>/dev/null || true
+# Đảm bảo chủ sở hữu đúng User_name_vhost để WP-CLI ghi được bước kế tiếp
+chown -h "${User_name_vhost}:${User_name_vhost}" "$wp_config_path" 2>/dev/null || true
 
 if ! "${WP_EXEC[@]}" config shuffle-salts WP_CACHE_KEY_SALT --force --path="$path" >/dev/null 2>&1; then
   _runloi "Thay đổi salt cookie cho $NAME"

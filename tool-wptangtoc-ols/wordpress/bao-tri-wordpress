@@ -358,30 +358,60 @@ fi
 # THỰC THI WP-CLI VÀ XÓA CACHE
 # ==============================================================================
 echo ""
+overall_rc=0
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
 for DOMAIN in "${DOMAIN_LIST[@]}"; do
   path_html="/usr/local/lsws/$DOMAIN/html"
   [[ ! -f "$path_html/wp-load.php" ]] && continue
+  if [[ -L "$path_html" || -L "$path_html/.maintenance" ]]; then
+    wptt_logs "WARN" "Từ chối $action_text bảo trì cho $DOMAIN vì phát hiện symlink không an toàn"
+    overall_rc=1
+    continue
+  fi
 
   _runing "$action_text bảo trì cho $DOMAIN"
 
+  unset lock_down User_name_vhost phien_ban_php_domain_thuc_thi
   . /etc/wptt/php/php-cli-domain-config "$DOMAIN"
   wptt_load_vhost_conf "$DOMAIN"
 
-  WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp)
-
-  # Thực thi bằng WP-CLI chuẩn xác
-  if [[ "$wp_action" == "bat" ]]; then
-    "${WP_EXEC[@]}" maintenance-mode activate --path="$path_html" >/dev/null 2>&1
-  else
-    "${WP_EXEC[@]}" maintenance-mode deactivate --path="$path_html" >/dev/null 2>&1
-    rm -f "${path_html:?}/.maintenance" # Dự phòng xóa file cứng nếu CLI miss
+  orig_html_mode="$(stat -c %a "$path_html" 2>/dev/null || printf '755')"
+  unlocked_html=0
+  if [[ -n "${lock_down:-}" || "$orig_html_mode" == "515" || "$orig_html_mode" == "555" ]]; then
+    chmod 755 -- "$path_html" 2>/dev/null || true
+    unlocked_html=1
   fi
 
-  # Xóa cache
-  /bin/bash /etc/wptt/cache/wptt-xoacache "$DOMAIN" >/dev/null 2>&1
+  WP_EXEC=("$RUNUSER_BIN" -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php -d disable_functions="" /usr/local/bin/wp)
 
-  wptt_logs "INFO" "$action_text chế độ bảo trì website $DOMAIN"
-  _rundone "$action_text bảo trì cho $DOMAIN"
+  step_ok=0
+  # Thực thi bằng WP-CLI chuẩn xác và kiểm chứng kết quả thật
+  if [[ "$wp_action" == "bat" ]]; then
+    if "${WP_EXEC[@]}" maintenance-mode activate --path="$path_html" >/dev/null 2>&1 && [[ -f "$path_html/.maintenance" ]]; then
+      step_ok=1
+    fi
+  else
+    "${WP_EXEC[@]}" maintenance-mode deactivate --path="$path_html" >/dev/null 2>&1 || true
+    rm -f -- "${path_html:?}/.maintenance" 2>/dev/null || true
+    if [[ ! -f "$path_html/.maintenance" ]]; then
+      step_ok=1
+    fi
+  fi
+
+  if ((unlocked_html == 1)); then
+    chmod "$orig_html_mode" -- "$path_html" 2>/dev/null || true
+  fi
+
+  if ((step_ok == 1)); then
+    # Xóa cache
+    /bin/bash /etc/wptt/cache/wptt-xoacache "$DOMAIN" >/dev/null 2>&1 || true
+    wptt_logs "INFO" "$action_text chế độ bảo trì website $DOMAIN"
+    _rundone "$action_text bảo trì cho $DOMAIN"
+  else
+    wptt_logs "ERROR" "Thất bại khi $action_text chế độ bảo trì website $DOMAIN"
+    _runloi "$action_text bảo trì cho $DOMAIN"
+    overall_rc=1
+  fi
 done
 
-wptt_quay_ve_menu "${1:-}" 0
+wptt_quay_ve_menu "${1:-}" "$overall_rc"

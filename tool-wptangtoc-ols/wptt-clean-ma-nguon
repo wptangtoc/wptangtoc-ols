@@ -38,6 +38,30 @@ fi
 
 [[ "$NAME" == "0" || -z "$NAME" ]] && wptt_quay_ve_menu "${1:-}" 0
 
+# Preflight bắt buộc: phải có rsync trước khi cô lập html/ và xóa Core WordPress
+if ! command -v rsync >/dev/null 2>&1; then
+  wptt_logs "ERROR" "wptt-clean-ma-nguon: Thiếu công cụ rsync trên hệ thống, hủy thao tác để bảo vệ WordPress Core"
+  echo -e "\n${C_RED}❌ Lỗi: Không tìm thấy lệnh 'rsync' trên máy chủ. Hủy thao tác để bảo toàn mã nguồn!${C_RESET}" >&2
+  wptt_quay_ve_menu "${WPTT_MENU_ROUTE:-}" 1 "enter"
+fi
+
+# Ghi file index.php chống liệt kê thư mục nguyên tử & miễn nhiễm symlink
+_wptt_safe_write_index_php() {
+  local target_file="$1"
+  local parent_dir="${target_file%/*}"
+  [[ -d "$parent_dir" && ! -L "$parent_dir" ]] || return 0
+  if [[ -L "$target_file" ]]; then
+    /bin/rm -f -- "$target_file"
+  fi
+  local tmp_idx=""
+  tmp_idx="$(umask 022 && mktemp -p /etc/wptt/tmp wptt_idx_XXXXXX 2>/dev/null || true)"
+  if [[ -n "$tmp_idx" && -f "$tmp_idx" ]]; then
+    printf '<?php\n' >"$tmp_idx"
+    chmod 644 -- "$tmp_idx" 2>/dev/null || true
+    mv -fT -- "$tmp_idx" "$target_file" 2>/dev/null || /bin/rm -f -- "$tmp_idx" 2>/dev/null || true
+  fi
+}
+
 # ==============================================================================
 # HÀM: CHUẨN BỊ GÓI CORE STAGING (TẢI 1 LẦN DÙNG N NHIỀU LẦN)
 # ==============================================================================
@@ -185,7 +209,7 @@ function xuly_clean_website() {
   # RESET QUYỀN TRUY CẬP CHO USER WEBSITE TRƯỚC KHI GỌI WP-CLI
   # ==============================================================================
   # Bắt buộc phải có đoạn này để wp-cli có quyền ghi wp-content/plugins, themes...
-  chown -R "$User_name_vhost:$User_name_vhost" "$path"
+  chown -hR "$User_name_vhost:$User_name_vhost" "$path"
   
   "${WP_EXEC[@]}" core update-db --path="$path" >/dev/null 2>&1
   
@@ -205,11 +229,11 @@ function xuly_clean_website() {
   fi
 
   mkdir -p "$path/wp-content/languages"
-  chown -R "$User_name_vhost:$User_name_vhost" "$path/wp-content/languages"
+  chown -hR "$User_name_vhost:$User_name_vhost" "$path/wp-content/languages"
   "${WP_EXEC[@]}" language core update --path="$path" >/dev/null 2>&1
   "${WP_EXEC[@]}" language plugin update --all --path="$path" >/dev/null 2>&1
   "${WP_EXEC[@]}" language theme update --all --path="$path" >/dev/null 2>&1
-  [[ ! -f "$path/wp-content/languages/index.php" ]] && echo '<?php' >"$path/wp-content/languages/index.php"
+  [[ ! -f "$path/wp-content/languages/index.php" || -L "$path/wp-content/languages/index.php" ]] && _wptt_safe_write_index_php "$path/wp-content/languages/index.php"
   _rundone "Dọn dẹp và tái tạo thư mục Ngôn ngữ (Languages)"
 
   local FAILED_PLUGINS=""
@@ -322,10 +346,10 @@ function xuly_clean_website() {
   find "$path/wp-content" -mindepth 1 -type d -name ".*" -prune -exec rm -rf {} +
   find "$path/wp-content" -mindepth 1 -type f -name ".*" -delete
 
-  echo '<?php' >"$path/wp-content/uploads/index.php"
-  echo '<?php' >"$path/wp-content/index.php"
-  echo '<?php' >"$path/wp-content/themes/index.php"
-  echo '<?php' >"$path/wp-content/plugins/index.php"
+  _wptt_safe_write_index_php "$path/wp-content/uploads/index.php"
+  _wptt_safe_write_index_php "$path/wp-content/index.php"
+  _wptt_safe_write_index_php "$path/wp-content/themes/index.php"
+  _wptt_safe_write_index_php "$path/wp-content/plugins/index.php"
   rm -f "${path:?}"/wp-content/object-cache.php
   rm -f "${path:?}"/wp-content/advanced-cache.php
 
@@ -336,7 +360,7 @@ function xuly_clean_website() {
   fi
 
   find "$path/wp-content/uploads" -type d -print0 | while IFS= read -r -d '' dir; do
-    [[ ! -f "$dir/index.php" ]] && echo '<?php' >"$dir/index.php"
+    [[ ! -f "$dir/index.php" || -L "$dir/index.php" ]] && _wptt_safe_write_index_php "$dir/index.php"
   done
   _rundone "Quét mã độc và rải index.php bảo vệ thư mục Uploads"
 

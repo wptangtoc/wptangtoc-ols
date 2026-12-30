@@ -94,8 +94,12 @@ if [[ -n "$check_proxy" ]]; then
   
   sed -i -e "/^extprocessor ${NAME}proxy {/,/^}$/d" /usr/local/lsws/conf/httpd_config.conf
 
-  if [[ -f "/usr/local/lsws/$NAME/html/.htaccess" ]]; then
-    sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' /usr/local/lsws/"$NAME"/html/.htaccess
+  if [[ ! -L "/usr/local/lsws/$NAME/html" && ! -L "/usr/local/lsws/$NAME/html/.htaccess" && -f "/usr/local/lsws/$NAME/html/.htaccess" ]]; then
+    tmp_px_ht="$(wptt_atomic_begin "/usr/local/lsws/$NAME/html/.htaccess" 2>/dev/null || true)"
+    if [[ -n "$tmp_px_ht" && -f "$tmp_px_ht" ]]; then
+      sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$tmp_px_ht"
+      wptt_atomic_commit "$tmp_px_ht" "/usr/local/lsws/$NAME/html/.htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_px_ht" 2>/dev/null || true
+    fi
   fi
 
   # [MODULE MỚI] Dọn dẹp chứng chỉ tự ký đã nạp vào HĐH (tương thích cả RHEL & Ubuntu/Debian)
@@ -193,32 +197,39 @@ echo "  respBuffer              0" >>/usr/local/lsws/conf/httpd_config.conf
 echo "  secure                  1" >>/usr/local/lsws/conf/httpd_config.conf
 echo "}" >>/usr/local/lsws/conf/httpd_config.conf
 
-# 4. Xử lý file .htaccess của tên miền (chống symlink & bảo toàn quyền đọc cho OLS + User Vhost)
+# 4. Xử lý file .htaccess của tên miền (chống symlink & ghi nguyên tử qua wptt_atomic_begin/commit)
 mkdir -p "/usr/local/lsws/$NAME/html" /etc/wptt/tmp
 ht_file="/usr/local/lsws/$NAME/html/.htaccess"
-if [[ -L "$ht_file" ]]; then
-  rm -f -- "$ht_file"
-fi
-touch "$ht_file"
-sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$ht_file"
-
-unset User_name_vhost
-wptt_load_vhost_conf "$NAME" 2>/dev/null || true
-
-tmp_hta=$(mktemp -p /etc/wptt/tmp wptt_proxy_hta_XXXXXX 2>/dev/null || mktemp)
-cat <<EOF > "$tmp_hta"
+if [[ ! -L "/usr/local/lsws/$NAME/html" ]]; then
+  if [[ -L "$ht_file" ]]; then
+    rm -f -- "$ht_file"
+  fi
+  unset User_name_vhost
+  wptt_load_vhost_conf "$NAME" 2>/dev/null || true
+  if [[ ! -f "$ht_file" ]]; then
+    touch -- "$ht_file"
+    chmod 644 -- "$ht_file"
+    if [[ -n "${User_name_vhost:-}" ]]; then
+      grp_v="$(id -gn -- "$User_name_vhost" 2>/dev/null || printf '%s' "$User_name_vhost")"
+      chown -h -- "${User_name_vhost}:${grp_v}" "$ht_file" 2>/dev/null || true
+    fi
+  fi
+  tmp_hta="$(wptt_atomic_begin "$ht_file" 2>/dev/null || true)"
+  if [[ -n "$tmp_hta" && -f "$tmp_hta" ]]; then
+    sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$tmp_hta"
+    tmp_hta_body="${tmp_hta}.body"
+    /bin/cp -f -- "$tmp_hta" "$tmp_hta_body"
+    cat <<EOF >"$tmp_hta"
 #begin-proxy-wptangtoc
 RewriteCond %{REQUEST_URI} !.*well-known.*\$ [NC]
 RewriteRule ^(.*)\$ https://${NAME}proxy/\$1 [P,L,E=PROXY-HOST:${NAME}]
 #end-proxy-wptangtoc
 EOF
-cat "$ht_file" >> "$tmp_hta"
-chmod 644 -- "$tmp_hta"
-if [[ -n "${User_name_vhost:-}" ]]; then
-  grp_v="$(id -gn -- "$User_name_vhost" 2>/dev/null || printf '%s' "$User_name_vhost")"
-  chown -- "${User_name_vhost}:${grp_v}" "$tmp_hta" 2>/dev/null || true
+    cat -- "$tmp_hta_body" >>"$tmp_hta"
+    /bin/rm -f -- "$tmp_hta_body"
+    wptt_atomic_commit "$tmp_hta" "$ht_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_hta" 2>/dev/null || true
+  fi
 fi
-mv -f -- "$tmp_hta" "$ht_file"
 
 _rundone "Thiết lập Động cơ Bóng ma (Port 443) vào máy chủ"
 

@@ -48,8 +48,29 @@ if [[ -z "$ten_subfolder" || ! "$ten_subfolder" =~ ^[a-zA-Z0-9_-]+$ ]]; then
 fi
 
 . /etc/wptt/echo-color
+
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *".."* || ! -f "/etc/wptt/vhost/.${NAME}.conf" || ! -d "/usr/local/lsws/${NAME}/html" ]]; then
+  _runloi "Tên miền $NAME không tồn tại hoặc không hợp lệ trên hệ thống!"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+unset DB_User_web DB_Password_web User_name_vhost vhost_chuyen_htaccess
 wptt_load_vhost_conf "$NAME"
 wptt_load_main_conf
+
+if [[ -z "${DB_User_web:-}" || -z "${User_name_vhost:-}" ]]; then
+  _runloi "Thiếu thông tin cấu hình VHost (DB_User_web / User_name_vhost) cho $NAME!"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+doc_root="/usr/local/lsws/$NAME/html"
+sub_dir="$doc_root/$ten_subfolder"
+sub_ht="$sub_dir/.htaccess"
+if [[ -L "$doc_root" || -L "$sub_dir" || -L "$sub_ht" ]]; then
+  _runloi "Phát hiện symlink không an toàn tại $sub_dir hoặc .htaccess!"
+  wptt_logs "WARN" "Từ chối khởi tạo subfolder $NAME/$ten_subfolder vì phát hiện symlink không an toàn"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 
 #kiểm tra trùng lặp
 if [[ -d /etc/wptt/$NAME-wptt ]]; then
@@ -132,40 +153,59 @@ fi
 rm -f "${TEMP_CNF_ROOT:?}"
 TEMP_CNF_ROOT=""
 
-if [[ ! -d /usr/local/lsws/$NAME/html/$ten_subfolder ]]; then
-  mkdir -p /usr/local/lsws/"$NAME"/html/"$ten_subfolder"
+if [[ ! -d "$sub_dir" ]]; then
+  mkdir -p -- "$sub_dir"
+  chown -h "$User_name_vhost":"$User_name_vhost" -- "$sub_dir"
+  chmod 755 -- "$sub_dir"
 fi
 
-echo '# BEGIN WordPress
+tmp_sub_ht="$(umask 022 && mktemp -p /etc/wptt/tmp wptt_sub_ht_XXXXXX)"
+cat <<EOF >"$tmp_sub_ht"
+# BEGIN WordPress
 <IfModule mod_rewrite.c>
 RewriteEngine On
 RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
-RewriteBase /'"$ten_subfolder"'/
-RewriteRule ^index\.php$ - [L]
+RewriteBase /${ten_subfolder}/
+RewriteRule ^index\.php\$ - [L]
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
-RewriteRule . /'"$ten_subfolder"'/index.php [L]
+RewriteRule . /${ten_subfolder}/index.php [L]
 </IfModule>
-# END WordPress' >/usr/local/lsws/"$NAME"/html/"$ten_subfolder"/.htaccess
-
-chown "$User_name_vhost":"$User_name_vhost" /usr/local/lsws/"$NAME"/html/"$ten_subfolder"/.htaccess
+# END WordPress
+EOF
+chown -h "$User_name_vhost":"$User_name_vhost" -- "$tmp_sub_ht"
+chmod 644 -- "$tmp_sub_ht"
+mv -fT -- "$tmp_sub_ht" "$sub_ht"
 
 wptt_atomic_edit_config "/etc/wptt/vhost/.${NAME}.conf" "subfolder_su_dung=1"
 
-if [[ $vhost_chuyen_htaccess ]]; then
+if [[ -n "${vhost_chuyen_htaccess:-}" ]]; then
   wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "vhost_chuyen_htaccess" "delete"
   . /etc/wptt/wptt-vhost-chuyen-ve-htaccess "$NAME" >/dev/null 2>&1
 fi
 
-mkdir -p /etc/wptt/"$NAME"-wptt
-echo "thumuc=$ten_subfolder
+(
+  umask 077
+  mkdir -p -- "/etc/wptt/${NAME}-wptt"
+  chmod 700 -- "/etc/wptt/${NAME}-wptt"
+  sub_conf_file="/etc/wptt/${NAME}-wptt/.${NAME}__${ten_subfolder}.conf"
+  cat <<EOF >"$sub_conf_file"
+thumuc=$ten_subfolder
 DB_Name_web=$database
 DB_User_web=$DB_User_web
 DB_Password_web=$DB_Password_web
 Duong_Dan_thu_muc_web=/usr/local/lsws/$NAME/html/$ten_subfolder
-User_name_vhost=$User_name_vhost" >/etc/wptt/"$NAME"-wptt/."${NAME}"__"${ten_subfolder}".conf
+User_name_vhost=$User_name_vhost
+EOF
+  chown root:root -- "$sub_conf_file"
+  chmod 600 -- "$sub_conf_file"
+)
 
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+  wptt_smart_reload_lsws >/dev/null 2>&1 || true
+else
+  /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+fi
 
 _rundone "Khởi tạo subfolder website $NAME/$ten_subfolder"
 

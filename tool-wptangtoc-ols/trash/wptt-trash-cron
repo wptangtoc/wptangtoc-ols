@@ -30,8 +30,20 @@ THRESHOLD_SECONDS=$((TRASH_DAYS * 86400)) # Quy đổi số ngày ra giây
 password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password"
 
-TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf 2>/dev/null || mktemp /tmp/wptt_db_XXXXXX.cnf)
-chmod 600 "$TEMP_CNF_ROOT"
+TEMP_CNF_ROOT=""
+_wptt_trash_cron_cleanup() {
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    /bin/rm -f -- "${TEMP_CNF_ROOT:?}" 2>/dev/null || true
+  fi
+}
+trap _wptt_trash_cron_cleanup EXIT
+trap '_wptt_trash_cron_cleanup; exit 130' INT
+trap '_wptt_trash_cron_cleanup; exit 143' TERM HUP
+
+/bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
+/bin/chmod 700 /etc/wptt/tmp 2>/dev/null || true
+TEMP_CNF_ROOT="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)"
+chmod 600 -- "$TEMP_CNF_ROOT"
 cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
 user="${database_admin_username}"
@@ -81,19 +93,27 @@ for dir in "$TRASH_PATH"/*; do
 
     # Nếu tuổi thọ trong thùng rác vượt quá ngưỡng cho phép
     if ((diff >= THRESHOLD_SECONDS)); then
+      can_delete=1
 
-      # Xóa Database rác trước (Ép xung I/O nhàn rỗi)
-      if [[ -f "$dir/.trash_db_name" ]]; then
-        TRASH_DB=$(cat "$dir/.trash_db_name")
+      # Xóa Database rác trước nếu tồn tại (Ép xung I/O nhàn rỗi)
+      if [[ -f "$dir/.trash_db_name" && ! -L "$dir/.trash_db_name" ]]; then
+        TRASH_DB="$(tr -d '[:space:]' <"$dir/.trash_db_name" 2>/dev/null || true)"
         if [[ -n "$TRASH_DB" && "$TRASH_DB" =~ ^[a-zA-Z0-9_]+$ ]]; then
-          if $CMD_NICE mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "DROP DATABASE IF EXISTS \`$TRASH_DB\`;" 2>/dev/null; then #như thế này nếu xóa được database mới xóa thư mục
-            # Xóa mã nguồn vật lý (Tác vụ tốn I/O nhất -> Bọc kỹ bằng ionice)
-            $CMD_NICE rm -rf "${dir:?}"
-            wptt_logs "INFO" "Cronjob: Đã tự động tiêu hủy rác website $domain (Quá $TRASH_DAYS ngày)"
-          else
-            wptt_logs "ERROR" "Cronjob: tự động tiêu hủy rác website $domain (Quá $TRASH_DAYS ngày)"
+          if ! $CMD_NICE mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "DROP DATABASE IF EXISTS \`$TRASH_DB\`;" 2>/dev/null; then
+            can_delete=0
+            wptt_logs "ERROR" "Cronjob: Không thể xóa DB rác $TRASH_DB của website $domain (Quá $TRASH_DAYS ngày)"
           fi
         fi
+      fi
+
+      # Xóa mã nguồn vật lý (bao gồm cả site tĩnh không có DB, bảo vệ bằng allowlist)
+      if ((can_delete == 1)); then
+        case "$dir" in
+          "${TRASH_PATH}/"?*)
+            $CMD_NICE rm -rf -- "${dir:?}"
+            wptt_logs "INFO" "Cronjob: Đã tự động tiêu hủy rác website $domain (Quá $TRASH_DAYS ngày)"
+            ;;
+        esac
       fi
     fi
   fi

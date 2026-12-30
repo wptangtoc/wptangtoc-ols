@@ -53,56 +53,108 @@ function thiet_lap_ket_noi_db() {
   local SAFE_DB_USER=$(escape_sed "$db_user")
   local SAFE_DB_PASS=$(escape_sed "$db_pass")
 
+  # Chặn symlink trên thư mục gốc mã nguồn
+  if [[ -L "$target_dir" ]]; then
+    wptt_logs "WARN" "wptt-ket-noi: Từ chối thao tác vì thư mục $target_dir là symlink không an toàn"
+    return 1
+  fi
+
+  local runuser_bin=""
+  runuser_bin="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+
   # 1. NHẬN DIỆN WORDPRESS
   if [[ -f "$target_dir/wp-config.php" ]]; then
     local conf_file="$target_dir/wp-config.php"
-    [[ -n "$lock_down" ]] && chattr -i "$conf_file"
+    if [[ -L "$conf_file" ]]; then
+      wptt_logs "WARN" "wptt-ket-noi: Từ chối cập nhật vì $conf_file là symlink không an toàn"
+      return 1
+    fi
+    if [[ -n "${lock_down:-}" ]]; then
+      chattr -i "$conf_file" 2>/dev/null || true
+      chmod 600 -- "$conf_file" 2>/dev/null || true
+    fi
 
-		if ! . /etc/wptt/php/php-cli-domain-config "$domain_name"; then
-			wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $domain_name (thư viện php-cli-domain-config thất bại)."
-			_runloi "Không xác định được phiên bản PHP"
-			wptt_quay_ve_menu "${1:-}" 1 "enter"
-		fi
+    if ! . /etc/wptt/php/php-cli-domain-config "$domain_name"; then
+      wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $domain_name (thư viện php-cli-domain-config thất bại)."
+      if [[ -n "${lock_down:-}" ]]; then
+        chmod 400 -- "$conf_file" 2>/dev/null || true
+        chattr +i "$conf_file" 2>/dev/null || true
+      fi
+      _runloi "Không xác định được phiên bản PHP"
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
+    fi
 
-    local WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp )
+    local WP_EXEC=("$runuser_bin" -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php -d disable_functions="" /usr/local/bin/wp)
 
-		if ! (
-			"${WP_EXEC[@]}" config set DB_HOST 'localhost' --type=constant --path="$target_dir" --quiet &&
-				"${WP_EXEC[@]}" config set DB_NAME "$db_name" --type=constant --path="$target_dir" --quiet &&
-				"${WP_EXEC[@]}" config set DB_USER "$db_user" --type=constant --path="$target_dir" --quiet &&
-				{ printf "%s" "$db_pass" | "${WP_EXEC[@]}" config set DB_PASSWORD --prompt --type=constant --path="$target_dir" --quiet; }
-				); then
-				sed -i -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_HOST['\"].*/define( 'DB_HOST', 'localhost' );/" "$conf_file"
-				sed -i -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_NAME['\"].*/define( 'DB_NAME', '$SAFE_DB_NAME' );/" "$conf_file"
-				sed -i -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_USER['\"].*/define( 'DB_USER', '$SAFE_DB_USER' );/" "$conf_file"
-				sed -i -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_PASSWORD['\"].*/define( 'DB_PASSWORD', '$SAFE_DB_PASS' );/" "$conf_file"
-		fi
+    if ! (
+      "${WP_EXEC[@]}" config set DB_HOST 'localhost' --type=constant --path="$target_dir" --quiet &&
+        "${WP_EXEC[@]}" config set DB_NAME "$db_name" --type=constant --path="$target_dir" --quiet &&
+        "${WP_EXEC[@]}" config set DB_USER "$db_user" --type=constant --path="$target_dir" --quiet &&
+        { printf "%s" "$db_pass" | "${WP_EXEC[@]}" config set DB_PASSWORD --prompt --type=constant --path="$target_dir" --quiet; }
+    ); then
+      local tmp_cfg=""
+      tmp_cfg="$(wptt_atomic_begin "$conf_file" 2>/dev/null || true)"
+      if [[ -n "$tmp_cfg" && -f "$tmp_cfg" ]]; then
+        sed -i -E \
+          -e "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_HOST['\"].*/define( 'DB_HOST', 'localhost' );/" \
+          -e "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_NAME['\"].*/define( 'DB_NAME', '$SAFE_DB_NAME' );/" \
+          -e "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_USER['\"].*/define( 'DB_USER', '$SAFE_DB_USER' );/" \
+          -e "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]DB_PASSWORD['\"].*/define( 'DB_PASSWORD', '$SAFE_DB_PASS' );/" \
+          "$tmp_cfg"
+        wptt_atomic_commit "$tmp_cfg" "$conf_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_cfg" 2>/dev/null || true
+      fi
+    fi
     "${WP_EXEC[@]}" rewrite flush --path="$target_dir" >/dev/null 2>&1
-    [[ -n "$lock_down" ]] && chattr +i "$conf_file"
+    if [[ -n "${lock_down:-}" ]]; then
+      chmod 400 -- "$conf_file" 2>/dev/null || true
+      chattr +i "$conf_file" 2>/dev/null || true
+    fi
 
   # 2. NHẬN DIỆN LARAVEL
   elif [[ -f "$target_dir/artisan" && -f "$target_dir/.env" ]]; then
     local conf_file="$target_dir/.env"
-    [[ -n "$lock_down" ]] && chattr -i "$conf_file"
+    if [[ -L "$conf_file" ]]; then
+      wptt_logs "WARN" "wptt-ket-noi: Từ chối cập nhật vì $conf_file là symlink không an toàn"
+      return 1
+    fi
+    [[ -n "${lock_down:-}" ]] && chattr -i "$conf_file" 2>/dev/null || true
 
-    sed -i -E "s/^DB_HOST=.*/DB_HOST=localhost/" "$conf_file"
-    sed -i -E "s/^DB_DATABASE=.*/DB_DATABASE=$SAFE_DB_NAME/" "$conf_file"
-    sed -i -E "s/^DB_USERNAME=.*/DB_USERNAME=$SAFE_DB_USER/" "$conf_file"
-    sed -i -E "s/^DB_PASSWORD=.*/DB_PASSWORD=$SAFE_DB_PASS/" "$conf_file"
+    local tmp_cfg=""
+    tmp_cfg="$(wptt_atomic_begin "$conf_file" 2>/dev/null || true)"
+    if [[ -n "$tmp_cfg" && -f "$tmp_cfg" ]]; then
+      sed -i -E \
+        -e "s/^DB_HOST=.*/DB_HOST=localhost/" \
+        -e "s/^DB_DATABASE=.*/DB_DATABASE=$SAFE_DB_NAME/" \
+        -e "s/^DB_USERNAME=.*/DB_USERNAME=$SAFE_DB_USER/" \
+        -e "s/^DB_PASSWORD=.*/DB_PASSWORD=$SAFE_DB_PASS/" \
+        "$tmp_cfg"
+      wptt_atomic_commit "$tmp_cfg" "$conf_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_cfg" 2>/dev/null || true
+    fi
 
-    [[ -n "$lock_down" ]] && chattr +i "$conf_file"
+    [[ -n "${lock_down:-}" ]] && chattr +i "$conf_file" 2>/dev/null || true
 
   # 3. NHẬN DIỆN JOOMLA
   elif [[ -f "$target_dir/configuration.php" ]]; then
     local conf_file="$target_dir/configuration.php"
-    [[ -n "$lock_down" ]] && chattr -i "$conf_file"
+    if [[ -L "$conf_file" ]]; then
+      wptt_logs "WARN" "wptt-ket-noi: Từ chối cập nhật vì $conf_file là symlink không an toàn"
+      return 1
+    fi
+    [[ -n "${lock_down:-}" ]] && chattr -i "$conf_file" 2>/dev/null || true
 
-    sed -i -E "s/^[[:space:]]*public[[:space:]]+\\\$host[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$host = 'localhost';/" "$conf_file"
-    sed -i -E "s/^[[:space:]]*public[[:space:]]+\\\$db[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$db = '$SAFE_DB_NAME';/" "$conf_file"
-    sed -i -E "s/^[[:space:]]*public[[:space:]]+\\\$user[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$user = '$SAFE_DB_USER';/" "$conf_file"
-    sed -i -E "s/^[[:space:]]*public[[:space:]]+\\\$password[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$password = '$SAFE_DB_PASS';/" "$conf_file"
+    local tmp_cfg=""
+    tmp_cfg="$(wptt_atomic_begin "$conf_file" 2>/dev/null || true)"
+    if [[ -n "$tmp_cfg" && -f "$tmp_cfg" ]]; then
+      sed -i -E \
+        -e "s/^[[:space:]]*public[[:space:]]+\\\$host[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$host = 'localhost';/" \
+        -e "s/^[[:space:]]*public[[:space:]]+\\\$db[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$db = '$SAFE_DB_NAME';/" \
+        -e "s/^[[:space:]]*public[[:space:]]+\\\$user[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$user = '$SAFE_DB_USER';/" \
+        -e "s/^[[:space:]]*public[[:space:]]+\\\$password[[:space:]]*=[[:space:]]*['\"].*['\"];/public \$password = '$SAFE_DB_PASS';/" \
+        "$tmp_cfg"
+      wptt_atomic_commit "$tmp_cfg" "$conf_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_cfg" 2>/dev/null || true
+    fi
 
-    [[ -n "$lock_down" ]] && chattr +i "$conf_file"
+    [[ -n "${lock_down:-}" ]] && chattr +i "$conf_file" 2>/dev/null || true
 
   else
     echo -e "\033[1;33m  -> Không tìm thấy mã nguồn tương thích (WP/Laravel/Joomla) tại: $target_dir\033[0m"

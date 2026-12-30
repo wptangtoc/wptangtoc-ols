@@ -512,27 +512,32 @@ extprocessor ${domain}proxy {
     fi
 
     HTACCESS_FILE="/usr/local/lsws/$domain/html/.htaccess"
-    if [[ -d "/usr/local/lsws/$domain/html" ]]; then
+    if [[ -d "/usr/local/lsws/$domain/html" && ! -L "/usr/local/lsws/$domain/html" ]]; then
       if [[ -L "$HTACCESS_FILE" ]]; then rm -f -- "$HTACCESS_FILE"; fi
 
-      touch "$HTACCESS_FILE"
-      sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$HTACCESS_FILE"
+      if [[ ! -f "$HTACCESS_FILE" ]]; then
+        touch -- "$HTACCESS_FILE"
+        owner_group=$(stat -c '%U:%G' "/usr/local/lsws/$domain/html" 2>/dev/null)
+        [[ -n "$owner_group" ]] && chown -h "$owner_group" -- "$HTACCESS_FILE" 2>/dev/null || true
+        chmod 644 -- "$HTACCESS_FILE" 2>/dev/null || true
+      fi
 
-      TMP_PROXY=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_proxy_XXXXXX)
-      cat <<EOF >"$TMP_PROXY"
+      TMP_PROXY="$(wptt_atomic_begin "$HTACCESS_FILE" 2>/dev/null || true)"
+      if [[ -n "$TMP_PROXY" && -f "$TMP_PROXY" ]]; then
+        sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$TMP_PROXY"
+        tmp_px_body="${TMP_PROXY}.body"
+        /bin/cp -f -- "$TMP_PROXY" "$tmp_px_body"
+        cat <<EOF >"$TMP_PROXY"
 #begin-proxy-wptangtoc
 RewriteCond %{REQUEST_URI} !.*well-known.*\$ [NC]
 RewriteRule ^(.*)\$ https://${domain}proxy/\$1 [P,L,E=PROXY-HOST:${domain}]
 #end-proxy-wptangtoc
 EOF
-
-      cat "$HTACCESS_FILE" >>"$TMP_PROXY"
-      cat "$TMP_PROXY" >"$HTACCESS_FILE"
-      rm -f -- "$TMP_PROXY"
-      TMP_PROXY=""
-
-      owner_group=$(stat -c '%U:%G' "/usr/local/lsws/$domain/html" 2>/dev/null)
-      chown "$owner_group" "$HTACCESS_FILE" 2>/dev/null
+        cat -- "$tmp_px_body" >>"$TMP_PROXY"
+        /bin/rm -f -- "$tmp_px_body"
+        wptt_atomic_commit "$TMP_PROXY" "$HTACCESS_FILE" >/dev/null 2>&1 || /bin/rm -f -- "$TMP_PROXY" 2>/dev/null || true
+        TMP_PROXY=""
+      fi
     fi
     ((proxy_success_count++))
   done

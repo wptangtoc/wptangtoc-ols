@@ -79,32 +79,69 @@ if [[ "$dongy" = "y" ]]; then
     wptt_quay_ve_menu "${1:-}" 1
   fi
 
-  if wptt_kha_dung_de_xoa_xac_thuc "$NAME"; then
-	  rm -rf -- /usr/local/lsws/"${NAME:?}"/html/*
+  unset id_dang_nhap_quan_ly_file_cap_2 password_dang_nhap_quan_ly_file_cap_2 id_quan_ly_files password_quan_ly_file lock_down
+  wptt_load_vhost_conf "$NAME" 2>/dev/null || true
+
+  html_dir="/usr/local/lsws/${NAME:?}/html"
+  if [[ -L "$html_dir" ]]; then
+    _runloi "Xóa mã nguồn website $NAME"
+    wptt_logs "WARN" "Từ chối xóa mã nguồn $NAME vì $html_dir là symlink không an toàn"
+    echoDo "Lỗi bảo mật: Thư mục html của $NAME là symlink không hợp lệ!"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+
+  if [[ -d "$html_dir" ]] && wptt_kha_dung_de_xoa_xac_thuc "$NAME"; then
+    # Mở khóa Lockdown (chattr -i) trước khi xóa để không sót file được bảo vệ
+    if [[ -f /etc/wptt/bao-mat/wptt-chattr-file-lock ]]; then
+      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off >/dev/null 2>&1 || true
+    fi
+    if command -v chattr >/dev/null 2>&1; then
+      find "$html_dir" -maxdepth 2 -type f -exec chattr -i -- {} + 2>/dev/null || true
+    fi
+    # Xóa sạch toàn bộ nội dung bên trong html/ bao gồm cả dotfiles (.env, .htaccess, ...)
+    find "$html_dir" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf -- {} +
+    if [[ -n "${lock_down:-}" ]]; then
+      wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "lock_down" "delete" 2>/dev/null || true
+    fi
   fi
 
   vhost_conf="/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
-  if [[ "$Website_chinh" == "$NAME" && -f "$vhost_conf" && -n $id_dang_nhap_phpmyadmin ]] && grep -qiE "realm.*phpmyadmin|context /phpmyadmin" "$vhost_conf"; then #xoá phpmyadmin
-    rm -f "/usr/local/lsws/${Website_chinh:?}/passwd/.phpmyadmin"
+  need_reload_ols=0
+
+  if [[ "${Website_chinh:-}" == "$NAME" && -f "$vhost_conf" ]] && { [[ -n "${id_dang_nhap_phpmyadmin:-}" ]] || grep -qiE "realm.*phpmyadmin|context /phpmyadmin" "$vhost_conf"; }; then #xoá phpmyadmin
+    rm -f -- "/usr/local/lsws/${Website_chinh:?}/passwd/.phpmyadmin"
     wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "id_dang_nhap_phpmyadmin" "delete"
     wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "password_dang_nhap_phpmyadmin" "delete"
-    sed -i -e "/^realm ${Website_chinh}phpmyadmin/,/^}/d" "$vhost_conf" 2>/dev/null
-    sed -i -e "/^context \/phpmyadmin\//,/^}/d" "$vhost_conf" 2>/dev/null
-
-    #Tương thích ngược này xưa ngày xưa đặt tên là phpphpmyadmin để nó clean
-    sed -i -e '/^realm '"${Website_chinh}"phpphpmyadmin'/,/^}$/d' "$vhost_conf" 2>/dev/null
+    tmp_vc="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+    if [[ -n "$tmp_vc" && -f "$tmp_vc" ]]; then
+      sed -i -e "/^realm ${Website_chinh}phpmyadmin/,/^}/d" "$tmp_vc" 2>/dev/null
+      sed -i -e "/^context \/phpmyadmin\//,/^}/d" "$tmp_vc" 2>/dev/null
+      #Tương thích ngược này xưa ngày xưa đặt tên là phpphpmyadmin để nó clean
+      sed -i -e '/^realm '"${Website_chinh}"'phpphpmyadmin/,/^}$/d' "$tmp_vc" 2>/dev/null
+      wptt_atomic_commit "$tmp_vc" "$vhost_conf" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_vc" 2>/dev/null || true
+    fi
+    need_reload_ols=1
   fi
 
-  if [[ -f "$vhost_conf" && -n $id_dang_nhap_quan_ly_file_cap_2 ]] && grep -qiE "realm.*files|context /quan-ly-files" "$vhost_conf"; then #filemanager, xoá nếu nó có tồn tại
-    sed -i -e '/^realm '"${NAME}"files'/,/^}$/d' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-    sed -i -e '/^context \/quan-ly-files\//,/^}$/d' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
+  if [[ -f "$vhost_conf" ]] && { [[ -n "${id_dang_nhap_quan_ly_file_cap_2:-}" ]] || grep -qiE "realm.*files|context /quan-ly-files" "$vhost_conf"; }; then #filemanager, xoá nếu nó có tồn tại
+    tmp_vc="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+    if [[ -n "$tmp_vc" && -f "$tmp_vc" ]]; then
+      sed -i -e '/^realm '"${NAME}"'files/,/^}$/d' "$tmp_vc" 2>/dev/null
+      sed -i -e '/^context \/quan-ly-files\//,/^}$/d' "$tmp_vc" 2>/dev/null
+      wptt_atomic_commit "$tmp_vc" "$vhost_conf" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_vc" 2>/dev/null || true
+    fi
     wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "password_dang_nhap_quan_ly_file_cap_2" "delete"
     wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "id_dang_nhap_quan_ly_file_cap_2" "delete"
     wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "id_quan_ly_files" "delete"
     wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "password_quan_ly_file" "delete"
-    rm -f /usr/local/lsws/"${NAME:?}"/passwd/.files
-    rm -f /usr/local/lsws/"${NAME:?}"/passwd/.password-giatuan.json
-    rm -f /usr/local/lsws/"${NAME:?}"/passwd/.user-giatuan.json
+    rm -f -- "/usr/local/lsws/${NAME:?}/passwd/.files"
+    rm -f -- "/usr/local/lsws/${NAME:?}/passwd/.password-giatuan.json"
+    rm -f -- "/usr/local/lsws/${NAME:?}/passwd/.user-giatuan.json"
+    need_reload_ols=1
+  fi
+
+  if ((need_reload_ols == 1)) && declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
   fi
 
   _rundone "Xóa mã nguồn website $NAME"

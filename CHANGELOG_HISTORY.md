@@ -341,17 +341,3 @@
 
 ---
 *Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
-
-
----
-
-## 🚀 Phiên bản 8.5.1
-
-## WPTangToc OLS 8.5.1
-
-### 🛠️ Tối ưu hệ thống
-- **Tối ưu hóa hiệu năng xử lý PHP hơn 20%**: Nâng cao tốc độ thực thi mã nguồn PHP, giúp website phản hồi nhanh hơn, rút ngắn thời gian tải trang và tăng khả năng chịu tải tài nguyên cho máy chủ.
-
-
----
-*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
