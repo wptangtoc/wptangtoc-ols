@@ -211,7 +211,13 @@ fi
 function process_firewall_bot_ai() {
   local target_domain=$1
   local action=$2 # "bat" hoac "tat"
-  local path_ht="/usr/local/lsws/$target_domain/html/.htaccess"
+  local doc_root="/usr/local/lsws/$target_domain/html"
+  local path_ht="$doc_root/.htaccess"
+
+  if [[ -L "$doc_root" || -L "$path_ht" ]]; then
+    wptt_logs "WARN" "Từ chối thao tác Chặn BOT AI cho $target_domain vì phát hiện symlink không an toàn tại $path_ht"
+    return 1
+  fi
 
   if [[ ! -f "$path_ht" ]]; then
     return
@@ -225,16 +231,29 @@ function process_firewall_bot_ai() {
     UI_STRING="Kích hoạt Tường lửa Chặn BOT AI cho $target_domain"
     _runing "$UI_STRING"
 
-    # 1. Dọn dẹp bản cũ (nếu có lỗi sót lại)
-    sed -i '/^#begin-tuong-lua-block-bot-ai/,/^#end-tuong-lua-block-bot-ai$/d' "$path_ht"
+    local tmp_ht="" tmp_body=""
+    tmp_ht="$(wptt_atomic_begin "$path_ht" 2>/dev/null || true)"
+    if [[ -z "$tmp_ht" || ! -f "$tmp_ht" ]]; then
+      _runloi "$UI_STRING"
+      return 1
+    fi
 
-    # 2. Tiêm Quy tắc lên đỉnh file
-    TMP_FILE=$(mktemp)
-    cat "$path_firewall_rules" >"$TMP_FILE"
-    echo "" >>"$TMP_FILE"
-    cat "$path_ht" >>"$TMP_FILE"
-    cat "$TMP_FILE" >"$path_ht"
-    rm -f "${TMP_FILE:?}"
+    # 1. Dọn dẹp bản cũ (nếu có lỗi sót lại)
+    sed -i '/^#begin-tuong-lua-block-bot-ai/,/^#end-tuong-lua-block-bot-ai$/d' "$tmp_ht"
+
+    # 2. Tiêm Quy tắc lên đỉnh file nguyên tử
+    tmp_body="${tmp_ht}.body"
+    /bin/cp -f -- "$tmp_ht" "$tmp_body"
+    cat "$path_firewall_rules" >"$tmp_ht"
+    echo "" >>"$tmp_ht"
+    cat -- "$tmp_body" >>"$tmp_ht"
+    /bin/rm -f -- "$tmp_body"
+
+    if ! wptt_atomic_commit "$tmp_ht" "$path_ht" >/dev/null 2>&1; then
+      /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+      _runloi "$UI_STRING"
+      return 1
+    fi
 
     # 3. Update htaccess cache Vhost
     vhost_chuyen_htaccess=""
@@ -252,8 +271,13 @@ function process_firewall_bot_ai() {
     UI_STRING="Tắt (Hủy) Tường lửa Chặn BOT AI cho $target_domain"
     _runing "$UI_STRING"
 
-    # Dọn dẹp sạch sẽ block cấu hình
-    sed -i -e '/^#begin-tuong-lua-block-bot-ai/,/^#end-tuong-lua-block-bot-ai$/d' "$path_ht"
+    # Dọn dẹp sạch sẽ block cấu hình nguyên tử
+    local tmp_ht=""
+    tmp_ht="$(wptt_atomic_begin "$path_ht" 2>/dev/null || true)"
+    if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
+      sed -i -e '/^#begin-tuong-lua-block-bot-ai/,/^#end-tuong-lua-block-bot-ai$/d' "$tmp_ht"
+      wptt_atomic_commit "$tmp_ht" "$path_ht" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+    fi
 
     # Update htaccess cache Vhost
     vhost_chuyen_htaccess=""

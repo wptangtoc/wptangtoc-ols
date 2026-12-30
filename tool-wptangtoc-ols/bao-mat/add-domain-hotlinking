@@ -140,6 +140,11 @@ lua_chon_NAME
 }
 
 path_htaccess="/usr/local/lsws/$NAME/html/.htaccess"
+if [[ -L "/usr/local/lsws/$NAME/html" || -L "$path_htaccess" || ! -f "$path_htaccess" ]]; then
+  wptt_logs "WARN" "Từ chối thêm Domain Bypass Hotlinking cho $NAME vì .htaccess không tồn tại hoặc là symlink"
+  echo -e "\n${C_RED}❌ Lỗi bảo mật: File .htaccess không hợp lệ hoặc là symlink!${C_RESET}" >&2
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 
 # ==============================================================================
 # NỘI SOI FILE .HTACCESS VÀ RENDER BẢNG DANH SÁCH BYPASS HIỆN TẠI
@@ -185,18 +190,17 @@ NAME2="${NAME2#https://}"      # 4. Gọt bỏ https://
 NAME2="${NAME2#www.}"          # 5. Gọt bỏ www.
 NAME2="${NAME2%%/*}"           # 6. Cắt bỏ mọi thứ từ dấu / trở về sau
 
-# Regex kiểm tra định dạng domain
-if [[ "$NAME2" == "${NAME2/./}" ]]; then
+# Regex kiểm tra định dạng domain chuẩn RFC (chặn tuyệt đối \n, \, /, &, khoảng trắng và directive injection)
+if [[ ! "$NAME2" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
   echo -e "\n${C_RED}❌ Lỗi: Domain nhập không đúng định dạng! (Ví dụ chuẩn: wptangtoc.com)${C_RESET}"
-  sleep 3
-  exec /etc/wptt/wptt-bao-mat-main 1
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 # KIỂM TRA TRÙNG LẶP (DUPLICATE CHECK)
-if grep -iqE "^[[:space:]]*RewriteCond.*$NAME2" "$path_htaccess" 2>/dev/null; then
+escaped_name2="${NAME2//./\\.}"
+if grep -iqF "$NAME2" "$path_htaccess" 2>/dev/null || grep -iqF "$escaped_name2" "$path_htaccess" 2>/dev/null; then
   echo -e "\n${C_YELLOW}⚠️ Domain $NAME2 đã tồn tại trong danh sách Bypass rồi!${C_RESET}"
-  sleep 3
-  exec /etc/wptt/wptt-bao-mat-main 1
+  wptt_quay_ve_menu "${1:-}" 0 "enter"
 fi
 
 # ==============================================================================
@@ -208,8 +212,21 @@ if wptt_xac_nhan "Bạn có chắc chắn muốn cho phép domain này sử dụ
   UI_STRING="Thêm Domain Bypass $NAME2 cho website $NAME"
   _runing "$UI_STRING"
 
-  # Sát chiêu SED: Chèn điều kiện Bypass vào NGAY PHÍA TRÊN dòng RewriteRule chặn đuôi file
-  sed -i "/RewriteRule \\\.(jpg|jpeg/i RewriteCond %{HTTP_REFERER} \!^http(s)?:\/\/(www\.)?$NAME2 [NC]" "$path_htaccess"
+  # Chèn điều kiện Bypass nguyên tử vào NGAY PHÍA TRÊN dòng RewriteRule chặn đuôi file (miễn nhiễm sed injection)
+  tmp_ht="$(wptt_atomic_begin "$path_htaccess" 2>/dev/null || true)"
+  if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
+    cond_line="RewriteCond %{HTTP_REFERER} !^https?://(www\.)?${escaped_name2}(:[0-9]+)?(/|$) [NC]"
+    tmp_ht_out="${tmp_ht}.out"
+    COND_LINE="$cond_line" awk '
+      !inserted && index($0, "RewriteRule \\.(jpg|jpeg") > 0 {
+        print ENVIRON["COND_LINE"]
+        inserted = 1
+      }
+      { print }
+    ' "$tmp_ht" >"$tmp_ht_out"
+    /bin/mv -f -- "$tmp_ht_out" "$tmp_ht"
+    wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+  fi
 
   wptt_smart_reload_lsws >/dev/null 2>&1
   wptt_logs "INFO" "Thêm domain $NAME2 vượt qua Hotlinking cho $NAME"

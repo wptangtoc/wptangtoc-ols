@@ -94,49 +94,159 @@ _wptt_enable_avif_domain() {
   local candidate_conf="$tmp_dir/${dom}.conf"
   local atomic_stage="$vhost_dir/.${dom}.conf.wptt_avif_${BASHPID:-$$}"
 
-  # Dùng AWK để xử lý Lũy đẳng (Idempotent):
-  # 1. Xóa sạch khối WPTT_AVIF_DELIVERY cũ (nếu có) VÀ dọn luôn khối context /wp-content/uploads/
-  #    bị lỗi cú pháp do phiên bản cũ tạo ra (có chứa chuỗi <IfModule mod_rewrite.c> và image/avif).
-  # 2. Sinh khối context /wp-content/uploads/ chuẩn Native OpenLiteSpeed ở cuối file.
+  # Dùng AWK để xử lý Lũy đẳng (Idempotent) và CHỐNG TRÙNG context /wp-content/uploads/:
+  # 1. Xóa sạch khối WPTT_AVIF_DELIVERY độc lập cũ (nếu có) và khối AVIF legacy cũ.
+  # 2. Nếu vhost đã có sẵn 1 khối context /wp-content/uploads/ của tính năng khác (VD chặn PHP),
+  #    HỢP NHẤT (merge) Vary: Accept + AVIF rewrite rules vào đúng khối đó (bảo toàn 100% rule cũ).
+  # 3. Chỉ sinh khối context /wp-content/uploads/ mới ở cuối file khi chưa có khối nào tồn tại.
   if ! awk -v dom="$dom" '
+    function avif_rules_block(    r) {
+      r = "# BEGIN WPTT_AVIF_RULES\n"
+      r = r "# 1. Hỗ trợ chuẩn nối đuôi: image.jpg.avif (LiteSpeed Cache, ShortPixel, Converter for Media...)\n"
+      r = r "RewriteCond %{HTTP_ACCEPT} image/avif\n"
+      r = r "RewriteCond %{REQUEST_FILENAME} (?i)\\.(jpe?g|png|webp)$\n"
+      r = r "RewriteCond %{REQUEST_FILENAME}.avif -f\n"
+      r = r "RewriteRule ^(.*)\\.(jpe?g|png|webp)$ /wp-content/uploads/$1.$2.avif [T=image/avif,E=EXISTING:1,L]\n"
+      r = r "\n"
+      r = r "# 2. Hỗ trợ chuẩn thay đuôi: image.avif (Imagify, CLI convert...)\n"
+      r = r "RewriteCond %{HTTP_ACCEPT} image/avif\n"
+      r = r "RewriteCond %{REQUEST_FILENAME} (?i)^(.*)\\.(jpe?g|png|webp)$\n"
+      r = r "RewriteCond %1.avif -f\n"
+      r = r "RewriteRule ^(.*)\\.(jpe?g|png|webp)$ /wp-content/uploads/$1.avif [T=image/avif,E=EXISTING:1,L]\n"
+      r = r "# END WPTT_AVIF_RULES\n"
+      return r
+    }
+
+    function merge_into_uploads_ctx(buf,    arr, cnt, i, ln, out, skip_r, has_vary, has_hdr, has_rw, has_rules, inserted_hdr, inserted_rw, in_rw, rw_depth, tmp, oc, cc) {
+      cnt = split(buf, arr, "\n")
+      if (cnt > 0 && arr[cnt] == "") cnt--
+
+      # Pass 1: Khảo sát xem khối cũ đã có extraHeaders / Vary: Accept / rewrite / rules chưa
+      skip_r = 0; has_vary = 0; has_hdr = 0; has_rw = 0; has_rules = 0
+      for (i = 1; i <= cnt; i++) {
+        ln = arr[i]
+        if (ln ~ /^[ \t]*# BEGIN WPTT_AVIF_RULES[ \t]*$/) { skip_r = 1; continue }
+        if (ln ~ /^[ \t]*# END WPTT_AVIF_RULES[ \t]*$/)   { skip_r = 0; continue }
+        if (skip_r) continue
+        if (ln ~ /^[ \t]*extraHeaders[ \t]+/) has_hdr = 1
+        if (ln ~ /^[ \t]*Vary:[ \t]*Accept[ \t]*$/) has_vary = 1
+        if (ln ~ /^[ \t]*rewrite[ \t]*\{[ \t]*$/) has_rw = 1
+        if (ln ~ /^[ \t]*END_rules[ \t]*$/) has_rules = 1
+      }
+
+      # Pass 2: Tái dựng khối hợp nhất (lũy đẳng, bảo toàn 100% rule gốc)
+      out = ""
+      skip_r = 0; inserted_hdr = 0; inserted_rw = 0; in_rw = 0; rw_depth = 0
+      for (i = 1; i <= cnt; i++) {
+        ln = arr[i]
+        if (ln ~ /^[ \t]*# BEGIN WPTT_AVIF_RULES[ \t]*$/) { skip_r = 1; continue }
+        if (ln ~ /^[ \t]*# END WPTT_AVIF_RULES[ \t]*$/)   { skip_r = 0; continue }
+        if (skip_r) continue
+
+        # Chèn Vary: Accept vào cuối khối extraHeaders đang có
+        if (has_hdr && !has_vary && !inserted_hdr && ln ~ /^[ \t]*END_extraHeaders[ \t]*$/) {
+          out = out "Vary: Accept\n"
+          inserted_hdr = 1
+        }
+
+        # Chèn AVIF rules vào cuối khối END_rules đang có (sau rule bảo mật hiện có)
+        if (has_rules && !inserted_rw && ln ~ /^[ \t]*END_rules[ \t]*$/) {
+          out = out avif_rules_block()
+          inserted_rw = 1
+        }
+
+        # Nếu có rewrite { ... } nhưng chưa có rules -> chèn trước dấu } đóng rewrite
+        if (has_rw && !has_rules && !inserted_rw) {
+          if (!in_rw && ln ~ /^[ \t]*rewrite[ \t]*\{[ \t]*$/) {
+            in_rw = 1; rw_depth = 1
+            out = out ln "\n"
+            continue
+          }
+          if (in_rw) {
+            tmp = ln; gsub(/[^{]/, "", tmp); oc = length(tmp)
+            tmp = ln; gsub(/[^}]/, "", tmp); cc = length(tmp)
+            rw_depth += (oc - cc)
+            if (rw_depth <= 0) {
+              out = out "    enable                1\n"
+              out = out "    inherit               1\n"
+              out = out "    rules                 " rules_open "\n"
+              out = out avif_rules_block()
+              out = out "    END_rules\n"
+              inserted_rw = 1
+              in_rw = 0
+            }
+          }
+        }
+
+        # Trước dấu } đóng cuối cùng của context /wp-content/uploads/
+        if (i == cnt && ln ~ /^[ \t]*\}[ \t]*$/) {
+          if (!has_hdr && !has_vary) {
+            out = out "  extraHeaders            " hrs_open "\n"
+            out = out "Vary: Accept\n"
+            out = out "  END_extraHeaders\n"
+          }
+          if (!has_rw && !inserted_rw) {
+            out = out "  rewrite  {\n"
+            out = out "    enable                1\n"
+            out = out "    inherit               1\n"
+            out = out "    rules                 " rules_open "\n"
+            out = out avif_rules_block()
+            out = out "    END_rules\n"
+            out = out "  }\n"
+            inserted_rw = 1
+          }
+        }
+
+        out = out ln "\n"
+      }
+      return out
+    }
+
     BEGIN {
       skip_marker = 0
-      in_legacy_ctx = 0
-      legacy_buf = ""
+      in_uploads_ctx = 0
+      uploads_buf = ""
+      merged_existing = 0
       hrs_open = "\074\074\074END_extraHeaders"
       rules_open = "\074\074\074END_rules"
     }
 
-    # Bỏ qua vùng cấu hình AVIF đã được quản lý bởi marker
+    # Bỏ qua vùng cấu hình AVIF độc lập cũ đã được quản lý bởi marker
     /^# BEGIN WPTT_AVIF_DELIVERY$/ { skip_marker = 1; next }
     /^# END WPTT_AVIF_DELIVERY$/   { skip_marker = 0; next }
     skip_marker { next }
 
-    # Phát hiện và tự động dọn dẹp khối context /wp-content/uploads/ cũ chưa có marker
-    !in_legacy_ctx && /^[ \t]*context[ \t]+\/wp-content\/uploads\/?[ \t]*\{[ \t]*$/ {
-      in_legacy_ctx = 1
-      legacy_depth = 1
-      legacy_buf = $0 "\n"
+    # Phát hiện mọi khối context /wp-content/uploads/ hiện có
+    !in_uploads_ctx && /^[ \t]*context[ \t]+\/wp-content\/uploads\/?[ \t]*\{[ \t]*$/ {
+      in_uploads_ctx = 1
+      ctx_depth = 1
+      uploads_buf = $0 "\n"
       next
     }
-    in_legacy_ctx {
-      legacy_buf = legacy_buf $0 "\n"
+    in_uploads_ctx {
+      uploads_buf = uploads_buf $0 "\n"
       line_tmp = $0
       gsub(/[^{]/, "", line_tmp); open_cnt = length(line_tmp)
       line_tmp = $0
       gsub(/[^}]/, "", line_tmp); close_cnt = length(line_tmp)
-      legacy_depth += (open_cnt - close_cnt)
+      ctx_depth += (open_cnt - close_cnt)
 
-      if (legacy_depth <= 0) {
-        in_legacy_ctx = 0
-        # Nếu khối context này là khối AVIF cũ (chứa image/avif), ta bỏ qua để thay bằng bản chuẩn mới
-        if (index(legacy_buf, "image/avif") > 0) {
-          legacy_buf = ""
+      if (ctx_depth <= 0) {
+        in_uploads_ctx = 0
+        # Nếu là khối AVIF legacy cũ chưa có marker (chứa image/avif nhưng không có WPTT_AVIF_RULES) -> bỏ qua để dựng mới sạch
+        if (index(uploads_buf, "image/avif") > 0 && index(uploads_buf, "WPTT_AVIF_RULES") == 0) {
+          uploads_buf = ""
           next
         }
-        # Nếu là context /wp-content/uploads/ của tính năng khác, giữ nguyên
-        printf "%s", legacy_buf
-        legacy_buf = ""
+        # Hợp nhất AVIF vào khối context /wp-content/uploads/ đầu tiên hiện có (chống trùng URI)
+        if (!merged_existing) {
+          merged_existing = 1
+          merged_txt = merge_into_uploads_ctx(uploads_buf)
+          m_cnt = split(merged_txt, m_arr, "\n")
+          if (m_cnt > 0 && m_arr[m_cnt] == "") m_cnt--
+          for (mi = 1; mi <= m_cnt; mi++) lines[++n] = m_arr[mi]
+        }
+        uploads_buf = ""
       }
       next
     }
@@ -147,34 +257,26 @@ _wptt_enable_avif_domain() {
       while (n > 0 && lines[n] ~ /^[ \t]*$/) n--
       for (i = 1; i <= n; i++) print lines[i]
 
-      print ""
-      print "# BEGIN WPTT_AVIF_DELIVERY"
-      print "context /wp-content/uploads/ {"
-      print "  location                /usr/local/lsws/" dom "/html/wp-content/uploads/"
-      print "  allowBrowse             1"
-      print "  addDefaultCharset       off"
-      print "  extraHeaders            " hrs_open
-      print "Vary: Accept"
-      print "  END_extraHeaders"
-      print "  rewrite  {"
-      print "    enable                1"
-      print "    inherit               1"
-      print "    rules                 " rules_open
-      print "# 1. Hỗ trợ chuẩn nối đuôi: image.jpg.avif (LiteSpeed Cache, ShortPixel, Converter for Media...)"
-      print "RewriteCond %{HTTP_ACCEPT} image/avif"
-      print "RewriteCond %{REQUEST_FILENAME} (?i)\\.(jpe?g|png|webp)$"
-      print "RewriteCond %{REQUEST_FILENAME}.avif -f"
-      print "RewriteRule ^(.*)\\.(jpe?g|png|webp)$ /wp-content/uploads/$1.$2.avif [T=image/avif,E=EXISTING:1,L]"
-      print ""
-      print "# 2. Hỗ trợ chuẩn thay đuôi: image.avif (Imagify, CLI convert...)"
-      print "RewriteCond %{HTTP_ACCEPT} image/avif"
-      print "RewriteCond %{REQUEST_FILENAME} (?i)^(.*)\\.(jpe?g|png|webp)$"
-      print "RewriteCond %1.avif -f"
-      print "RewriteRule ^(.*)\\.(jpe?g|png|webp)$ /wp-content/uploads/$1.avif [T=image/avif,E=EXISTING:1,L]"
-      print "    END_rules"
-      print "  }"
-      print "}"
-      print "# END WPTT_AVIF_DELIVERY"
+      if (!merged_existing) {
+        print ""
+        print "# BEGIN WPTT_AVIF_DELIVERY"
+        print "context /wp-content/uploads/ {"
+        print "  location                /usr/local/lsws/" dom "/html/wp-content/uploads/"
+        print "  allowBrowse             1"
+        print "  addDefaultCharset       off"
+        print "  extraHeaders            " hrs_open
+        print "Vary: Accept"
+        print "  END_extraHeaders"
+        print "  rewrite  {"
+        print "    enable                1"
+        print "    inherit               1"
+        print "    rules                 " rules_open
+        printf "%s", avif_rules_block()
+        print "    END_rules"
+        print "  }"
+        print "}"
+        print "# END WPTT_AVIF_DELIVERY"
+      }
     }
   ' "$vhost_conf" > "$candidate_conf" 2>/dev/null; then
     return 1
@@ -194,25 +296,36 @@ _wptt_enable_avif_domain() {
   fi
 
   # Backup bản cũ và thực hiện Atomic Swap (mv -fT) trên cùng filesystem
-  /bin/cp -fp -- "$vhost_conf" "${vhost_conf}.wptt_avif.bak" 2>/dev/null || true
+  local bak_vhost="${vhost_conf}.wptt_avif.bak"
+  /bin/cp -fp -- "$vhost_conf" "$bak_vhost" 2>/dev/null || true
   if ! /bin/cp -fp -- "$candidate_conf" "$atomic_stage" 2>/dev/null; then
-    /bin/rm -f -- "$atomic_stage" 2>/dev/null || true
+    /bin/rm -f -- "$atomic_stage" "$bak_vhost" 2>/dev/null || true
     return 1
   fi
 
   /bin/chown "lsadm:${ls_group}" "$atomic_stage" 2>/dev/null || true
   /bin/chmod 0750 "$atomic_stage" 2>/dev/null || true
-  if command -v restorecon >/dev/null 2>/dev/null; then
-    restorecon -F "$atomic_stage" >/dev/null 2>&1 || true
-  fi
 
   if ! /bin/mv -fT -- "$atomic_stage" "$vhost_conf" 2>/dev/null; then
-    /bin/rm -f -- "$atomic_stage" 2>/dev/null || true
+    /bin/rm -f -- "$atomic_stage" "$bak_vhost" 2>/dev/null || true
     return 1
   fi
 
   /bin/chown -hR "lsadm:${ls_group}" "$vhost_dir" 2>/dev/null || true
   /bin/chmod 0750 "$vhost_dir" "$vhost_conf" 2>/dev/null || true
+
+  # Kiểm định cú pháp OpenLiteSpeed thật; tự động rollback nguyên tử nếu lỗi
+  if [[ -x /usr/local/lsws/bin/openlitespeed ]]; then
+    if ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+      if [[ -f "$bak_vhost" ]]; then
+        /bin/mv -fT -- "$bak_vhost" "$vhost_conf" 2>/dev/null || true
+        /bin/chown "lsadm:${ls_group}" "$vhost_conf" 2>/dev/null || true
+        /bin/chmod 0750 "$vhost_conf" 2>/dev/null || true
+      fi
+      return 1
+    fi
+  fi
+  /bin/rm -f -- "$bak_vhost" 2>/dev/null || true
   return 0
 }
 

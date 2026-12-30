@@ -66,40 +66,51 @@ for filepath in /etc/wptt/vhost/.*.conf; do
   domain="${domain#.}"
 
   if [[ "$domain" == ?*.?* ]]; then
-    path_ht="/usr/local/lsws/$domain/html/.htaccess"
-    
+    doc_root="/usr/local/lsws/$domain/html"
+    path_ht="$doc_root/.htaccess"
+
+    if [[ -L "$doc_root" || -L "$path_ht" ]]; then
+      wptt_logs "WARN" "Bỏ qua cập nhật Firewall 8G cho $domain vì phát hiện symlink không an toàn tại $path_ht"
+      continue
+    fi
+
     # Chỉ xử lý nếu file .htaccess tồn tại VÀ đang có block 7G/8G cũ
     if [[ -f "$path_ht" ]] && grep -qE '#begin-tuong-lua-bao-mat-[78]g' "$path_ht" 2>/dev/null; then
       ((web_cap_nhat++))
       echo -e "${C_CYAN}[ $web_cap_nhat ]${C_RESET} Đang nạp rule mới cho website: ${C_BOLD_WHITE}$domain${C_RESET}"
 
+      tmp_ht="$(wptt_atomic_begin "$path_ht" 2>/dev/null || true)"
+      if [[ -z "$tmp_ht" || ! -f "$tmp_ht" ]]; then
+        continue
+      fi
+
       # 1. Dọn dẹp sạch sẽ block 7G/8G cũ
-      sed -i '/#begin-tuong-lua-bao-mat-[78]g/,/#end-tuong-lua-bao-mat-[78]g/d' "$path_ht"
+      sed -i '/#begin-tuong-lua-bao-mat-[78]g/,/#end-tuong-lua-bao-mat-[78]g/d' "$tmp_ht"
 
-      # 2. Bơm nguyên khối Tường lửa mới từ firewall.txt lên đỉnh file .htaccess
-      TMP_FILE=$(mktemp)
-      cat "$path_firewall_rules" >"$TMP_FILE"
-      echo "" >>"$TMP_FILE"
-      cat "$path_ht" >>"$TMP_FILE"
-      
-      # Ghi đè lại (dùng cat để giữ nguyên User/Group ownership hiện tại của file)
-      cat "$TMP_FILE" >"$path_ht"
-      rm -f "${TMP_FILE:?}"
+      # 2. Bơm nguyên khối Tường lửa mới từ firewall.txt lên đỉnh file .htaccess nguyên tử
+      tmp_body="${tmp_ht}.body"
+      /bin/cp -f -- "$tmp_ht" "$tmp_body"
+      cat "$path_firewall_rules" >"$tmp_ht"
+      echo "" >>"$tmp_ht"
+      cat -- "$tmp_body" >>"$tmp_ht"
+      /bin/rm -f -- "$tmp_body"
 
-      # 3. Đồng bộ lại cấu hình biến vhost để chắc chắn ghi nhận Tường lửa đã bật
-      wptt_atomic_edit_config "/etc/wptt/vhost/.$domain.conf" "tuong_lua_7g" "delete" 2>/dev/null
-      echo 'tuong_lua_7g=1' >>"/etc/wptt/vhost/.$domain.conf"
-
-      # 4. Vá lỗi Bypass phpMyAdmin nếu đây là Website chính
+      # 3. Vá lỗi Bypass phpMyAdmin nếu đây là Website chính
       if [[ "$Website_chinh" == "$domain" && -d "/usr/local/lsws/$domain/html/phpmyadmin" ]]; then
-        if ! grep -q 'phpmyadmin/index\\.php' "$path_ht" 2>/dev/null; then
-          sed -i '/RewriteCond %{QUERY_STRING} \^(%2d|-)/i \ \ \ \ RewriteCond %{REQUEST_URI} !^\/phpmyadmin\/index\\.php$ [NC]' "$path_ht"
+        if ! grep -q 'phpmyadmin/index\\.php' "$tmp_ht" 2>/dev/null; then
+          sed -i '/RewriteCond %{QUERY_STRING} \^(%2d|-)/i \ \ \ \ RewriteCond %{REQUEST_URI} !^\/phpmyadmin\/index\\.php$ [NC]' "$tmp_ht"
         fi
       fi
 
+      wptt_atomic_commit "$tmp_ht" "$path_ht" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+
+      # 4. Đồng bộ lại cấu hình biến vhost để chắc chắn ghi nhận Tường lửa đã bật
+      wptt_atomic_edit_config "/etc/wptt/vhost/.$domain.conf" "tuong_lua_7g" "delete" 2>/dev/null
+      wptt_atomic_edit_config "/etc/wptt/vhost/.$domain.conf" "tuong_lua_7g=1" 2>/dev/null
+
       # 5. Xử lý đồng bộ htaccess (Nếu đang dùng chế độ chuyển đổi)
       unset vhost_chuyen_htaccess
-      wptt_load_vhost_conf "/etc/wptt/vhost/.$domain.conf" 2>/dev/null
+      wptt_load_vhost_conf "$domain" 2>/dev/null
       if [[ -n "$vhost_chuyen_htaccess" ]]; then
         /etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost "$domain" >/dev/null 2>&1
       fi

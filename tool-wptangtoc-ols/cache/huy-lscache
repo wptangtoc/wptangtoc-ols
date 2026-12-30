@@ -63,8 +63,18 @@ _runing "Gỡ cài đặt và dọn dẹp LiteSpeed Cache cho $NAME"
 wptt_load_vhost_conf "$NAME" 2>/dev/null
 . /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null
 
-# Đóng gói lệnh WP-CLI chạy dưới quyền chủ sở hữu thư mục (Tương thích 100% suEXEC)
-WP_CLI=( /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi:-83}"/bin/php /usr/local/bin/wp )
+# Chặn symlink trên thư mục gốc và wp-config.php trước khi thao tác file
+wp_config_file="$path/wp-config.php"
+if [[ -L "$path" || -L "$wp_config_file" ]]; then
+  _runloi "Gỡ cài đặt và dọn dẹp LiteSpeed Cache cho $NAME"
+  wptt_logs "WARN" "Từ chối gỡ LiteSpeed Cache cho $NAME vì phát hiện symlink không an toàn tại $path hoặc $wp_config_file"
+  echo -e "\n${C_RED}❌ Lỗi bảo mật: Phát hiện symlink không hợp lệ tại wp-config.php!${C_RESET}" >&2
+  wptt_quay_ve_menu "${1:-}" 1
+fi
+
+# Đóng gói lệnh WP-CLI chạy dưới quyền chủ sở hữu thư mục (Tương thích 100% suEXEC & RHEL/Ubuntu)
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+WP_CLI=( "$RUNUSER_BIN" -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi:-83}"/bin/php -d disable_functions="" /usr/local/bin/wp )
 
 # 1. Tắt và xóa plugin LiteSpeed Cache một cách chính thống qua WP-CLI
 # Việc này tự động dọn dẹp các rule .htaccess do plugin sinh ra (an toàn hơn sed)
@@ -76,12 +86,20 @@ rm -f "${path:?}/wp-content/object-cache.php" 2>/dev/null
 rm -f "${path:?}/wp-content/advanced-cache.php" 2>/dev/null
 rm -rf "${path:?}/wp-content/cache/"* 2>/dev/null
 
-# 3. Quét sạch tàn dư trong wp-config.php (Các tham số do script import tiêm vào)
-sed -i "/WP_CACHE/d" "$path/wp-config.php"
-sed -i "/LITESPEED_NO_PAGEOPTM/d" "$path/wp-config.php"
-sed -i "/LITESPEED_NO_LAZY/d" "$path/wp-config.php"
-sed -i "/LITESPEED_NO_OPTM/d" "$path/wp-config.php"
-sed -i "/WP_CACHE_KEY_SALT/d" "$path/wp-config.php"
+# 3. Quét sạch tàn dư trong wp-config.php nguyên tử (giữ nguyên owner + mode 600, miễn nhiễm symlink)
+if [[ -f "$wp_config_file" && ! -L "$wp_config_file" ]]; then
+  tmp_wp_cfg="$(wptt_atomic_begin "$wp_config_file" 2>/dev/null || true)"
+  if [[ -n "$tmp_wp_cfg" && -f "$tmp_wp_cfg" ]]; then
+    sed -i \
+      -e "/WP_CACHE/d" \
+      -e "/LITESPEED_NO_PAGEOPTM/d" \
+      -e "/LITESPEED_NO_LAZY/d" \
+      -e "/LITESPEED_NO_OPTM/d" \
+      -e "/WP_CACHE_KEY_SALT/d" \
+      "$tmp_wp_cfg"
+    wptt_atomic_commit "$tmp_wp_cfg" "$wp_config_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_wp_cfg" 2>/dev/null || true
+  fi
+fi
 
 # 4. Flush Rewrite Rules (Reset lại .htaccess chuẩn của WordPress)
 "${WP_CLI[@]}" rewrite flush --path="$path" >/dev/null 2>&1
@@ -97,13 +115,15 @@ wptt_logs "INFO" "Hủy kích hoạt và xóa Litespeed Cache cho website $NAME"
 
 if wptt_kha_dung_de_xoa_xac_thuc "$NAME"; then
 	CACHE_DIR_LOCAL="/usr/local/lsws/$NAME/lscache"
-	if [[ -n "$NAME" && -d "$CACHE_DIR_LOCAL" ]];then
+	if [[ -n "$NAME" && -d "$CACHE_DIR_LOCAL" && ! -L "$CACHE_DIR_LOCAL" ]]; then
 		TRASH_DIR="${CACHE_DIR_LOCAL}_trash_$(date +%s)_${RANDOM}"
 
 		if mv -T -- "$CACHE_DIR_LOCAL" "$TRASH_DIR" 2>/dev/null; then
 			(
+			exec </dev/null >/dev/null 2>&1
 			ionice -c 3 nice -n 19 rm -rf -- "${TRASH_DIR:?}"
 			) &
+			disown $! 2>/dev/null || true
 		fi
 	fi
 fi

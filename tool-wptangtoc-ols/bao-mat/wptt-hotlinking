@@ -161,6 +161,11 @@ if [[ ! -f "$pathcheck" ]]; then
 fi
 
 path_htaccess="/usr/local/lsws/$NAME/html/.htaccess"
+if [[ -L "/usr/local/lsws/$NAME/html" || -L "$path_htaccess" ]]; then
+  wptt_logs "WARN" "Từ chối thao tác Hotlinking cho $NAME vì phát hiện symlink không an toàn tại html hoặc .htaccess"
+  echo -e "\n${C_RED}❌ Lỗi bảo mật: Phát hiện symlink không hợp lệ tại $path_htaccess!${C_RESET}" >&2
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 if [[ ! -f "$path_htaccess" ]]; then
   echo -e "\n${C_RED}❌ Không tìm thấy file .htaccess tại /usr/local/lsws/$NAME/html/${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
@@ -180,7 +185,11 @@ if grep -q "#begin-hotlink-wptangtoc-ols" "$path_htaccess" 2>/dev/null; then
     msg_action="TẮT Hotlinking (Cho phép tải tài nguyên tự do)"
     _runing "Gỡ bỏ cấu hình chống Hotlinking"
 
-    sed -i '/#begin-hotlink-wptangtoc-ols/,/#end-hotlink-wptangtoc-ols/d' "$path_htaccess"
+    tmp_ht="$(wptt_atomic_begin "$path_htaccess" 2>/dev/null || true)"
+    if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
+      sed -i '/#begin-hotlink-wptangtoc-ols/,/#end-hotlink-wptangtoc-ols/d' "$tmp_ht"
+      wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+    fi
     wptt_logs "INFO" "Tắt Hotlinking website $NAME"
 
     _rundone "Gỡ bỏ cấu hình chống Hotlinking"
@@ -193,11 +202,13 @@ else
     msg_action="BẬT Hotlinking (Chặn website lạ chèn link ảnh)"
     _runing "Chèn cấu hình bảo vệ Hotlinking"
 
-    # Kỹ thuật tiêm lên đỉnh file .htaccess (Zero-Downtime, Max Performance)
-    mkdir -p /etc/wptt/tmp 2>/dev/null || true
-    TMP_FILE=$(mktemp -p /etc/wptt/tmp wptt_hotlink_XXXXXX 2>/dev/null || mktemp)
-    escaped_name="${NAME//./\\.}"
-    cat <<EOF >"$TMP_FILE"
+    # Kỹ thuật tiêm lên đỉnh file .htaccess nguyên tử (Zero-Downtime, chống Symlink)
+    tmp_ht="$(wptt_atomic_begin "$path_htaccess" 2>/dev/null || true)"
+    if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
+      tmp_ht_body="${tmp_ht}.body"
+      /bin/cp -f -- "$tmp_ht" "$tmp_ht_body"
+      escaped_name="${NAME//./\\.}"
+      cat <<EOF >"$tmp_ht"
 #begin-hotlink-wptangtoc-ols
 RewriteEngine on
 RewriteCond %{HTTP_REFERER} !^$
@@ -213,9 +224,10 @@ RewriteRule \.(jpg|jpeg|png|gif|svg|webp|css|js|avif|mp4)$ - [F,NC,L]
 #end-hotlink-wptangtoc-ols
 
 EOF
-    cat "$path_htaccess" >>"$TMP_FILE"
-    cat "$TMP_FILE" >"$path_htaccess"
-    rm -f "${TMP_FILE:?}"
+      cat -- "$tmp_ht_body" >>"$tmp_ht"
+      /bin/rm -f -- "$tmp_ht_body"
+      wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+    fi
 
     wptt_logs "INFO" "Bật Hotlinking website $NAME"
     _rundone "Chèn cấu hình bảo vệ Hotlinking"

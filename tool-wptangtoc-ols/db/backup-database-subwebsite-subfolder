@@ -1,4 +1,6 @@
 #!/bin/bash
+set -o pipefail
+umask 077
 . /etc/wptt/core-functions 2>/dev/null
 
 _parse_wp_config() {
@@ -8,6 +10,16 @@ _parse_wp_config() {
 		| head -n 1 \
 		| sed -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]${key}['\"][[:space:]]*,[[:space:]]*['\"]//;s/['\"][[:space:]]*\)[[:space:]]*;.*//"
 }
+
+tmp_cnf=""
+_wptt_subdb_cleanup() {
+	if [[ -n "${tmp_cnf:-}" && -f "$tmp_cnf" ]]; then
+		case "$tmp_cnf" in
+			/etc/wptt/tmp/wptt_subdb_?*.cnf) /bin/rm -f -- "${tmp_cnf:?}" 2>/dev/null || true ;;
+		esac
+	fi
+}
+trap _wptt_subdb_cleanup EXIT INT TERM HUP
 
 mkdir -p /etc/wptt/tmp
 chmod 700 /etc/wptt/tmp
@@ -30,17 +42,33 @@ while IFS= read -r -d '' entry; do
 		[[ -z "$db_host" ]] && db_host="localhost"
 		[[ -z "$db_user" || -z "$db_name" ]] && continue
 
+		db_pass_esc="${db_pass//\\/\\\\}"
+		db_pass_esc="${db_pass_esc//\"/\\\"}"
+
 		tmp_cnf="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_subdb_XXXXXX.cnf)" || continue
+		chmod 600 -- "$tmp_cnf" 2>/dev/null || true
 		cat >"$tmp_cnf" <<EOF
 [client]
 user="${db_user}"
-password="${db_pass}"
+password="${db_pass_esc}"
 host="${db_host}"
 EOF
 		/bin/rm -f -- "${path:?}/giatuan-wptangtoc.sql"
-		mariadb-dump --defaults-extra-file="$tmp_cnf" "$db_name" --single-transaction --quick --lock-tables=false >"$path/giatuan-wptangtoc.sql"
+		(umask 077 && mariadb-dump --defaults-extra-file="$tmp_cnf" "$db_name" --single-transaction --quick --lock-tables=false >"$path/giatuan-wptangtoc.sql")
+		/bin/chown root:root -- "$path/giatuan-wptangtoc.sql" 2>/dev/null || true
+		/bin/chmod 600 -- "$path/giatuan-wptangtoc.sql" 2>/dev/null || true
 		/bin/rm -f -- "${tmp_cnf:?}"
-		printf '%s\n' "$thumuc" >>"/usr/local/lsws/${domain}/html/subfolder-wptt.txt"
+		tmp_cnf=""
+
+		sub_list="/usr/local/lsws/${domain}/html/subfolder-wptt.txt"
+		if [[ ! -L "$sub_list" ]]; then
+			touch -- "$sub_list" 2>/dev/null || true
+			/bin/chown root:root -- "$sub_list" 2>/dev/null || true
+			/bin/chmod 600 -- "$sub_list" 2>/dev/null || true
+			if ! grep -qxF -- "$thumuc" "$sub_list" 2>/dev/null; then
+				printf '%s\n' "$thumuc" >>"$sub_list"
+			fi
+		fi
 	fi
 done < <(find /usr/local/lsws -type f -name 'wp-config.php' -print0)
 

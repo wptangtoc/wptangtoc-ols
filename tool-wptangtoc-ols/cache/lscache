@@ -84,21 +84,89 @@ echo "Tốt nhất bạn hãy sử dụng plugin LiteSpeed cache WordPress để
 
 read -rp "Bạn muốn kích hoạt LSCache bằng .htaccess? (y/n): " check
 if [[ "$check" = "y" ]]; then
-  _runing "Kích hoạt LSCache bằng .htaccess cho website $NAME"
+  task_lscache="Kích hoạt LSCache bằng .htaccess cho website $NAME"
+  _runing "$task_lscache"
   path="/usr/local/lsws/$NAME/html"
-  sed -i '1 i <IfModule LiteSpeed>\
-CacheEnable public /\
-RewriteEngine on\
-RewriteCond %{REQUEST_METHOD} ^(HEAD|GET)$\
-RewriteCond %{REQUEST_URI} !^/(wp-admin|wp-login.php|wp-cron.php)\
-RewriteRule .* - [E=Cache-Control:max-age=7200]\
-</IfModule>' /usr/local/lsws/"$NAME"/html/.htaccess
+  htaccess_file="$path/.htaccess"
+  wp_config="$path/wp-config.php"
 
-  wp_config="/usr/local/lsws/$NAME/html/wp-config.php"
-  sed -i "/WP_CACHE/d" "$wp_config"
-  sed -i "/<?php/a define( 'WP_CACHE', true );" "$wp_config"
-  /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
-  _rundone "Kích hoạt LSCache bằng .htaccess cho website $NAME"
+  if [[ -L "$path" || -L "$htaccess_file" || -L "$wp_config" ]]; then
+    _runloi "$task_lscache"
+    wptt_logs "WARN" "Từ chối kích hoạt LSCache cho $NAME vì phát hiện symlink không an toàn tại $path, .htaccess hoặc wp-config.php"
+    echoDo "Lỗi bảo mật: Phát hiện symlink không hợp lệ tại .htaccess hoặc wp-config.php!"
+    exit 1
+  fi
+
+  if [[ ! -f "$htaccess_file" ]]; then
+    /bin/touch -- "$htaccess_file"
+    /bin/chown --reference="$path" -- "$htaccess_file" 2>/dev/null || true
+    /bin/chmod 644 -- "$htaccess_file"
+  fi
+
+  tmp_ht="$(wptt_atomic_begin "$htaccess_file" 2>/dev/null || true)"
+  if [[ -z "$tmp_ht" || ! -f "$tmp_ht" ]]; then
+    _runloi "$task_lscache"
+    exit 1
+  fi
+
+  # Gỡ bỏ block LSCache cũ (cả bản có marker lẫn bản không có marker) để đảm bảo lũy đẳng 100%
+  tmp_ht_body="${tmp_ht}.body"
+  awk '
+    /^#begin-wptt-lscache$/ { in_mark=1; next }
+    /^#end-wptt-lscache$/ { in_mark=0; next }
+    in_mark { next }
+    /^<IfModule LiteSpeed>$/ {
+      in_ls=1; buf=$0 "\n"; next
+    }
+    in_ls {
+      buf = buf $0 "\n"
+      if (/^<\/IfModule>$/) {
+        in_ls=0
+        if (buf !~ /CacheEnable public \//) {
+          printf "%s", buf
+        }
+        buf=""
+      }
+      next
+    }
+    { print }
+    END { if (in_ls) printf "%s", buf }
+  ' "$tmp_ht" >"$tmp_ht_body"
+
+  cat <<'EOF' >"$tmp_ht"
+#begin-wptt-lscache
+<IfModule LiteSpeed>
+CacheEnable public /
+RewriteEngine on
+RewriteCond %{REQUEST_METHOD} ^(HEAD|GET)$
+RewriteCond %{REQUEST_URI} !^/(wp-admin|wp-login.php|wp-cron.php)
+RewriteRule .* - [E=Cache-Control:max-age=7200]
+</IfModule>
+#end-wptt-lscache
+EOF
+  cat -- "$tmp_ht_body" >>"$tmp_ht"
+  /bin/rm -f -- "$tmp_ht_body"
+  wptt_atomic_commit "$tmp_ht" "$htaccess_file" >/dev/null 2>&1 || {
+    /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+    _runloi "$task_lscache"
+    exit 1
+  }
+
+  if [[ -f "$wp_config" && ! -L "$wp_config" ]]; then
+    tmp_wp="$(wptt_atomic_begin "$wp_config" 2>/dev/null || true)"
+    if [[ -n "$tmp_wp" && -f "$tmp_wp" ]]; then
+      sed -i "/WP_CACHE/d" "$tmp_wp"
+      sed -i "/<?php/a define( 'WP_CACHE', true );" "$tmp_wp"
+      wptt_atomic_commit "$tmp_wp" "$wp_config" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_wp" 2>/dev/null || true
+    fi
+  fi
+
+  if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+    wptt_smart_reload_lsws >/dev/null 2>&1 || true
+  else
+    /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+  fi
+  _rundone "$task_lscache"
 fi
 
 check_menu_wptangtoc_active=$1

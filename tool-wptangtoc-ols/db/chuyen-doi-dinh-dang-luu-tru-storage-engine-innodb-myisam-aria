@@ -154,20 +154,61 @@ left_text "Engine định dạng : ${C_YELLOW}$dinh_dang_luu_tru_database_storeg
 echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
 
 wptt_load_vhost_conf "$NAME"
-. /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null
 wptt_logs "INFO" "Chuyển đạng dạng lưu trữ sang $dinh_dang_luu_tru_database_storege_engine cho website $NAME "
 
-if ! cd "/usr/local/lsws/$NAME/html"; then
-  _runloi "Không thể truy cập thư mục mã nguồn /usr/local/lsws/$NAME/html"
+if [[ -z "${DB_Name_web:-}" || ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]]; then
+  _runloi "Tên Database của website $NAME không hợp lệ hoặc chưa được cấu hình"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-WP_EXEC=( runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp )
+TEMP_CNF_ROOT=""
+_wptt_engine_cleanup() {
+  if [[ -n "${TEMP_CNF_ROOT:-}" && -f "$TEMP_CNF_ROOT" ]]; then
+    case "$TEMP_CNF_ROOT" in
+      /etc/wptt/tmp/wptt_db_engine_?*.cnf)
+        /bin/rm -f -- "${TEMP_CNF_ROOT:?}" 2>/dev/null || true
+        ;;
+    esac
+  fi
+}
+trap _wptt_engine_cleanup EXIT INT TERM HUP
+
+/bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
+password_database_root="$(wptt_giai_ma "${database_admin_password:-}" 2>/dev/null || true)"
+[[ -z "$password_database_root" ]] && password_database_root="${database_admin_password:-}"
+root_pass_esc="${password_database_root//\\/\\\\}"
+root_pass_esc="${root_pass_esc//\"/\\\"}"
+
+TEMP_CNF_ROOT="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_db_engine_XXXXXX.cnf)" || {
+  _runloi "Không thể tạo file chứng thực tạm trong /etc/wptt/tmp"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+}
+/bin/chmod 600 -- "$TEMP_CNF_ROOT"
+cat >"$TEMP_CNF_ROOT" <<EOF
+[client]
+user="${database_admin_username}"
+password="${root_pass_esc}"
+host=localhost
+default-character-set=utf8mb4
+EOF
+unset password_database_root root_pass_esc
 
 TASK_SCAN_ENGINE="Quét Database tìm các Table chưa ở định dạng $dinh_dang_luu_tru_database_storege_engine"
 _runing "$TASK_SCAN_ENGINE"
-# WP-CLI Query lấy danh sách Table lệch Engine
-mapfile -t WPTABLES < <("${WP_EXEC[@]}" db query "SHOW TABLE STATUS WHERE Engine != '$dinh_dang_luu_tru_database_storege_engine'" --path="/usr/local/lsws/$NAME/html" --silent --skip-column-names 2>/dev/null | awk '{ print $1}')
+# Truy vấn trực tiếp MariaDB (không phụ thuộc PHP/WP-CLI, bắt lỗi thật không xanh giả)
+scan_out=""
+scan_rc=0
+scan_out="$(mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" -N -e "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${DB_Name_web}' AND TABLE_TYPE='BASE TABLE' AND ENGINE != '${dinh_dang_luu_tru_database_storege_engine}';" 2>&1)" || scan_rc=$?
+if ((scan_rc != 0)); then
+  _runloi "$TASK_SCAN_ENGINE"
+  echo -e "${C_RED}❌ Không thể truy vấn danh sách bảng của website $NAME: ${scan_out}${C_RESET}" >&2
+  wptt_logs "ERROR" "Lỗi quét bảng chuyển Storage Engine cho $NAME: $scan_out"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+WPTABLES=()
+while IFS= read -r _tbl; do
+  [[ -n "$_tbl" && "$_tbl" =~ ^[a-zA-Z0-9_$-]+$ ]] && WPTABLES+=("$_tbl")
+done <<<"$scan_out"
 _rundone "$TASK_SCAN_ENGINE"
 
 if [[ ${#WPTABLES[@]} -gt 0 ]]; then
@@ -177,7 +218,7 @@ if [[ ${#WPTABLES[@]} -gt 0 ]]; then
   for WPTABLE in "${WPTABLES[@]}"; do
     TASK_CONVERT="Convert Table [${WPTABLE}] ➜ $dinh_dang_luu_tru_database_storege_engine"
     _runing "$TASK_CONVERT"
-    if "${WP_EXEC[@]}" db query "ALTER TABLE \`${WPTABLE}\` ENGINE=$dinh_dang_luu_tru_database_storege_engine" --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1; then
+    if mariadb --defaults-extra-file="$TEMP_CNF_ROOT" "$DB_Name_web" -e "ALTER TABLE \`${WPTABLE}\` ENGINE=${dinh_dang_luu_tru_database_storege_engine};" >/dev/null 2>&1; then
       _rundone "$TASK_CONVERT"
     else
       _runloi "$TASK_CONVERT"
@@ -194,6 +235,8 @@ if [[ ${#WPTABLES[@]} -gt 0 ]]; then
 else
   echo -e "${C_GREEN}Tất cả các Table đều đã ở định dạng $dinh_dang_luu_tru_database_storege_engine, không cần chuyển đổi thêm!${C_RESET}"
 fi
+
+_wptt_engine_cleanup
 
 # Điều hướng thoát nếu gọi từ Menu Database (98)
 wptt_quay_ve_menu "${1:-}" 0

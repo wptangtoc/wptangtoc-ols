@@ -215,7 +215,13 @@ path_firewall_rules="/etc/wptt/bao-mat/firewall.txt"
 function process_firewall_8g() {
   local target_domain=$1
   local action=$2 # "bat" hoac "tat"
-  local path_ht="/usr/local/lsws/$target_domain/html/.htaccess"
+  local doc_root="/usr/local/lsws/$target_domain/html"
+  local path_ht="$doc_root/.htaccess"
+
+  if [[ -L "$doc_root" || -L "$path_ht" ]]; then
+    wptt_logs "WARN" "Từ chối thao tác Tường lửa 8G cho $target_domain vì phát hiện symlink không an toàn tại $path_ht"
+    return 1
+  fi
 
   if [[ ! -f "$path_ht" ]]; then
     return
@@ -229,36 +235,47 @@ function process_firewall_8g() {
     UI_STRING="Kích hoạt Tường lửa 8G cho $target_domain"
     _runing "$UI_STRING"
 
-    # 1. Dọn dẹp bản 7G hoặc 8G cũ
-    sed -i '/#begin-tuong-lua-bao-mat-[78]g/,/#end-tuong-lua-bao-mat-[78]g/d' "$path_ht"
+    local tmp_ht="" tmp_body=""
+    tmp_ht="$(wptt_atomic_begin "$path_ht" 2>/dev/null || true)"
+    if [[ -z "$tmp_ht" || ! -f "$tmp_ht" ]]; then
+      _runloi "$UI_STRING"
+      return 1
+    fi
 
-    # 2. Tiêm Tường lửa 8G lên đỉnh file
-    /bin/mkdir -p /etc/wptt/tmp 2>/dev/null || true
-    TMP_FILE=$(mktemp -p /etc/wptt/tmp wptt_fw8g_XXXXXX)
-    cat "$path_firewall_rules" >"$TMP_FILE"
-    echo "" >>"$TMP_FILE"
-    cat "$path_ht" >>"$TMP_FILE"
-    cat "$TMP_FILE" >"$path_ht"
-    rm -f "${TMP_FILE:?}"
+    # 1. Dọn dẹp bản 7G hoặc 8G cũ trên file tạm
+    sed -i '/#begin-tuong-lua-bao-mat-[78]g/,/#end-tuong-lua-bao-mat-[78]g/d' "$tmp_ht"
 
-    wptt_atomic_edit_config "/etc/wptt/vhost/.$target_domain.conf" "tuong_lua_7g" "delete" 2>/dev/null
-	  wptt_atomic_edit_config "/etc/wptt/vhost/.$target_domain.conf" "tuong_lua_7g=1"
+    # 2. Tiêm Tường lửa 8G lên đỉnh file nguyên tử
+    tmp_body="${tmp_ht}.body"
+    /bin/cp -f -- "$tmp_ht" "$tmp_body"
+    cat "$path_firewall_rules" >"$tmp_ht"
+    echo "" >>"$tmp_ht"
+    cat -- "$tmp_body" >>"$tmp_ht"
+    /bin/rm -f -- "$tmp_body"
 
-    # 3. Xử lý Bypass phpMyAdmin cho website chính
+    # 3. Xử lý Bypass phpMyAdmin cho website chính ngay trên file tạm
     wptt_load_main_conf
     if [[ "$Website_chinh" == "$target_domain" && -d "/usr/local/lsws/$target_domain/html/phpmyadmin" ]]; then
-      if ! grep -q 'phpmyadmin/index\\.php' "$path_ht" 2>/dev/null; then
-        sed -i '/RewriteCond %{QUERY_STRING} \^(%2d|-)/i \ \ \ \ RewriteCond %{REQUEST_URI} !^\/phpmyadmin\/index\\.php$ [NC]' "$path_ht"
+      if ! grep -q 'phpmyadmin/index\\.php' "$tmp_ht" 2>/dev/null; then
+        sed -i '/RewriteCond %{QUERY_STRING} \^(%2d|-)/i \ \ \ \ RewriteCond %{REQUEST_URI} !^\/phpmyadmin\/index\\.php$ [NC]' "$tmp_ht"
       fi
     fi
 
-    # Update htaccess cache Vhost
-		wptt_load_vhost_conf "$target_domain"
-    [[ -n "$vhost_chuyen_htaccess" ]] && /etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost "$target_domain" --no-reload >/dev/null 2>&1
-		if [[ -x "/etc/wptt/wptt-htaccess-sync" ]]; then
-			/bin/bash "/etc/wptt/wptt-htaccess-sync" "$target_domain" --no-reload >/dev/null 2>&1 || true
-		fi
+    if ! wptt_atomic_commit "$tmp_ht" "$path_ht" >/dev/null 2>&1; then
+      /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+      _runloi "$UI_STRING"
+      return 1
+    fi
 
+    wptt_atomic_edit_config "/etc/wptt/vhost/.$target_domain.conf" "tuong_lua_7g" "delete" 2>/dev/null
+    wptt_atomic_edit_config "/etc/wptt/vhost/.$target_domain.conf" "tuong_lua_7g=1"
+
+    # Update htaccess cache Vhost
+    wptt_load_vhost_conf "$target_domain"
+    [[ -n "$vhost_chuyen_htaccess" ]] && /etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost "$target_domain" --no-reload >/dev/null 2>&1
+    if [[ -x "/etc/wptt/wptt-htaccess-sync" ]]; then
+      /bin/bash "/etc/wptt/wptt-htaccess-sync" "$target_domain" --no-reload >/dev/null 2>&1 || true
+    fi
 
     wptt_logs "INFO" "Bật Firewall 8G website $target_domain"
     _rundone "$UI_STRING"
@@ -271,15 +288,20 @@ function process_firewall_8g() {
     UI_STRING="Tắt Tường lửa 8G cho $target_domain"
     _runing "$UI_STRING"
 
-    sed -i '/#begin-tuong-lua-bao-mat-[78]g/,/#end-tuong-lua-bao-mat-[78]g/d' "$path_ht"
+    local tmp_ht=""
+    tmp_ht="$(wptt_atomic_begin "$path_ht" 2>/dev/null || true)"
+    if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
+      sed -i '/#begin-tuong-lua-bao-mat-[78]g/,/#end-tuong-lua-bao-mat-[78]g/d' "$tmp_ht"
+      wptt_atomic_commit "$tmp_ht" "$path_ht" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+    fi
     wptt_atomic_edit_config "/etc/wptt/vhost/.$target_domain.conf" "tuong_lua_7g" "delete" 2>/dev/null
 
-		wptt_load_vhost_conf "$target_domain"
+    wptt_load_vhost_conf "$target_domain"
     [[ -n "$vhost_chuyen_htaccess" ]] && /etc/wptt/wptt-htaccess-tat-chuyen-doi-vhost "$target_domain" --no-reload >/dev/null 2>&1
-		# 2. Đồng bộ tiếp các chỉ thị nâng cao (Header, PHP override...) và Reload OLS
-		if [[ -x "/etc/wptt/wptt-htaccess-sync" ]]; then
-			/bin/bash "/etc/wptt/wptt-htaccess-sync" "$target_domain" --no-reload >/dev/null 2>&1 || true
-		fi
+    # 2. Đồng bộ tiếp các chỉ thị nâng cao (Header, PHP override...) và Reload OLS
+    if [[ -x "/etc/wptt/wptt-htaccess-sync" ]]; then
+      /bin/bash "/etc/wptt/wptt-htaccess-sync" "$target_domain" --no-reload >/dev/null 2>&1 || true
+    fi
 
     wptt_logs "INFO" "Tắt Firewall 8G website $target_domain"
     _rundone "$UI_STRING"
