@@ -10,9 +10,25 @@ wptt_load_main_conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
 . /etc/wptt/echo-color 2>/dev/null
 
-# Dọn dẹp rác Staging & WP-CLI cache nếu script kết thúc hoặc bị hủy ngang
+# Dọn dẹp rác Staging & WP-CLI cache và tự động hoàn nguyên html_clean -> html nếu script bị ngắt ngang
 CURRENT_WP_CACHE_DIR=""
+ISOLATED_LIVE_PATH=""
+ISOLATED_TEMP_PATH=""
 _wptt_clean_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  if [[ -t 0 ]]; then
+    stty echo icanon 2>/dev/null || true
+  fi
+  if [[ -n "${ISOLATED_LIVE_PATH:-}" && -n "${ISOLATED_TEMP_PATH:-}" ]]; then
+    if [[ ! -e "$ISOLATED_LIVE_PATH" && -d "$ISOLATED_TEMP_PATH" ]]; then
+      if /bin/mv -T -- "$ISOLATED_TEMP_PATH" "$ISOLATED_LIVE_PATH" 2>/dev/null; then
+        wptt_logs "WARN" "wptt-clean-ma-nguon bị gián đoạn — đã tự động khôi phục $ISOLATED_TEMP_PATH -> $ISOLATED_LIVE_PATH" 2>/dev/null || true
+      fi
+    fi
+    ISOLATED_LIVE_PATH=""
+    ISOLATED_TEMP_PATH=""
+  fi
   rm -rf -- /etc/wptt/tmp/wptt-core-clean-staging 2>/dev/null || true
   case "${CURRENT_WP_CACHE_DIR:-}" in
   /etc/wptt/tmp/wptt_clean_wpcli_?* | /usr/local/lsws/?*.?*/.wptt_clean_wpcli_?* | /tmp/wp-cli-cache-?*)
@@ -20,9 +36,11 @@ _wptt_clean_cleanup() {
     ;;
   esac
   CURRENT_WP_CACHE_DIR=""
+  return "$rc"
 }
 trap _wptt_clean_cleanup EXIT
-trap '_wptt_clean_cleanup; exit 130' INT TERM HUP
+trap '_wptt_clean_cleanup; exit 130' INT
+trap '_wptt_clean_cleanup; exit 143' TERM HUP
 
 clear
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -114,6 +132,23 @@ function xuly_clean_website() {
   local temp_path="/usr/local/lsws/$domain_clean/html_clean"
   local path="$live_path"
 
+  # Tự động khôi phục nếu lần Clean trước bị ngắt ngang (mất html/, dữ liệu duy nhất đang ở html_clean/)
+  if [[ ! -e "$live_path" && -d "$temp_path" ]]; then
+    _runing "Phát hiện lần Clean trước bị gián đoạn — khôi phục $temp_path về $live_path"
+    if /bin/mv -T -- "$temp_path" "$live_path"; then
+      _rundone "Phát hiện lần Clean trước bị gián đoạn — khôi phục $temp_path về $live_path"
+      wptt_logs "WARN" "wptt-clean-ma-nguon: Đã tự động khôi phục $temp_path -> $live_path trước khi chạy lại cho $domain_clean"
+    else
+      _runloi "Phát hiện lần Clean trước bị gián đoạn — khôi phục $temp_path về $live_path"
+      return 1
+    fi
+  fi
+
+  if [[ ! -d "$live_path" || -L "$live_path" ]]; then
+    echo -e "${C_RED}❌ Lỗi: Thư mục mã nguồn $live_path không tồn tại hoặc không hợp lệ! Hủy thao tác để bảo vệ dữ liệu.${C_RESET}"
+    return 1
+  fi
+
   . /etc/wptt/php/php-cli-domain-config "$domain_clean"
   
   # ==============================================================================
@@ -182,8 +217,31 @@ function xuly_clean_website() {
   # ==============================================================================
   _runing "Cô lập mã nguồn (Chuyển sang thư mục html_clean tạm)"
   pkill -9 -u "$User_name_vhost" >/dev/null 2>&1
-  rm -rf "$temp_path" 2>/dev/null
-  mv "$live_path" "$temp_path"
+  if [[ ! -d "$live_path" || -L "$live_path" ]]; then
+    _runloi "Cô lập mã nguồn (Chuyển sang thư mục html_clean tạm)"
+    return 1
+  fi
+  # Chỉ dọn $temp_path cũ khi chắc chắn $live_path đang tồn tại (không bao giờ xóa bản dữ liệu duy nhất)
+  if [[ -e "$temp_path" ]]; then
+    case "$temp_path" in
+    /usr/local/lsws/?*.?*/html_clean)
+      /bin/rm -rf -- "${temp_path:?}" 2>/dev/null || {
+        _runloi "Cô lập mã nguồn (Chuyển sang thư mục html_clean tạm)"
+        return 1
+      }
+      ;;
+    *)
+      _runloi "Cô lập mã nguồn (Chuyển sang thư mục html_clean tạm)"
+      return 1
+      ;;
+    esac
+  fi
+  if ! /bin/mv -T -- "$live_path" "$temp_path"; then
+    _runloi "Cô lập mã nguồn (Chuyển sang thư mục html_clean tạm)"
+    return 1
+  fi
+  ISOLATED_LIVE_PATH="$live_path"
+  ISOLATED_TEMP_PATH="$temp_path"
 	# 2. Cắt đứt RAM: Bắn hạ ngay lập tức mọi tiến trình PHP đang chạy ngầm của Website này
   pkill -9 -u "$User_name_vhost" >/dev/null 2>&1
 	ipcs -m | grep "$User_name_vhost" | awk '{print $2}' | xargs -r -n 1 ipcrm -m #Hãy tìm trong RAM tất cả những vùng nhớ được tạo bởi user $User_name_vhost. Nếu tìm thấy, lấy mã ID của chúng và âm thầm xóa đi từng cái một. Nếu không tìm thấy thì thôi, không làm gì cả.
@@ -215,7 +273,10 @@ function xuly_clean_website() {
   
   if [[ ! -f "$path/wp-load.php" ]]; then
     echo -e "${C_RED}❌ Khôi phục Core WP thất bại cho $domain_clean${C_RESET}"
-    mv "$path" "$live_path" 2>/dev/null # Trả lại thư mục gốc nếu lỗi
+    if /bin/mv -T -- "$path" "$live_path" 2>/dev/null; then # Trả lại thư mục gốc nếu lỗi
+      ISOLATED_LIVE_PATH=""
+      ISOLATED_TEMP_PATH=""
+    fi
     return 1
   fi
   _rundone "Rsync cập nhật Core WordPress mới nhất từ Staging"
@@ -395,9 +456,15 @@ function xuly_clean_website() {
   read -r _
 
   _runing "Đưa website trở lại hoạt động"
-  mv "$path" "$live_path"
-  path="$live_path" # Trả lại biến path chuẩn nếu có dùng ở dưới
-  _rundone "Đưa website trở lại hoạt động"
+  if /bin/mv -T -- "$path" "$live_path"; then
+    ISOLATED_LIVE_PATH=""
+    ISOLATED_TEMP_PATH=""
+    path="$live_path" # Trả lại biến path chuẩn nếu có dùng ở dưới
+    _rundone "Đưa website trở lại hoạt động"
+  else
+    _runloi "Đưa website trở lại hoạt động"
+    return 1
+  fi
 
   _runing "Làm mới Cache"
   (/etc/wptt/cache/wptt-xoacache "$domain_clean" >/dev/null 2>&1)

@@ -1512,6 +1512,61 @@ wptt_flush_stdin() {
 # Hàm nạp cấu hình Vhost
 # Chống RCE (Safe Parser), chống Path Traversal, chống Symlink, tối ưu Zero-Subshell
 # Cách dùng: wptt_load_vhost_conf "$NAME" [allow_bk]
+# Helper nội bộ: giải mã giá trị config an toàn (0-subshell, 0-eval) tương thích 100% với wptt_atomic_edit_config (normal & secure/%q)
+_wptt_assign_conf_kv() {
+  local __wptt_ak_key="$1"
+  local __wptt_ak_val="$2"
+  local __wptt_ak_out="" __wptt_ak_len=0 __wptt_ak_i=0 __wptt_ak_ch="" __wptt_ak_nx=""
+
+  if [[ "$__wptt_ak_val" == \$"'"*"'" ]]; then
+    # Chuỗi ANSI-C $'...' do printf '%q' sinh ra khi có ký tự điều khiển (\n/\r/\t)
+    __wptt_ak_val="${__wptt_ak_val#\$"'"}"
+    __wptt_ak_val="${__wptt_ak_val%"'"}"
+    __wptt_ak_len=${#__wptt_ak_val}
+    while ((__wptt_ak_i < __wptt_ak_len)); do
+      __wptt_ak_ch="${__wptt_ak_val:__wptt_ak_i:1}"
+      if [[ "$__wptt_ak_ch" == '\' && $((__wptt_ak_i + 1)) -lt __wptt_ak_len ]]; then
+        __wptt_ak_nx="${__wptt_ak_val:__wptt_ak_i+1:1}"
+        case "$__wptt_ak_nx" in
+        n) __wptt_ak_out+=$'\n' ;;
+        r) __wptt_ak_out+=$'\r' ;;
+        t) __wptt_ak_out+=$'\t' ;;
+        \' | \" | \\) __wptt_ak_out+="$__wptt_ak_nx" ;;
+        *) __wptt_ak_out+="\\${__wptt_ak_nx}" ;;
+        esac
+        ((__wptt_ak_i += 2))
+      else
+        __wptt_ak_out+="$__wptt_ak_ch"
+        ((__wptt_ak_i += 1))
+      fi
+    done
+    printf -v "$__wptt_ak_key" '%s' "$__wptt_ak_out"
+    return 0
+  fi
+
+  if [[ "$__wptt_ak_val" =~ ^\"(.*)\"$ ]]; then
+    __wptt_ak_val="${BASH_REMATCH[1]}"
+  elif [[ "$__wptt_ak_val" =~ ^\'(.*)\'$ ]]; then
+    __wptt_ak_val="${BASH_REMATCH[1]}"
+  elif [[ "$__wptt_ak_val" == *\\* ]]; then
+    # Chuỗi không bọc nháy nhưng có escape từ printf '%q' (VD: it\'s, p@ss\'word, a\ b\'c)
+    __wptt_ak_len=${#__wptt_ak_val}
+    while ((__wptt_ak_i < __wptt_ak_len)); do
+      __wptt_ak_ch="${__wptt_ak_val:__wptt_ak_i:1}"
+      if [[ "$__wptt_ak_ch" == '\' && $((__wptt_ak_i + 1)) -lt __wptt_ak_len ]]; then
+        __wptt_ak_out+="${__wptt_ak_val:__wptt_ak_i+1:1}"
+        ((__wptt_ak_i += 2))
+      else
+        __wptt_ak_out+="$__wptt_ak_ch"
+        ((__wptt_ak_i += 1))
+      fi
+    done
+    __wptt_ak_val="$__wptt_ak_out"
+  fi
+
+  printf -v "$__wptt_ak_key" '%s' "$__wptt_ak_val"
+}
+
 wptt_load_vhost_conf() {
   local input="${1:-}"
   local allow_bk="${2:-0}"
@@ -1596,15 +1651,8 @@ wptt_load_vhost_conf() {
     # Chỉ chấp nhận tên biến hợp lệ của Bash
     [[ "$key" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || continue
 
-    # Gỡ dấu nháy kép "..." hoặc nháy đơn '...' bọc ngoài giá trị (nếu có)
-    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
-
-    # Gán biến an toàn tuyệt đối vào phạm vi toàn cục của script gọi (không kích hoạt subshell/command substitution)
-    printf -v "$key" '%s' "$val"
+    # Gỡ dấu nháy kép "...", nháy đơn '...', hoặc escape %q (chế độ secure) an toàn tuyệt đối (0-subshell, 0-eval)
+    _wptt_assign_conf_kv "$key" "$val"
   done <"$conf_file"
 
   return 0
@@ -1659,13 +1707,7 @@ wptt_load_main_conf() {
 
     [[ "$key" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || continue
 
-    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
-
-    printf -v "$key" '%s' "$val"
+    _wptt_assign_conf_kv "$key" "$val"
   done <"$conf_file"
 
   # Đảm bảo biến ngôn ngữ luôn có giá trị mặc định nếu file cấu hình trống

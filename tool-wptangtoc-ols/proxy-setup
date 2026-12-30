@@ -57,6 +57,11 @@ fi
 
 [[ -z "$NAME" || "$NAME" == "0" ]] && wptt_quay_ve_menu "${1:-}" 0
 
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echo -e "\n${C_RED}Lỗi: Tên miền không hợp lệ: $NAME${C_RESET}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
 if [[ ! -d "/usr/local/lsws/conf/vhosts/$NAME" ]]; then
   echo -e "\n${C_RED}Lỗi: Tên miền $NAME không tồn tại trên hệ thống!${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
@@ -74,8 +79,11 @@ fi
 # 2. Đảm bảo thư mục tồn tại (phòng hờ)
 mkdir -p "$TRUST_DIR"
 
-# BƯỚC 2: KIỂM TRA TRẠNG THÁI PROXY HIỆN TẠI (BẬT / TẮT)
-check_proxy=$(grep "extprocessor ${NAME}proxy" /usr/local/lsws/conf/httpd_config.conf 2>/dev/null)
+# BƯỚC 2: KIỂM TRA TRẠNG THÁI PROXY HIỆN TẠI (BẬT / TẮT) — so khớp chính xác tên extprocessor, tránh nhầm dấu '.' regex
+check_proxy=""
+if awk -v target="${NAME}proxy" '$1 == "extprocessor" && $2 == target && $3 == "{" { found=1; exit } END { exit !found }' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
+  check_proxy="1"
+fi
 
 if [[ -n "$check_proxy" ]]; then
   echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -91,8 +99,22 @@ if [[ -n "$check_proxy" ]]; then
 	fi
 
   _runing "Tiến hành gỡ bỏ thiết lập Proxy Ngược cho $NAME"
-  
-  sed -i -e "/^extprocessor ${NAME}proxy {/,/^}$/d" /usr/local/lsws/conf/httpd_config.conf
+
+  tmp_httpd_rm="$(wptt_atomic_begin /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
+  if [[ -z "$tmp_httpd_rm" || ! -f "$tmp_httpd_rm" ]]; then
+    _runloi "Tiến hành gỡ bỏ thiết lập Proxy Ngược cho $NAME"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
+  awk -v target="${NAME}proxy" '
+    !skip && $1 == "extprocessor" && $2 == target && $3 == "{" { skip = 1; next }
+    skip && /^[[:space:]]*\}[[:space:]]*$/ { skip = 0; next }
+    !skip { print }
+  ' /usr/local/lsws/conf/httpd_config.conf >"$tmp_httpd_rm"
+  if ! wptt_atomic_commit_with_rollback "$tmp_httpd_rm" /usr/local/lsws/conf/httpd_config.conf /usr/local/lsws/bin/openlitespeed -t; then
+    _runloi "Tiến hành gỡ bỏ thiết lập Proxy Ngược cho $NAME"
+    echo -e "${C_RED}Lỗi: Cấu hình OpenLiteSpeed không hợp lệ sau khi gỡ Proxy cho $NAME (đã tự động rollback).${C_RESET}\n"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
 
   if [[ ! -L "/usr/local/lsws/$NAME/html" && ! -L "/usr/local/lsws/$NAME/html/.htaccess" && -f "/usr/local/lsws/$NAME/html/.htaccess" ]]; then
     tmp_px_ht="$(wptt_atomic_begin "/usr/local/lsws/$NAME/html/.htaccess" 2>/dev/null || true)"
@@ -186,16 +208,28 @@ _rundone "Nạp chứng chỉ tự ký từ máy chủ đích vào kho tin cậy
 
 _runing "Thiết lập Động cơ Bóng ma (Port 443) vào máy chủ"
 
-# 3. Ghi cấu hình Proxy Native 443 vào file tổng của LiteSpeed
-echo "extprocessor ${NAME}proxy {" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  type                    proxy" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  address                 https://$target_host:443" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  maxConns                2000" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  initTimeout             90" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  retryTimeout            20" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  respBuffer              0" >>/usr/local/lsws/conf/httpd_config.conf
-echo "  secure                  1" >>/usr/local/lsws/conf/httpd_config.conf
-echo "}" >>/usr/local/lsws/conf/httpd_config.conf
+# 3. Ghi cấu hình Proxy Native 443 vào file tổng của LiteSpeed (Atomic + Validate openlitespeed -t + Auto Rollback)
+tmp_httpd_add="$(wptt_atomic_begin /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
+if [[ -z "$tmp_httpd_add" || ! -f "$tmp_httpd_add" ]]; then
+  _runloi "Thiết lập Động cơ Bóng ma (Port 443) vào máy chủ"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+cat <<EOF >>"$tmp_httpd_add"
+extprocessor ${NAME}proxy {
+  type                    proxy
+  address                 https://$target_host:443
+  maxConns                2000
+  initTimeout             90
+  retryTimeout            20
+  respBuffer              0
+  secure                  1
+}
+EOF
+if ! wptt_atomic_commit_with_rollback "$tmp_httpd_add" /usr/local/lsws/conf/httpd_config.conf /usr/local/lsws/bin/openlitespeed -t; then
+  _runloi "Thiết lập Động cơ Bóng ma (Port 443) vào máy chủ"
+  echo -e "${C_RED}Lỗi: Cấu hình OpenLiteSpeed không hợp lệ sau khi thêm Proxy cho $NAME (đã tự động rollback).${C_RESET}\n"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 
 # 4. Xử lý file .htaccess của tên miền (chống symlink & ghi nguyên tử qua wptt_atomic_begin/commit)
 mkdir -p "/usr/local/lsws/$NAME/html" /etc/wptt/tmp
