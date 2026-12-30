@@ -6,6 +6,7 @@
 # không hardcode mật khẩu; chạy trực tiếp /etc/wptt/wptt-preload-cache2 thật.
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 PRELOAD_SCRIPT="/etc/wptt/wptt-preload-cache2"
@@ -15,22 +16,8 @@ INSTALL_WP_SCRIPT="/etc/wptt/wptt-install-wordpress2"
 LSCACHE_SCRIPT="/etc/wptt/wordpress/nhap-du-lieu-litespeed-wptangtoc"
 TEST_DOMAIN="wptest-preload.com"
 
-_run_close_extra_fds() {
-  (
-    local _fd_path _fd
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      [[ "$_fd" =~ ^[0-9]+$ ]] || continue
-      if (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      [[ -e "/proc/self/fd/${_fd}" ]] && exec {_fd}>&-
-    done
-    exec "$@"
-  )
+_runuser_bin() {
+  command -v runuser 2>/dev/null || printf '/sbin/runuser'
 }
 
 _detect_site_scheme() {
@@ -50,7 +37,7 @@ _detect_site_scheme() {
 }
 
 _sync_reload_ols() {
-  _run_close_extra_fds bash -c '
+  wptt_run_close_fds bash -c '
     if [[ -r /etc/wptt/core-functions ]]; then
       . /etc/wptt/core-functions 2>/dev/null || true
     fi
@@ -137,7 +124,7 @@ _wait_lscache_active() {
 
 _purge_site_cache() {
   local dom="$1"
-  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/cache/wptt-xoacache "$dom" >/dev/null 2>&1 || true
+  wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/cache/wptt-xoacache "$dom" >/dev/null 2>&1 || true
   if [[ -n "$dom" && -d "/usr/local/lsws/${dom}/html/wp-content/litespeed" ]]; then
     /bin/rm -rf -- "/usr/local/lsws/${dom:?}/html/wp-content/litespeed/"* 2>/dev/null || true
   fi
@@ -198,18 +185,18 @@ setup_file() {
   fi
 
   if [[ -x "$XOA_WEB_SCRIPT" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "1\n1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1 || true
   fi
   sed -i '/# wptt-bats-preload$/d' /etc/hosts 2>/dev/null || true
   printf '127.0.0.1 %s www.%s # wptt-bats-preload\n' "$TEST_DOMAIN" "$TEST_DOMAIN" >>/etc/hosts
 
-  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_WEB_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1
+  wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_WEB_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1
 
   local admin_cred wp_user wp_inputs wp_rc=0 vhost_u=""
   admin_cred="Pre$(openssl rand -hex 6)!"
   wp_user="admin_pre_$(openssl rand -hex 2)"
   wp_inputs="$(printf 'Website Preload Auto\n%s\n%s\nadmin@%s\n' "$wp_user" "$admin_cred" "$TEST_DOMAIN")"
-  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$INSTALL_WP_SCRIPT" "$TEST_DOMAIN" <<<"$wp_inputs" >/dev/null 2>&1 || wp_rc=$?
+  wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$INSTALL_WP_SCRIPT" "$TEST_DOMAIN" <<<"$wp_inputs" >/dev/null 2>&1 || wp_rc=$?
 
   if ((wp_rc != 0)) || ! /usr/local/bin/wp core is-installed --path="/usr/local/lsws/${TEST_DOMAIN}/html" --allow-root >/dev/null 2>&1; then
     echo "[LỖI SETUP] Không thể cài đặt WordPress cho $TEST_DOMAIN (rc=$wp_rc)" >&3
@@ -218,11 +205,11 @@ setup_file() {
 
   vhost_u="$(_vhost_user "$TEST_DOMAIN" || true)"
   if [[ -n "$vhost_u" ]]; then
-    /sbin/runuser -u "$vhost_u" -- /usr/local/bin/wp rewrite structure '/%postname%/' --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" >/dev/null 2>&1 || true
+    "$(_runuser_bin)" -u "$vhost_u" -- /usr/local/bin/wp rewrite structure '/%postname%/' --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" >/dev/null 2>&1 || true
   else
     /usr/local/bin/wp rewrite structure '/%postname%/' --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" --allow-root >/dev/null 2>&1 || true
   fi
-  _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$LSCACHE_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1
+  wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$LSCACHE_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1
   _ensure_luucache_owner "$TEST_DOMAIN"
   _wait_ols_ready "$TEST_DOMAIN" 30 || true
   _wait_lscache_active "$TEST_DOMAIN" 30 || true
@@ -233,7 +220,7 @@ teardown_file() {
     return 0
   fi
   if [[ -x "$XOA_WEB_SCRIPT" && ( -f "/etc/wptt/vhost/.${TEST_DOMAIN}.conf" || -d "/usr/local/lsws/${TEST_DOMAIN}" ) ]]; then
-    _run_close_extra_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1 || true
+    wptt_run_detached bash -c 'printf "1\n1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$TEST_DOMAIN" >/dev/null 2>&1 || true
   fi
   sed -i '/# wptt-bats-preload$/d' /etc/hosts 2>/dev/null || true
 }
@@ -246,13 +233,13 @@ setup() {
 }
 
 @test "Preload Cache: Chặn tên miền sai định dạng" {
-  run _run_close_extra_fds env CI=true bash "$PRELOAD_SCRIPT" "tenmiensai"
+  run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "tenmiensai"
   wptt_assert_status 1
   wptt_assert_runloi "Domain tên miền nhập không đúng định dạng"
 }
 
 @test "Preload Cache: Bắt lỗi Website không tồn tại" {
-  run _run_close_extra_fds env CI=true bash "$PRELOAD_SCRIPT" "web-khong-ton-tai.com"
+  run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "web-khong-ton-tai.com"
   wptt_assert_status 1
   wptt_assert_runloi "Tên miền không tồn tại trên hệ thống này"
 }
@@ -261,7 +248,7 @@ setup() {
   rm -f -- "/usr/local/lsws/${TEST_DOMAIN}/html/wp-content/mu-plugins/disable-sitemap.php" 2>/dev/null || true
   _purge_site_cache "$TEST_DOMAIN"
 
-  run _run_close_extra_fds env CI=true bash "$PRELOAD_SCRIPT" "$TEST_DOMAIN"
+  run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "$TEST_DOMAIN"
   wptt_assert_status 0
   wptt_assert_rundone "Đang quét cấu trúc Sitemap..."
   [[ "$output" == *"Xác nhận bạn đang sử dụng công nghệ"* && "$output" == *"LiteSpeed Cache"* ]]
@@ -280,13 +267,13 @@ setup() {
   chmod 644 "${mu_plugin_dir}/disable-sitemap.php"
 
   rm -f -- "/usr/local/lsws/${TEST_DOMAIN}/html/"*.xml 2>/dev/null || true
-  _run_close_extra_fds env CI=true bash /etc/wptt/wptt-phanquyen "$TEST_DOMAIN" >/dev/null 2>&1 || true
+  wptt_run_close_fds env CI=true bash /etc/wptt/wptt-phanquyen "$TEST_DOMAIN" >/dev/null 2>&1 || true
   _purge_site_cache "$TEST_DOMAIN"
 
   local vhost_u=""
   vhost_u="$(_vhost_user "$TEST_DOMAIN" || true)"
   if [[ -n "$vhost_u" ]]; then
-    /sbin/runuser -u "$vhost_u" -- /usr/local/bin/wp rewrite flush --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" >/dev/null 2>&1 || true
+    "$(_runuser_bin)" -u "$vhost_u" -- /usr/local/bin/wp rewrite flush --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" >/dev/null 2>&1 || true
   else
     /usr/local/bin/wp rewrite flush --hard --path="/usr/local/lsws/${TEST_DOMAIN}/html" --allow-root >/dev/null 2>&1 || true
   fi
@@ -306,7 +293,7 @@ setup() {
     ((++i))
   done
 
-  run _run_close_extra_fds env CI=true bash "$PRELOAD_SCRIPT" "$TEST_DOMAIN"
+  run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "$TEST_DOMAIN"
   wptt_assert_status 0
   wptt_assert_runloi "Đang quét cấu trúc Sitemap..."
   [[ "$output" == *"Tự động kích hoạt chế độ Spider Crawl"* ]]

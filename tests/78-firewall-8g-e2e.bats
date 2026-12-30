@@ -401,3 +401,34 @@ EOF
   _wait_http_code "$DOM_A" "/" "200" -A "$CLEAN_UA"
   _wait_http_code "$DOM_B" "/" "200" -A "$CLEAN_UA"
 }
+
+# ==============================================================================
+# E2E 6: Bảo mật chống Symlink Escape / Secret Exfiltration trên html/.htaccess
+# ==============================================================================
+@test "E2E 6 [Security — Symlink .htaccess Guard]: wptt-firewall-7g từ chối symlink .htaccess, không đọc/sao chép file bí mật của root" {
+  local ht_a="/usr/local/lsws/${DOM_A}/html/.htaccess"
+  local ht_bak="${STATE_DIR}/dom_a_ht_symlink_bak"
+  local root_canary="${STATE_DIR}/root_fw8g_canary.conf"
+
+  cp -a -- "$ht_a" "$ht_bak"
+  printf 'ROOT_FW8G_SECRET=DO_NOT_EXFILTRATE\n' >"$root_canary"
+  chmod 600 -- "$root_canary"
+  chown root:root -- "$root_canary"
+
+  rm -f -- "$ht_a"
+  ln -s "$root_canary" "$ht_a"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FW8G_SCRIPT" "$DOM_A" on
+
+  # Không được biến symlink thành regular file chứa secret của root, và không được ghi đè file canary của root
+  if [[ ! -L "$ht_a" && -f "$ht_a" ]]; then
+    run grep -qF -- "ROOT_FW8G_SECRET=DO_NOT_EXFILTRATE" "$ht_a"
+    [[ "$status" -ne 0 ]]
+  fi
+  grep -qxF -- "ROOT_FW8G_SECRET=DO_NOT_EXFILTRATE" "$root_canary"
+  wptt_assert_file_mode "$root_canary" "600"
+
+  # Khôi phục .htaccess gốc cho DOM_A
+  rm -f -- "$ht_a"
+  cp -a -- "$ht_bak" "$ht_a"
+}

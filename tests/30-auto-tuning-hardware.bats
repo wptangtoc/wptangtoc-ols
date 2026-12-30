@@ -24,26 +24,6 @@ SCRIPT_TUNE="/etc/wptt/cau-hinh/wptt-auto-tune"
 RAM_CACHE_FILE="/etc/wptt/.ram_hien_tai"
 STATE_DIR="/etc/wptt/tmp/wptt-e2e30-autotune-state"
 
-# Đóng toàn bộ FD > 2 khi chạy systemctl / lswsctrl / wptt-auto-tune để chống treo BATS TAP pipe
-_run_close_extra_fds() {
-  (
-    local _fd_path="" _fd=""
-    local -a _extra_fds=()
-    for _fd_path in /proc/self/fd/*; do
-      _fd="${_fd_path##*/}"
-      if [[ "$_fd" =~ ^[0-9]+$ ]] && (( _fd > 2 )); then
-        _extra_fds+=("$_fd")
-      fi
-    done
-    for _fd in "${_extra_fds[@]+"${_extra_fds[@]}"}"; do
-      if [[ -e "/proc/self/fd/${_fd}" ]]; then
-        exec {_fd}>&-
-      fi
-    done
-    exec "$@"
-  )
-}
-
 _is_debian_family() {
   grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null
 }
@@ -190,10 +170,10 @@ teardown_file() {
 
   /bin/rm -rf -- "${STATE_DIR:?}"
 
-  # Khởi động lại dịch vụ với cấu hình nguyên trạng qua _run_close_extra_fds (chống treo TAP pipe)
-  _run_close_extra_fds systemctl daemon-reload >/dev/null 2>&1 || true
-  _run_close_extra_fds bash -c 'systemctl restart mariadb >/dev/null 2>&1 || systemctl restart mysql >/dev/null 2>&1 || true'
-  _run_close_extra_fds /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+  # Khởi động lại dịch vụ với cấu hình nguyên trạng qua wptt_run_close_fds (chống treo TAP pipe)
+  wptt_run_close_fds systemctl daemon-reload >/dev/null 2>&1 || true
+  wptt_run_close_fds bash -c 'systemctl restart mariadb >/dev/null 2>&1 || systemctl restart mysql >/dev/null 2>&1 || true'
+  wptt_run_close_fds /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
 }
 
 @test "AutoTune E2E 1 [Skip Under Threshold]: Bỏ qua hoàn toàn nếu RAM lệch <= 350MB (giữ nguyên .ram_hien_tai & SHA256 OLS/DB)" {
@@ -207,7 +187,7 @@ teardown_file() {
   ols_hash_before="$(sha256sum /usr/local/lsws/conf/httpd_config.conf | awk '{print $1}')"
   db_hash_before="$(sha256sum "$DB_CONF" | awk '{print $1}')"
 
-  run _run_close_extra_fds env CI=true bash "$SCRIPT_TUNE"
+  run wptt_run_close_fds env CI=true bash "$SCRIPT_TUNE"
   wptt_assert_status 0
 
   check_ram="$(awk 'NR==1{print $1}' "$RAM_CACHE_FILE")"
@@ -222,7 +202,7 @@ teardown_file() {
 @test "AutoTune E2E 2 [Trigger Over Threshold]: Kích hoạt khi RAM lệch > 350MB, cập nhật .ram_hien_tai & tham số OLS/MariaDB đúng công thức" {
   printf '128\n' > "$RAM_CACHE_FILE"
 
-  run _run_close_extra_fds env CI=true bash "$SCRIPT_TUNE"
+  run wptt_run_close_fds env CI=true bash "$SCRIPT_TUNE"
   wptt_assert_status 0
 
   local real_ram=0 check_ram=""

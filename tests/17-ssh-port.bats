@@ -540,3 +540,30 @@ EOF
   run grep -E "^Port 22222" "$SSHD_CONFIG"
   [ "$status" -ne 0 ]
 }
+
+@test "[Regression] wptt-set-timeout-ssh đặt ClientAliveInterval 28800 ở global ngay cả khi cuối sshd_config có khối Match User" {
+  local timeout_script="/etc/wptt/ssh/wptt-set-timeout-ssh"
+  [[ -f "$timeout_script" ]] || skip "Không tìm thấy $timeout_script"
+
+  # Xóa cấu hình ClientAlive hiện có và chèn khối Match User giả lập WPTT_JAIL ở cuối sshd_config
+  sed -i -E '/^[[:space:]]*#?[[:space:]]*ClientAlive(Interval|CountMax)/d' "$SSHD_CONFIG"
+  cat >>"$SSHD_CONFIG" <<'EOF'
+#begin-WPTT_JAIL_e2e_timeout_test
+Match User e2e_timeout_test
+    ChrootDirectory /usr/local/lsws
+    ForceCommand internal-sftp
+    AllowTcpForwarding no
+    X11Forwarding no
+#end-WPTT_JAIL_e2e_timeout_test
+EOF
+
+  run wptt_run_close_fds env CI=true bash "$timeout_script"
+  wptt_assert_status 0
+
+  # Xác minh global sshd -T nhận đúng 28800 & 3 (không bị nuốt vào Match User)
+  local global_cai="" global_cac=""
+  global_cai="$(sshd -T 2>/dev/null | awk '$1=="clientaliveinterval"{print $2; exit}')"
+  global_cac="$(sshd -T 2>/dev/null | awk '$1=="clientalivecountmax"{print $2; exit}')"
+  [[ "$global_cai" == "28800" ]]
+  [[ "$global_cac" == "3" ]]
+}

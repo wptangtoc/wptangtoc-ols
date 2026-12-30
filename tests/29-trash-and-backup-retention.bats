@@ -202,11 +202,61 @@ EOF
   grep -q '\[ERROR\]' "$TEST_TMP/trash_fail.log"
 }
 
-@test "Trash 6. [Collision Guard] wptt-trash-restore có cơ chế chặn khôi phục đè khi domain đích đang tồn tại" {
-  local restore_src
+@test "Trash 6. [Collision Guard & Atomic Config] wptt-trash-restore chặn ghi đè domain đang tồn tại và wptt-trash-set-days dùng wptt_atomic_edit_config" {
+  local restore_src setdays_src
   restore_src="$(wptt_read_repo_file "tool-wptangtoc-ols/trash/wptt-trash-restore")"
+  setdays_src="$(wptt_read_repo_file "tool-wptangtoc-ols/trash/wptt-trash-set-days")"
 
   # Kiểm tra cơ chế chặn ghi đè website đang hoạt động
   grep -qE 'if \[\[ -d "/usr/local/lsws/\$domain" \]\]' <<<"$restore_src"
   grep -q 'wptt_quay_ve_menu' <<<"$restore_src"
+
+  # Kiểm tra wptt-trash-set-days cập nhật .wptt.conf nguyên tử, không dùng sed -i trực tiếp
+  grep -qF 'wptt_atomic_edit_config' <<<"$setdays_src"
+  ! grep -qE 'sed[[:space:]]+-i' <<<"$setdays_src"
+}
+
+@test "Trash 7. [Expired Static Site & Zero Temp Leak] wptt-trash-cron xóa thư mục rác quá hạn không có .trash_db_name và không rò file .cnf" {
+  local sandbox_trash="$TEST_TMP/wptt-trash-cron-static.sh"
+  cat >"$TEST_TMP/mock_core.sh" <<EOF
+wptt_load_main_conf() {
+  WPTT_TRASH_ENABLE=1
+  WPTT_TRASH_PATH="$TEST_TMP/trash"
+  WPTT_TRASH_DAYS=3
+  database_admin_username="root"
+  database_admin_password="secret"
+}
+wptt_giai_ma() { printf '%s' "\$1"; }
+wptt_logs() { printf '[%s] %s\n' "\$1" "\$2" >> "$TEST_TMP/trash_static.log"; }
+EOF
+
+  wptt_read_repo_file "tool-wptangtoc-ols/trash/wptt-trash-cron" \
+    | sed \
+      -e "s|\. /etc/wptt/core-functions|. \"$TEST_TMP/mock_core.sh\"|g" \
+      -e "s|/etc/wptt/tmp|$TEST_TMP/tmp|g" \
+      >"$sandbox_trash"
+  chmod +x "$sandbox_trash"
+
+  local old_ts new_ts
+  old_ts="$(date -d '10 days ago' '+%Y%m%d_%H%M%S')"
+  new_ts="$(date -d '1 day ago' '+%Y%m%d_%H%M%S')"
+
+  # Tạo 2 thư mục rác KHÔNG có .trash_db_name (site tĩnh)
+  mkdir -p "$TEST_TMP/trash/static-old.test_${old_ts}/html" "$TEST_TMP/trash/static-new.test_${new_ts}/html"
+  printf 'old\n' >"$TEST_TMP/trash/static-old.test_${old_ts}/html/index.html"
+  printf 'new\n' >"$TEST_TMP/trash/static-new.test_${new_ts}/html/index.html"
+
+  run bash "$sandbox_trash"
+  wptt_assert_status 0
+
+  # Mục quá hạn không có DB phải bị xóa sạch; mục còn hạn phải giữ nguyên
+  [[ ! -d "$TEST_TMP/trash/static-old.test_${old_ts}" ]]
+  [[ -d "$TEST_TMP/trash/static-new.test_${new_ts}" ]]
+
+  # Không rò file tạm wptt_db_*.cnf trong tmp
+  local cnf_leaks=()
+  shopt -s nullglob
+  cnf_leaks=("$TEST_TMP/tmp"/wptt_db_*.cnf)
+  shopt -u nullglob
+  [[ "${#cnf_leaks[@]}" -eq 0 ]]
 }

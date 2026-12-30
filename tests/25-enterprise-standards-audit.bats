@@ -456,3 +456,16 @@ PY
   [[ "$output" == *"STOPPED_SPINNER"* ]]
   [[ "$output" != *"SHOULD_NOT_CALL"* ]]
 }
+
+@test "Enterprise 17. [Security - Symlink Atomic] Cấm chạy sed -i trực tiếp lên html/.htaccess hoặc html/wp-config.php trong Core" {
+  local hits=""
+  hits="$(grep -rnE 'sed[[:space:]]+-i' "$REPO_ROOT/tool-wptangtoc-ols" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' \
+    | grep -iE '(\.htaccess|wp-config\.php)' \
+    | grep -vE 'tmp_|htaccess_tmp|wp_tmp|wptt_atomic' || true)"
+
+  if [[ -n "$hits" ]]; then
+    printf '\n[VI PHẠM SYMLINK-ATOMIC] Phát hiện sed -i trực tiếp lên .htaccess / wp-config.php (phải chặn -L và dùng wptt_atomic_begin/commit):\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
