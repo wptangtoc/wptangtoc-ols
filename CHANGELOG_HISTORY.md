@@ -1,3 +1,25 @@
+## 🚀 Phiên bản 8.5.2.9
+
+## WPTangToc OLS v8.5.2.9
+
+### 🚀 Tính năng mới
+- **Cơ chế dự phòng nguồn tải bộ cài qua GitHub:** Tự động chuyển sang tải bộ cài từ GitHub trong trường hợp nhà cung cấp VPS chặn dải IP Việt Nam, đảm bảo quá trình cài đặt luôn thông suốt.
+
+### 🛠️ Tối ưu hệ thống
+- **Nâng cao bảo mật ghi tệp cấu hình quan trọng:** Tăng cường cơ chế cập nhật an toàn (atomic) cho `.htaccess` và `wp-config.php`, giúp tránh rủi ro lỗi cấu hình hoặc phát sinh lỗ hổng khi chỉnh sửa.
+- **Tăng cường chống leo thang đặc quyền:** Củng cố các lớp bảo vệ hệ thống nhằm ngăn chặn việc lợi dụng lỗ hổng để chiếm quyền cao hơn trên máy chủ.
+- **Cải thiện ModSecurity trên Ubuntu:** Nâng cao khả năng tương thích và bảo vệ của tường lửa ứng dụng web (WAF) trên các máy chủ sử dụng hệ điều hành Ubuntu.
+
+### 🐛 Sửa lỗi
+- Khắc phục một số lỗi nhỏ trong hệ thống, giúp quá trình vận hành máy chủ ổn định hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.8
 
 ## WPTangToc OLS v8.5.2.8
