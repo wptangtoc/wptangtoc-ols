@@ -196,9 +196,18 @@ if [[ ! "$NAME2" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9]
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-# KIỂM TRA TRÙNG LẶP (DUPLICATE CHECK)
+# KIỂM TRA TRÙNG LẶP CHÍNH XÁC TRONG BLOCK HOTLINK (CHỐNG KHỚP NHẦM SUBSTRING NHƯ partner.test TRONG cdn.partner.test)
 escaped_name2="${NAME2//./\\.}"
-if grep -iqF "$NAME2" "$path_htaccess" 2>/dev/null || grep -iqF "$escaped_name2" "$path_htaccess" 2>/dev/null; then
+is_dup_bypass=0
+while IFS= read -r _hl_line; do
+  _hl_dom="$(printf '%s\n' "$_hl_line" | awk '{print $3}' | sed -E 's/^!?\^https\?:\/\/(\(www\\\.\)\?)?//; s/\(:.*//; s/\(\/.*//' | tr -d '\\')"
+  if [[ "${_hl_dom,,}" == "$NAME2" ]]; then
+    is_dup_bypass=1
+    break
+  fi
+done < <(sed -n '/#begin-hotlink-wptangtoc-ols/,/#end-hotlink-wptangtoc-ols/p' "$path_htaccess" 2>/dev/null | grep "RewriteCond %{HTTP_REFERER} !^http")
+
+if ((is_dup_bypass == 1)); then
   echo -e "\n${C_YELLOW}⚠️ Domain $NAME2 đã tồn tại trong danh sách Bypass rồi!${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 0 "enter"
 fi
@@ -212,20 +221,49 @@ if wptt_xac_nhan "Bạn có chắc chắn muốn cho phép domain này sử dụ
   UI_STRING="Thêm Domain Bypass $NAME2 cho website $NAME"
   _runing "$UI_STRING"
 
-  # Chèn điều kiện Bypass nguyên tử vào NGAY PHÍA TRÊN dòng RewriteRule chặn đuôi file (miễn nhiễm sed injection)
+  # Chèn điều kiện Bypass nguyên tử vào NGAY PHÍA TRÊN dòng RewriteRule chặn đuôi file (tương thích Lockdown chattr +i)
   tmp_ht="$(wptt_atomic_begin "$path_htaccess" 2>/dev/null || true)"
-  if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
-    cond_line="RewriteCond %{HTTP_REFERER} !^https?://(www\.)?${escaped_name2}(:[0-9]+)?(/|$) [NC]"
-    tmp_ht_out="${tmp_ht}.out"
-    COND_LINE="$cond_line" awk '
-      !inserted && index($0, "RewriteRule \\.(jpg|jpeg") > 0 {
-        print ENVIRON["COND_LINE"]
-        inserted = 1
-      }
-      { print }
-    ' "$tmp_ht" >"$tmp_ht_out"
-    /bin/mv -f -- "$tmp_ht_out" "$tmp_ht"
-    wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+  if [[ -z "$tmp_ht" || ! -f "$tmp_ht" ]]; then
+    _runloi "$UI_STRING"
+    echo -e "${C_RED}❌ Lỗi: Không thể khởi tạo bản tạm cho $path_htaccess.${C_RESET}"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
+
+  cond_line="RewriteCond %{HTTP_REFERER} !^https?://(www\.)?${escaped_name2}(:[0-9]+)?(/|$) [NC]"
+  tmp_ht_out="${tmp_ht}.out"
+  COND_LINE="$cond_line" awk '
+    !inserted && index($0, "RewriteRule \\.(jpg|jpeg") > 0 {
+      print ENVIRON["COND_LINE"]
+      inserted = 1
+    }
+    { print }
+  ' "$tmp_ht" >"$tmp_ht_out"
+  /bin/mv -f -- "$tmp_ht_out" "$tmp_ht"
+
+  hl_html_dir="${path_htaccess%/*}"
+  hl_dir_immut=0
+  hl_file_immut=0
+  if command -v lsattr >/dev/null 2>&1; then
+    [[ -d "$hl_html_dir" ]] && lsattr -d "$hl_html_dir" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}' && hl_dir_immut=1
+    [[ -f "$path_htaccess" ]] && lsattr -d "$path_htaccess" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}' && hl_file_immut=1
+  fi
+  ((hl_dir_immut == 1)) && chattr -i -- "$hl_html_dir" 2>/dev/null || true
+  ((hl_file_immut == 1)) && chattr -i -- "$path_htaccess" 2>/dev/null || true
+
+  hl_commit_ok=0
+  if wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1; then
+    hl_commit_ok=1
+  else
+    /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+  fi
+
+  ((hl_file_immut == 1)) && [[ -f "$path_htaccess" ]] && chattr +i -- "$path_htaccess" 2>/dev/null || true
+  ((hl_dir_immut == 1)) && [[ -d "$hl_html_dir" ]] && chattr +i -- "$hl_html_dir" 2>/dev/null || true
+
+  if ((hl_commit_ok == 0)); then
+    _runloi "$UI_STRING"
+    echo -e "${C_RED}❌ Lỗi: Không thể ghi vào $path_htaccess (kiểm tra quyền ghi / chattr).${C_RESET}"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
   fi
 
   wptt_smart_reload_lsws >/dev/null 2>&1

@@ -72,8 +72,9 @@ if wptt_xac_nhan "Xác nhận ĐỔI MẬT KHẨU Database?" "${C_BOLD_WHITE}Web
   password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
   [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password"
 
+  old_umask_pw="$(umask)"
+  umask 077
   TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-  chmod 600 "$TEMP_CNF_ROOT"
   cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
 user="${database_admin_username}"
@@ -87,19 +88,15 @@ quick
 quote-names
 max_allowed_packet=1G
 EOF
+  umask "$old_umask_pw"
 
   # Lớp khiên bảo vệ chống rò rỉ file cấu hình tạm khi tiến trình bị ngắt đột ngột
-  trap 'rm -f "${TEMP_CNF_ROOT}"' EXIT INT TERM
+  trap 'rm -f -- "${TEMP_CNF_ROOT:-}" 2>/dev/null || true' EXIT INT TERM HUP
 
-  # Khai báo hàm hủy an toàn
-
-  # Kiểm tra tính hợp lệ đầu vào chống Local SQL Injection
+  # Kiểm tra tính hợp lệ đầu vào chống Local SQL Injection (chỉ kiểm tra biến thực sự đưa vào SQL)
   [[ ! "$DB_Name_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên Database chứa ký tự không hợp lệ!" "$1"
   [[ ! "$DB_User_web" =~ ^[a-zA-Z0-9_]+$ ]] && wptt_abort_db_injection "Tên User Database chứa ký tự không hợp lệ!" "$1"
-
-  password_database_website_giai_ma=$(wptt_giai_ma "$DB_Password_web" 2>/dev/null)
-  [[ -z "$password_database_website_giai_ma" ]] && password_database_website_giai_ma="$DB_Password_web"
-  [[ "$password_database_website_giai_ma" =~ [[:space:]\'\"\`\\] ]] && wptt_abort_db_injection "Mật khẩu User Database chứa ký tự cấm!" "$1"
+  [[ ! "$password" =~ ^[a-zA-Z0-9]+$ ]] && wptt_abort_db_injection "Mật khẩu mới sinh không hợp lệ!" "$1"
 
   # THỰC THI CHUẨN HIỆN ĐẠI (Thay thế hàm PASSWORD() đã bị gỡ bỏ ở MariaDB mới)
   if ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false \
@@ -117,11 +114,9 @@ EOF
 
   rm -f "${TEMP_CNF_ROOT:?}"
 
-  # Ghi đè vào file cấu hình WPTangToc
-  sed -i "/DB_Password_web=/d" "$pathcheck"
-
+  # Ghi nguyên tử vào file cấu hình WPTangToc (giữ nguyên quyền 600)
   password_database_website_ma_hoa_luu_tru=$(wptt_ma_hoa "$password" | tr -d '\n\r')
-  echo "DB_Password_web='${password_database_website_ma_hoa_luu_tru}'" >>"$pathcheck"
+  wptt_atomic_edit_config "$pathcheck" "DB_Password_web=${password_database_website_ma_hoa_luu_tru}" "secure"
 
   _rundone "Khởi tạo mật khẩu và cập nhật MariaDB"
 

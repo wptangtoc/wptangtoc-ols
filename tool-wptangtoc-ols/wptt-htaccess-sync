@@ -65,8 +65,22 @@ _extract_native_vhost_php_overrides() {
       }
       close(state_php)
       in_php = 0
+      depth = 0
+      heredoc_end = ""
     }
-    /^[ \t]*phpIniOverride[ \t]*\{[ \t]*$/ {
+    heredoc_end != "" {
+      if (trim($0) == heredoc_end) {
+        heredoc_end = ""
+      }
+      next
+    }
+    /<<<END_[A-Za-z0-9_]+[ \t]*$/ {
+      if (match($0, /END_[A-Za-z0-9_]+/)) {
+        heredoc_end = substr($0, RSTART, RLENGTH)
+      }
+      next
+    }
+    depth == 0 && /^[ \t]*phpIniOverride[ \t]*\{[ \t]*$/ {
       in_php = 1
       next
     }
@@ -84,6 +98,12 @@ _extract_native_vhost_php_overrides() {
           print t
         }
       }
+      next
+    }
+    !/^[ \t]*#/ {
+      s = $0
+      depth += gsub(/\{/, "{", s) - gsub(/\}/, "}", s)
+      if (depth < 0) depth = 0
     }
   ' "$vhost_conf" >"$native_php_out"
 }
@@ -100,9 +120,11 @@ _compile_htaccess_to_ols_block() {
   local php_out="$6"
   local native_php_in="$7"
 
-  local ht_root="/usr/local/lsws/${domain}/html/.htaccess"
-  local ht_wpcontent="/usr/local/lsws/${domain}/html/wp-content/.htaccess"
-  local ht_uploads="/usr/local/lsws/${domain}/html/wp-content/uploads/.htaccess"
+  local html_dir="/usr/local/lsws/${domain}/html"
+  local html_real=""
+  local ht_root="${html_dir}/.htaccess"
+  local ht_wpcontent="${html_dir}/wp-content/.htaccess"
+  local ht_uploads="${html_dir}/wp-content/uploads/.htaccess"
 
   : >"$hdr_out"
   : >"$rw_out"
@@ -111,9 +133,25 @@ _compile_htaccess_to_ols_block() {
   : >"$php_out"
 
   local awk_files=()
-  [[ -f "$ht_root" ]] && awk_files+=("$ht_root")
-  [[ -f "$ht_wpcontent" ]] && awk_files+=("$ht_wpcontent")
-  [[ -f "$ht_uploads" ]] && awk_files+=("$ht_uploads")
+  if [[ -d "$html_dir" && ! -L "$html_dir" ]]; then
+    html_real="$(realpath -e -- "$html_dir" 2>/dev/null || true)"
+    local cand="" cand_real=""
+    for cand in "$ht_root" "$ht_wpcontent" "$ht_uploads"; do
+      if [[ -L "$cand" ]]; then
+        _debug_log "Bỏ qua symlink .htaccess không an toàn: $cand"
+        declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "wptt-htaccess-sync: Bỏ qua symlink .htaccess không an toàn: $cand" 2>/dev/null || true
+        continue
+      fi
+      [[ -f "$cand" && ! -L "${cand%/*}" ]] || continue
+      cand_real="$(realpath -e -- "$cand" 2>/dev/null || true)"
+      if [[ -n "$html_real" && -n "$cand_real" && "$cand_real" == "${html_real}/"* ]]; then
+        awk_files+=("$cand")
+      else
+        _debug_log "Bỏ qua .htaccess thoát ra ngoài document root: $cand"
+        declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "wptt-htaccess-sync: Bỏ qua .htaccess thoát ngoài docroot: $cand" 2>/dev/null || true
+      fi
+    done
+  fi
 
   if ((${#awk_files[@]} == 0)); then
     awk_files+=("/dev/null")
@@ -1378,10 +1416,35 @@ _sync_single_domain() {
   fi
 
   awk '
+    function trim_line(s) {
+      sub(/^[ \t\r\n]+/, "", s)
+      sub(/[ \t\r\n]+$/, "", s)
+      return s
+    }
+    BEGIN {
+      skip = 0
+      in_php = 0
+      depth = 0
+      heredoc_end = ""
+    }
     /^# BEGIN WPTT_HTACCESS_SYNC$/ { skip = 1; next }
     /^# END WPTT_HTACCESS_SYNC$/   { skip = 0; next }
     skip { next }
-    /^[ \t]*phpIniOverride[ \t]*\{[ \t]*$/ {
+    heredoc_end != "" {
+      if (trim_line($0) == heredoc_end) {
+        heredoc_end = ""
+      }
+      lines[++n] = $0
+      next
+    }
+    /<<<END_[A-Za-z0-9_]+[ \t]*$/ {
+      if (match($0, /END_[A-Za-z0-9_]+/)) {
+        heredoc_end = substr($0, RSTART, RLENGTH)
+      }
+      lines[++n] = $0
+      next
+    }
+    depth == 0 && /^[ \t]*phpIniOverride[ \t]*\{[ \t]*$/ {
       in_php = 1
       next
     }
@@ -1391,7 +1454,14 @@ _sync_single_domain() {
       }
       next
     }
-    { lines[++n] = $0 }
+    {
+      lines[++n] = $0
+      if ($0 !~ /^[ \t]*#/) {
+        s = $0
+        depth += gsub(/\{/, "{", s) - gsub(/\}/, "}", s)
+        if (depth < 0) depth = 0
+      }
+    }
     END {
       while (n > 0 && lines[n] ~ /^[ \t]*$/) n--
       for (i = 1; i <= n; i++) print lines[i]

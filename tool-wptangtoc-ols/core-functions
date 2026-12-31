@@ -821,42 +821,68 @@ wptt_logs() {
 }
 
 # Helper nội bộ: hoán đổi nguyên tử cùng filesystem (tránh mv xuyên mount gây cắt cụt khi ENOSPC/crash)
+# Tự động tương thích Lockdown (chattr +i): tạm gỡ -i trước khi hoán đổi và khôi phục +i nguyên trạng sau đó
 _wptt_atomic_mv_same_fs() {
   local src_tmp="${1:-}"
   local target_file="${2:-}"
   [[ -n "$src_tmp" && -n "$target_file" && -f "$src_tmp" ]] || return 1
 
   local target_dir="" src_dev="" dst_dev=""
+  local dir_immut=0 file_immut=0 mv_rc=1
   target_dir="$(dirname -- "$target_file")"
   src_dev="$(/usr/bin/stat -c '%d' -- "$src_tmp" 2>/dev/null || printf '')"
   dst_dev="$(/usr/bin/stat -c '%d' -- "$target_dir" 2>/dev/null || printf '')"
 
   # Giữ nguyên SELinux context của file gốc trước khi hoán đổi (nếu hệ thống bật SELinux)
-  if [[ -f "$target_file" ]] && command -v chcon >/dev/null 2>&1; then
+  if [[ -f "$target_file" && ! -L "$target_file" ]] && command -v chcon >/dev/null 2>&1; then
     chcon --reference="$target_file" "$src_tmp" 2>/dev/null || true
   fi
 
-  if [[ -n "$src_dev" && -n "$dst_dev" && "$src_dev" == "$dst_dev" ]]; then
-    /bin/mv -fT -- "$src_tmp" "$target_file"
-    return $?
+  # Kiểm tra thuộc tính immutable (chattr +i) trên thư mục đích và file đích (chống symlink)
+  if command -v lsattr >/dev/null 2>&1 && command -v chattr >/dev/null 2>&1; then
+    if [[ -d "$target_dir" && ! -L "$target_dir" ]] && lsattr -d -- "$target_dir" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}'; then
+      dir_immut=1
+      chattr -i -- "$target_dir" 2>/dev/null || true
+    fi
+    if [[ -f "$target_file" && ! -L "$target_file" ]] && lsattr -d -- "$target_file" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}'; then
+      file_immut=1
+      chattr -i -- "$target_file" 2>/dev/null || true
+    fi
   fi
 
-  # Khác filesystem (VD: /etc/wptt/tmp là tmpfs/mount riêng): stage về đúng thư mục đích trước khi rename(2)
-  local stage_tmp=""
-  stage_tmp="$(mktemp -p "$target_dir" ".wptt_stage.XXXXXX" 2>/dev/null)" || return 1
-  if ! /bin/cp -fp -- "$src_tmp" "$stage_tmp" 2>/dev/null; then
-    /bin/rm -f -- "$stage_tmp" 2>/dev/null || true
-    return 1
+  if [[ -n "$src_dev" && -n "$dst_dev" && "$src_dev" == "$dst_dev" ]]; then
+    if /bin/mv -fT -- "$src_tmp" "$target_file" 2>/dev/null; then
+      mv_rc=0
+    fi
+  else
+    # Khác filesystem (VD: /etc/wptt/tmp là tmpfs/mount riêng): stage về đúng thư mục đích trước khi rename(2)
+    local stage_tmp=""
+    if stage_tmp="$(mktemp -p "$target_dir" ".wptt_stage.XXXXXX" 2>/dev/null)"; then
+      if /bin/cp -fp -- "$src_tmp" "$stage_tmp" 2>/dev/null; then
+        if [[ -f "$target_file" && ! -L "$target_file" ]] && command -v chcon >/dev/null 2>&1; then
+          chcon --reference="$target_file" "$stage_tmp" 2>/dev/null || true
+        fi
+        if /bin/mv -fT -- "$stage_tmp" "$target_file" 2>/dev/null; then
+          /bin/rm -f -- "$src_tmp" 2>/dev/null || true
+          mv_rc=0
+        else
+          /bin/rm -f -- "$stage_tmp" 2>/dev/null || true
+        fi
+      else
+        /bin/rm -f -- "$stage_tmp" 2>/dev/null || true
+      fi
+    fi
   fi
-  if [[ -f "$target_file" ]] && command -v chcon >/dev/null 2>&1; then
-    chcon --reference="$target_file" "$stage_tmp" 2>/dev/null || true
+
+  # Luôn khôi phục nguyên trạng thuộc tính immutable (+i) sau khi hoán đổi (dù thành công hay thất bại)
+  if ((file_immut == 1)) && [[ -f "$target_file" && ! -L "$target_file" ]]; then
+    chattr +i -- "$target_file" 2>/dev/null || true
   fi
-  if ! /bin/mv -fT -- "$stage_tmp" "$target_file" 2>/dev/null; then
-    /bin/rm -f -- "$stage_tmp" 2>/dev/null || true
-    return 1
+  if ((dir_immut == 1)) && [[ -d "$target_dir" && ! -L "$target_dir" ]]; then
+    chattr +i -- "$target_dir" 2>/dev/null || true
   fi
-  /bin/rm -f -- "$src_tmp" 2>/dev/null || true
-  return 0
+
+  return "$mv_rc"
 }
 
 #vị dụ chỉ muốn xóa thì hàm callback: wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "beta_wptangtoc_ols" "delete"
@@ -3797,4 +3823,75 @@ wptt_update_validate_local_dir() {
   [[ -d "${dir}/tool-wptangtoc-ols" && ! -L "${dir}/tool-wptangtoc-ols" ]] || return 1
   [[ "$(stat -c '%u:%g' -- "${dir}/tool-wptangtoc-ols" 2>/dev/null)" == "0:0" ]] || return 1
   return 0
+}
+
+# Di chuyển toàn bộ bảng/view/trigger/routine từ DB nguồn sang DB đích an toàn (dùng cho Thùng rác ảo).
+# Fast-path: RENAME TABLE khi không có TRIGGER/VIEW/ROUTINE/EVENT.
+# Safe-fallback: pipe mariadb-dump --routines --triggers --events -> mariadb khi có đối tượng phức tạp hoặc RENAME TABLE lỗi.
+# Chỉ trả về 0 khi dữ liệu đích đầy đủ 100%; tuyệt đối không DROP DB nguồn bên trong hàm này.
+wptt_move_database_safe() {
+  local cnf_file="${1:-}"
+  local src_db="${2:-}"
+  local dst_db="${3:-}"
+
+  [[ -n "$cnf_file" && -f "$cnf_file" ]] || return 1
+  [[ -n "$src_db" && "$src_db" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+  [[ -n "$dst_db" && "$dst_db" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+  [[ "$src_db" != "$dst_db" ]] || return 1
+
+  local db_cli="" dump_cli=""
+  if command -v mariadb >/dev/null 2>&1; then
+    db_cli="mariadb"
+  elif command -v mysql >/dev/null 2>&1; then
+    db_cli="mysql"
+  else
+    return 1
+  fi
+
+  if command -v mariadb-dump >/dev/null 2>&1; then
+    dump_cli="mariadb-dump"
+  elif command -v mysqldump >/dev/null 2>&1; then
+    dump_cli="mysqldump"
+  fi
+
+  "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+    -e "CREATE DATABASE IF NOT EXISTS \`${dst_db}\`;" >/dev/null 2>&1 || return 1
+
+  local complex_count=""
+  complex_count="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -s -e "
+    SELECT
+      (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='${src_db}') +
+      (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA='${src_db}') +
+      (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='${src_db}') +
+      (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='${src_db}');
+  " 2>/dev/null || printf '1')"
+  [[ "$complex_count" =~ ^[0-9]+$ ]] || complex_count=1
+
+  if ((complex_count == 0)); then
+    local rename_query=""
+    rename_query="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -s -e \
+      "SELECT CONCAT('RENAME TABLE \`', table_schema, '\`.\`', table_name, '\` TO \`${dst_db}\`.\`', table_name, '\`;')
+       FROM information_schema.TABLES WHERE table_schema='${src_db}' AND table_type='BASE TABLE';" 2>/dev/null || true)"
+    if [[ -z "$rename_query" ]]; then
+      return 0
+    fi
+    if "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -e "$rename_query" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+
+  # Fallback an toàn cho DB có TRIGGER / VIEW / ROUTINE / EVENT hoặc khi RENAME TABLE thất bại
+  [[ -n "$dump_cli" ]] || return 1
+  local pipe_rc=()
+  "$dump_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+    --single-transaction --quick --routines --triggers --events --add-drop-table "$src_db" 2>/dev/null \
+    | "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false "$dst_db" >/dev/null 2>&1
+  pipe_rc=("${PIPESTATUS[@]}")
+
+  if ((pipe_rc[0] == 0 && pipe_rc[1] == 0)); then
+    return 0
+  fi
+
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "wptt_move_database_safe thất bại (${src_db} -> ${dst_db}): dump=${pipe_rc[0]}, import=${pipe_rc[1]}" 2>/dev/null || true
+  return 1
 }

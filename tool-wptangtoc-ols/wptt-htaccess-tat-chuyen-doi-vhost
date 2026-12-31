@@ -115,20 +115,63 @@ _wptt_htaccess_rollback() {
   [[ -n "${vhost_tmp:-}" && -f "$vhost_tmp" ]] && /bin/rm -f -- "$vhost_tmp"
   if [[ -f "$vhost_conf.bak-wptt" ]]; then
     /bin/cp -p -- "$vhost_conf.bak-wptt" "$vhost_conf" 2>/dev/null || true
+    /bin/rm -f -- "$vhost_conf.bak-wptt" 2>/dev/null || true
   fi
   _runloi "$TASK_MSG"
   wptt_logs "ERROR" "Lỗi khi chuyển .htaccess sang vhosts cho website $NAME (Đã rollback)"
 }
 
+# Trích & bảo toàn luật bảo mật ở top-level rewrite {} (vd: # BEGIN WPTT_UPLOADS_WHITELIST) và HSTS trước khi tái tạo block
+preserved_top_rules="$(awk '
+  BEGIN { depth = 0; in_top_rw = 0; in_rules = 0 }
+  {
+    if (depth == 0 && !in_top_rw && $0 ~ /^[[:space:]]*rewrite[[:space:]]*\{/) {
+      in_top_rw = 1; depth = 1; next
+    }
+    if (in_top_rw) {
+      if (!in_rules && $0 ~ /^[[:space:]]*rules[[:space:]]+<<<END_rules/) { in_rules = 1; next }
+      if (in_rules) {
+        if ($0 ~ /^[[:space:]]*END_rules[[:space:]]*$/) { in_rules = 0; next }
+        print $0
+        next
+      }
+      if ($0 ~ /\{/) depth++
+      if ($0 ~ /\}/) { depth--; if (depth == 0) in_top_rw = 0 }
+      next
+    }
+    if ($0 ~ /\{/) depth++
+    if ($0 ~ /\}/ && depth > 0) depth--
+  }
+' "$vhost_tmp" 2>/dev/null || true)"
+
+preserved_hsts_line="$(awk '/^[[:space:]]*Strict-Transport-Security[[:space:]]+/ { sub(/^[[:space:]]+/, ""); print; exit }' "$vhost_tmp" 2>/dev/null || true)"
+if [[ -z "$preserved_hsts_line" && -f "$path" ]] && grep -qE '^hsts=1([[:space:]]|$)' "$path" 2>/dev/null; then
+  preserved_hsts_line="Strict-Transport-Security max-age=31536000; includeSubDomains; preload"
+fi
+
 sed -i -e '/^rewrite/,/^}$/d' "$vhost_tmp"
 
-cat <<'EOF' >> "$vhost_tmp"
+ols_heredoc_open="$(printf '\074\074\074')"
+if [[ -n "$preserved_top_rules" ]]; then
+  cat <<EOF >> "$vhost_tmp"
+
+rewrite  {
+  enable                  1
+  autoLoadHtaccess        0
+  rules                   ${ols_heredoc_open}END_rules
+$preserved_top_rules
+  END_rules
+}
+EOF
+else
+  cat <<'EOF' >> "$vhost_tmp"
 
 rewrite  {
   enable                  1
   autoLoadHtaccess        0
 }
 EOF
+fi
 
 sed -i -e '/^context \/ {/,/^}$/d' "$vhost_tmp"
 sed -i '/^$/d' "$vhost_tmp"
@@ -136,8 +179,6 @@ sed -i '/^$/d' "$vhost_tmp"
 unset lenh_htaccess lenh_bo_qua
 lenh_htaccess="$(wptt_htaccess_rewrite_only "$htaccess_file")"
 lenh_bo_qua="$(wptt_htaccess_skipped "$htaccess_file")"
-
-ols_heredoc_open="$(printf '\074\074\074')"
 
 cat <<EOF >> "$vhost_tmp"
 
@@ -151,7 +192,8 @@ Referrer-Policy strict-origin-when-cross-origin
 X-Content-Type-Options nosniff
 X-Powered-By WPTangTocOLS
 permissions-policy accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
-  END_extraHeaders
+${preserved_hsts_line:+$preserved_hsts_line
+}  END_extraHeaders
 
 
   rewrite  {
@@ -184,12 +226,20 @@ fi
 if [[ -n "$hostname_custom" && "$hostname_custom" != "WPTangTocOLS" ]]; then
   sed -i "/extraHeaders /a X-Powered-By $hostname_custom" "$vhost_tmp"
 fi
-unset hostname_custom ols_heredoc_open
+unset hostname_custom ols_heredoc_open preserved_top_rules preserved_hsts_line
 
-if ! wptt_atomic_commit "$vhost_tmp" "$vhost_conf"; then
-  _wptt_htaccess_rollback
-  unset vhost_tmp lenh_htaccess lenh_bo_qua TASK_MSG
-  wptt_exit_safe 1
+if declare -F wptt_atomic_commit_with_rollback >/dev/null 2>&1; then
+  if ! wptt_atomic_commit_with_rollback "$vhost_tmp" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+    _wptt_htaccess_rollback
+    unset vhost_tmp lenh_htaccess lenh_bo_qua TASK_MSG
+    wptt_exit_safe 1
+  fi
+else
+  if ! wptt_atomic_commit "$vhost_tmp" "$vhost_conf"; then
+    _wptt_htaccess_rollback
+    unset vhost_tmp lenh_htaccess lenh_bo_qua TASK_MSG
+    wptt_exit_safe 1
+  fi
 fi
 vhost_tmp=""
 
@@ -223,6 +273,8 @@ if [[ -f "$path" ]]; then
   fi
   wptt_atomic_edit_config "$path" "vhost_chuyen_htaccess=1"
 fi
+
+/bin/rm -f -- "$vhost_conf.bak-wptt" 2>/dev/null || true
 
 _rundone "$TASK_MSG"
 

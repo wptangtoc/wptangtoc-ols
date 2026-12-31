@@ -434,10 +434,11 @@ setup() {
   # Kích hoạt Whitelist Uploads cho RIÊNG DOM_B
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  # Idempotency: Chạy lần 2 phải thoát 0 an toàn, không nhân bản block WHITELIST
+  # Idempotency: Chạy lần 2 phải thoát 0 an toàn, không nhân bản block WPTT_UPLOADS_WHITELIST
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$UPLOADS_SEC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  [[ "$(grep -c 'WHITELIST' "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf")" -eq 1 ]]
+  [[ "$(grep -c '^# BEGIN WPTT_UPLOADS_WHITELIST$' "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf")" -eq 1 ]]
+  [[ "$(grep -c '^# END WPTT_UPLOADS_WHITELIST$' "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf")" -eq 1 ]]
 
   _wait_ols_ready
 

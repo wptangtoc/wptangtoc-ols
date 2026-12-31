@@ -29,6 +29,36 @@ wptt_load_main_conf 2>/dev/null
 
 export box_inner_width=78
 
+# Kiểm tra xem vhost có đang bật open_basedir ở top-level phpIniOverride (depth=0) hay không
+# (Tránh khớp nhầm với open_basedir bên trong context /phpmyadmin/ hoặc context con khác)
+_wptt_has_root_open_basedir() {
+  local vconf="$1"
+  [[ -f "$vconf" ]] || return 1
+  awk '
+    BEGIN { depth = 0; in_root_php = 0; found = 0 }
+    {
+      line = $0
+      if (depth == 0 && !in_root_php && line ~ /^[[:space:]]*phpIniOverride[[:space:]]*\{/) {
+        in_root_php = 1
+        depth = 1
+        next
+      }
+      if (in_root_php) {
+        if (line ~ /open_basedir/) { found = 1; exit 0 }
+        if (line ~ /\{/) depth++
+        if (line ~ /\}/) {
+          depth--
+          if (depth == 0) in_root_php = 0
+        }
+        next
+      }
+      if (line ~ /\{/) depth++
+      if (line ~ /\}/ && depth > 0) depth--
+    }
+    END { exit (found ? 0 : 1) }
+  ' "$vconf" 2>/dev/null
+}
+
 clear
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 center_text "${C_YELLOW}Bảo mật ➜ Bật / Tắt open_basedir PHP${C_RESET}"
@@ -56,8 +86,8 @@ function lua_chon_NAME() {
           local status_text=""
           local status_color=""
 
-          # Kiểm tra xem open_basedir có đang bật không
-          if grep -q 'open_basedir' "$vhost_path" 2>/dev/null; then
+          # Kiểm tra xem open_basedir cấp vhost (top-level phpIniOverride) có đang bật không
+          if _wptt_has_root_open_basedir "$vhost_path"; then
             status_text="[Đang BẬT - An toàn]"
             status_color=$C_GREEN
           else
@@ -291,7 +321,7 @@ else
     center_text "${C_YELLOW}XÁC NHẬN CẤU HÌNH OPEN_BASEDIR${C_RESET}"
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
 
-    if grep -q 'open_basedir' "$vhost_conf" 2>/dev/null; then
+    if _wptt_has_root_open_basedir "$vhost_conf"; then
       left_text "  Website ${NAME} hiện ĐANG BẬT bảo vệ open_basedir." 2
       echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
 
@@ -346,9 +376,15 @@ else
 fi
 
 # ==============================================================================
-# THỰC THI SỬA FILE CẤU HÌNH VHOST
+# THỰC THI SỬA FILE CẤU HÌNH VHOST (NGUYÊN TỬ, CHỈ TÁC ĐỘNG TOP-LEVEL phpIniOverride)
 # ==============================================================================
 echo ""
+if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
+  ols_grp_ob="nogroup"
+else
+  ols_grp_ob="nobody"
+fi
+
 for DOMAIN in "${DOMAIN_LIST[@]}"; do
   vhost_conf="/usr/local/lsws/conf/vhosts/$DOMAIN/$DOMAIN.conf"
   [[ ! -f "$vhost_conf" ]] && continue
@@ -356,25 +392,105 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
   _runing "$action_text bảo mật open_basedir cho $DOMAIN"
 
   ALLOWED_PATHS="/usr/local/lsws/$DOMAIN:/tmp:/var/run/redis:/var/run/memcached:/var/run/valkey:/var/run/keydb"
-  has_root_php_override=$(grep -c '^phpIniOverride' "$vhost_conf")
+  tmp_vhost="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+  if [[ -z "$tmp_vhost" || ! -f "$tmp_vhost" ]]; then
+    _runloi "$action_text bảo mật open_basedir cho $DOMAIN"
+    continue
+  fi
 
+  changed=0
   if [[ "$wp_action" == "bat" ]]; then
-    if ! grep -q 'open_basedir' "$vhost_conf" 2>/dev/null; then
-      if [[ $has_root_php_override -gt 0 ]]; then
-        # Tiêm vào khối phpIniOverride hiện có
-        sed -i "/^phpIniOverride/a \  php_admin_value open_basedir \"$ALLOWED_PATHS\"" "$vhost_conf"
-      else
-        # Nếu chưa có, tự tạo khối mới
-        echo -e "\nphpIniOverride  {\n  php_admin_value open_basedir \"$ALLOWED_PATHS\"\n}" >>"$vhost_conf"
-      fi
+    if ! _wptt_has_root_open_basedir "$tmp_vhost"; then
+      tmp_awk="${tmp_vhost}.awk"
+      awk -v paths="$ALLOWED_PATHS" '
+        BEGIN { depth = 0; inserted = 0 }
+        {
+          line = $0
+          if (depth == 0 && !inserted && line ~ /^[[:space:]]*phpIniOverride[[:space:]]*\{/) {
+            print line
+            print "  php_admin_value open_basedir \"" paths "\""
+            inserted = 1
+            depth = 1
+            next
+          }
+          if (line ~ /\{/) depth++
+          if (line ~ /\}/ && depth > 0) depth--
+          print line
+        }
+        END {
+          if (!inserted) {
+            print ""
+            print "phpIniOverride  {"
+            print "  php_admin_value open_basedir \"" paths "\""
+            print "}"
+          }
+        }
+      ' "$tmp_vhost" >"$tmp_awk" && /bin/mv -f -- "$tmp_awk" "$tmp_vhost"
+      /bin/rm -f -- "$tmp_awk" 2>/dev/null || true
+      changed=1
     fi
   else
-    if grep -q 'open_basedir' "$vhost_conf" 2>/dev/null; then
-      # Xóa dòng open_basedir
-      sed -i '/open_basedir/d' "$vhost_conf"
-      # Xóa khối phpIniOverride nếu rỗng
-      sed -i '/^phpIniOverride[[:space:]]*{/{:a; /}/!{N; ba;}; /^phpIniOverride[[:space:]]*{[[:space:]\n]*}$/d}' "$vhost_conf"
+    if _wptt_has_root_open_basedir "$tmp_vhost"; then
+      # Chỉ xóa open_basedir bên trong top-level phpIniOverride (bảo toàn 100% context /phpmyadmin/)
+      tmp_awk="${tmp_vhost}.awk"
+      awk '
+        BEGIN { depth = 0; in_root_php = 0; buf_n = 0; has_other = 0 }
+        {
+          line = $0
+          if (depth == 0 && !in_root_php && line ~ /^[[:space:]]*phpIniOverride[[:space:]]*\{/) {
+            in_root_php = 1
+            depth = 1
+            buf_n = 1
+            buf[1] = line
+            has_other = 0
+            next
+          }
+          if (in_root_php) {
+            if (line ~ /\{/) depth++
+            if (line ~ /\}/) {
+              depth--
+              if (depth == 0) {
+                in_root_php = 0
+                if (has_other) {
+                  for (i = 1; i <= buf_n; i++) print buf[i]
+                  print line
+                }
+                next
+              }
+            }
+            if (line ~ /open_basedir/) next
+            if (line !~ /^[[:space:]]*$/) has_other = 1
+            buf[++buf_n] = line
+            next
+          }
+          if (line ~ /\{/) depth++
+          if (line ~ /\}/ && depth > 0) depth--
+          print line
+        }
+      ' "$tmp_vhost" >"$tmp_awk" && /bin/mv -f -- "$tmp_awk" "$tmp_vhost"
+      /bin/rm -f -- "$tmp_awk" 2>/dev/null || true
+      changed=1
     fi
+  fi
+
+  if ((changed == 1)); then
+    if declare -F wptt_atomic_commit_with_rollback >/dev/null 2>&1; then
+      if ! wptt_atomic_commit_with_rollback "$tmp_vhost" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+        _runloi "$action_text bảo mật open_basedir cho $DOMAIN"
+        wptt_logs "ERROR" "Lỗi cú pháp OLS khi $action_text open_basedir cho $DOMAIN — đã rollback."
+        continue
+      fi
+    else
+      if ! wptt_atomic_commit "$tmp_vhost" "$vhost_conf"; then
+        /bin/rm -f -- "$tmp_vhost" 2>/dev/null || true
+        _runloi "$action_text bảo mật open_basedir cho $DOMAIN"
+        continue
+      fi
+    fi
+    chown "lsadm:${ols_grp_ob}" -- "$vhost_conf" 2>/dev/null || true
+    chmod 750 -- "$vhost_conf" 2>/dev/null || true
+  else
+    /bin/rm -f -- "$tmp_vhost" 2>/dev/null || true
   fi
 
   wptt_logs "INFO" "$action_text open_basedir website $DOMAIN"

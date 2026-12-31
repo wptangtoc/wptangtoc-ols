@@ -97,23 +97,30 @@ if [[ ! -d "$WORKSPACE_DIR" ]]; then
   exit 1
 fi
 
-# Preflight KVM & công cụ bắt buộc trên host (KHÔNG dùng chmod 666)
-if [[ ! -e /dev/kvm ]]; then
-  printf '::error::Không tìm thấy /dev/kvm trên host!\n' >&2
-  exit 1
-fi
-if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-    sudo setfacl -m "u:$(id -un):rw" /dev/kvm 2>/dev/null \
-      || sudo chown "$(id -un)" /dev/kvm 2>/dev/null \
-      || true
+# Đảm bảo quyền truy cập /dev/kvm (KHÔNG dùng chmod 666).
+# Trên GitHub Actions, udev có thể reset quyền /dev/kvm sau khi VM đầu tiên tắt,
+# nên gọi lại hàm này trước mỗi lần khởi động QEMU.
+ensure_kvm_access() {
+  if [[ ! -e /dev/kvm ]]; then
+    printf '::error::Không tìm thấy /dev/kvm trên host!\n' >&2
+    exit 1
   fi
-fi
-if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-  printf '::error::User "%s" không có quyền đọc/ghi /dev/kvm! Hãy thêm user vào nhóm kvm: sudo usermod -aG kvm %s (rồi đăng nhập lại hoặc chạy: newgrp kvm).\n' \
-    "$(id -un)" "$(id -un)" >&2
-  exit 1
-fi
+  if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+      sudo setfacl -m "u:$(id -un):rw" /dev/kvm 2>/dev/null \
+        || sudo chown "$(id -un)" /dev/kvm 2>/dev/null \
+        || true
+    fi
+  fi
+  if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    printf '::error::User "%s" không có quyền đọc/ghi /dev/kvm! Hãy thêm user vào nhóm kvm: sudo usermod -aG kvm %s (rồi đăng nhập lại hoặc chạy: newgrp kvm).\n' \
+      "$(id -un)" "$(id -un)" >&2
+    exit 1
+  fi
+}
+
+# Preflight KVM & công cụ bắt buộc trên host
+ensure_kvm_access
 
 for bin in qemu-system-x86_64 qemu-img ssh ssh-keygen tar curl sha256sum cloud-localds; do
   if ! command -v "$bin" >/dev/null 2>&1; then
@@ -295,6 +302,7 @@ wait_for_reboot_complete() {
 
 start_qemu() {
   local disk_img="$1" cache_mode="$2" seed_iso="$3"
+  ensure_kvm_access
   : >"$CONSOLE_LOG"
   : >"$QEMU_ERR"
   /bin/rm -f -- "${WORK_DIR}/qga.sock"
@@ -518,11 +526,45 @@ printf '🧹 Thực hiện Sysprep chuẩn Cloud Image...\n'
 systemctl stop lsws mariadb redis valkey memcached fail2ban monit crond 2>/dev/null || true
 /usr/local/lsws/bin/lswsctrl stop 2>/dev/null || true
 
-# 2. Gỡ file SSH tạm của phiên build -> validate sshd -t TRƯỚC khi xóa SSH host keys
-rm -f /etc/ssh/sshd_config.d/00-wptt-build.conf
-# Hãng VPS giao máy bằng mật khẩu root. File 01- được đọc trước nên được ưu tiên
-printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' >/etc/ssh/sshd_config.d/01-wptt-password.conf
-chmod 600 /etc/ssh/sshd_config.d/01-wptt-password.conf
+# 2. Gỡ file SSH tạm của phiên build & cấu hình trực tiếp trong /etc/ssh/sshd_config
+#    (tương thích với các tính năng quản trị SSH trong WPTangToc OLS và không đè ssh_pwauth của hãng)
+rm -f -- /etc/ssh/sshd_config.d/00-wptt-build.conf /etc/ssh/sshd_config.d/01-wptt-password.conf
+
+# Vô hiệu hóa dòng trùng trong các drop-in có sẵn của image gốc để /etc/ssh/sshd_config có hiệu lực
+shopt -s nullglob
+for dropin in /etc/ssh/sshd_config.d/*.conf; do
+  sed -i -E 's/^([[:space:]]*(PermitRootLogin|PasswordAuthentication)[[:space:]])/# \1/I' -- "$dropin"
+done
+shopt -u nullglob
+
+# Cập nhật nguyên tử /etc/ssh/sshd_config (chèn trước khối Match đầu tiên, không nối mù vào cuối)
+sshd_cfg="/etc/ssh/sshd_config"
+sshd_tmp="$(mktemp /etc/ssh/sshd_config.wptt.XXXXXX)"
+chmod --reference="$sshd_cfg" "$sshd_tmp"
+awk '
+  BEGIN { IGNORECASE = 1; done_prl = 0; done_pa = 0; inserted = 0 }
+  function emit_missing() {
+    if (!done_prl) { print "PermitRootLogin yes"; done_prl = 1 }
+    if (!done_pa)  { print "PasswordAuthentication yes"; done_pa = 1 }
+    inserted = 1
+  }
+  /^[[:space:]]*PermitRootLogin[[:space:]]/ {
+    if (!done_prl) { print "PermitRootLogin yes"; done_prl = 1 }
+    next
+  }
+  /^[[:space:]]*PasswordAuthentication[[:space:]]/ {
+    if (!done_pa) { print "PasswordAuthentication yes"; done_pa = 1 }
+    next
+  }
+  /^[[:space:]]*Match[[:space:]]/ && !inserted {
+    emit_missing()
+  }
+  { print }
+  END { if (!inserted) emit_missing() }
+' "$sshd_cfg" >"$sshd_tmp"
+sshd -t -f "$sshd_tmp"
+mv -fT -- "$sshd_tmp" "$sshd_cfg"
+
 # Image không mang theo mật khẩu nào: hãng đặt mật khẩu riêng cho từng máy
 passwd -l root
 sshd -t
@@ -720,3 +762,4 @@ EOF
 }
 
 main "$@"
+

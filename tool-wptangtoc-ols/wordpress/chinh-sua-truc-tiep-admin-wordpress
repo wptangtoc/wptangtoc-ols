@@ -353,6 +353,8 @@ fi
 # THỰC THI WP-CLI VÀ XÓA OPCACHE
 # ==============================================================================
 echo ""
+overall_rc=0
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
 for DOMAIN in "${DOMAIN_LIST[@]}"; do
   path_html="/usr/local/lsws/$DOMAIN/html"
   wp_config="$path_html/wp-config.php"
@@ -361,30 +363,59 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
   [[ -L "$wp_config" ]] && continue
   _runing "$action_text trên wp-admin cho $DOMAIN"
 
+  unset lock_down User_name_vhost phien_ban_php_domain_thuc_thi
   wptt_load_vhost_conf "$DOMAIN"
   . /etc/wptt/php/php-cli-domain-config "$DOMAIN"
 
-  WP_EXEC=(/sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp)
+  # Tự nhận diện trực tiếp trạng thái immutable (chattr +i) & quyền gốc trên wp-config.php
+  cfg_was_immut=0
+  if command -v lsattr >/dev/null 2>&1 && lsattr -d "$wp_config" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}'; then
+    cfg_was_immut=1
+  fi
+  orig_cfg_mode="$(stat -c %a "$wp_config" 2>/dev/null || printf '600')"
+  if ((cfg_was_immut == 1)) || [[ -n "${lock_down:-}" ]]; then
+    chattr -i -- "$wp_config" >/dev/null 2>&1 || true
+  fi
+  if [[ "$orig_cfg_mode" != "600" && "$orig_cfg_mode" != "640" && "$orig_cfg_mode" != "644" ]]; then
+    chmod 600 -- "$wp_config" >/dev/null 2>&1 || true
+  fi
 
-  # Thực thi cấu hình bằng WP-CLI (An toàn nhất)
+  WP_EXEC=("$RUNUSER_BIN" -u "$User_name_vhost" -- "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" -d disable_functions="" /usr/local/bin/wp --skip-plugins --skip-themes)
+
+  step_ok=0
   if [[ "$wp_action" == "set" ]]; then
-    # Bật tính năng KHÓA (An toàn)
-    "${WP_EXEC[@]}" config set DISALLOW_FILE_EDIT true --raw --path="$path_html" >/dev/null 2>&1
-    "${WP_EXEC[@]}" config set DISALLOW_FILE_MODS true --raw --path="$path_html" >/dev/null 2>&1
+    if "${WP_EXEC[@]}" config set DISALLOW_FILE_EDIT true --raw --path="$path_html" >/dev/null 2>&1 \
+      && "${WP_EXEC[@]}" config set DISALLOW_FILE_MODS true --raw --path="$path_html" >/dev/null 2>&1; then
+      step_ok=1
+    fi
   else
-    # MỞ KHÓA (Xóa rule để cho phép sửa)
-    "${WP_EXEC[@]}" config delete DISALLOW_FILE_EDIT --path="$path_html" >/dev/null 2>&1
-    "${WP_EXEC[@]}" config delete DISALLOW_FILE_MODS --path="$path_html" >/dev/null 2>&1
+    if "${WP_EXEC[@]}" config delete DISALLOW_FILE_EDIT --path="$path_html" >/dev/null 2>&1 \
+      && "${WP_EXEC[@]}" config delete DISALLOW_FILE_MODS --path="$path_html" >/dev/null 2>&1; then
+      step_ok=1
+    fi
   fi
 
-  if ! declare -F wptt_xoa_opcache >/dev/null 2>&1; then
-    . /etc/wptt/cache/lib-opcache-clear
+  # Khôi phục nguyên trạng quyền gốc & cờ immutable
+  if [[ -n "${lock_down:-}" ]]; then
+    chmod 400 -- "$wp_config" >/dev/null 2>&1 || true
+    chattr +i -- "$wp_config" >/dev/null 2>&1 || true
+  else
+    chmod "$orig_cfg_mode" -- "$wp_config" >/dev/null 2>&1 || true
+    ((cfg_was_immut == 1)) && chattr +i -- "$wp_config" >/dev/null 2>&1 || true
   fi
-  # Reset OPcache để áp dụng ngay lập tức
-  wptt_xoa_opcache "$DOMAIN" || true
 
-  wptt_logs "INFO" "$action_text wp-admin website $DOMAIN"
-  _rundone "$action_text trên wp-admin cho $DOMAIN"
+  if ((step_ok == 1)); then
+    if ! declare -F wptt_xoa_opcache >/dev/null 2>&1; then
+      . /etc/wptt/cache/lib-opcache-clear
+    fi
+    wptt_xoa_opcache "$DOMAIN" || true
+    wptt_logs "INFO" "$action_text wp-admin website $DOMAIN"
+    _rundone "$action_text trên wp-admin cho $DOMAIN"
+  else
+    wptt_logs "ERROR" "Thất bại khi $action_text trên wp-admin cho $DOMAIN"
+    _runloi "$action_text trên wp-admin cho $DOMAIN"
+    overall_rc=1
+  fi
 done
 
-wptt_quay_ve_menu "${1:-}" 0
+wptt_quay_ve_menu "${1:-}" "$overall_rc"

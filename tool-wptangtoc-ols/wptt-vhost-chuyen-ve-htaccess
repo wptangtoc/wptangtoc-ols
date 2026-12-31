@@ -85,10 +85,39 @@ _wptt_vhost_revert_rollback() {
   [[ -n "${vhost_tmp:-}" && -f "$vhost_tmp" ]] && /bin/rm -f -- "$vhost_tmp" 2>/dev/null || true
   if [[ -f "${vhost_conf}.bak-wptt" ]]; then
     /bin/cp -fp -- "${vhost_conf}.bak-wptt" "$vhost_conf" 2>/dev/null || true
+    /bin/rm -f -- "${vhost_conf}.bak-wptt" 2>/dev/null || true
   fi
   _runloi "$TASK_MSG"
   wptt_logs "ERROR" "Lỗi khi chuyển vhost về .htaccess cho website $NAME (Đã rollback)"
 }
+
+# Trích & bảo toàn luật bảo mật ở top-level rewrite {} (vd: # BEGIN WPTT_UPLOADS_WHITELIST) và HSTS trước khi tái tạo block
+preserved_top_rules="$(awk '
+  BEGIN { depth = 0; in_top_rw = 0; in_rules = 0 }
+  {
+    if (depth == 0 && !in_top_rw && $0 ~ /^[[:space:]]*rewrite[[:space:]]*\{/) {
+      in_top_rw = 1; depth = 1; next
+    }
+    if (in_top_rw) {
+      if (!in_rules && $0 ~ /^[[:space:]]*rules[[:space:]]+<<<END_rules/) { in_rules = 1; next }
+      if (in_rules) {
+        if ($0 ~ /^[[:space:]]*END_rules[[:space:]]*$/) { in_rules = 0; next }
+        print $0
+        next
+      }
+      if ($0 ~ /\{/) depth++
+      if ($0 ~ /\}/) { depth--; if (depth == 0) in_top_rw = 0 }
+      next
+    }
+    if ($0 ~ /\{/) depth++
+    if ($0 ~ /\}/ && depth > 0) depth--
+  }
+' "$vhost_conf" 2>/dev/null || true)"
+
+preserved_hsts_line="$(awk '/^[[:space:]]*Strict-Transport-Security[[:space:]]+/ { sub(/^[[:space:]]+/, ""); print; exit }' "$vhost_conf" 2>/dev/null || true)"
+if [[ -z "$preserved_hsts_line" && -f "$path" ]] && grep -qE '^hsts=1([[:space:]]|$)' "$path" 2>/dev/null; then
+  preserved_hsts_line="Strict-Transport-Security max-age=31536000; includeSubDomains; preload"
+fi
 
 if ! awk '
   /^rewrite[ \t]*\{[ \t]*$/ { skip_rw = 1; next }
@@ -110,13 +139,14 @@ if ! awk '
   }
 ' "$vhost_conf" > "$vhost_tmp"; then
   _wptt_vhost_revert_rollback
-  unset vhost_tmp TASK_MSG
+  unset vhost_tmp TASK_MSG preserved_top_rules preserved_hsts_line
   wptt_exit_safe 1
 fi
 
 powered_by_line="X-Powered-By WPTangTocOLS"
 if [[ -n "${Website_chinh:-}" && -f "/usr/local/lsws/conf/vhosts/${Website_chinh}/${Website_chinh}.conf" ]]; then
-  hostname_custom="$(grep 'X-Powered-By' "/usr/local/lsws/conf/vhosts/${Website_chinh}/${Website_chinh}.conf" 2>/dev/null | cut -f2 -d ' ' | sort -u || true)"
+  hostname_custom="$(awk '/^[[:space:]]*X-Powered-By[[:space:]]+/ {print $2; exit}' "/usr/local/lsws/conf/vhosts/${Website_chinh}/${Website_chinh}.conf" 2>/dev/null || true)"
+  hostname_custom="${hostname_custom//[^a-zA-Z0-9._-]/}"
   if [[ -z "$hostname_custom" ]]; then
     powered_by_line=""
   else
@@ -130,6 +160,11 @@ ols_heredoc_open="$(printf '\074\074\074')"
   printf '\nrewrite  {\n'
   printf '  enable                  1\n'
   printf '  autoLoadHtaccess        1\n'
+  if [[ -n "$preserved_top_rules" ]]; then
+    printf '  rules                   %sEND_rules\n' "$ols_heredoc_open"
+    printf '%s\n' "$preserved_top_rules"
+    printf '  END_rules\n'
+  fi
   printf '}\n\n'
   printf 'context / {\n'
   printf '  location                /usr/local/lsws/%s/html\n' "$NAME"
@@ -141,6 +176,7 @@ ols_heredoc_open="$(printf '\074\074\074')"
   printf 'X-Content-Type-Options nosniff\n'
   [[ -n "$powered_by_line" ]] && printf '%s\n' "$powered_by_line"
   printf 'permissions-policy accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()\n'
+  [[ -n "$preserved_hsts_line" ]] && printf '%s\n' "$preserved_hsts_line"
   printf '  END_extraHeaders\n\n'
   printf '  rewrite  {\n'
   printf '  }\n'
@@ -148,12 +184,20 @@ ols_heredoc_open="$(printf '\074\074\074')"
   printf '}\n'
 } >> "$vhost_tmp"
 
-unset powered_by_line hostname_custom ols_heredoc_open
+unset powered_by_line hostname_custom ols_heredoc_open preserved_top_rules preserved_hsts_line
 
-if ! wptt_atomic_commit "$vhost_tmp" "$vhost_conf"; then
-  _wptt_vhost_revert_rollback
-  unset vhost_tmp TASK_MSG
-  wptt_exit_safe 1
+if declare -F wptt_atomic_commit_with_rollback >/dev/null 2>&1; then
+  if ! wptt_atomic_commit_with_rollback "$vhost_tmp" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+    _wptt_vhost_revert_rollback
+    unset vhost_tmp TASK_MSG
+    wptt_exit_safe 1
+  fi
+else
+  if ! wptt_atomic_commit "$vhost_tmp" "$vhost_conf"; then
+    _wptt_vhost_revert_rollback
+    unset vhost_tmp TASK_MSG
+    wptt_exit_safe 1
+  fi
 fi
 vhost_tmp=""
 
@@ -199,6 +243,8 @@ if [[ "$NO_RELOAD" != "--no-reload" ]]; then
     /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
   fi
 fi
+
+/bin/rm -f -- "${vhost_conf}.bak-wptt" 2>/dev/null || true
 
 _rundone "$TASK_MSG"
 unset vhost_tmp TASK_MSG

@@ -62,24 +62,48 @@ fi
 
 _runing "Đổi port webguiadmin thành $port"
 
-ipv6=$(curl -s --connect-timeout 5 --max-time 10 https://ipv6.icanhazip.com)
-sed -i -e '/^listener adminListener/,/^}$/d' /usr/local/lsws/admin/conf/admin_config.conf
-if [[ -z "$ipv6" ]]; then #chỉ support only ipv4
-  echo 'listener adminListener{
-address               *:'"$port"'
-secure                1
-keyFile               $SERVER_ROOT/admin/conf/webadmin.key
-certFile              $SERVER_ROOT/admin/conf/webadmin.crt
-clientVerify          0
-}' >>/usr/local/lsws/admin/conf/admin_config.conf
-else #ipv6 support thêm
-  echo 'listener adminListener{
-address               [ANY]:'"$port"'
-secure                1
-keyFile               $SERVER_ROOT/admin/conf/webadmin.key
-certFile              $SERVER_ROOT/admin/conf/webadmin.crt
-clientVerify          0
-}' >>/usr/local/lsws/admin/conf/admin_config.conf
+ipv6=$(curl -sf --connect-timeout 5 --max-time 10 https://ipv6.icanhazip.com 2>/dev/null || true)
+ipv6="${ipv6//[[:space:]]/}"
+if [[ ! "$ipv6" =~ ^[0-9a-fA-F:]+$ || "$ipv6" != *:* ]]; then
+  ipv6=""
+fi
+
+admin_conf="/usr/local/lsws/admin/conf/admin_config.conf"
+cur_keyfile=""
+cur_certfile=""
+cur_cafile=""
+cur_certchain=""
+if [[ -f "$admin_conf" ]]; then
+  cur_keyfile="$(awk '/^listener[[:space:]]+adminListener/{f=1;next} f&&/^}/{exit} f&&/^[[:space:]]*keyFile[[:space:]]+/{print $2;exit}' "$admin_conf" 2>/dev/null || true)"
+  cur_certfile="$(awk '/^listener[[:space:]]+adminListener/{f=1;next} f&&/^}/{exit} f&&/^[[:space:]]*certFile[[:space:]]+/{print $2;exit}' "$admin_conf" 2>/dev/null || true)"
+  cur_cafile="$(awk '/^listener[[:space:]]+adminListener/{f=1;next} f&&/^}/{exit} f&&/^[[:space:]]*CACertFile[[:space:]]+/{print $2;exit}' "$admin_conf" 2>/dev/null || true)"
+  cur_certchain="$(awk '/^listener[[:space:]]+adminListener/{f=1;next} f&&/^}/{exit} f&&/^[[:space:]]*certChain[[:space:]]+/{print $2;exit}' "$admin_conf" 2>/dev/null || true)"
+fi
+[[ -z "$cur_keyfile" ]] && cur_keyfile='$SERVER_ROOT/admin/conf/webadmin.key'
+[[ -z "$cur_certfile" ]] && cur_certfile='$SERVER_ROOT/admin/conf/webadmin.crt'
+
+admin_bind="*"
+[[ -n "$ipv6" ]] && admin_bind="[ANY]"
+
+tmp_admin_conf="$(wptt_atomic_begin "$admin_conf" 2>/dev/null || true)"
+if [[ -n "$tmp_admin_conf" && -f "$tmp_admin_conf" ]]; then
+  sed -i -e '/^listener adminListener/,/^}$/d' "$tmp_admin_conf"
+  {
+    printf 'listener adminListener{\n'
+    printf '  address               %s:%s\n' "$admin_bind" "$port"
+    printf '  secure                1\n'
+    printf '  keyFile               %s\n' "$cur_keyfile"
+    printf '  certFile              %s\n' "$cur_certfile"
+    [[ -n "$cur_certchain" ]] && printf '  certChain             %s\n' "$cur_certchain"
+    [[ -n "$cur_cafile" ]] && printf '  CACertFile            %s\n' "$cur_cafile"
+    printf '  clientVerify          0\n'
+    printf '}\n'
+  } >>"$tmp_admin_conf"
+  if ! wptt_atomic_commit "$tmp_admin_conf" "$admin_conf" >/dev/null 2>&1; then
+    /bin/rm -f -- "$tmp_admin_conf" 2>/dev/null || true
+    _runloi "Đổi port webguiadmin thành $port"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
 fi
 
 if systemctl is-active --quiet firewalld 2>/dev/null; then

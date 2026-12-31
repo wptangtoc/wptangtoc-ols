@@ -20,7 +20,7 @@ curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols --auto
 | Hệ điều hành nền | AlmaLinux 9 GenericCloud (`x86_64`), filesystem XFS |
 | Định dạng phân phối | `qcow2.gz` (nén gzip/pigz, `cluster_size=65536`) |
 | Dung lượng đĩa ảo | 20 GB (tự động mở rộng phân vùng gốc qua `cloud-utils-growpart` + `cloud-init`) |
-| Nền tảng ảo hóa | Full KVM (không hỗ trợ LXC / OpenVZ) |
+| Nền tảng ảo hóa | Khuyến nghị KVM|
 | Tích hợp Cloud | `cloud-init` và `qemu-guest-agent` (đã enable sẵn) |
 | Cấu hình tối thiểu | 1 vCPU, 1 GB RAM (khuyến nghị từ 2 GB RAM), ổ đĩa từ 20 GB |
 | Xác thực đăng nhập | User `root` bằng **mật khẩu do hãng cấp** hoặc **SSH key** |
@@ -70,20 +70,26 @@ sha256sum -c wptangtoc-ols-almalinux9-x86_64.qcow2.gz.sha256 \
 
 ## 3. Hướng dẫn tạo OS Template
 
+> [!NOTE]
+> **Quy ước đặt tên cố định (`wptangtoc-ols` / `WPTangToc OLS`):** Không gắn số phiên bản vào tên file hoặc tên template. Cách này giúp hệ thống quản trị (WHMCS, Virtualizor, Proxmox) luôn giữ nguyên mapping khi cron tự động cập nhật bản image mới mà không cần sửa lại cấu hình sản phẩm.
+
 ### 3.1. Proxmox VE
 
 Ví dụ khởi tạo template với VMID `9000` trên storage `local-lvm`:
 
 ```bash
-qm create 9000 --name wptangtoc-ols-almalinux9 --memory 2048 --cores 2 \
+qm create 9000 --name wptangtoc-ols --memory 2048 --cores 2 \
   --cpu host --ostype l26 --scsihw virtio-scsi-pci --net0 virtio,bridge=vmbr0
 qm importdisk 9000 wptangtoc-ols-almalinux9-x86_64.qcow2 local-lvm
 qm set 9000 --scsi0 local-lvm:vm-9000-disk-0,discard=on
 qm set 9000 --ide2 local-lvm:cloudinit --boot order=scsi0 --agent enabled=1
 qm set 9000 --serial0 socket --vga serial0
 qm set 9000 --ciuser root --ipconfig0 ip=dhcp
+qm set 9000 --description "WPTangToc OLS (AlmaLinux 9 x86_64)"
 qm template 9000
 ```
+
+> Lưu ý: Proxmox VE yêu cầu `--name` tuân theo chuẩn DNS (chỉ gồm chữ, số, dấu gạch ngang, không có dấu cách), nên tên VM đặt là `wptangtoc-ols`, còn tên hiển thị đầy đủ đặt trong `--description`.
 
 Cấp phát máy ảo cho khách hàng từ template:
 
@@ -101,17 +107,22 @@ Nếu cấp IP tĩnh, thay `ip=dhcp` bằng `ip=<IP>/<prefix>,gw=<gateway>`.
 Đa số node KVM dùng **Virtualizor** (LVM / Thin-LVM) yêu cầu template ở định dạng **raw (`.img`)** đặt tại `/var/virtualizor/kvm/`.
 
 1. Giải nén và chuyển đổi sang `.img` (nếu storage của bạn yêu cầu raw):
+
    ```bash
    qemu-img convert -f qcow2 -O raw \
      wptangtoc-ols-almalinux9-x86_64.qcow2 \
-     /var/virtualizor/kvm/almalinux-9-wptangtoc-ols.img
+     /var/virtualizor/kvm/wptangtoc-ols.img
    ```
-   *(Nếu Virtualizor của bạn cấu hình chạy trực tiếp file `.qcow2`, chỉ cần chép thẳng file `.qcow2` vào `/var/virtualizor/kvm/`.)*
+
+   *(Nếu Virtualizor của bạn cấu hình chạy trực tiếp định dạng `.qcow2`, chỉ cần chép thẳng file vào `/var/virtualizor/kvm/wptangtoc-ols.qcow2`.)*
+
 2. Trong **Virtualizor Admin Panel → Media → Add OS Template**:
-   - **Virtualization Type:** `KVM`
-   - **OS Distro:** `AlmaLinux` (hoặc `CentOS`)
-   - **Filename:** `almalinux-9-wptangtoc-ols.img` (khớp tên file vừa chép)
-   - **Driver:** ổ đĩa và card mạng `virtio`, bật **Cloud-Init** và **QEMU Guest Agent**.
+   * **Virtualization Type:** `KVM`
+   * **OS Distro:** `AlmaLinux` (hoặc `CentOS`) — Virtualizor nhận diện hệ điều hành qua trường này, không phụ thuộc vào tên file `.img`.
+   * **Name (hiển thị cho khách hàng):** `WPTangToc OLS`
+   * **Filename:** `wptangtoc-ols.img` (không dùng dấu cách; giữ cố định tên file để cron cập nhật không làm gãy cấu hình WHMCS/Virtualizor).
+   * **Driver:** ổ đĩa và card mạng `virtio`, bật **Cloud-Init** và **QEMU Guest Agent**.
+
 3. Khi tạo VPS (hoặc tích hợp WHMCS), panel sẽ tự truyền mật khẩu `root` hoặc SSH key của khách hàng vào image.
 
 Đường dẫn thư mục và tên menu có thể thay đổi tùy phiên bản panel, vui lòng đối chiếu tài liệu chính thức của Virtualizor / SolusVM đang dùng.
@@ -119,7 +130,7 @@ Nếu cấp IP tĩnh, thay `ip=dhcp` bằng `ip=<IP>/<prefix>,gw=<gateway>`.
 ### 3.3. OpenStack
 
 ```bash
-openstack image create "WPTangToc-OLS-AlmaLinux9" \
+openstack image create "WPTangToc OLS" \
   --file wptangtoc-ols-almalinux9-x86_64.qcow2 \
   --disk-format qcow2 --container-format bare --public \
   --property hw_qemu_guest_agent=yes \
@@ -130,7 +141,7 @@ Khởi tạo instance kèm `--key-name` (hoặc truyền mật khẩu qua user-d
 
 ### 3.4. Cấu hình mật khẩu `root` và SSH key
 
-Image được cấu hình sẵn để cho phép đăng nhập `root` bằng **mật khẩu hoặc SSH key** (`/etc/ssh/sshd_config.d/01-wptt-password.conf` và `/etc/cloud/cloud.cfg.d/99-wptt.cfg`), đồng thời không chứa mật khẩu mặc định. Hệ thống cấp phát của hãng phải tự sinh mật khẩu **ngẫu nhiên, đủ độ phức tạp, riêng biệt cho từng VPS** qua `cloud-init` hoặc công cụ của panel.
+Image được cấu hình sẵn trong `/etc/ssh/sshd_config` và `/etc/cloud/cloud.cfg.d/99-wptt.cfg` để cho phép đăng nhập `root` bằng **mật khẩu hoặc SSH key**, đồng thời không chứa mật khẩu mặc định. Hệ thống cấp phát của hãng phải tự sinh mật khẩu **ngẫu nhiên, đủ độ phức tạp, riêng biệt cho từng VPS** qua `cloud-init` hoặc công cụ của panel.
 
 Ví dụ đặt mật khẩu ngẫu nhiên trên Proxmox VE:
 
@@ -141,20 +152,18 @@ qm set 101 --cipassword "$(openssl rand -base64 18)"
 Lệnh trên không in mật khẩu ra terminal; hãy lưu vào biến nếu cần gửi thông tin đăng nhập cho khách hàng.
 
 Nếu hạ tầng của hãng **chỉ cho phép đăng nhập bằng SSH key** (tắt hoàn toàn mật khẩu):
-1. Sửa `/etc/ssh/sshd_config.d/01-wptt-password.conf` trong image thành:
+1. Trong `/etc/ssh/sshd_config`, đổi thành:
    ```text
    PermitRootLogin prohibit-password
    PasswordAuthentication no
    ```
-2. Sửa `/etc/cloud/cloud.cfg.d/99-wptt.cfg` thành `ssh_pwauth: false`.
+2. Trong `/etc/cloud/cloud.cfg.d/99-wptt.cfg`, đổi thành `ssh_pwauth: false` (hoặc truyền `ssh_pwauth: false` qua `user-data` của `cloud-init`).
 
----
+### 3.5. Tự động đồng bộ bản mới bằng Cron (Không cần Docker)
 
-## 3.5. Tự động đồng bộ bản mới bằng Cron (Không cần Docker)
+Các script dưới đây chỉ dùng công cụ có sẵn trên node hypervisor (`curl`, `sha256sum`, `gzip`, `flock`, `awk`, `qemu-img`), có khóa chống chạy chồng chéo và chỉ tải lại khi mã SHA-256 trên GitHub thay đổi. Nếu gặp lúc GitHub Actions đang build (tạm trả về `404`), script sẽ thoát an toàn mà không làm hỏng template hiện tại.
 
-Các script dưới đây chỉ dùng công cụ có sẵn trên node hypervisor (`curl`, `sha256sum`, `gzip`, `flock`, `qemu-img`), có khóa chống chạy chồng chéo và chỉ tải lại khi mã SHA-256 trên GitHub thay đổi. Nếu gặp lúc GitHub Actions đang build (tạm trả về `404`), script sẽ thoát an toàn mà không làm hỏng template hiện tại.
-
-### 3.5.1. Cron tự động cho Proxmox VE
+#### 3.5.1. Cron tự động cho Proxmox VE
 
 Lưu tại `/usr/local/sbin/sync-wptt-proxmox.sh` (`chmod 700`):
 
@@ -164,9 +173,9 @@ set -euo pipefail
 
 # --- Cấu hình theo node Proxmox của bạn ---
 VMID="9000"
+TEMPLATE_NAME="wptangtoc-ols"
 STORAGE="local-lvm"
 BRIDGE="vmbr0"
-TEMPLATE_NAME="wptangtoc-ols-almalinux9"
 STATE_FILE="/var/lib/wptt-cloud-image.sha256"
 LOCK_FILE="/var/lock/sync-wptt-proxmox.lock"
 
@@ -205,14 +214,15 @@ qm set "$VMID" --scsi0 "${STORAGE}:vm-${VMID}-disk-0,discard=on"
 qm set "$VMID" --ide2 "${STORAGE}:cloudinit" --boot order=scsi0 --agent enabled=1
 qm set "$VMID" --serial0 socket --vga serial0
 qm set "$VMID" --ciuser root --ipconfig0 ip=dhcp
+qm set "$VMID" --description "WPTangToc OLS (AlmaLinux 9 x86_64)"
 qm template "$VMID"
 
 printf '%s\n' "$REMOTE_SHA" >"$STATE_FILE"
 ```
 
-### 3.5.2. Cron tự động cho Virtualizor KVM
+#### 3.5.2. Cron tự động cho Virtualizor KVM
 
-Lưu tại `/usr/local/sbin/sync-wptt-virtualizor.sh` (`chmod 700`). Script sử dụng `mv -f` (atomic rename trên cùng phân vùng) để tránh lỗi khi có khách đang khởi tạo VPS đúng lúc đồng bộ:
+Lưu tại `/usr/local/sbin/sync-wptt-virtualizor.sh` (`chmod 700`). Script dùng `mv -f` trên cùng phân vùng (atomic rename) để thay file `wptangtoc-ols.img` tức thì, đảm bảo không làm gián đoạn quá trình tạo VPS đang diễn ra:
 
 ```bash
 #!/usr/bin/env bash
@@ -222,7 +232,7 @@ set -euo pipefail
 TEMPLATE_DIR="/var/virtualizor/kvm"
 # Đổi sang "qcow2" nếu node của bạn chạy trực tiếp định dạng qcow2
 TARGET_FORMAT="raw"
-TARGET_FILE="${TEMPLATE_DIR}/almalinux-9-wptangtoc-ols.img"
+TARGET_FILE="${TEMPLATE_DIR}/wptangtoc-ols.img"
 STATE_FILE="/var/lib/wptt-cloud-image.sha256"
 LOCK_FILE="/var/lock/sync-wptt-virtualizor.lock"
 
@@ -264,7 +274,7 @@ mv -f "$STAGE_TARGET" "$TARGET_FILE"
 printf '%s\n' "$REMOTE_SHA" >"$STATE_FILE"
 ```
 
-### 3.5.3. Lịch chạy Cron khuyến nghị
+#### 3.5.3. Lịch chạy Cron khuyến nghị
 
 Chạy kiểm tra mỗi ngày một lần vào khung giờ thấp điểm (ví dụ 03:30 sáng):
 
@@ -300,7 +310,7 @@ Khuyến nghị ghi rõ trong email bàn giao VPS: khách hàng cần SSH và ho
 
 - Dừng sạch dịch vụ (`lsws`, `mariadb`, cache, monitor) để flush dữ liệu InnoDB và đóng socket an toàn.
 - Xóa toàn bộ SSH host keys, truncate `/etc/machine-id`, xóa `/var/lib/dbus/machine-id`, `random-seed`, lease mạng và persistent net rules.
-- Gỡ khóa SSH build tạm, khóa mật khẩu `root` (`passwd -l root`), xóa lịch sử bash, log và cache DNF.
+- Gỡ khóa SSH build tạm, cấu hình `/etc/ssh/sshd_config` chuẩn, khóa mật khẩu `root` (`passwd -l root`), xóa lịch sử bash, log và cache DNF.
 - Chạy `cloud-init clean --logs --seed` và `fstrim -av`.
 - Chuẩn hóa quyền sở hữu `/etc/wptt` về `root:root` (mode `700`), các file cấu hình nhạy cảm về mode `600`.
 
@@ -311,7 +321,7 @@ Hook trong `/root/.bashrc` yêu cầu nhập tên miền chính, sau đó tự �
 > [!IMPORTANT]
 > - **Hoàn tất First-Run ngay khi bàn giao máy.** Trước thời điểm này, các VPS nhân bản từ cùng một image vẫn dùng chung khóa AES, mật khẩu MariaDB và vhost mẫu `wptangtoc-ols.com`.
 > - First-Run chỉ kích hoạt trong **interactive login shell**. Các lệnh không tương tác như Ansible, Terraform `remote-exec` hoặc `ssh root@host 'lệnh'` sẽ không chạy First-Run.
-> - Sysprep không xóa chứng chỉ TLS tự ký của WebAdmin. Nếu bật lại WebAdmin, cần tạo chứng chỉ TLS mới.
+> - Sysprep không xóa chứng chỉ TLS tự ký của WebAdmin. Nếu bật lại WebAdmin, cần tạo chứng chỉ mới.
 
 ### Phạm vi kiểm định tự động (CI)
 
@@ -321,12 +331,20 @@ Quy trình CI boot kiểm định image trên CoW Overlay với `cloud-init` gi�
 
 ## 6. Tự build image từ mã nguồn
 
-Dành cho đơn vị muốn tự kiểm soát toàn bộ quá trình đóng gói. Yêu cầu máy Linux hỗ trợ KVM (`/dev/kvm`) và user chạy build thuộc nhóm `kvm` (hoặc `root`), ví dụ Ubuntu:
+Dành cho đơn vị muốn tự kiểm soát toàn bộ quá trình đóng gói. Yêu cầu máy chủ build chạy Linux có hỗ trợ KVM (`/dev/kvm`) và user chạy build thuộc nhóm `kvm` (hoặc `root`).
+
+Cài đặt công cụ build trên máy chủ host (ví dụ host chạy Ubuntu / Debian):
 
 ```bash
-sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils pigz e2fsprogs
+sudo apt-get update && sudo apt-get install -y \
+  qemu-system-x86 qemu-utils cloud-image-utils pigz e2fsprogs
 sudo usermod -aG kvm "$USER"   # đăng nhập lại hoặc chạy: newgrp kvm
+```
+
+Tải mã nguồn và chạy build (file đầu ra mặc định là `./wptangtoc-ols-almalinux9-x86_64.qcow2.gz` kèm `.sha256` và `METADATA.json`):
+
+```bash
 git clone https://github.com/wptangtoc/wptangtoc-ols.git
 cd wptangtoc-ols
-bash ./scripts/build-cloud-image.sh --out ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz
+bash ./scripts/build-cloud-image.sh
 ```
