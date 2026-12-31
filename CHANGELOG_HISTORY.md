@@ -1,3 +1,17 @@
+## 🚀 Phiên bản 8.5.3.0
+
+## WPTangToc OLS 8.5.3.0
+
+### 🐛 Sửa lỗi
+- **Tùy biến `php.ini`:** Khắc phục lỗi phát sinh khi quản trị viên nhập giá trị cấu hình có số `0` đứng trước (ví dụ: `08MB`), giúp việc tinh chỉnh thông số PHP diễn ra chính xác và ổn định hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.3
 
 ## WPTangToc OLS v8.5.3
