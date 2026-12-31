@@ -1,3 +1,24 @@
+## 🚀 Phiên bản 8.5.3
+
+## WPTangToc OLS v8.5.3
+
+### 🚀 Tính năng mới
+- **Cloud Template Image (Beta):** Ra mắt bản thử nghiệm ảnh máy chủ ảo (`qcow2.gz`) trên nền AlmaLinux 9 được cài sẵn WPTangToc OLS, tích hợp `cloud-init` và `qemu-guest-agent` (tương thích Proxmox VE, Virtualizor, SolusVM, OpenStack), giúp nhà cung cấp VPS và quản trị viên triển khai máy chủ nhanh chóng, đồng bộ hơn.
+
+### 🛠️ Tối ưu hệ thống
+- **Nâng cấp cơ sở dữ liệu mặc định lên MariaDB 11.8 LTS:** Chuyển phiên bản mặc định khi cài đặt mới trên AlmaLinux 9/10 và Ubuntu sang nhánh dài hạn **MariaDB 11.8 LTS** (hỗ trợ đến 06/2028), mang lại hiệu năng, tính năng mới và vòng đời hỗ trợ ổn định lâu dài cho hệ thống.
+
+### 🐛 Sửa lỗi
+- **Chặn nhập cổng không hợp lệ khi kích hoạt WebGuiAdmin:** Khắc phục lỗ hổng kiểm tra dữ liệu đầu vào khi mở giao diện quản trị OpenLiteSpeed (`WebGuiAdmin`), ngăn trường hợp nhập cổng có số `0` đứng đầu (như `080`, `0443`) vượt qua bước xác thực gây xung đột cổng và làm gián đoạn hệ thống.
+- **Tăng cường độ ổn định qua kiểm thử giả lập sự cố (chaos test):** Khắc phục nhiều lỗi biên và tình huống nhập liệu/vận hành bất thường được phát hiện trong quá trình kiểm thử, giúp máy chủ hoạt động an toàn và bền bỉ hơn.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.2.9
 
 ## WPTangToc OLS v8.5.2.9
