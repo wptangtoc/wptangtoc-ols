@@ -213,5 +213,5 @@ Dành cho đơn vị không muốn dùng file đóng gói sẵn. Cần máy Linu
 sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils pigz e2fsprogs
 git clone https://github.com/wptangtoc/wptangtoc-ols.git
 cd wptangtoc-ols
-bash ./scripts/build-cloud-image.sh --out ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz
+bash ./scripts/build-cloud-image.sh --out ./wptangtoc-ols-ubuntu-x86_64.qcow2.gz
 ```

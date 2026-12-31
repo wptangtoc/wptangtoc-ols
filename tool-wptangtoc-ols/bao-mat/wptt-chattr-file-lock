@@ -1,6 +1,14 @@
 #!/bin/bash
 . /etc/wptt/core-functions 2>/dev/null
-domain_thuc_thi=$1
+domain_thuc_thi="${1:-}"
+
+# Chốt chặn bảo mật: chỉ chấp nhận tên miền hợp lệ đã đăng ký trong /etc/wptt/vhost/ (chống Path Traversal)
+if [[ -z "$domain_thuc_thi" || "$domain_thuc_thi" == *".."* || "$domain_thuc_thi" == */* || "$domain_thuc_thi" == -* ]] \
+  || [[ ! "$domain_thuc_thi" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z0-9-]{2,}$ ]] \
+  || [[ ! -f "/etc/wptt/vhost/.${domain_thuc_thi}.conf" ]]; then
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "wptt-chattr-file-lock: Từ chối tên miền không hợp lệ hoặc chưa đăng ký vhost: ${domain_thuc_thi}" 2>/dev/null || true
+  return 1 2>/dev/null || exit 1
+fi
 
 
 if ! command -v chattr >/dev/null 2>&1; then
@@ -11,34 +19,37 @@ if ! command -v chattr >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 
-if [[ $2 = 'on' ]]; then
+if [[ "${2:-}" = 'on' ]]; then
   cong_tac='+i'
-elif [[ $2 = 'off' ]]; then
+elif [[ "${2:-}" = 'off' ]]; then
   cong_tac='-i'
 else
   return 1 2>/dev/null || exit 1
 fi
 
 path="/usr/local/lsws/$domain_thuc_thi/html"
+if [[ ! -d "$path" || -L "$path" ]]; then
+  return 1 2>/dev/null || exit 1
+fi
 
-# 1. Khoá/Mở khoá các thư mục cốt lõi (Gộp chung vào vòng lặp cho gọn code)
+# 1. Khoá/Mở khoá các thư mục cốt lõi (Gộp chung vào vòng lặp cho gọn code, chống symlink escape)
 for dir in "wp-content/themes" "wp-content/plugins" "wp-admin" "wp-includes"; do
-  if [[ -d "$path/$dir" ]]; then
-    chattr -R $cong_tac "$path/$dir" 2>/dev/null
+  if [[ -d "$path/$dir" && ! -L "$path/$dir" ]]; then
+    chattr -R "$cong_tac" -- "$path/$dir" 2>/dev/null
   fi
 done
 
 # 2. Khoá/Mở khoá các file PHP ở thư mục gốc (wp-config.php, wp-login.php...)
-if [[ -d "$path" ]]; then
+if [[ -d "$path" && ! -L "$path" ]]; then
   # Dùng -exec {} + để tối ưu hiệu suất, thay vì vòng lặp for
-  find "$path" -maxdepth 1 -type f -name "*.php" -exec chattr $cong_tac {} + 2>/dev/null
+  find "$path" -maxdepth 1 -type f -name "*.php" -exec chattr "$cong_tac" -- {} + 2>/dev/null
 fi
 
 # 3. Khoá/Mở khoá các file index.php trong thư mục uploads
-if [[ -d "$path/wp-content/uploads" ]]; then
-  find "$path/wp-content/uploads" -type f -name "index.php" -exec chattr $cong_tac {} + 2>/dev/null
+if [[ -d "$path/wp-content/uploads" && ! -L "$path/wp-content/uploads" ]]; then
+  find "$path/wp-content/uploads" -type f -name "index.php" -exec chattr "$cong_tac" -- {} + 2>/dev/null
 fi
 
-if [[ $2 = 'off' ]];then #chạy all cho nó nhanh
-	chattr -R -i "$path"
+if [[ "${2:-}" = 'off' ]];then #chạy all cho nó nhanh
+	chattr -R -i -- "$path" 2>/dev/null || true
 fi
