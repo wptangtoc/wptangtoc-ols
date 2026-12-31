@@ -69,6 +69,12 @@ if [[ "$NAME" == "0" || -z "$NAME" ]]; then
   exec wptangtoc-user 1
 fi
 
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echo -e "\n${C_RED}Lỗi: Tên miền không hợp lệ!${C_RESET}"
+  sleep 2
+  exec wptangtoc-user 1
+fi
+
 # ==============================================================================
 # KIỂM TRA ĐIỀU KIỆN (BẮT BUỘC LÀ WORDPRESS)
 # ==============================================================================
@@ -94,7 +100,38 @@ _runing "Thiết lập lại file .htaccess mặc định cho website $NAME"
 # Nạp cấu hình vhost để lấy biến $tuong_lua_7g và $User_name_vhost
 wptt_load_vhost_conf "$NAME" 2>/dev/null
 
-echo '# BEGIN WordPress
+ht_target="/usr/local/lsws/$NAME/html/.htaccess"
+if [[ -L "/usr/local/lsws/$NAME/html" || -L "$ht_target" ]]; then
+  _runloi "Thiết lập lại file .htaccess mặc định cho website $NAME"
+  echo -e "\n${C_RED}Lỗi bảo mật: Phát hiện symlink tại .htaccess — từ chối ghi đè!${C_RESET}"
+  sleep 3
+  exec wptangtoc-user 1
+fi
+
+# Bảo toàn block chuyển hướng SSL & Firewall 7G/8G hiện có (nếu không có script khôi phục riêng trong User Panel)
+saved_ssl_block=""
+saved_fw_block=""
+if [[ -f "$ht_target" ]]; then
+  saved_ssl_block="$(awk '/^#begin-ssl-wptangtoc/,/^#end-ssl-wptangtoc/' "$ht_target" 2>/dev/null || true)"
+  saved_fw_block="$(awk '/^# (7G|8G) FIREWALL/,/^# END (7G|8G) FIREWALL/' "$ht_target" 2>/dev/null || true)"
+fi
+
+ht_tmp="$(mktemp -p "/usr/local/lsws/$NAME/html" .wptt_ht_reset_XXXXXX 2>/dev/null || true)"
+if [[ -z "$ht_tmp" || ! -f "$ht_tmp" ]]; then
+  _runloi "Thiết lập lại file .htaccess mặc định cho website $NAME"
+  sleep 2
+  exec wptangtoc-user 1
+fi
+
+{
+  if [[ -n "$saved_fw_block" && ! -f /etc/wptt-user/bao-mat/wptt-firewall-7g ]]; then
+    printf '%s\n\n' "$saved_fw_block"
+  fi
+  if [[ -n "$saved_ssl_block" && ! -f /etc/wptt-user/ssl/wptt-renew-chuyen-huong ]]; then
+    printf '%s\n\n' "$saved_ssl_block"
+  fi
+  cat <<'EOF_WP_HT'
+# BEGIN WordPress
 <IfModule mod_rewrite.c>
 RewriteEngine On
 RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
@@ -104,26 +141,41 @@ RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule . /index.php [L]
 </IfModule>
-# END WordPress' > "/usr/local/lsws/$NAME/html/.htaccess"
+# END WordPress
+EOF_WP_HT
+} >"$ht_tmp"
+chmod 644 -- "$ht_tmp" 2>/dev/null || true
+if ! mv -fT -- "$ht_tmp" "$ht_target"; then
+  rm -f -- "$ht_tmp" 2>/dev/null || true
+  _runloi "Thiết lập lại file .htaccess mặc định cho website $NAME"
+  sleep 2
+  exec wptangtoc-user 1
+fi
 
 _rundone "Thiết lập lại file .htaccess mặc định cho website $NAME"
 
 # ------------------------------------------------------------------------------
-# 1. Khôi phục luật chuyển hướng SSL
+# 1. Khôi phục luật chuyển hướng SSL (chỉ gọi khi script thực sự tồn tại)
 # ------------------------------------------------------------------------------
-if [[ -f "/etc/letsencrypt/live/$NAME/cert.pem" || -d "/usr/local/lsws/$NAME/ssl" ]]; then
+if [[ -f /etc/wptt-user/ssl/wptt-renew-chuyen-huong ]] && [[ -f "/etc/letsencrypt/live/$NAME/cert.pem" || -d "/usr/local/lsws/$NAME/ssl" ]]; then
   _runing "Cấu hình lại luật chuyển hướng SSL"
-  . /etc/wptt-user/ssl/wptt-renew-chuyen-huong "$NAME" >/dev/null 2>&1
-  _rundone "Cấu hình lại luật chuyển hướng SSL"
+  if /bin/bash /etc/wptt-user/ssl/wptt-renew-chuyen-huong "$NAME" >/dev/null 2>&1; then
+    _rundone "Cấu hình lại luật chuyển hướng SSL"
+  else
+    _runloi "Cấu hình lại luật chuyển hướng SSL"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Khôi phục Tường lửa 7G (Nếu trước đó đã bật)
+# 2. Khôi phục Tường lửa 7G/8G (chỉ gọi khi script thực sự tồn tại)
 # ------------------------------------------------------------------------------
-if [[ -n "$tuong_lua_7g" ]]; then
+if [[ -n "$tuong_lua_7g" && -f /etc/wptt-user/bao-mat/wptt-firewall-7g ]]; then
   _runing "Áp dụng lại cấu hình tường lửa 7G Firewall"
-  . /etc/wptt-user/bao-mat/wptt-firewall-7g "$NAME" >/dev/null 2>&1
-  _rundone "Áp dụng lại cấu hình tường lửa 7G Firewall"
+  if /bin/bash /etc/wptt-user/bao-mat/wptt-firewall-7g "$NAME" >/dev/null 2>&1; then
+    _rundone "Áp dụng lại cấu hình tường lửa 7G Firewall"
+  else
+    _runloi "Áp dụng lại cấu hình tường lửa 7G Firewall"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -149,7 +201,11 @@ _rundone "Tối ưu hóa phân quyền File/Folder cho $NAME"
 # . /etc/wptt/vhost/.$NAME.conf
 # WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp )
 _runing "Làm mới cấu trúc đường dẫn (Flush Rewrite)"
-wp rewrite flush --allow-root --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1
+if ((EUID == 0)); then
+  wp rewrite flush --allow-root --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1 || true
+else
+  wp rewrite flush --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1 || true
+fi
 _rundone "Làm mới cấu trúc đường dẫn (Flush Rewrite)"
 
 echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"

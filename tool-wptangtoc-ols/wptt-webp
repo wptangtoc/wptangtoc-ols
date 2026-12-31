@@ -1,14 +1,28 @@
 #!/bin/bash
+# @author: Gia Tuấn
+# @website: https://wptangtoc.com
+# @since: 2026
+# @description: Thiết lập phân phối ảnh WebP tự động ở tầng Native OpenLiteSpeed Vhost (Idempotent & Atomic)
 
-. /etc/wptt/echo-color
+set -o pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+# shellcheck source=/dev/null
+. /etc/wptt/echo-color 2>/dev/null
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
+wptt_load_main_conf 2>/dev/null || true
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
 
-NAME=$1
-if [[ $NAME = "98" ]]; then
+route_arg="${1:-}"
+NAME="${1:-}"
+if [[ "$NAME" == "98" ]]; then
   NAME=""
 fi
 
 if [[ -z "$NAME" ]]; then
+  # shellcheck source=/dev/null
   . /etc/wptt/tenmien
   echo ""
   echo ""
@@ -17,15 +31,21 @@ if [[ -z "$NAME" ]]; then
   lua_chon_NAME
 fi
 
-if [[ $NAME = "0" || -z "$NAME" ]];then
-  exit
+if [[ "$NAME" == "0" || -z "$NAME" ]]; then
+  wptt_quay_ve_menu "$route_arg" 0
+fi
+
+# Validate chống Path Traversal / Injection
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echoDo "Tên miền không hợp lệ: $NAME"
+  wptt_quay_ve_menu "$route_arg" 1
 fi
 
 path="/etc/wptt/vhost/.$NAME.conf"
 if [[ ! -f "$path" ]]; then
   clear
   echoDo "Domain khong ton tai tren VPS."
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_quay_ve_menu "$route_arg" 1
 fi
 
 pathcheckwp="/usr/local/lsws/$NAME/html/wp-load.php"
@@ -33,47 +53,214 @@ if [[ ! -f "$pathcheckwp" ]]; then
   clear
   echoDo "He thong xac nhan ban chua kich hoat su dung WordPress"
   sleep 3
-  wptt_quay_ve_menu "${1:-}" 1
+  wptt_quay_ve_menu "$route_arg" 1
 fi
 
-check_webp=$(cat /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf | grep 'webp')
+vhost_conf="/usr/local/lsws/conf/vhosts/${NAME}/${NAME}.conf"
+if [[ ! -f "$vhost_conf" ]]; then
+  echoDo "Không tìm thấy file cấu hình vhost: $vhost_conf"
+  wptt_quay_ve_menu "$route_arg" 1
+fi
 
-if [[ $check_webp ]]; then
+# Nhận diện chính xác WebP đã bật bằng marker hoặc header/MIME image/webp (không grep 'webp' chung gây nhầm tên domain hoặc rule AVIF)
+if grep -qE '^# BEGIN WPTT_WEBP_RULES$|T=image/webp' "$vhost_conf" 2>/dev/null; then
   echo 'trước đó đã kích hoạt phân phối webp'
-  exit
+  wptt_quay_ve_menu "$route_arg" 0
 fi
-_runing "thiết lập phân phối ảnh webp"
-echo "
-context /wp-content/uploads/ {
-  location                /usr/local/lsws/$NAME/html/wp-content/uploads/
-  allowBrowse             1
 
-  rewrite  {
-    enable                1
-    inherit               1
-<IfModule mod_rewrite.c>
-  RewriteEngine On
-  RewriteCond %{HTTP_ACCEPT} image/webp
-  RewriteCond %{REQUEST_FILENAME} (?i)(.*)(\.jpe?g|\.png)$
-  RewriteCond %1%2\.webp -f
-  RewriteRule (?i)(.*)(\.jpe?g|\.png)$ %1%2\.webp [T=image/webp,E=EXISTING:1,L]
-</IfModule>
+# Đảm bảo thư mục uploads tồn tại
+uploads_dir="/usr/local/lsws/${NAME}/html/wp-content/uploads"
+if [[ ! -d "$uploads_dir" ]]; then
+  wptt_load_vhost_conf "$NAME" 2>/dev/null || true
+  /bin/mkdir -p "$uploads_dir" 2>/dev/null || true
+  if [[ -n "${User_name_vhost:-}" ]]; then
+    /bin/chown "${User_name_vhost}:${User_name_vhost}" "$uploads_dir" 2>/dev/null || true
+  fi
+fi
+
+task_webp="thiết lập phân phối ảnh webp"
+_runing "$task_webp"
+
+tmp_conf="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+if [[ -z "$tmp_conf" || ! -f "$tmp_conf" ]]; then
+  _runloi "$task_webp"
+  wptt_quay_ve_menu "$route_arg" 1
+fi
+
+tmp_out="${tmp_conf}.webp"
+if ! awk -v dom="$NAME" '
+  function webp_rules_block(    r) {
+    r = "# BEGIN WPTT_WEBP_RULES\n"
+    r = r "# 1. Hỗ trợ chuẩn nối đuôi: image.jpg.webp\n"
+    r = r "RewriteCond %{HTTP_ACCEPT} image/webp\n"
+    r = r "RewriteCond %{REQUEST_FILENAME} (?i)\\.(jpe?g|png)$\n"
+    r = r "RewriteCond %{REQUEST_FILENAME}.webp -f\n"
+    r = r "RewriteRule ^(.*)\\.(jpe?g|png)$ /wp-content/uploads/$1.$2.webp [T=image/webp,E=EXISTING:1,L]\n"
+    r = r "\n"
+    r = r "# 2. Hỗ trợ chuẩn thay đuôi: image.webp\n"
+    r = r "RewriteCond %{HTTP_ACCEPT} image/webp\n"
+    r = r "RewriteCond %{REQUEST_FILENAME} (?i)^(.*)\\.(jpe?g|png)$\n"
+    r = r "RewriteCond %1.webp -f\n"
+    r = r "RewriteRule ^(.*)\\.(jpe?g|png)$ /wp-content/uploads/$1.webp [T=image/webp,E=EXISTING:1,L]\n"
+    r = r "# END WPTT_WEBP_RULES\n"
+    return r
   }
-  addDefaultCharset       off
 
-  phpIniOverride  {
+  function merge_into_uploads_ctx(buf,    arr, cnt, i, ln, out, skip_r, has_vary, has_hdr, has_rw, has_rules, inserted_hdr, inserted_rw, in_rw, rw_depth, tmp, oc, cc) {
+    cnt = split(buf, arr, "\n")
+    if (cnt > 0 && arr[cnt] == "") cnt--
 
+    skip_r = 0; has_vary = 0; has_hdr = 0; has_rw = 0; has_rules = 0
+    for (i = 1; i <= cnt; i++) {
+      ln = arr[i]
+      if (ln ~ /^[ \t]*# BEGIN WPTT_WEBP_RULES[ \t]*$/) { skip_r = 1; continue }
+      if (ln ~ /^[ \t]*# END WPTT_WEBP_RULES[ \t]*$/)   { skip_r = 0; continue }
+      if (skip_r) continue
+      if (ln ~ /^[ \t]*extraHeaders[ \t]+/) has_hdr = 1
+      if (ln ~ /^[ \t]*Vary:[ \t]*Accept[ \t]*$/) has_vary = 1
+      if (ln ~ /^[ \t]*rewrite[ \t]*\{[ \t]*$/) has_rw = 1
+      if (ln ~ /^[ \t]*END_rules[ \t]*$/) has_rules = 1
+    }
+
+    out = ""
+    skip_r = 0; inserted_hdr = 0; inserted_rw = 0; in_rw = 0; rw_depth = 0
+    for (i = 1; i <= cnt; i++) {
+      ln = arr[i]
+      if (ln ~ /^[ \t]*# BEGIN WPTT_WEBP_RULES[ \t]*$/) { skip_r = 1; continue }
+      if (ln ~ /^[ \t]*# END WPTT_WEBP_RULES[ \t]*$/)   { skip_r = 0; continue }
+      if (skip_r) continue
+
+      if (has_hdr && !has_vary && !inserted_hdr && ln ~ /^[ \t]*END_extraHeaders[ \t]*$/) {
+        out = out "Vary: Accept\n"
+        inserted_hdr = 1
+      }
+
+      if (has_rules && !inserted_rw && ln ~ /^[ \t]*END_rules[ \t]*$/) {
+        out = out webp_rules_block()
+        inserted_rw = 1
+      }
+
+      if (has_rw && !has_rules && !inserted_rw) {
+        if (!in_rw && ln ~ /^[ \t]*rewrite[ \t]*\{[ \t]*$/) {
+          in_rw = 1; rw_depth = 1
+          out = out ln "\n"
+          continue
+        }
+        if (in_rw) {
+          tmp = ln; gsub(/[^{]/, "", tmp); oc = length(tmp)
+          tmp = ln; gsub(/[^}]/, "", tmp); cc = length(tmp)
+          rw_depth += (oc - cc)
+          if (rw_depth <= 0) {
+            out = out "    enable                1\n"
+            out = out "    inherit               1\n"
+            out = out "    rules                 " rules_open "\n"
+            out = out webp_rules_block()
+            out = out "    END_rules\n"
+            inserted_rw = 1
+            in_rw = 0
+          }
+        }
+      }
+
+      if (i == cnt && ln ~ /^[ \t]*\}[ \t]*$/) {
+        if (!has_hdr && !has_vary) {
+          out = out "  extraHeaders            " hrs_open "\n"
+          out = out "Vary: Accept\n"
+          out = out "  END_extraHeaders\n"
+        }
+        if (!has_rw && !inserted_rw) {
+          out = out "  rewrite  {\n"
+          out = out "    enable                1\n"
+          out = out "    inherit               1\n"
+          out = out "    rules                 " rules_open "\n"
+          out = out webp_rules_block()
+          out = out "    END_rules\n"
+          out = out "  }\n"
+          inserted_rw = 1
+        }
+      }
+
+      out = out ln "\n"
+    }
+    return out
   }
-}
-" >>/usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
+
+  BEGIN {
+    in_uploads_ctx = 0
+    uploads_buf = ""
+    merged_existing = 0
+    hrs_open = "\074\074\074END_extraHeaders"
+    rules_open = "\074\074\074END_rules"
+  }
+
+  !in_uploads_ctx && /^[ \t]*context[ \t]+\/wp-content\/uploads\/?[ \t]*\{[ \t]*$/ {
+    in_uploads_ctx = 1
+    ctx_depth = 1
+    uploads_buf = $0 "\n"
+    next
+  }
+
+  in_uploads_ctx {
+    uploads_buf = uploads_buf $0 "\n"
+    line_tmp = $0
+    gsub(/[^{]/, "", line_tmp); open_cnt = length(line_tmp)
+    line_tmp = $0
+    gsub(/[^}]/, "", line_tmp); close_cnt = length(line_tmp)
+    ctx_depth += (open_cnt - close_cnt)
+
+    if (ctx_depth <= 0) {
+      in_uploads_ctx = 0
+      if (!merged_existing) {
+        merged_existing = 1
+        printf "%s", merge_into_uploads_ctx(uploads_buf)
+      }
+      uploads_buf = ""
+    }
+    next
+  }
+
+  { print }
+
+  END {
+    if (!merged_existing) {
+      print ""
+      print "context /wp-content/uploads/ {"
+      print "  location                /usr/local/lsws/" dom "/html/wp-content/uploads/"
+      print "  allowBrowse             1"
+      print "  extraHeaders            " hrs_open
+      print "Vary: Accept"
+      print "  END_extraHeaders"
+      print "  rewrite  {"
+      print "    enable                1"
+      print "    inherit               1"
+      print "    rules                 " rules_open
+      printf "%s", webp_rules_block()
+      print "    END_rules"
+      print "  }"
+      print "  addDefaultCharset       off"
+      print "}"
+    }
+  }
+' "$tmp_conf" >"$tmp_out" || [[ ! -s "$tmp_out" ]]; then
+  /bin/rm -f -- "$tmp_conf" "$tmp_out" 2>/dev/null || true
+  _runloi "$task_webp"
+  wptt_quay_ve_menu "$route_arg" 1
+fi
+
+/bin/mv -fT -- "$tmp_out" "$tmp_conf"
+if ! wptt_atomic_commit_with_rollback "$tmp_conf" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+  _runloi "$task_webp"
+  wptt_quay_ve_menu "$route_arg" 1
+fi
 
 if grep -q -i "ubuntu" /etc/os-release 2>/dev/null; then
-	tuong_thich_nhom_litespeed="nogroup"
+  tuong_thich_nhom_litespeed="nogroup"
 else
-	tuong_thich_nhom_litespeed="nobody"
+  tuong_thich_nhom_litespeed="nobody"
 fi
 
-chown -hR lsadm:"$tuong_thich_nhom_litespeed" /usr/local/lsws/conf/vhosts/"$NAME"
-chmod -R 750 /usr/local/lsws/conf/vhosts/"$NAME"
-wptt_smart_reload_lsws >/dev/null 2>&1
-_rundone "thiết lập phân phối ảnh webp"
+chown -hR lsadm:"$tuong_thich_nhom_litespeed" "/usr/local/lsws/conf/vhosts/$NAME" 2>/dev/null || true
+chmod -R 750 "/usr/local/lsws/conf/vhosts/$NAME" 2>/dev/null || true
+wptt_smart_reload_lsws >/dev/null 2>&1 || true
+_rundone "$task_webp"
+wptt_quay_ve_menu "$route_arg" 0

@@ -103,6 +103,23 @@ if ! wptt_xac_nhan "Hệ thống chuẩn bị cấp phát ổ cứng và tạo f
 	wptt_quay_ve_menu "${1:-}" 0
 fi
 
+# Preflight: kiểm tra dung lượng đĩa trống tại /var TRƯỚC khi chạm vào Swap cũ (chống mất trắng Swap & đầy đĩa ENOSPC)
+avail_var_kb=$(df -Pk /var 2>/dev/null | awk 'NR==2 {print $4}')
+existing_swap_kb=0
+if [[ -f /var/swap.1 && ! -L /var/swap.1 ]]; then
+  existing_swap_bytes=$(stat -c '%s' -- /var/swap.1 2>/dev/null || printf '0')
+  [[ "$existing_swap_bytes" =~ ^[0-9]+$ ]] && existing_swap_kb=$((existing_swap_bytes / 1024))
+fi
+required_swap_kb=$((swap * 1024))
+safety_margin_kb=524288 # Giữ đệm an toàn tối thiểu 512MB cho OS/MariaDB/OLS
+if [[ "$avail_var_kb" =~ ^[0-9]+$ ]] && (( avail_var_kb + existing_swap_kb < required_swap_kb + safety_margin_kb )); then
+  avail_total_mb=$(( (avail_var_kb + existing_swap_kb) / 1024 ))
+  echo -e "\n${C_RED}❌ Lỗi: Không đủ dung lượng ổ cứng trống tại /var để tạo Swap ${swap} MB!${C_RESET}"
+  echo -e "   Dung lượng khả dụng (gồm swap cũ nếu có): ${C_YELLOW}${avail_total_mb} MB${C_RESET} (cần tối thiểu $((swap + 512)) MB để chừa 512MB đệm an toàn)."
+  echo -e "   ${C_GREEN}Swap hiện tại (nếu có) vẫn được giữ nguyên an toàn.${C_RESET}\n"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
 echo ""
 wptt_logs "INFO" "Thiết lập ${swap}MB làm swap"
 
@@ -144,9 +161,32 @@ fi
 _rundone "Kích hoạt bộ nhớ ảo (Swapon)"
 
 _runing "Thêm thiết lập khởi động (Fstab) tự động"
-sed -i '/swap.1/d' /etc/fstab
-sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab # Vô hiệu hóa các swap khác
-echo '/var/swap.1 none swap defaults 0 0' >>/etc/fstab
+/bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
+tmp_fstab="$(mktemp -p /etc/wptt/tmp wptt_fstab_swap_XXXXXX.tmp 2>/dev/null || true)"
+if [[ -n "$tmp_fstab" && -f "$tmp_fstab" ]]; then
+  awk '
+    /\/var\/swap\.1([[:space:]]|$)/ { next }
+    /^[[:space:]]*[^#]/ && $3 == "swap" {
+      print "#" $0
+      next
+    }
+    { print }
+    END {
+      print "/var/swap.1 none swap defaults 0 0"
+    }
+  ' /etc/fstab >"$tmp_fstab"
+  if [[ -s "$tmp_fstab" ]]; then
+    /bin/chmod 644 -- "$tmp_fstab"
+    /bin/mv -fT -- "$tmp_fstab" /etc/fstab
+  else
+    /bin/rm -f -- "${tmp_fstab:?}" 2>/dev/null || true
+    _runloi "Thêm thiết lập khởi động (Fstab) tự động"
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
+else
+  _runloi "Thêm thiết lập khởi động (Fstab) tự động"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
 _rundone "Thêm thiết lập khởi động (Fstab) tự động"
 
 echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"

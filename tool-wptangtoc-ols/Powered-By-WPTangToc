@@ -84,15 +84,58 @@ if [[ "$MENU_FLAG" == '0' ]]; then
         continue
       }
       if [[ -f "$conf_file" && -f "$tmp_ols" ]]; then
-        # Xóa toàn bộ header X-Powered-By cũ
-        sed -i '/X-Powered-By/d' "$tmp_ols"
-
-        # Ghi Header mới (Nếu người dùng có khai báo CUSTOM_HEADER)
-        if [[ -n "$CUSTOM_HEADER" ]]; then
-          sed -i "/extraHeaders /a X-Powered-By $CUSTOM_HEADER" "$tmp_ols"
+        # Chỉ cập nhật X-Powered-By bên trong block extraHeaders <<<END_extraHeaders của context /
+        # (không chạm vào extraHeaders 1 dòng hay context phụ như /wp-content/uploads/)
+        tmp_ols_out="${tmp_ols}.out"
+        if awk -v hdr="$CUSTOM_HEADER" '
+          BEGIN { in_root_ctx = 0; ctx_depth = 0; in_hdr = 0 }
+          !in_root_ctx && /^[[:space:]]*context[[:space:]]+\/[[:space:]]*\{[[:space:]]*$/ {
+            in_root_ctx = 1
+            ctx_depth = 1
+            print
+            next
+          }
+          in_root_ctx {
+            if (in_hdr) {
+              if (/^[[:space:]]*END_extraHeaders[[:space:]]*$/) {
+                in_hdr = 0
+                print
+                next
+              }
+              if (/^[[:space:]]*X-Powered-By([[:space:]]|$)/) {
+                next
+              }
+              print
+              next
+            }
+            if (/^[[:space:]]*extraHeaders[[:space:]]+<<<END_extraHeaders[[:space:]]*$/) {
+              in_hdr = 1
+              print
+              if (hdr != "") {
+                print "X-Powered-By " hdr
+              }
+              next
+            }
+            line_tmp = $0
+            gsub(/[^{]/, "", line_tmp); oc = length(line_tmp)
+            line_tmp = $0
+            gsub(/[^}]/, "", line_tmp); cc = length(line_tmp)
+            ctx_depth += (oc - cc)
+            if (ctx_depth <= 0) {
+              in_root_ctx = 0
+            }
+            print
+            next
+          }
+          { print }
+        ' "$tmp_ols" >"$tmp_ols_out" && [[ -s "$tmp_ols_out" ]]; then
+          /bin/mv -fT -- "$tmp_ols_out" "$tmp_ols"
+          if wptt_atomic_commit_with_rollback "$tmp_ols" "$conf_file" /usr/local/lsws/bin/openlitespeed -t; then
+            ((DOMAIN_COUNT++))
+          fi
+        else
+          /bin/rm -f -- "$tmp_ols_out" "$tmp_ols" 2>/dev/null || true
         fi
-        ((DOMAIN_COUNT++))
-        wptt_atomic_commit "$tmp_ols" "$conf_file"
       fi
     fi
   done

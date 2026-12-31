@@ -40,8 +40,10 @@ MENU_ROUTE="${1:-}"
 password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password"
 
-TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-chmod 600 "$TEMP_CNF_ROOT"
+TEMP_CNF_ROOT=$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf) || {
+  _runloi "Không thể tạo file cấu hình tạm kết nối MariaDB"
+  wptt_quay_ve_menu "$MENU_ROUTE" 1 "enter"
+}
 cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
 user="${database_admin_username}"
@@ -55,7 +57,12 @@ quick
 quote-names
 max_allowed_packet=1G
 EOF
-trap "rm -f ${TEMP_CNF_ROOT}" EXIT
+_wptt_xoadb_cleanup() {
+  /bin/rm -f -- "${TEMP_CNF_ROOT:-}" 2>/dev/null || true
+}
+trap '_wptt_xoadb_cleanup' EXIT
+trap '_wptt_xoadb_cleanup; exit 130' INT
+trap '_wptt_xoadb_cleanup; exit 143' TERM HUP
 
 # ==============================================================================
 # HÀM TRỢ GIÚP VẼ MENU UX 
@@ -97,8 +104,12 @@ for vhost_file in /etc/wptt/vhost/.*.conf; do
     domain="${vhost_file##*/.}"
     domain="${domain%.conf}"
     
-    # Tìm DB chính được biên chế trong vhost
-    db_name=$(grep -oP "^DB_Name_web=\K.*" "$vhost_file" | tr -d '\r\n')
+    # Tìm DB chính được biên chế trong vhost (gỡ dấu nháy đơn/kép chuẩn wptt_atomic_edit_config)
+    db_name=$(awk -F'=' '/^[[:space:]]*DB_Name_web=/{
+      v = substr($0, index($0, "=") + 1)
+      gsub(/^[ \t'\''"]+|[ \t'\''"\r\n]+$/, "", v)
+      out = v
+    } END { if (out != "") print out }' "$vhost_file")
     [[ -n "$db_name" ]] && db_map["$db_name"]="$domain"
   fi
 done
@@ -149,10 +160,15 @@ while true; do
   echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
 
   echo -en "${C_YELLOW}>> Lựa chọn database cần xóa: ${C_RESET}"
-  read -r choice
+  if ! read -r choice; then
+    _wptt_xoadb_cleanup
+    trap - EXIT INT TERM HUP
+    wptt_quay_ve_menu "$MENU_ROUTE" 0
+  fi
 
   if [[ "$choice" == "0" || "$choice" == "q" ]]; then
-    /bin/rm -f -- "$TEMP_CNF_ROOT" 2>/dev/null || true
+    _wptt_xoadb_cleanup
+    trap - EXIT INT TERM HUP
     wptt_quay_ve_menu "$MENU_ROUTE" 0
   elif [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$total_db" ]; then
     
