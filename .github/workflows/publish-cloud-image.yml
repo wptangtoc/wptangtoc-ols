@@ -1,0 +1,202 @@
+name: Build & Publish Cloud Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      gzip_level:
+        description: "Mức nén Gzip/Pigz (6: cân bằng khuyến nghị | 9: nhỏ nhất)"
+        required: false
+        default: "6"
+        type: choice
+        options:
+          - "6"
+          - "9"
+      attach_release:
+        description: "Cập nhật GitHub Release (cloud-image-latest) để lấy link tải trực tiếp cho DigitalOcean / Proxmox"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "0 19 1 * *"  # 02:00 sáng ngày mùng 1 hàng tháng (giờ VN UTC+7)
+
+concurrency:
+  group: wptangtoc-ols-cloud-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-almalinux9-cloud-image:
+    name: Build Cloud Image (AlmaLinux 9 x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: 📥 Tải mã nguồn
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Cài đặt QEMU/KVM, Cloud-Init & Pigz
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          for attempt in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends \
+              qemu-system-x86 qemu-utils cloud-image-utils pigz e2fsprogs && break
+            [[ "$attempt" -eq 3 ]] && exit 1
+            sleep $((attempt * 5))
+          done
+
+      - name: 🏗️ Build, Sysprep & Smoke-Test Cloud Image (.qcow2.gz)
+        shell: bash
+        env:
+          GZIP_LVL: ${{ inputs.gzip_level || '6' }}
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./scripts/build-cloud-image.sh
+          timeout --preserve-status --signal=TERM --kill-after=60s 48m \
+            bash ./scripts/build-cloud-image.sh \
+              --out ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz \
+              --meta ./METADATA.json \
+              --workspace "$GITHUB_WORKSPACE" \
+              --disk-size 20G \
+              --cpus 4 \
+              --mem 4096 \
+              --gzip-level "$GZIP_LVL"
+
+      - name: 📤 Xuất bản 1 bản duy nhất lên GHCR & Xóa bản cũ
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          REPO_LOWER="$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+          VER="$(head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n')"
+          [[ "$VER" =~ ^[0-9]+(\.[0-9]+)*(-[a-zA-Z0-9._-]+)?$ ]] || VER="dev"
+
+          # Chỉ giữ đúng 1 tag cố định luôn trỏ tới bản mới nhất
+          TAG_LATEST="ghcr.io/${REPO_LOWER}/cloud-image:almalinux9-x86_64-latest"
+
+          STAGE_DIR="/tmp/cloud-image-oci"
+          rm -rf "$STAGE_DIR" && mkdir -p "$STAGE_DIR"
+          cp -f ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz "${STAGE_DIR}/"
+          cp -f ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz.sha256 "${STAGE_DIR}/"
+          cp -f ./METADATA.json "${STAGE_DIR}/"
+
+          GUIDE_URL="https://github.com/wptangtoc/wptangtoc-ols/blob/main/docs/CLOUD-IMAGE-GUIDE.md"
+          printf '%s\n' \
+            'FROM scratch' \
+            'LABEL org.opencontainers.image.source="https://github.com/wptangtoc/wptangtoc-ols"' \
+            "LABEL org.opencontainers.image.version=\"${VER}\"" \
+            "LABEL org.opencontainers.image.documentation=\"${GUIDE_URL}\"" \
+            "LABEL org.opencontainers.image.description=\"WPTangToc OLS Cloud Image [Beta] (AlmaLinux 9, qcow2.gz, First-Run) - Guide: ${GUIDE_URL}\"" \
+            'LABEL org.opencontainers.image.licenses="GPL-3.0-only"' \
+            'COPY wptangtoc-ols-almalinux9-x86_64.qcow2.gz /wptangtoc-ols-almalinux9-x86_64.qcow2.gz' \
+            'COPY wptangtoc-ols-almalinux9-x86_64.qcow2.gz.sha256 /wptangtoc-ols-almalinux9-x86_64.qcow2.gz.sha256' \
+            'COPY METADATA.json /METADATA.json' \
+            'CMD ["/bin/true"]' > "${STAGE_DIR}/Dockerfile"
+
+          docker build -t "$TAG_LATEST" "$STAGE_DIR"
+
+          for attempt in 1 2 3; do
+            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin \
+              && docker push "$TAG_LATEST" && break
+            [[ "$attempt" -eq 3 ]] && exit 1
+            sleep $((attempt * 10))
+          done
+
+          # Tự động xóa toàn bộ bản cũ trên GHCR (kể cả bản gắn tag cũ & untagged), chỉ giữ lại bản vừa đẩy
+          NEW_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$TAG_LATEST" | awk -F@ '{print $2}')"
+          OWNER="${REPO_LOWER%%/*}"
+          REPO_NAME="${REPO_LOWER#*/}"
+          PKG_ENC="${REPO_NAME}%2Fcloud-image"
+
+          if [[ "$NEW_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            API_BASE=""
+            if gh api "/orgs/${OWNER}/packages/container/${PKG_ENC}/versions?per_page=1" >/dev/null 2>&1; then
+              API_BASE="/orgs/${OWNER}/packages/container/${PKG_ENC}/versions"
+            elif gh api "/users/${OWNER}/packages/container/${PKG_ENC}/versions?per_page=1" >/dev/null 2>&1; then
+              API_BASE="/users/${OWNER}/packages/container/${PKG_ENC}/versions"
+            fi
+
+            if [[ -n "$API_BASE" ]]; then
+              VERSIONS_JSON="$(gh api "${API_BASE}?per_page=100" 2>/dev/null || printf '[]')"
+              HAS_NEW="$(printf '%s' "$VERSIONS_JSON" | jq -r --arg d "$NEW_DIGEST" '[.[] | select(.name == $d)] | length')"
+              if (( HAS_NEW >= 1 )); then
+                DELETED=0
+                while IFS= read -r vid; do
+                  [[ -z "$vid" ]] && continue
+                  if gh api --method DELETE "${API_BASE}/${vid}" >/dev/null 2>&1; then
+                    DELETED=$((DELETED + 1))
+                  else
+                    printf '⚠️ Không thể xóa version ID %s (kiểm tra quyền Actions trên Package Settings).\n' "$vid"
+                  fi
+                done < <(printf '%s' "$VERSIONS_JSON" | jq -r --arg d "$NEW_DIGEST" '.[] | select(.name != $d) | .id')
+                printf '🧹 Đã dọn %d phiên bản cũ trên GHCR, chỉ giữ lại bản mới nhất (%s).\n' "$DELETED" "$NEW_DIGEST"
+              fi
+            else
+              printf '⚠️ Không truy cập được API danh sách version GHCR -> Bỏ qua bước dọn bản cũ.\n'
+            fi
+          fi
+
+          {
+            printf '### 🚀 Đã xuất bản WPTangToc OLS Cloud Image [Beta] (v%s)\n\n' "$VER"
+            printf -- '- Image GHCR: `%s`\n' "$TAG_LATEST"
+            printf -- '- Digest: `%s`\n\n' "${NEW_DIGEST:-unknown}"
+            printf '```json\n'
+            cat "${STAGE_DIR}/METADATA.json"
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          rm -rf "$STAGE_DIR"
+
+      - name: 📎 Cập nhật GitHub Release (Link tải trực tiếp .qcow2.gz cho DigitalOcean & VPS Provider)
+        if: github.event_name == 'push' || github.event_name == 'schedule' || inputs.attach_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+          VER="$(head -n 1 ./version-wptangtoc-ols.txt | tr -d '\r\n')"
+          REL_TAG="cloud-image-latest"
+          REL_TITLE="WPTangToc OLS Cloud Image [Beta] — Latest v${VER} (AlmaLinux 9 KVM)"
+          REL_NOTES="Production KVM Cloud Image [Beta] (AlmaLinux 9 x86_64, qcow2.gz, Cloud-Init, QEMU Guest Agent, First-Run Ready). Hướng dẫn: docs/CLOUD-IMAGE-GUIDE.md"
+
+          if ! gh release view "$REL_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$REL_TAG" \
+              --repo "$GH_REPO" \
+              --prerelease \
+              --title "$REL_TITLE" \
+              --notes "$REL_NOTES"
+          else
+            gh release edit "$REL_TAG" \
+              --repo "$GH_REPO" \
+              --prerelease \
+              --title "$REL_TITLE" \
+              --notes "$REL_NOTES"
+          fi
+
+          gh release upload "$REL_TAG" \
+            ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz \
+            ./wptangtoc-ols-almalinux9-x86_64.qcow2.gz.sha256 \
+            ./METADATA.json \
+            --repo "$GH_REPO" \
+            --clobber
+
+          DIRECT_URL="https://github.com/${GH_REPO}/releases/download/${REL_TAG}/wptangtoc-ols-almalinux9-x86_64.qcow2.gz"
+          {
+            printf '\n### 🌐 Link tải trực tiếp (.qcow2.gz — DigitalOcean Import via URL / curl)\n\n'
+            printf -- '- URL: `%s`\n' "$DIRECT_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
