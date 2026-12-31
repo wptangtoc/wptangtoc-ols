@@ -3,21 +3,21 @@
 . /etc/wptt/echo-color
 . /etc/wptt/core-functions 2>/dev/null
 
-NAME=$1
-if [[ $NAME = "98" ]];then
-NAME=""
+NAME="${1:-}"
+if [[ "$NAME" = "98" ]]; then
+  NAME=""
 fi
 
 if [[ -z "$NAME" ]]; then
-    . /etc/wptt/tenmien
-    echo ""
-    echo ""
-    echo "Lựa chọn website muốn khóa Uploads bằng WHITELIST (Chỉ cho phép Ảnh/Media/Tài liệu):"
-    echo ""
-    lua_chon_NAME
+  . /etc/wptt/tenmien
+  echo ""
+  echo ""
+  echo "Lựa chọn website muốn khóa Uploads bằng WHITELIST (Chỉ cho phép Ảnh/Media/Tài liệu):"
+  echo ""
+  lua_chon_NAME
 fi
 
-if [[ "$NAME" = "0" || -z "$NAME" ]];then
+if [[ "$NAME" = "0" || -z "$NAME" ]]; then
   wptt_quay_ve_menu "${1:-}" 0
 fi
 
@@ -25,10 +25,11 @@ fi
 NAME="${NAME//[[:space:]]/}"
 
 path="/etc/wptt/vhost/.$NAME.conf"
-if [[ ! -f "$path" ]]; then
-    clear
-    echoDo "Domain khong ton tai tren VPS."
-    wptt_quay_ve_menu "${1:-}" 1
+vhost_conf="/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
+if [[ "$NAME" == *".."* || "$NAME" == */* || ! -f "$path" || ! -f "$vhost_conf" ]]; then
+  clear
+  echoDo "Domain khong ton tai tren VPS."
+  wptt_quay_ve_menu "${1:-}" 1
 fi
 
 pathcheckwp="/usr/local/lsws/$NAME/html/wp-load.php"
@@ -39,63 +40,118 @@ if [[ ! -f "$pathcheckwp" ]]; then
   wptt_quay_ve_menu "${1:-}" 1
 fi
 
-# Kiểm tra xem đã kích hoạt Whitelist trước đó chưa (tìm từ khóa WHITELIST)
-check_anti_shell=$(grep -c "WHITELIST" /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf)
-
-if [[ $check_anti_shell -gt 0 ]];then
+# Chỉ coi là đã kích hoạt khi có marker chuẩn nằm trong rules <<<END_rules
+if grep -q '# BEGIN WPTT_UPLOADS_WHITELIST' "$vhost_conf" 2>/dev/null; then
   echo 'Trước đó đã kích hoạt bảo mật Whitelist cho thư mục Uploads rồi!'
-  exit
+  wptt_quay_ve_menu "${1:-}" 0
 fi
 
-_runing "Thiết lập bảo mật Whitelist thư mục uploads"
+TASK_UPLOADS="Thiết lập bảo mật Whitelist thư mục uploads"
+_runing "$TASK_UPLOADS"
 
-# Kiểm tra xem Context của thư mục Uploads đã tồn tại chưa (Ví dụ: do từng bật WebP)
-check_context=$(grep -c "context /wp-content/uploads/" /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf)
-
-if [[ $check_context -eq 0 ]]; then
-    # Nếu chưa có Context nào, bơm nguyên khối Context mới vào
-    echo "
-context /wp-content/uploads/ {
-  location                /usr/local/lsws/$NAME/html/wp-content/uploads/
-  allowBrowse             1
-
-  rewrite  {
-    enable                1
-    inherit               1
-    # [BẢO MẬT WHITELIST CỰC ĐOAN] Chỉ cho phép các định dạng an toàn
-    RewriteCond %{REQUEST_FILENAME} -f
-    RewriteCond %{REQUEST_URI} !\.(jpe?g|png|gif|ico|webp|mp4|webm|mpeg|mp3|pdf|docx?|xlsx?|css|js|woff2?|ttf|svg|eot)$ [NC]
-    RewriteRule ^(.*)$ - [F,L]
-  }
-  addDefaultCharset       off
-
-  phpIniOverride  {
-
-  }
-}
-" >> /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-
-else
-    # Nếu đã có Context (từ WebP), dùng sed chèn thêm luật bảo mật vào bên trong khối rewrite
-    sed -i '/context \/wp-content\/uploads\//,/}/ { /enable.*1/a\
-    # [BẢO MẬT WHITELIST CỰC ĐOAN] Chỉ cho phép các định dạng an toàn\
-    RewriteCond %{REQUEST_FILENAME} -f\
-    RewriteCond %{REQUEST_URI} !\\.(jpe?g|png|gif|ico|webp|mp4|webm|mpeg|mp3|pdf|docx?|xlsx?|css|js|woff2?|ttf|svg|eot)$ [NC]\
-    RewriteRule ^(.*)$ - [F,L]
-    }' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
+tmp_vhost="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+if [[ -z "$tmp_vhost" || ! -f "$tmp_vhost" ]]; then
+  _runloi "$TASK_UPLOADS"
+  echoDo "Không thể tạo tệp tạm cho cấu hình VHost $NAME"
+  wptt_quay_ve_menu "${1:-}" 1
 fi
 
-# Tuong thich ubuntu va litespeed group
-if grep -q "Ubuntu" /etc/*release 2>/dev/null; then
+# Dọn sạch luật whitelist cũ (nếu từng bị chèn lỗi ngoài rules <<<END_rules)
+sed -i -E '/# \[BẢO MẬT WHITELIST CỰC ĐOAN\]/d; /RewriteCond %\{REQUEST_URI\} !\\\.\(jpe\?g\|png\|gif\|ico\|webp\|mp4\|webm\|mpeg\|mp3\|pdf\|docx\?\|xlsx\?\|css\|js\|woff2\?\|ttf\|svg\|eot\)\$/d' "$tmp_vhost"
+
+# Chèn khối # BEGIN WPTT_UPLOADS_WHITELIST vào top-level rewrite { rules <<<END_rules ... END_rules }
+# (chạy TRƯỚC scripthandler & tương thích 100% với wptt-webp / wptt-avif / autoLoadHtaccess 0)
+tmp_vhost_awk="${tmp_vhost}.awk"
+awk '
+  function print_wl_rules() {
+    print "# BEGIN WPTT_UPLOADS_WHITELIST"
+    print "# [BẢO MẬT WHITELIST CỰC ĐOAN] Chỉ cho phép các định dạng an toàn trong wp-content/uploads/"
+    print "RewriteCond %{REQUEST_URI} ^/wp-content/uploads/ [NC]"
+    print "RewriteCond %{REQUEST_FILENAME} -f"
+    print "RewriteCond %{REQUEST_URI} !\\.(jpe?g|png|gif|ico|webp|avif|mp4|webm|mpeg|mp3|pdf|docx?|xlsx?|css|js|woff2?|ttf|svg|eot)$ [NC]"
+    print "RewriteRule ^ - [F,L]"
+    print "# END WPTT_UPLOADS_WHITELIST"
+  }
+  BEGIN {
+    depth = 0; in_top_rw = 0; rw_depth = 0; inserted = 0; has_top_rw = 0
+  }
+  {
+    line = $0
+    if (depth == 0 && !in_top_rw && !inserted && line ~ /^[[:space:]]*rewrite[[:space:]]*\{/) {
+      in_top_rw = 1; has_top_rw = 1; rw_depth = 1; depth = 1
+      print line
+      next
+    }
+    if (in_top_rw) {
+      if (!inserted && line ~ /^[[:space:]]*rules[[:space:]]+<<<END_rules/) {
+        print line
+        print_wl_rules()
+        inserted = 1
+        next
+      }
+      if (line ~ /\{/) { rw_depth++; depth++ }
+      if (line ~ /\}/) {
+        rw_depth--; depth--
+        if (rw_depth == 0) {
+          if (!inserted) {
+            print "  rules                   <<<END_rules"
+            print_wl_rules()
+            print "  END_rules"
+            inserted = 1
+          }
+          in_top_rw = 0
+        }
+        print line
+        next
+      }
+      print line
+      next
+    }
+    if (line ~ /\{/) depth++
+    if (line ~ /\}/ && depth > 0) depth--
+    print line
+  }
+  END {
+    if (!has_top_rw && !inserted) {
+      print ""
+      print "rewrite  {"
+      print "  enable                  1"
+      print "  autoLoadHtaccess        1"
+      print "  rules                   <<<END_rules"
+      print_wl_rules()
+      print "  END_rules"
+      print "}"
+    }
+  }
+' "$tmp_vhost" >"$tmp_vhost_awk" && /bin/mv -f -- "$tmp_vhost_awk" "$tmp_vhost"
+/bin/rm -f -- "$tmp_vhost_awk" 2>/dev/null || true
+
+# Tương thích Ubuntu và LiteSpeed group
+if grep -qiE "ubuntu|debian" /etc/os-release 2>/dev/null; then
   tuong_thich_nhom_litespeed="nogroup"
 else
   tuong_thich_nhom_litespeed="nobody"
 fi
 
-chown -hR lsadm:$tuong_thich_nhom_litespeed /usr/local/lsws/conf/vhosts/"$NAME"
-chmod -R 750 /usr/local/lsws/conf/vhosts/"$NAME"
+if declare -F wptt_atomic_commit_with_rollback >/dev/null 2>&1; then
+  if ! wptt_atomic_commit_with_rollback "$tmp_vhost" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t; then
+    _runloi "$TASK_UPLOADS"
+    wptt_logs "ERROR" "wptt-bao-mat-uploads: Lỗi cú pháp OpenLiteSpeed cho $NAME — đã rollback."
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+else
+  if ! wptt_atomic_commit "$tmp_vhost" "$vhost_conf"; then
+    /bin/rm -f -- "$tmp_vhost" 2>/dev/null || true
+    _runloi "$TASK_UPLOADS"
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
+fi
 
-# Thay vì restart giết chết tiến trình, sử dụng reload để OLS tải lại cấu hình êm ái
+chown -hR "lsadm:$tuong_thich_nhom_litespeed" "/usr/local/lsws/conf/vhosts/$NAME"
+chmod -R 750 "/usr/local/lsws/conf/vhosts/$NAME"
+
+# Reload êm ái để OLS áp dụng ngay luật chặn
 wptt_smart_reload_lsws >/dev/null 2>&1
 
-_rundone "Thiết lập bảo mật Whitelist thư mục uploads"
+_rundone "$TASK_UPLOADS"
+wptt_quay_ve_menu "${1:-}" 0

@@ -6,7 +6,7 @@
 # (Proxmox VE, Virtualizor, SolusVM, OpenStack, KVM/QEMU). Cho phép đăng nhập
 # root bằng mật khẩu do hãng cấp hoặc bằng SSH key:
 #   - Cài sạch WPTangToc OLS (--auto) trên AlmaLinux 9 GenericCloud chính chủ.
-#   - Đón reboot thật của installer bằng kernel boot_id (không hack reboot).
+#   - Đón reboot thật của installer bằng kernel boot_id.
 #   - GIỮ NGUYÊN trạng thái Template First-Run (wptangtoc-ols.com + hook .bashrc
 #     tự chạy wptt-thay-domain-chinh-wptangtoc-ols-com để xoay khóa AES, mật khẩu
 #     MariaDB và khóa WebAdmin 7080 ngay khi khách SSH lần đầu).
@@ -97,16 +97,21 @@ if [[ ! -d "$WORKSPACE_DIR" ]]; then
   exit 1
 fi
 
-# Preflight KVM & công cụ bắt buộc trên host
+# Preflight KVM & công cụ bắt buộc trên host (KHÔNG dùng chmod 666)
 if [[ ! -e /dev/kvm ]]; then
   printf '::error::Không tìm thấy /dev/kvm trên host!\n' >&2
   exit 1
 fi
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-  sudo chmod 666 /dev/kvm 2>/dev/null || true
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    sudo setfacl -m "u:$(id -un):rw" /dev/kvm 2>/dev/null \
+      || sudo chown "$(id -un)" /dev/kvm 2>/dev/null \
+      || true
+  fi
 fi
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-  printf '::error::Không có quyền đọc/ghi /dev/kvm!\n' >&2
+  printf '::error::User "%s" không có quyền đọc/ghi /dev/kvm! Hãy thêm user vào nhóm kvm: sudo usermod -aG kvm %s (rồi đăng nhập lại hoặc chạy: newgrp kvm).\n' \
+    "$(id -un)" "$(id -un)" >&2
   exit 1
 fi
 
@@ -141,6 +146,7 @@ WORK_DIR="$(mktemp -d /tmp/wptt-cloudimg.XXXXXX)"
 chmod 700 -- "$WORK_DIR"
 QEMU_PID=""
 CONSOLE_LOG="${WORK_DIR}/console.log"
+QEMU_ERR="${WORK_DIR}/qemu.err"
 BUILD_SSH_KEY="${WORK_DIR}/build_ed25519"
 VERIFY_SSH_KEY="${WORK_DIR}/verify_ed25519"
 # Mật khẩu ngẫu nhiên, chỉ dùng cho bản CoW kiểm định
@@ -164,6 +170,11 @@ cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP ERR
   stop_vm
+  if ((rc != 0)) && [[ -s "$QEMU_ERR" ]]; then
+    printf '::group::⚠️ Chi tiết stderr tiến trình QEMU (debug)\n'
+    cat -- "$QEMU_ERR" || true
+    printf '::endgroup::\n'
+  fi
   if ((rc != 0)) && [[ -s "$CONSOLE_LOG" ]]; then
     printf '::group::📜 80 dòng cuối serial console KVM (debug)\n'
     tail -n 80 -- "$CONSOLE_LOG" || true
@@ -204,8 +215,7 @@ vm_ssh() {
 check_password_login() {
   local askpass="${WORK_DIR}/askpass.sh"
   # shellcheck disable=SC2016  # $WPTT_PW phải được giữ nguyên trong file askpass
-  printf '#!/bin/sh\nprintf "%%s\\n" "$WPTT_PW"\n' >"$askpass"
-  chmod 700 -- "$askpass"
+  (umask 077 && printf '#!/bin/sh\nprintf "%%s\\n" "$WPTT_PW"\n' >"$askpass" && chmod 700 -- "$askpass")
   WPTT_PW="$VERIFY_PASSWORD" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
     timeout 20 ssh -q \
     -p "$SSH_PORT" \
@@ -224,6 +234,7 @@ wait_for_ssh() {
   while true; do
     if [[ -n "$QEMU_PID" ]] && ! kill -0 "$QEMU_PID" 2>/dev/null; then
       printf '::error::Tiến trình QEMU đã thoát sớm!\n' >&2
+      [[ -s "$QEMU_ERR" ]] && cat -- "$QEMU_ERR" >&2
       return 1
     fi
     if timeout 10 ssh -q \
@@ -255,6 +266,7 @@ wait_for_reboot_complete() {
   while true; do
     if [[ -n "$QEMU_PID" ]] && ! kill -0 "$QEMU_PID" 2>/dev/null; then
       printf '::error::Tiến trình QEMU đã thoát sớm trong lúc reboot!\n' >&2
+      [[ -s "$QEMU_ERR" ]] && cat -- "$QEMU_ERR" >&2
       return 1
     fi
     cur_boot_id="$(
@@ -284,6 +296,7 @@ wait_for_reboot_complete() {
 start_qemu() {
   local disk_img="$1" cache_mode="$2" seed_iso="$3"
   : >"$CONSOLE_LOG"
+  : >"$QEMU_ERR"
   /bin/rm -f -- "${WORK_DIR}/qga.sock"
   qemu-system-x86_64 \
     -enable-kvm \
@@ -304,7 +317,7 @@ start_qemu() {
     -drive "file=${seed_iso},if=virtio,format=raw,readonly=on" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
     -device virtio-net-pci,netdev=net0 \
-    </dev/null >/dev/null 2>&1 &
+    </dev/null >"$QEMU_ERR" 2>&1 &
   QEMU_PID=$!
 }
 

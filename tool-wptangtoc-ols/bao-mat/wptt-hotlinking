@@ -178,6 +178,32 @@ echo ""
 thao_tac_thanh_cong=false
 msg_action=""
 
+# Hàm hỗ trợ ghi nguyên tử .htaccess có xử lý Lockdown (chattr +i)
+_wptt_hotlink_commit_htaccess() {
+  local tmp_file="$1"
+  local target_file="$2"
+  local html_dir="${target_file%/*}"
+  local dir_immut=0 file_immut=0 commit_rc=1
+
+  if command -v lsattr >/dev/null 2>&1; then
+    [[ -d "$html_dir" ]] && lsattr -d "$html_dir" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}' && dir_immut=1
+    [[ -f "$target_file" ]] && lsattr -d "$target_file" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}' && file_immut=1
+  fi
+  ((dir_immut == 1)) && chattr -i -- "$html_dir" 2>/dev/null || true
+  ((file_immut == 1)) && chattr -i -- "$target_file" 2>/dev/null || true
+
+  if wptt_atomic_commit "$tmp_file" "$target_file" >/dev/null 2>&1; then
+    commit_rc=0
+  else
+    /bin/rm -f -- "$tmp_file" 2>/dev/null || true
+    commit_rc=1
+  fi
+
+  ((file_immut == 1)) && [[ -f "$target_file" ]] && chattr +i -- "$target_file" 2>/dev/null || true
+  ((dir_immut == 1)) && [[ -d "$html_dir" ]] && chattr +i -- "$html_dir" 2>/dev/null || true
+  return "$commit_rc"
+}
+
 if grep -q "#begin-hotlink-wptangtoc-ols" "$path_htaccess" 2>/dev/null; then
   # ĐANG BẬT -> HỎI TẮT
   if wptt_xac_nhan "Tính năng này đang BẬT. Bạn có muốn TẮT không?" "${C_BOLD_WHITE}Website:${C_RESET} $NAME" "" "Đồng ý TẮT" "Hủy bỏ"; then
@@ -188,7 +214,14 @@ if grep -q "#begin-hotlink-wptangtoc-ols" "$path_htaccess" 2>/dev/null; then
     tmp_ht="$(wptt_atomic_begin "$path_htaccess" 2>/dev/null || true)"
     if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
       sed -i '/#begin-hotlink-wptangtoc-ols/,/#end-hotlink-wptangtoc-ols/d' "$tmp_ht"
-      wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+      if ! _wptt_hotlink_commit_htaccess "$tmp_ht" "$path_htaccess"; then
+        _runloi "Gỡ bỏ cấu hình chống Hotlinking"
+        echo -e "${C_RED}❌ Lỗi: Không thể ghi tệp $path_htaccess (kiểm tra quyền ghi / chattr).${C_RESET}"
+        wptt_quay_ve_menu "${1:-}" 1 "enter"
+      fi
+    else
+      _runloi "Gỡ bỏ cấu hình chống Hotlinking"
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
     fi
     wptt_logs "INFO" "Tắt Hotlinking website $NAME"
 
@@ -202,7 +235,7 @@ else
     msg_action="BẬT Hotlinking (Chặn website lạ chèn link ảnh)"
     _runing "Chèn cấu hình bảo vệ Hotlinking"
 
-    # Kỹ thuật tiêm lên đỉnh file .htaccess nguyên tử (Zero-Downtime, chống Symlink)
+    # Kỹ thuật tiêm lên đỉnh file .htaccess nguyên tử (Zero-Downtime, chống Symlink, tương thích Lockdown)
     tmp_ht="$(wptt_atomic_begin "$path_htaccess" 2>/dev/null || true)"
     if [[ -n "$tmp_ht" && -f "$tmp_ht" ]]; then
       tmp_ht_body="${tmp_ht}.body"
@@ -226,7 +259,14 @@ RewriteRule \.(jpg|jpeg|png|gif|svg|webp|css|js|avif|mp4)$ - [F,NC,L]
 EOF
       cat -- "$tmp_ht_body" >>"$tmp_ht"
       /bin/rm -f -- "$tmp_ht_body"
-      wptt_atomic_commit "$tmp_ht" "$path_htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht" 2>/dev/null || true
+      if ! _wptt_hotlink_commit_htaccess "$tmp_ht" "$path_htaccess"; then
+        _runloi "Chèn cấu hình bảo vệ Hotlinking"
+        echo -e "${C_RED}❌ Lỗi: Không thể ghi tệp $path_htaccess (kiểm tra quyền ghi / chattr).${C_RESET}"
+        wptt_quay_ve_menu "${1:-}" 1 "enter"
+      fi
+    else
+      _runloi "Chèn cấu hình bảo vệ Hotlinking"
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
     fi
 
     wptt_logs "INFO" "Bật Hotlinking website $NAME"
