@@ -356,6 +356,16 @@ else
   tuong_thich_nhom_litespeed="nobody"
 fi
 
+# Hàm kiểm tra thuộc tính immutable (chattr +i)
+_wptt_is_immutable() {
+  local target="$1"
+  [[ -e "$target" ]] || return 1
+  command -v lsattr >/dev/null 2>&1 || return 1
+  local attr_out=""
+  attr_out="$(lsattr -d "$target" 2>/dev/null || true)"
+  [[ -n "$attr_out" ]] && awk '$1 ~ /i/ {f=1; exit} END {exit !f}' <<<"$attr_out"
+}
+
 # ==============================================================================
 # THỰC THI THAY ĐỔI FILE VHOST & QUYỀN MÃ NGUỒN (ĐÓNG BĂNG VÀ NGẮT LOG OLS)
 # ==============================================================================
@@ -365,7 +375,7 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
   _runing "$action_text cho $DOMAIN"
 
   # --- Truy xuất file cấu hình để lấy Tên User Isolated ---
-  unset User_name_vhost
+  unset User_name_vhost lock_down
   if [[ -f "/etc/wptt/vhost/.$DOMAIN.conf" ]]; then
     wptt_load_vhost_conf "/etc/wptt/vhost/.$DOMAIN.conf"
   fi
@@ -375,29 +385,56 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
   main_conf="/usr/local/lsws/conf/httpd_config.conf"
   flag_file="/usr/local/lsws/conf/vhosts/$DOMAIN/$DOMAIN.conf.bkwptt"
   conf_file="/usr/local/lsws/conf/vhosts/$DOMAIN/$DOMAIN.conf"
+  html_dir="/usr/local/lsws/$DOMAIN/html"
   DOMAIN_ESC="${DOMAIN//./\\.}"
+  domain_op_ok=1
 
   if [[ "$wp_action" == "bat" ]]; then
     # MỞ KHÓA
     if [[ -f "$flag_file" ]]; then
-      
+      tmp_main="$(wptt_atomic_begin "$main_conf")" || tmp_main=""
+      if [[ -z "$tmp_main" ]]; then
+        _runloi "$action_text cho $DOMAIN"
+        echo -e "${C_RED:-}Không tạo được bản tạm httpd_config.conf cho $DOMAIN${C_RESET:-}"
+        continue
+      fi
+
       # 1. Tương thích ngược: Đổi tên file cấu hình về như cũ
-      mv "$flag_file" "$conf_file"
+      mv -f -- "$flag_file" "$conf_file"
 
-      # 2. Khôi phục khai báo trong httpd_config.conf (Gỡ bỏ prefix #bkwptt_)
-      sed -i -E "/^[[:space:]]*#bkwptt_virtualhost[[:space:]]+${DOMAIN_ESC}[[:space:]]*\{/,/^[[:space:]]*#bkwptt_\}/ s/^#bkwptt_//" "$main_conf"
-      sed -i -E "s/^#bkwptt_([[:space:]]*map[[:space:]]+${DOMAIN_ESC}[[:space:]]+.*)/\1/" "$main_conf"
+      # 2. Khôi phục khai báo trong httpd_config.conf (Gỡ bỏ prefix #bkwptt_) nguyên tử
+      sed -i -E "/^[[:space:]]*#bkwptt_virtualhost[[:space:]]+${DOMAIN_ESC}[[:space:]]*\{/,/^[[:space:]]*#bkwptt_\}/ s/^#bkwptt_//" "$tmp_main"
+      sed -i -E "s/^#bkwptt_([[:space:]]*map[[:space:]]+${DOMAIN_ESC}[[:space:]]+.*)/\1/" "$tmp_main"
 
-      chown -hR lsadm:$tuong_thich_nhom_litespeed "/usr/local/lsws/conf/vhosts/$DOMAIN"
+      bak_main="${main_conf}.wptt_toggle_bak.$$"
+      cp -fp -- "$main_conf" "$bak_main" 2>/dev/null || true
+      if ! wptt_atomic_commit "$tmp_main" "$main_conf" || ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+        [[ -f "$bak_main" ]] && cp -fp -- "$bak_main" "$main_conf" 2>/dev/null || true
+        rm -f -- "$bak_main" 2>/dev/null || true
+        mv -f -- "$conf_file" "$flag_file" 2>/dev/null || true
+        wptt_logs "ERROR" "Lỗi cú pháp OLS khi mở khóa $DOMAIN — đã rollback."
+        _runloi "$action_text cho $DOMAIN"
+        continue
+      fi
+      rm -f -- "$bak_main" 2>/dev/null || true
 
-
-
+      chown -hR "lsadm:$tuong_thich_nhom_litespeed" "/usr/local/lsws/conf/vhosts/$DOMAIN"
       chmod -R 750 "/usr/local/lsws/conf/vhosts/$DOMAIN"
 
       # 3. RÃ ĐÔNG MÃ NGUỒN (Trả về quyền cho User & Mở khóa thư mục + tái tạo luucache chuẩn OLS 1.9.6+ 2770)
-      if [[ -d "/usr/local/lsws/$DOMAIN/html" ]]; then
-        chown "$user_vhost":"$user_vhost" "/usr/local/lsws/$DOMAIN/html"
-        chmod 755 "/usr/local/lsws/$DOMAIN/html"
+      if [[ -d "$html_dir" && ! -L "$html_dir" ]]; then
+        had_immutable=0
+        if _wptt_is_immutable "$html_dir"; then
+          had_immutable=1
+          chattr -i -- "$html_dir" 2>/dev/null || true
+        fi
+        if ! chown -- "$user_vhost":"$user_vhost" "$html_dir" || ! chmod 755 -- "$html_dir"; then
+          domain_op_ok=0
+          wptt_logs "ERROR" "Không thể rã đông quyền thư mục $html_dir cho $DOMAIN"
+        fi
+        if ((had_immutable == 1)) || [[ -n "${lock_down:-}" ]]; then
+          command -v chattr >/dev/null 2>&1 && chattr +i -- "$html_dir" 2>/dev/null || true
+        fi
       fi
       if declare -F wptt_ensure_ols_cache_dir >/dev/null 2>&1; then
         wptt_ensure_ols_cache_dir "/usr/local/lsws/$DOMAIN/luucache" || true
@@ -407,61 +444,86 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
         chmod 2770 -- "/usr/local/lsws/$DOMAIN/luucache" 2>/dev/null || true
       fi
 
-			# if [[ -n "$lock_down" ]]; then
-	    # . /etc/wptt/bao-mat/wptt-chattr-file-lock "$DOMAIN" on >/dev/null 2>&1
-			# fi
-
-      is_success=true
-      toggled_domains+=("$DOMAIN")
+      if ((domain_op_ok == 1)); then
+        is_success=true
+        toggled_domains+=("$DOMAIN")
+      fi
     fi
   else
     # TẠM KHÓA
     if [[ -n "$DOMAIN" && -f "$conf_file" ]]; then
-      
-      # 1. Tương thích ngược: Vẫn dùng mv để UI và hệ thống cũ nhận diện
-      mv "$conf_file" "$flag_file"
-
-      # 2. Ẩn khai báo khỏi httpd_config.conf để OLS không báo lỗi (Thêm prefix #bkwptt_)
-      # Comment toàn bộ block virtualhost
-      sed -i -E "/^[[:space:]]*virtualhost[[:space:]]+${DOMAIN_ESC}[[:space:]]*\{/,/^[[:space:]]*\}/ s/^/#bkwptt_/" "$main_conf"
-      # Comment thẻ map (lắng nghe domain)
-      sed -i -E "s/^([[:space:]]*map[[:space:]]+${DOMAIN_ESC}[[:space:]]+.*)/#bkwptt_\1/" "$main_conf"
- 
-			if wptt_kha_dung_de_xoa_xac_thuc "$DOMAIN"; then
-				CACHE_DIR_LOCAL="/usr/local/lsws/$DOMAIN/luucache"
-				if [[ -n "$DOMAIN" && -d "$CACHE_DIR_LOCAL" ]];then
-					TRASH_DIR="${CACHE_DIR_LOCAL}_trash_$(date +%s)_${RANDOM}"
-
-					if mv -T -- "$CACHE_DIR_LOCAL" "$TRASH_DIR" 2>/dev/null; then
-						(
-						exec </dev/null >/dev/null 2>&1
-						ionice -c 3 nice -n 19 rm -rf -- "${TRASH_DIR:?}"
-						) &
-						disown $! 2>/dev/null || true
-					fi
-				fi
-			fi
-
-
-			# if [[ -n "$lock_down" ]]; then
-			# 	. /etc/wptt/bao-mat/wptt-chattr-file-lock "$DOMAIN" off >/dev/null 2>&1
-			# fi
-
-      # 3. ĐÓNG BĂNG MÃ NGUỒN (Khóa cứng với root và 000)
-      if [[ -d "/usr/local/lsws/$DOMAIN/html" ]]; then
-        # chown -hR root:root "/usr/local/lsws/$DOMAIN/html"
-        chown root:root "/usr/local/lsws/$DOMAIN/html"
-        chmod 000 "/usr/local/lsws/$DOMAIN/html"
+      tmp_main="$(wptt_atomic_begin "$main_conf")" || tmp_main=""
+      if [[ -z "$tmp_main" ]]; then
+        _runloi "$action_text cho $DOMAIN"
+        echo -e "${C_RED:-}Không tạo được bản tạm httpd_config.conf cho $DOMAIN${C_RESET:-}"
+        continue
       fi
 
-      pkill -9 -u "$user_vhost" >/dev/null 2>&1
-      is_success=true
-      toggled_domains+=("$DOMAIN")
+      # 1. Tương thích ngược: Vẫn dùng mv để UI và hệ thống cũ nhận diện
+      mv -f -- "$conf_file" "$flag_file"
+
+      # 2. Ẩn khai báo khỏi httpd_config.conf để OLS không báo lỗi (Thêm prefix #bkwptt_) nguyên tử
+      sed -i -E "/^[[:space:]]*virtualhost[[:space:]]+${DOMAIN_ESC}[[:space:]]*\{/,/^[[:space:]]*\}/ s/^/#bkwptt_/" "$tmp_main"
+      sed -i -E "s/^([[:space:]]*map[[:space:]]+${DOMAIN_ESC}[[:space:]]+.*)/#bkwptt_\1/" "$tmp_main"
+
+      bak_main="${main_conf}.wptt_toggle_bak.$$"
+      cp -fp -- "$main_conf" "$bak_main" 2>/dev/null || true
+      if ! wptt_atomic_commit "$tmp_main" "$main_conf" || ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+        [[ -f "$bak_main" ]] && cp -fp -- "$bak_main" "$main_conf" 2>/dev/null || true
+        rm -f -- "$bak_main" 2>/dev/null || true
+        mv -f -- "$flag_file" "$conf_file" 2>/dev/null || true
+        wptt_logs "ERROR" "Lỗi cú pháp OLS khi tạm khóa $DOMAIN — đã rollback."
+        _runloi "$action_text cho $DOMAIN"
+        continue
+      fi
+      rm -f -- "$bak_main" 2>/dev/null || true
+
+      if wptt_kha_dung_de_xoa_xac_thuc "$DOMAIN"; then
+        CACHE_DIR_LOCAL="/usr/local/lsws/$DOMAIN/luucache"
+        if [[ -n "$DOMAIN" && -d "$CACHE_DIR_LOCAL" ]]; then
+          TRASH_DIR="${CACHE_DIR_LOCAL}_trash_$(date +%s)_${RANDOM}"
+
+          if mv -T -- "$CACHE_DIR_LOCAL" "$TRASH_DIR" 2>/dev/null; then
+            (
+              exec </dev/null >/dev/null 2>&1
+              ionice -c 3 nice -n 19 rm -rf -- "${TRASH_DIR:?}"
+            ) &
+            disown $! 2>/dev/null || true
+          fi
+        fi
+      fi
+
+      # 3. ĐÓNG BĂNG MÃ NGUỒN (Khóa cứng với root và 000 — tạm gỡ chattr +i nếu đang Lockdown)
+      if [[ -d "$html_dir" && ! -L "$html_dir" ]]; then
+        had_immutable=0
+        if _wptt_is_immutable "$html_dir"; then
+          had_immutable=1
+          chattr -i -- "$html_dir" 2>/dev/null || true
+        fi
+        if ! chown -- root:root "$html_dir" || ! chmod 000 -- "$html_dir"; then
+          domain_op_ok=0
+          wptt_logs "ERROR" "Không thể đóng băng (chown root:root / chmod 000) thư mục $html_dir cho $DOMAIN"
+        fi
+        if ((had_immutable == 1)); then
+          command -v chattr >/dev/null 2>&1 && chattr +i -- "$html_dir" 2>/dev/null || true
+        fi
+      fi
+
+      pkill -9 -u "$user_vhost" >/dev/null 2>&1 || true
+      if ((domain_op_ok == 1)); then
+        is_success=true
+        toggled_domains+=("$DOMAIN")
+      fi
     fi
   fi
 
-  wptt_logs "INFO" "$action_text website $DOMAIN"
-  _rundone "$action_text cho $DOMAIN"
+  if ((domain_op_ok == 1)); then
+    wptt_logs "INFO" "$action_text website $DOMAIN"
+    _rundone "$action_text cho $DOMAIN"
+  else
+    _runloi "$action_text cho $DOMAIN"
+    echo -e "${C_RED:-}Lỗi thay đổi quyền thư mục html/ cho $DOMAIN${C_RESET:-}"
+  fi
 done
 
 # ==============================================================================

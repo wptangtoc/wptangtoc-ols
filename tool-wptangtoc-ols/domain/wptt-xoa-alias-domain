@@ -173,17 +173,46 @@ trap '/bin/rm -f -- "$bak_vhost" "$bak_httpd" "$tmp_vhost" "$tmp_httpd" 2>/dev/n
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 }
 
-# Escape ký tự đặc biệt trong domain để an toàn tuyệt đối khi dùng regex trong sed
-escaped_name=$(printf '%s\n' "$NAME" | sed 's/[.[\*^$()+?{|]/\\&/g')
+# ==============================================================================
+# PHẪU THUẬT CẤU HÌNH TẠI CHỖ (CHỐNG XÓA NHẦM DOMAIN KHÁC & BẢO TOÀN www./IP MAP)
+# ==============================================================================
+# Lọc chính xác đúng token $domain_xoa khỏi dòng map của $NAME trong httpd_config.conf
+# (giữ nguyên www.$NAME, các alias khác hoặc IP mapping nếu đang tồn tại)
+tmp_httpd_filtered="${tmp_httpd}.awk"
+awk -v vhost="$NAME" -v rm_alias="$domain_xoa" '
+  {
+    line = $0
+    if (line ~ /^[[:space:]]*map[[:space:]]+/) {
+      match(line, /^[[:space:]]*map[[:space:]]+/)
+      prefix = substr(line, 1, RLENGTH)
+      rest = substr(line, RLENGTH + 1)
+      # Tách tên vhost đầu tiên và phần targets sau khoảng trắng
+      if (match(rest, /^[^[:space:]]+[[:space:]]+/)) {
+        vh_tok = substr(rest, 1, RLENGTH)
+        vh_name = vh_tok
+        sub(/[[:space:]]+$/, "", vh_name)
+        if (vh_name == vhost) {
+          targets_str = substr(rest, RLENGTH + 1)
+          n = split(targets_str, arr, ",")
+          out = ""
+          for (i = 1; i <= n; i++) {
+            t = arr[i]
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+            if (t == "" || t == rm_alias) continue
+            out = (out == "" ? t : out ", " t)
+          }
+          if (out == "") out = vhost
+          print prefix vh_tok out
+          next
+        }
+      }
+    }
+    print line
+  }
+' "$tmp_httpd" >"$tmp_httpd_filtered" && /bin/mv -f -- "$tmp_httpd_filtered" "$tmp_httpd"
 
-# ==============================================================================
-# PHẪU THUẬT CẤU HÌNH TẠI CHỖ (CHỐNG XÓA NHẦM DOMAIN KHÁC)
-# ==============================================================================
 if [[ $total -eq 1 ]]; then
-  # 1. Trường hợp xóa alias duy nhất: Trả mapping về gốc: map <NAME> <NAME>
-  /bin/sed -i -E "s|^([[:space:]]*map[[:space:]]+)${escaped_name}([[:space:]]+).*|\1${NAME}\2${NAME}|" "$tmp_httpd"
-
-  # Dọn dẹp dòng vhAliases trong vhost conf
+  # 1. Trường hợp xóa alias duy nhất: Dọn dẹp dòng vhAliases trong vhost conf
   /bin/sed -i -E "/^[[:space:]]*vhAliases[[:space:]]/d" "$tmp_vhost"
 else
   # 2. Trường hợp vẫn còn các alias khác: Lọc bỏ alias cần xóa
@@ -195,9 +224,6 @@ else
   # Nối mảng an toàn bằng printf (không đụng chạm tới biến toàn cục IFS)
   printf -v domain_alias_con_lai "%s," "${new_aliases[@]}"
   domain_alias_con_lai="${domain_alias_con_lai%,}"
-
-  # Cập nhật danh sách mới đúng dòng map của VirtualHost $NAME
-  /bin/sed -i -E "s|^([[:space:]]*map[[:space:]]+)${escaped_name}([[:space:]]+).*|\1${NAME}\2${NAME},${domain_alias_con_lai}|" "$tmp_httpd"
 
   # Cập nhật lại dòng vhAliases
   /bin/sed -i -E "s|^([[:space:]]*vhAliases[[:space:]]+).*|\1${domain_alias_con_lai}|" "$tmp_vhost"

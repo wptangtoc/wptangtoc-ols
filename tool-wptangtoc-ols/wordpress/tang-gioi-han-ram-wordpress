@@ -129,7 +129,7 @@ function lua_chon_NAME() {
     REPLY="${REPLY,,}"
 
     case "$REPLY" in
-    0) exec /etc/wptt/wptt-wordpress-main 1 ;;
+    0) wptt_quay_ve_menu "${MENU_ROUTE:-}" 0 ;;
     00)
       if $fzf_installed; then
         local fzf_list=()
@@ -209,15 +209,24 @@ echo ""
 echo -en "${C_CYAN}Nhập dung lượng RAM (MB) bạn muốn cấp cho ${C_BOLD_WHITE}$NAME${C_CYAN} (VD: 256, 512, 1024) [0=Thoát]: ${C_RESET}"
 read -r ram_number
 
-if [[ $ram_number = '0' || $ram_number = '' ]]; then
-	wptt_quay_ve_menu "${1:-}" 1 "enter"
+ram_number=$(printf '%s' "$ram_number" | sed -E 's/[mM][bB]?|[[:space:]]//g')
+
+if [[ -z "$ram_number" ]]; then
+  wptt_quay_ve_menu "${MENU_ROUTE:-}" 0
 fi
 
-ram_number=$(echo "$ram_number" | sed -E 's/[mM][bB]?|[[:space:]]//g')
-
 if [[ ! "$ram_number" =~ ^[0-9]+$ ]]; then
-	echo -e "\n${C_RED}❌ Nhập sai định dạng. Vui lòng nhập số nguyên (VD: 512).${C_RESET}"
-	wptt_quay_ve_menu "${1:-}" 1 "enter"
+  echo -e "\n${C_RED}❌ Nhập sai định dạng. Vui lòng nhập số nguyên dương (VD: 512).${C_RESET}"
+  wptt_quay_ve_menu "${MENU_ROUTE:-}" 1 "enter"
+fi
+
+ram_number=$((10#$ram_number))
+if ((ram_number <= 0)); then
+  wptt_quay_ve_menu "${MENU_ROUTE:-}" 0
+fi
+if ((ram_number < 32)); then
+  echo -e "\n${C_RED}❌ Dung lượng RAM tối thiểu cho WordPress là 32 MB (khuyến nghị 128–512 MB).${C_RESET}"
+  wptt_quay_ve_menu "${MENU_ROUTE:-}" 1 "enter"
 fi
 
 echo ""
@@ -225,28 +234,59 @@ echo ""
 sting_print_tang_ram=( "Tăng giới hạn Ram WordPress" "website $NAME thành ${ram_number}MB")
 _runing "${sting_print_tang_ram[@]}"
 
+unset lock_down User_name_vhost
 wptt_load_vhost_conf "$NAME"
 if ! . /etc/wptt/php/php-cli-domain-config "$NAME"; then
   wptt_logs "ERROR" "Không thể lấy cấu hình PHP cho domain $NAME (thư viện php-cli-domain-config thất bại)."
   _runloi "${sting_print_tang_ram[@]}"
   echo -e "${C_RED:-}Không xác định được phiên bản PHP${C_RESET:-}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  wptt_quay_ve_menu "${MENU_ROUTE:-}" 1 "enter"
 fi
 
-WP_EXEC=( /sbin/runuser -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php /usr/local/bin/wp )
+RUNUSER_BIN="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+WP_EXEC=( "$RUNUSER_BIN" -u "$User_name_vhost" -- /usr/local/lsws/lsphp"${phien_ban_php_domain_thuc_thi}"/bin/php -d disable_functions= /usr/local/bin/wp --skip-plugins --skip-themes )
+
+# Tự động mở khóa Lockdown (chattr +i / mode 400) nếu đang bật và khóa lại an toàn trong mọi nhánh thoát
+wp_cfg_file="/usr/local/lsws/${NAME}/html/wp-config.php"
+_need_relock=0
+_cfg_old_mode=""
+if [[ -n "${lock_down:-}" ]] || { command -v lsattr >/dev/null 2>&1 && lsattr -d "$wp_cfg_file" 2>/dev/null | awk '{print $1}' | grep -q 'i'; }; then
+  _need_relock=1
+  /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off >/dev/null 2>&1 || chattr -i -- "$wp_cfg_file" 2>/dev/null || true
+fi
+_cfg_old_mode="$(stat -c '%a' -- "$wp_cfg_file" 2>/dev/null || printf '600')"
+[[ "$_cfg_old_mode" == "400" || "$_cfg_old_mode" == "444" ]] && chmod 600 -- "$wp_cfg_file" 2>/dev/null || true
+
+_wptt_ram_relock() {
+  if [[ -f "$wp_cfg_file" && ! -L "$wp_cfg_file" ]]; then
+    if [[ -n "${_cfg_old_mode:-}" ]]; then
+      chmod "$_cfg_old_mode" -- "$wp_cfg_file" 2>/dev/null || true
+    fi
+  fi
+  if ((_need_relock == 1)); then
+    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on >/dev/null 2>&1 || chattr +i -- "$wp_cfg_file" 2>/dev/null || true
+    _need_relock=0
+  fi
+}
+trap '_wptt_ram_relock' EXIT
+trap '_wptt_ram_relock; exit 130' INT
+trap '_wptt_ram_relock; exit 143' TERM HUP
 
 # Kiểm tra đồng thời cả 2 lệnh. Nếu lệnh 1 thất bại, lệnh 2 sẽ tự động bị hủy (nhờ &&)
 if "${WP_EXEC[@]}" config set WP_MEMORY_LIMIT "${ram_number}M" --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1 && \
 	"${WP_EXEC[@]}" config set WP_MAX_MEMORY_LIMIT "${ram_number}M" --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1; then
-
+		_wptt_ram_relock
+		trap - EXIT INT TERM HUP
 		# Chỉ Reset OPcache khi việc ghi wp-config.php thực sự thành công
 		. /etc/wptt/cache/lib-opcache-clear 2>/dev/null || true
 		wptt_xoa_opcache "$NAME" 2>/dev/null || true
 		_rundone "${sting_print_tang_ram[@]}"
 	else
+		_wptt_ram_relock
+		trap - EXIT INT TERM HUP
 		_runloi "${sting_print_tang_ram[@]}"
 		echo -e "${C_RED} ⚠ Lỗi: Không thể cập nhật cấu hình. Hãy kiểm tra xem file wp-config.php có tồn tại hoặc bị khóa quyền không!${C_RESET}"
-  wptt_quay_ve_menu "${1:-}" 1 "enter"
+  wptt_quay_ve_menu "${MENU_ROUTE:-}" 1 "enter"
 fi
 
 wptt_quay_ve_menu "${1:-}" 0 "enter"

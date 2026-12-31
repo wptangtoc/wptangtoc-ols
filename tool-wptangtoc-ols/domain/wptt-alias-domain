@@ -111,8 +111,8 @@ NAME2="${NAME2,,}"
 [[ "$NAME2" == */* ]] && NAME2="${NAME2%%/*}"
 [[ "$NAME2" == www.* ]] && NAME2="${NAME2#www.}"
 
-if [[ "$NAME2" != *.* || "$NAME2" =~ [^a-z0-9.-] ]]; then
-  echo -e "\n${C_RED}❌ Lỗi: Tên miền '$NAME2' không hợp lệ (sai định dạng hoặc chứa ký tự đặc biệt).${C_RESET}"
+if [[ ! "$NAME2" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]] || ((${#NAME2} > 253)); then
+  echo -e "\n${C_RED}❌ Lỗi: Tên miền '$NAME2' không hợp lệ (sai chuẩn RFC 1035 hoặc chứa ký tự đặc biệt).${C_RESET}"
   [[ ! -t 0 || "${CI:-}" == "true" ]] && wptt_quay_ve_menu "${1:-}" 1
   sleep 2
   exec "$0" "${1:-}"
@@ -277,7 +277,14 @@ echo ""
 _runing "Cấu hình Alias Domain $NAME2 trỏ về $domain"
 
 # --- A. CẬP NHẬT FILE VHOST ($vhost_conf) ---
+ols_conf="/usr/local/lsws/conf/httpd_config.conf"
+bak_vhost="${vhost_conf}.wptt_alias_bak.$$"
+bak_ols="${ols_conf}.wptt_alias_bak.$$"
+/bin/cp -fp -- "$vhost_conf" "$bak_vhost" 2>/dev/null || true
+/bin/cp -fp -- "$ols_conf" "$bak_ols" 2>/dev/null || true
+
 tmp_vhost=$(wptt_atomic_begin "$vhost_conf") || {
+  /bin/rm -f -- "$bak_vhost" "$bak_ols" 2>/dev/null || true
   _runloi "Cấu hình Alias Domain $NAME2 trỏ về $domain"
   echo -e "${C_RED:-}Không thể khởi tạo file tạm cho cấu hình Vhost${C_RESET:-}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
@@ -292,8 +299,9 @@ fi
 wptt_atomic_commit "$tmp_vhost" "$vhost_conf"
 
 # --- B. CẬP NHẬT LISTENER TOÀN CỤC (httpd_config.conf) ---
-ols_conf="/usr/local/lsws/conf/httpd_config.conf"
 tmp_ols=$(wptt_atomic_begin "$ols_conf") || {
+  [[ -f "$bak_vhost" ]] && /bin/cp -fp -- "$bak_vhost" "$vhost_conf" 2>/dev/null || true
+  /bin/rm -f -- "$bak_vhost" "$bak_ols" 2>/dev/null || true
   _runloi "Cấu hình Alias Domain $NAME2 trỏ về $domain"
   echo -e "${C_RED:-}Không thể khởi tạo file tạm cho httpd_config.conf${C_RESET:-}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
@@ -309,6 +317,17 @@ sed -i -E "/^[[:space:]]*map[[:space:]]+${domain_esc}[[:space:]]+/d" "$tmp_ols"
 sed -i -E '/^[[:space:]]*listener[[:space:]]+(http|https|HTTP|HTTPS)[[:space:]]*\{/a \  map                     '"$domain $listener_map_targets" "$tmp_ols"
 
 wptt_atomic_commit "$tmp_ols" "$ols_conf"
+
+if ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+  [[ -f "$bak_vhost" ]] && /bin/cp -fp -- "$bak_vhost" "$vhost_conf" 2>/dev/null || true
+  [[ -f "$bak_ols" ]] && /bin/cp -fp -- "$bak_ols" "$ols_conf" 2>/dev/null || true
+  /bin/rm -f -- "$bak_vhost" "$bak_ols" 2>/dev/null || true
+  wptt_logs "ERROR" "Lỗi cú pháp OpenLiteSpeed khi gán Alias $NAME2 cho $domain — đã rollback."
+  _runloi "Cấu hình Alias Domain $NAME2 trỏ về $domain"
+  echo -e "${C_RED:-}Lỗi cú pháp OpenLiteSpeed khi gán Alias $NAME2 — đã tự động rollback.${C_RESET:-}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+/bin/rm -f -- "$bak_vhost" "$bak_ols" 2>/dev/null || true
 
 # --- C. MỞ RỘNG SSL AN TOÀN CHO ALIAS ---
 ssl_issued=0

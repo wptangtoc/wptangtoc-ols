@@ -78,8 +78,8 @@ if [ "$(echo "$NAME" | wc -w)" -gt 1 ] || [[ "$NAME" == "${NAME/./}" ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-if [[ ! "$NAME" =~ ^[a-z0-9]+([a-z0-9.-]*[a-z0-9]+)?\.[a-z]{2,}$ ]]; then
-  echo -e "\n${C_RED}❌ Lỗi: Domain $NAME chứa ký tự không hợp lệ hoặc sai cấu trúc.${C_RESET}"
+if [[ ! "$NAME" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]] || ((${#NAME} > 253)); then
+  echo -e "\n${C_RED}❌ Lỗi: Domain $NAME chứa ký tự không hợp lệ hoặc sai cấu trúc RFC 1035.${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
@@ -115,8 +115,8 @@ if [[ "$NAME2" == www.* ]]; then
   NAME2www='www.'
 fi
 
-if [[ ! "$NAME2" =~ ^[a-z0-9]+([a-z0-9.-]*[a-z0-9]+)?\.[a-z]{2,}$ ]]; then
-  echo -e "\n${C_RED}Lỗi: Domain Đích chứa ký tự không hợp lệ hoặc sai cấu trúc.${C_RESET}"
+if [[ ! "$NAME2" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]] || ((${#NAME2} > 253)); then
+  echo -e "\n${C_RED}Lỗi: Domain Đích chứa ký tự không hợp lệ hoặc sai cấu trúc RFC 1035.${C_RESET}"
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
@@ -350,16 +350,31 @@ if [[ -d "/usr/local/lsws/$NAME/html" && ! -L "/usr/local/lsws/$NAME/html" ]]; t
 		fi
 	fi
 
-  ht_ch_file="/usr/local/lsws/$NAME/html/.htaccess"
+  html_ch_dir="/usr/local/lsws/$NAME/html"
+  ht_ch_file="${html_ch_dir}/.htaccess"
   if [[ -L "$ht_ch_file" ]]; then
+    _runloi "$TASK_REDIRECT"
     wptt_logs "WARN" "wptt-chuyen-huong: Từ chối ghi .htaccess cho $NAME vì phát hiện symlink" 2>/dev/null || true
     echoDo "Lỗi bảo mật: Phát hiện symlink không hợp lệ tại $ht_ch_file!"
     wptt_quay_ve_menu "${1:-}" 1 "enter"
   fi
+
+  # Tạm gỡ cờ Lockdown (chattr +i) trên html/ và .htaccess nếu đang bật
+  ch_dir_immut=0
+  ch_ht_immut=0
+  if command -v lsattr >/dev/null 2>&1; then
+    [[ -d "$html_ch_dir" ]] && lsattr -d "$html_ch_dir" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}' && ch_dir_immut=1
+    [[ -f "$ht_ch_file" ]] && lsattr -d "$ht_ch_file" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}' && ch_ht_immut=1
+  fi
+  ((ch_dir_immut == 1)) && chattr -i -- "$html_ch_dir" 2>/dev/null || true
+  ((ch_ht_immut == 1)) && chattr -i -- "$ht_ch_file" 2>/dev/null || true
+
+  ch_ht_ok=0
   if [[ ! -f "$ht_ch_file" ]]; then
-    /bin/touch -- "$ht_ch_file"
-    /bin/chown --reference="/usr/local/lsws/$NAME/html" -- "$ht_ch_file" 2>/dev/null || true
-    /bin/chmod 644 -- "$ht_ch_file" 2>/dev/null || true
+    if /bin/touch -- "$ht_ch_file" 2>/dev/null; then
+      /bin/chown --reference="$html_ch_dir" -- "$ht_ch_file" 2>/dev/null || true
+      /bin/chmod 644 -- "$ht_ch_file" 2>/dev/null || true
+    fi
   fi
   tmp_ch_ht="$(wptt_atomic_begin "$ht_ch_file" 2>/dev/null || true)"
   if [[ -n "$tmp_ch_ht" && -f "$tmp_ch_ht" ]]; then
@@ -372,7 +387,21 @@ RewriteCond %{REQUEST_URI} !.*well-known.*$ [NC]
 RewriteRule (.*)$ https://'$NAME2www''"$NAME2"'/$1 [L,R=301,NC]
 #end-chuyen-huong-domain-wptangtoc
 ' >"$tmp_ch_ht"
-    wptt_atomic_commit "$tmp_ch_ht" "$ht_ch_file" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ch_ht" 2>/dev/null || true
+    if wptt_atomic_commit "$tmp_ch_ht" "$ht_ch_file" >/dev/null 2>&1; then
+      ch_ht_ok=1
+    else
+      /bin/rm -f -- "$tmp_ch_ht" 2>/dev/null || true
+    fi
+  fi
+
+  ((ch_ht_immut == 1)) && [[ -f "$ht_ch_file" ]] && chattr +i -- "$ht_ch_file" 2>/dev/null || true
+  ((ch_dir_immut == 1)) && [[ -d "$html_ch_dir" ]] && chattr +i -- "$html_ch_dir" 2>/dev/null || true
+
+  if ((ch_ht_ok == 0)); then
+    _runloi "$TASK_REDIRECT"
+    wptt_logs "ERROR" "wptt-chuyen-huong: Không thể ghi luật chuyển hướng vào $ht_ch_file" 2>/dev/null || true
+    echoDo "Lỗi: Không thể ghi luật chuyển hướng vào $ht_ch_file (kiểm tra quyền ghi / chattr)."
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
   fi
 
 

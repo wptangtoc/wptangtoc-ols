@@ -72,16 +72,10 @@ if [[ -L "$doc_root" || -L "$sub_dir" || -L "$sub_ht" ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-#kiểm tra trùng lặp
-if [[ -d /etc/wptt/$NAME-wptt ]]; then
-  for entry in $(ls -A /etc/wptt/"$NAME"-wptt); do
-    subfolder=$(echo "$entry" | sed 's/^.//' | sed 's/.conf//')
-    subfolder_path=$(echo "$entry" | sed 's/^.//' | sed 's/.conf//' | sed 's/__/ /g' | cut -f2 -d ' ')
-    if [[ $subfolder_path = $ten_subfolder ]]; then
-      _runloi "Subfolder website đã được thiết lập trước đó rồi"
-      wptt_quay_ve_menu "${1:-}" 1 "enter"
-    fi
-  done
+# Kiểm tra trùng lặp chính xác O(1) (hỗ trợ tên subfolder chứa _ hoặc __)
+if [[ -f "/etc/wptt/${NAME}-wptt/.${NAME}__${ten_subfolder}.conf" ]]; then
+  _runloi "Subfolder website đã được thiết lập trước đó rồi"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
 # if [[ -d /usr/local/lsws/$NAME/html/$ten_subfolder ]];then
@@ -117,7 +111,72 @@ password_database_root=$(wptt_giai_ma "$database_admin_password" 2>/dev/null)
 mkdir -p /etc/wptt/tmp
 chmod 700 /etc/wptt/tmp
 TEMP_CNF_ROOT=""
-trap 'rm -f "${TEMP_CNF_ROOT:-}" 2>/dev/null || true' EXIT INT TERM
+tmp_sub_ht=""
+doc_root_was_immut=0
+_wptt_sub_cleanup() {
+  rm -f -- "${TEMP_CNF_ROOT:-}" "${tmp_sub_ht:-}" 2>/dev/null || true
+  if ((doc_root_was_immut == 1)) && [[ -d "$doc_root" ]]; then
+    command -v chattr >/dev/null 2>&1 && chattr +i -- "$doc_root" 2>/dev/null || true
+    doc_root_was_immut=0
+  fi
+}
+trap '_wptt_sub_cleanup' EXIT INT TERM HUP
+
+# Chuẩn bị thư mục subfolder & .htaccess TRƯỚC khi tạo Database (tránh sinh DB mồ côi nếu html/ đang Lockdown)
+if command -v lsattr >/dev/null 2>&1 && lsattr -d "$doc_root" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}'; then
+  doc_root_was_immut=1
+  chattr -i -- "$doc_root" 2>/dev/null || true
+fi
+
+sub_dir_created=0
+if [[ ! -d "$sub_dir" ]]; then
+  if ! mkdir -p -- "$sub_dir" 2>/dev/null; then
+    _runloi "Khởi tạo subfolder website $NAME/$ten_subfolder"
+    echoDo "Lỗi: Không thể tạo thư mục $sub_dir (kiểm tra quyền / chattr trên $doc_root)."
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+  fi
+  sub_dir_created=1
+  chown -h "$User_name_vhost":"$User_name_vhost" -- "$sub_dir" 2>/dev/null || true
+  chmod 755 -- "$sub_dir" 2>/dev/null || true
+fi
+
+tmp_sub_ht="$(umask 022 && mktemp -p /etc/wptt/tmp wptt_sub_ht_XXXXXX)"
+if [[ -z "$tmp_sub_ht" || ! -f "$tmp_sub_ht" ]]; then
+  ((sub_dir_created == 1)) && rmdir -- "$sub_dir" 2>/dev/null || true
+  _runloi "Khởi tạo subfolder website $NAME/$ten_subfolder"
+  echoDo "Lỗi: Không thể tạo tệp tạm .htaccess."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+cat <<EOF >"$tmp_sub_ht"
+# BEGIN WordPress
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+RewriteBase /${ten_subfolder}/
+RewriteRule ^index\.php\$ - [L]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule . /${ten_subfolder}/index.php [L]
+</IfModule>
+# END WordPress
+EOF
+chown -h "$User_name_vhost":"$User_name_vhost" -- "$tmp_sub_ht" 2>/dev/null || true
+chmod 644 -- "$tmp_sub_ht" 2>/dev/null || true
+if ! mv -fT -- "$tmp_sub_ht" "$sub_ht" 2>/dev/null; then
+  rm -f -- "$tmp_sub_ht" 2>/dev/null || true
+  tmp_sub_ht=""
+  ((sub_dir_created == 1)) && rmdir -- "$sub_dir" 2>/dev/null || true
+  _runloi "Khởi tạo subfolder website $NAME/$ten_subfolder"
+  echoDo "Lỗi: Không thể ghi tệp .htaccess vào $sub_ht."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+tmp_sub_ht=""
+
+if ((doc_root_was_immut == 1)) && [[ -d "$doc_root" ]]; then
+  command -v chattr >/dev/null 2>&1 && chattr +i -- "$doc_root" 2>/dev/null || true
+  doc_root_was_immut=0
+fi
+
 old_umask=$(umask)
 umask 077
 TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
@@ -152,30 +211,6 @@ fi
 
 rm -f "${TEMP_CNF_ROOT:?}"
 TEMP_CNF_ROOT=""
-
-if [[ ! -d "$sub_dir" ]]; then
-  mkdir -p -- "$sub_dir"
-  chown -h "$User_name_vhost":"$User_name_vhost" -- "$sub_dir"
-  chmod 755 -- "$sub_dir"
-fi
-
-tmp_sub_ht="$(umask 022 && mktemp -p /etc/wptt/tmp wptt_sub_ht_XXXXXX)"
-cat <<EOF >"$tmp_sub_ht"
-# BEGIN WordPress
-<IfModule mod_rewrite.c>
-RewriteEngine On
-RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
-RewriteBase /${ten_subfolder}/
-RewriteRule ^index\.php\$ - [L]
-RewriteCond %{REQUEST_FILENAME} !-f
-RewriteCond %{REQUEST_FILENAME} !-d
-RewriteRule . /${ten_subfolder}/index.php [L]
-</IfModule>
-# END WordPress
-EOF
-chown -h "$User_name_vhost":"$User_name_vhost" -- "$tmp_sub_ht"
-chmod 644 -- "$tmp_sub_ht"
-mv -fT -- "$tmp_sub_ht" "$sub_ht"
 
 wptt_atomic_edit_config "/etc/wptt/vhost/.${NAME}.conf" "subfolder_su_dung=1"
 

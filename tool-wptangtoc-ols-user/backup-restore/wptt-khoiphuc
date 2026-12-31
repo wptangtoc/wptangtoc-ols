@@ -40,6 +40,12 @@ fi
 
 [[ "$NAME" == "0" || -z "$NAME" ]] && exec /etc/wptt-user/wptt-backup-restore-main 1
 
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9._-]+$ || "$NAME" == -* || "$NAME" == *..* ]]; then
+  echo -e "\n${C_RED}❌ Tên miền không hợp lệ!${C_RESET}"
+  sleep 2
+  exec /etc/wptt-user/wptt-backup-restore-main 1
+fi
+
 wptt_load_vhost_conf "$NAME" 2>/dev/null
 
 # ==============================================================================
@@ -53,9 +59,7 @@ if [ ! "$(ls -A /usr/local/lsws/"$NAME"/backup-website/ 2>/dev/null)" ]; then
 fi
 
 selects_code=()
-for entry in $(ls -At /usr/local/lsws/"$NAME"/backup-website 2>/dev/null | grep -E '\.zip$|\.tar\.gz$|\.tar\.zst$' | grep -v -- '-wptt-luy-tien'); do
-  selects_code+=("$entry")
-done
+mapfile -t selects_code < <(ls -1At "/usr/local/lsws/$NAME/backup-website" 2>/dev/null | grep -E '\.zip$|\.tar\.gz$|\.tar\.zst$' | grep -v -- '-wptt-luy-tien' || true)
 
 if [[ ${#selects_code[@]} -eq 0 ]]; then
   echo -e "\n${C_RED}❌ Không có file backup Mã Nguồn (.zip, .tar.gz, .tar.zst) nào hợp lệ!${C_RESET}"
@@ -98,9 +102,7 @@ duong_dan_thu_muc="/usr/local/lsws/$NAME/backup-website/$file"
 # 2. CHỌN BẢN SAO LƯU CƠ SỞ DỮ LIỆU (DATABASE)
 # ==============================================================================
 selects_db=()
-for entry in $(ls -At /usr/local/lsws/"$NAME"/backup-website 2>/dev/null | grep -E '\.sql$|\.sql\.gz$|\.sql\.zst$'); do
-  selects_db+=("$entry")
-done
+mapfile -t selects_db < <(ls -1At "/usr/local/lsws/$NAME/backup-website" 2>/dev/null | grep -E '\.sql$|\.sql\.gz$|\.sql\.zst$' || true)
 
 if [[ ${#selects_db[@]} -eq 0 ]]; then
   echo -e "\n${C_RED}❌ Không có file backup Database (.sql, .gz, .zst) nào tồn tại.${C_RESET}"
@@ -169,6 +171,71 @@ if [[ $integrity_ok -ne 1 ]]; then
   sleep 3
   exec /etc/wptt-user/wptt-backup-restore-main 1
 fi
+_wptt_validate_archive_safe() {
+  local archive="$1"
+  local list_cmd_out=""
+  if [[ "$archive" == *".zip" ]]; then
+    if command -v zipinfo >/dev/null 2>&1; then
+      list_cmd_out="$(zipinfo -1 "$archive" 2>/dev/null)" || return 1
+      # Chặn đường dẫn tuyệt đối hoặc traversal (..)
+      if printf '%s\n' "$list_cmd_out" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+        return 1
+      fi
+      # Chặn symlink trong zip (mode l...)
+      if zipinfo -l "$archive" 2>/dev/null | grep -qE '^l'; then
+        return 1
+      fi
+    else
+      list_cmd_out="$(unzip -Z1 "$archive" 2>/dev/null)" || return 1
+      if printf '%s\n' "$list_cmd_out" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+        return 1
+      fi
+      if unzip -Zl "$archive" 2>/dev/null | grep -qE '^l'; then
+        return 1
+      fi
+    fi
+  elif [[ "$archive" == *".tar.zst" || "$archive" == *".tar.gz" ]]; then
+    local tar_list=""
+    if [[ "$archive" == *".tar.zst" ]]; then
+      tar_list="$(tar --use-compress-program="zstd" -tvf "$archive" 2>/dev/null)" || return 1
+    else
+      tar_list="$(tar -tvzf "$archive" 2>/dev/null)" || return 1
+    fi
+    # Chặn symlink (l) / hardlink (h) có đích thoát docroot (/* hoặc ..) và mọi entry có đường dẫn tuyệt đối hay ..
+    if awk '
+      {
+        mode = $1
+        # Lấy phần tên từ cột 6 trở đi
+        path = ""
+        for (i = 6; i <= NF; i++) path = (path == "" ? $i : path " " $i)
+        if (mode ~ /^[lh]/) {
+          # Kiểm tra cả nguồn lẫn đích của symlink/hardlink
+          if (path ~ /(^| -> | link to )(\/|\.\.(\/|$)|.*\/\.\.(\/|$))/) exit 1
+          if (path ~ / -> \.\.($|\/)/) exit 1
+        }
+        # Bỏ phần " -> target" để kiểm tra tên entry
+        sub(/ -> .*$/, "", path)
+        sub(/ link to .*$/, "", path)
+        if (path ~ /^\/|^\.\.(\/|$)|\/\.\.(\/|$)/) exit 1
+      }
+    ' <<<"$tar_list"; then
+      :
+    else
+      return 1
+    fi
+  fi
+  return 0
+}
+
+if ! _wptt_validate_archive_safe "$duong_dan_thu_muc"; then
+  _runloi "Kiểm tra tính toàn vẹn (Integrity Check) bản sao lưu"
+  echo -e "${C_RED:-}CẢNH BÁO BẢO MẬT: File backup chứa đường dẫn traversal (..) hoặc symlink thoát docroot! Đã hủy khôi phục.${C_RESET:-}"
+  if [[ "${1:-}" == "98" ]]; then
+    sleep 3
+    exec /etc/wptt-user/wptt-backup-restore-main 1
+  fi
+  exit 1
+fi
 _rundone "Kiểm tra tính toàn vẹn (Integrity Check) bản sao lưu"
 
 clear
@@ -193,6 +260,8 @@ if ! mkdir -p "$USER_TMP_DIR" 2>/dev/null || [[ ! -w "$USER_TMP_DIR" ]]; then
 fi
 TEMP_CNF=$(umask 077 && mktemp -p "$USER_TMP_DIR" wptt_db_XXXXXX.cnf) || wptt_abort_db_injection "Không thể tạo file cấu hình tạm kết nối Database!" "$1"
 trap 'rm -f -- "${TEMP_CNF:-}"' EXIT
+trap 'rm -f -- "${TEMP_CNF:-}"; exit 130' INT
+trap 'rm -f -- "${TEMP_CNF:-}"; exit 143' TERM HUP
 cat >"$TEMP_CNF" <<EOF
 [client]
 user="${DB_User_web}"
@@ -228,33 +297,39 @@ _runing "Import (Bơm dữ liệu) vào Database"
 INIT_SQL="SET FOREIGN_KEY_CHECKS=0; SET UNIQUE_CHECKS=0; SET AUTOCOMMIT=0;"
 END_SQL="COMMIT; SET FOREIGN_KEY_CHECKS=1; SET UNIQUE_CHECKS=1; SET AUTOCOMMIT=1;"
 
+import_rc=0
 if command -v pv &>/dev/null; then
   if [[ "$duong_dan_thu_muc_sql" == *".sql.zst" ]]; then
-    ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zstd -d; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zstd -d; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   elif [[ "$duong_dan_thu_muc_sql" == *".sql.gz" ]]; then
-    ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zcat; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql" | zcat; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   else
-    ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; pv -N "Importing" "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   fi
 else
   if [[ "$duong_dan_thu_muc_sql" == *".sql.zst" ]]; then
-    ( echo "$INIT_SQL"; zstd -d <"$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; zstd -d <"$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   elif [[ "$duong_dan_thu_muc_sql" == *".sql.gz" ]]; then
-    ( echo "$INIT_SQL"; zcat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; zcat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   else
-    ( echo "$INIT_SQL"; cat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false
+    ( set -o pipefail; ( echo "$INIT_SQL"; cat "$duong_dan_thu_muc_sql"; echo "$END_SQL"; ) | mariadb --defaults-extra-file="$TEMP_CNF" "$DB_Name_web" --ssl-verify-server-cert=false ) || import_rc=$?
   fi
 fi
 
-if [[ $? -eq 0 ]]; then
+rm -f -- "${TEMP_CNF:?}"
+if [[ $import_rc -eq 0 ]]; then
   echo ""
   _rundone "Import (Bơm dữ liệu) vào Database"
 else
   echo ""
   _runloi "Import (Bơm dữ liệu) vào Database"
-  echo -e "${C_RED:-}Khôi phục Database thất bại${C_RESET:-}"
+  echo -e "${C_RED:-}Khôi phục Database thất bại! Đã dừng ngay để bảo vệ mã nguồn hiện tại.${C_RESET:-}"
+  if [[ "${1:-}" == "98" ]]; then
+    sleep 3
+    exec /etc/wptt-user/wptt-backup-restore-main 1
+  fi
+  exit 1
 fi
-rm -f "${TEMP_CNF:?}"
 
 # ==============================================================================
 # KHÔI PHỤC MÃ NGUỒN
@@ -361,7 +436,11 @@ if [[ -f "$wp_config_php_path" && ! -L "$wp_config_php_path" ]]; then
   wp config set DB_USER "$DB_User_web" --type=constant --path="/usr/local/lsws/$NAME/html" --quiet
   # wp config set DB_PASSWORD "$password_database_website_giai_ma" --type=constant --path="/usr/local/lsws/$NAME/html" --quiet
 	printf "%s" "$password_database_website_giai_ma" | wp config set DB_PASSWORD --prompt --type=constant --path="/usr/local/lsws/$NAME/html" --quiet
-  wp rewrite flush --allow-root --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1
+  if ((EUID == 0)); then
+    wp rewrite flush --allow-root --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1 || true
+  else
+    wp rewrite flush --path="/usr/local/lsws/$NAME/html" >/dev/null 2>&1 || true
+  fi
   _rundone "Kết nối dữ liệu (Cập nhật wp-config.php)"
 else
   echo -e "${C_YELLOW}Không tìm thấy file wp-config.php. Có vẻ như đây không phải mã nguồn WordPress.${C_RESET}"

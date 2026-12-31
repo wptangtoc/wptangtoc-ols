@@ -54,6 +54,13 @@ fi
 }
 
 domain="$NAME"
+if [[ ! "$domain" =~ ^[a-zA-Z0-9._-]+$ || "$domain" == -* || "$domain" == *..* ]]; then
+  echo -e "${C_RED}❌ Tên miền không hợp lệ: $domain${C_RESET}"
+  sleep 2
+  [[ "${1:-}" == "98" ]] && . /etc/wptt/wptt-add-one-main 1
+  exit 1
+fi
+
 path="/usr/local/lsws/$domain/html"
 
 if [[ ! -d "$path" ]]; then
@@ -63,6 +70,31 @@ if [[ ! -d "$path" ]]; then
   exit 1
 fi
 
+temp_file=""
+TEMP_CNF=""
+TG_CURL_CFG=""
+db_path=""
+zip_path=""
+
+_wptt_tg_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  [[ -n "${temp_file:-}" && -f "$temp_file" ]] && /bin/rm -f -- "${temp_file:?}" 2>/dev/null || true
+  [[ -n "${TEMP_CNF:-}" && -f "$TEMP_CNF" ]] && /bin/rm -f -- "${TEMP_CNF:?}" 2>/dev/null || true
+  [[ -n "${TG_CURL_CFG:-}" && -f "$TG_CURL_CFG" ]] && /bin/rm -f -- "${TG_CURL_CFG:?}" 2>/dev/null || true
+  if [[ -n "${db_path:-}" ]]; then
+    /bin/rm -f -- "${db_path:?}" "${db_path:?}.part_"* 2>/dev/null || true
+  fi
+  if [[ -n "${zip_path:-}" ]]; then
+    /bin/rm -f -- "${zip_path:?}" "${zip_path:?}.part_"* 2>/dev/null || true
+  fi
+  exit "$rc"
+}
+trap _wptt_tg_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+/bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
 temp_file=$(mktemp -p /dev/shm)
 IP_VPS=$(curl -s4 --connect-timeout 5 ifconfig.me || curl -s4 --connect-timeout 5 icanhazip.com)
 
@@ -99,11 +131,21 @@ telegram_uploads_backup() {
   local attempt=1
   local success=0
 
+  # Dùng curl -K với file config 600 để ẩn Bot Token khỏi danh sách tiến trình (ps aux)
+  TG_CURL_CFG="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_tg_curl_XXXXXX.cfg 2>/dev/null || true)"
+  if [[ -z "$TG_CURL_CFG" || ! -f "$TG_CURL_CFG" ]]; then
+    return 1
+  fi
+  local url_esc="${worker_url//\\/\\\\}"
+  url_esc="${url_esc//\"/\\\"}"
+  printf 'url = "%s"\n' "$url_esc" >"$TG_CURL_CFG"
+
   while ((attempt <= max_retries && success == 0)); do
     local response
 
     #--connect-timeout 10 --max-time 300 dùng tránh tình trạng uploads quá lâu, bị treo tiến trình vĩnh viễn
-    response=$(curl -4 -s -S --connect-timeout 10 --max-time 300 -X POST "$worker_url" \
+    response=$(curl -4 -s -S --connect-timeout 10 --max-time 300 -X POST \
+      -K "$TG_CURL_CFG" \
       -F document=@"${file_path}" \
       -F parse_mode='Markdown' \
       -F caption="${caption}" \
@@ -125,6 +167,9 @@ telegram_uploads_backup() {
       ((attempt++))
     fi
   done
+
+  /bin/rm -f -- "${TG_CURL_CFG:?}" 2>/dev/null || true
+  TG_CURL_CFG=""
 
   # NẾU TẤT CẢ CÁC LẦN THỬ ĐỀU THẤT BẠI -> BÁO LỖI ĐỂ DỪNG NGAY LẬP TỨC
   if ((success == 0)); then return 1; fi
