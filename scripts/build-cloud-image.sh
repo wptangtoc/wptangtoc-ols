@@ -2,8 +2,9 @@
 # ==============================================================================
 # WPTangToc OLS - Production Cloud Image Builder (KVM / Cloud-Init / First-Run)
 # ==============================================================================
-# Xuất bản Cloud Image (.qcow2.gz) chuẩn Production cho các hãng VPS / Cloud
-# (Proxmox VE, Virtualizor, SolusVM, OpenStack, DigitalOcean, Vultr, KVM/QEMU):
+# Xuất bản template (.qcow2.gz) cho nhà cung cấp VPS tự cấp phát máy
+# (Proxmox VE, Virtualizor, SolusVM, OpenStack, KVM/QEMU). Cho phép đăng nhập
+# root bằng mật khẩu do hãng cấp hoặc bằng SSH key:
 #   - Cài sạch WPTangToc OLS (--auto) trên AlmaLinux 9 GenericCloud chính chủ.
 #   - Đón reboot thật của installer bằng kernel boot_id (không hack reboot).
 #   - GIỮ NGUYÊN trạng thái Template First-Run (wptangtoc-ols.com + hook .bashrc
@@ -142,6 +143,8 @@ QEMU_PID=""
 CONSOLE_LOG="${WORK_DIR}/console.log"
 BUILD_SSH_KEY="${WORK_DIR}/build_ed25519"
 VERIFY_SSH_KEY="${WORK_DIR}/verify_ed25519"
+# Mật khẩu ngẫu nhiên, chỉ dùng cho bản CoW kiểm định
+VERIFY_PASSWORD="Wp1-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 stop_vm() {
   if [[ -n "$QEMU_PID" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
@@ -195,6 +198,24 @@ vm_ssh() {
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=10 \
     root@127.0.0.1 "$@"
+}
+
+# Đăng nhập root CHỈ bằng mật khẩu (SSH_ASKPASS, cần OpenSSH >= 8.4)
+check_password_login() {
+  local askpass="${WORK_DIR}/askpass.sh"
+  # shellcheck disable=SC2016  # $WPTT_PW phải được giữ nguyên trong file askpass
+  printf '#!/bin/sh\nprintf "%%s\\n" "$WPTT_PW"\n' >"$askpass"
+  chmod 700 -- "$askpass"
+  WPTT_PW="$VERIFY_PASSWORD" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force \
+    timeout 20 ssh -q \
+    -p "$SSH_PORT" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o PubkeyAuthentication=no \
+    -o PreferredAuthentications=password \
+    -o NumberOfPasswordPrompts=1 \
+    -o ConnectTimeout=5 \
+    root@127.0.0.1 true </dev/null
 }
 
 wait_for_ssh() {
@@ -252,20 +273,6 @@ wait_for_reboot_complete() {
       return 0
     fi
     elapsed=$((SECONDS - start))
-    if ((elapsed >= 45)) && [[ "$cur_boot_id" == "$pre_boot_id" ]]; then
-      if timeout 10 ssh -q \
-        -i "$key_file" \
-        -p "$SSH_PORT" \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        -o IdentitiesOnly=yes \
-        -o BatchMode=yes \
-        -o ConnectTimeout=5 \
-        root@127.0.0.1 '! systemctl list-jobs 2>/dev/null | grep -qE "reboot|shutdown|poweroff"' >/dev/null 2>&1; then
-        printf 'ℹ️ Không phát hiện tiến trình reboot sau 45s -> Tiếp tục Sysprep.\n'
-        return 0
-      fi
-    fi
     if ((elapsed >= timeout_sec)); then
       printf '::error::Quá thời gian chờ VM reboot (%ss)!\n' "$timeout_sec" >&2
       return 1
@@ -333,15 +340,17 @@ runcmd:
   - systemctl reload sshd || systemctl restart sshd
 EOF
   else
-    # Giả lập cloud-init của nhà cung cấp VPS / DigitalOcean / Proxmox khi cấp máy
+    # Giả lập hãng VPS cấp máy: đặt mật khẩu root + SSH key, KHÔNG tự bật ssh_pwauth
     cat >"${WORK_DIR}/user-data" <<EOF
 #cloud-config
-disable_root: false
-ssh_pwauth: false
-users:
-  - name: root
-    ssh_authorized_keys:
-      - ${pub_key}
+chpasswd:
+  expire: false
+  users:
+    - name: root
+      password: ${VERIFY_PASSWORD}
+      type: text
+ssh_authorized_keys:
+  - ${pub_key}
 EOF
   fi
 
@@ -403,10 +412,10 @@ cloud-init status --wait >/dev/null 2>&1 || true
 
 # Dừng tạm timer nền chỉ trong phiên build để tránh đụng lock DNF (KHÔNG mask vĩnh viễn)
 systemctl stop dnf-makecache.timer dnf-automatic.timer packagekit.service 2>/dev/null || true
-pkill -9 -x dnf yum packagekitd 2>/dev/null || true
+pkill -9 -x 'dnf|yum|packagekitd' 2>/dev/null || true
 rm -f /var/run/yum.pid /var/run/dnf.pid 2>/dev/null || true
 
-# Cài gói chuẩn cho hệ thống ảo hóa (Proxmox, Virtualizor, SolusVM, OpenStack, DigitalOcean, KVM)
+# Cài gói chuẩn cho hệ thống ảo hóa (Proxmox, Virtualizor, SolusVM, OpenStack, KVM)
 dnf install -y epel-release curl gnupg2 e2fsprogs qemu-guest-agent cloud-utils-growpart
 systemctl enable qemu-guest-agent.service >/dev/null 2>&1 || true
 
@@ -466,7 +475,9 @@ if [[ -d /tmp/wptt-src/tool-wptangtoc-ols-user ]]; then
     chmod -R 700 /etc/wptt-user
   fi
 fi
-chmod -R 755 /etc/wptt/
+# cp -a giữ UID của máy build -> trả về root và quyền 700 giống installer
+chown -hR root:root /etc/wptt
+chmod -R 700 /etc/wptt
 chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
 mkdir -p /etc/wptt/tmp /etc/wptt/vhost
 chmod 700 /etc/wptt/tmp /etc/wptt/vhost
@@ -496,6 +507,11 @@ systemctl stop lsws mariadb redis valkey memcached fail2ban monit crond 2>/dev/n
 
 # 2. Gỡ file SSH tạm của phiên build -> validate sshd -t TRƯỚC khi xóa SSH host keys
 rm -f /etc/ssh/sshd_config.d/00-wptt-build.conf
+# Hãng VPS giao máy bằng mật khẩu root. File 01- được đọc trước nên được ưu tiên
+printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' >/etc/ssh/sshd_config.d/01-wptt-password.conf
+chmod 600 /etc/ssh/sshd_config.d/01-wptt-password.conf
+# Image không mang theo mật khẩu nào: hãng đặt mật khẩu riêng cho từng máy
+passwd -l root
 sshd -t
 rm -f /root/.ssh/authorized_keys
 # Xóa SSH host keys -> mỗi VPS nhân bản tự sinh khóa host riêng ở lần boot đầu
@@ -506,7 +522,10 @@ truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed
 rm -f /var/lib/dhclient/* /var/lib/NetworkManager/*.lease /etc/udev/rules.d/70-persistent-net.rules
 
-# 4. Reset cloud-init sạch để nhận seed của nhà cung cấp VPS / DigitalOcean / Proxmox
+# Cho phép SSH key của nhà cung cấp VPS vào được root (First-Run nằm ở root)
+printf 'disable_root: false\nssh_pwauth: true\n' >/etc/cloud/cloud.cfg.d/99-wptt.cfg
+
+# 4. Reset cloud-init sạch để nhận seed của nhà cung cấp VPS
 rm -f /etc/cloud/cloud-init.disabled
 cloud-init clean --logs --seed
 
@@ -514,6 +533,9 @@ cloud-init clean --logs --seed
 rm -rf /tmp/wptt-src /tmp/wptt-install /tmp/wptangtoc-ols-almalinux-9 /etc/wptt/tmp/run/lsws-reload.*
 rm -f /root/.bash_history /var/log/wptangtoc-install.log
 find /var/log -type f -name '*.log' -exec truncate -s 0 {} + 2>/dev/null || true
+for f in /var/log/{wtmp,btmp,lastlog,secure,messages,cron,maillog}; do
+  if [[ -f "$f" ]]; then truncate -s 0 "$f"; fi
+done
 rm -rf /var/log/journal/* /var/cache/dnf/*
 dnf clean all >/dev/null 2>&1 || true
 
@@ -536,7 +558,8 @@ REMOTE_SYSPREP
     w=$((w + 1))
   done
   if kill -0 "$QEMU_PID" 2>/dev/null; then
-    stop_vm
+    printf '::error::Build VM không tắt sạch sau 90s, huỷ đóng gói!\n' >&2
+    exit 1
   else
     wait "$QEMU_PID" 2>/dev/null || true
     QEMU_PID=""
@@ -564,6 +587,14 @@ REMOTE_SYSPREP
       printf '::error::LỖI BẢO MẬT: Build SSH key vẫn còn hiệu lực trong Cloud Image!\n' >&2
       exit 1
     fi
+
+    # Chờ cloud-init đặt xong mật khẩu rồi thử đăng nhập như khách của hãng
+    vm_ssh "$VERIFY_SSH_KEY" 'cloud-init status --wait >/dev/null 2>&1 || true'
+    if ! check_password_login; then
+      printf '::error::Không đăng nhập được root bằng mật khẩu!\n' >&2
+      exit 1
+    fi
+    printf '  ✔ Đăng nhập root bằng mật khẩu: OK\n'
 
     local meta_out=""
     meta_out="$(vm_ssh "$VERIFY_SSH_KEY" 'bash -se' <<'REMOTE_VERIFY'
@@ -595,6 +626,9 @@ shopt -u nullglob
 [[ ! -f /etc/ssh/sshd_config.d/00-wptt-build.conf ]] || { printf '::error::Còn sót 00-wptt-build.conf!\n' >&2; exit 1; }
 [[ "$(hostname)" == "vps-khach-hang" ]] || { printf '::error::Hostname không khớp cloud-init: %s\n' "$(hostname)" >&2; exit 1; }
 printf '  ✔ Sysprep & Cloud-Init (machine-id, SSH host keys, hostname): OK\n' >&2
+
+[[ -z "$(find /etc/wptt ! -user root -print -quit)" ]] || { printf '::error::/etc/wptt có file không thuộc root!\n' >&2; exit 1; }
+[[ "$(stat -c '%a' /etc/wptt)" == "700" ]] || { printf '::error::/etc/wptt sai quyền!\n' >&2; exit 1; }
 
 # 2. Xác minh dịch vụ sống & cấu hình hợp lệ
 /usr/local/lsws/bin/openlitespeed -t >/dev/null || { printf '::error::openlitespeed -t thất bại!\n' >&2; exit 1; }
