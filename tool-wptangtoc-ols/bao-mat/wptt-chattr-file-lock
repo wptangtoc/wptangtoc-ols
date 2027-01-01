@@ -1,55 +1,135 @@
 #!/bin/bash
-. /etc/wptt/core-functions 2>/dev/null
-domain_thuc_thi="${1:-}"
+# ==============================================================================
+# WPTangToc OLS - Quản lý thuộc tính Immutable (chattr +i / -i) cho WordPress
+# Tương thích đa môi trường: tự động phát hiện hỗ trợ chattr +i (filesystem &
+# CAP_LINUX_IMMUTABLE). Nếu môi trường không hỗ trợ (OpenVZ, LXC unprivileged,
+# Docker mặc định, FUSE/NFS/overlayfs...), tự động bypass an toàn (trả mã 0).
+# Hỗ trợ gọi trực tiếp (/bin/bash ...) lẫn nạp bằng source (. ...).
+# ==============================================================================
 
-# Chốt chặn bảo mật: chỉ chấp nhận tên miền hợp lệ đã đăng ký trong /etc/wptt/vhost/ (chống Path Traversal)
-if [[ -z "$domain_thuc_thi" || "$domain_thuc_thi" == *".."* || "$domain_thuc_thi" == */* || "$domain_thuc_thi" == -* ]] \
-  || [[ ! "$domain_thuc_thi" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z0-9-]{2,}$ ]] \
-  || [[ ! -f "/etc/wptt/vhost/.${domain_thuc_thi}.conf" ]]; then
-  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "wptt-chattr-file-lock: Từ chối tên miền không hợp lệ hoặc chưa đăng ký vhost: ${domain_thuc_thi}" 2>/dev/null || true
-  return 1 2>/dev/null || exit 1
+# shellcheck source=/dev/null
+if [[ -f /etc/wptt/core-functions ]]; then
+  . /etc/wptt/core-functions 2>/dev/null || true
+fi
+# shellcheck source=/dev/null
+if [[ -r /etc/wptt/lib/wptt-chattr ]]; then
+  . /etc/wptt/lib/wptt-chattr 2>/dev/null || true
 fi
 
-
-if ! command -v chattr >/dev/null 2>&1; then
-	dnf install e2fsprogs -y || apt install e2fsprogs -y
-fi
-
-if ! command -v chattr >/dev/null 2>&1; then
-  return 1 2>/dev/null || exit 1
-fi
-
-if [[ "${2:-}" = 'on' ]]; then
-  cong_tac='+i'
-elif [[ "${2:-}" = 'off' ]]; then
-  cong_tac='-i'
-else
-  return 1 2>/dev/null || exit 1
-fi
-
-path="/usr/local/lsws/$domain_thuc_thi/html"
-if [[ ! -d "$path" || -L "$path" ]]; then
-  return 1 2>/dev/null || exit 1
-fi
-
-# 1. Khoá/Mở khoá các thư mục cốt lõi (Gộp chung vào vòng lặp cho gọn code, chống symlink escape)
-for dir in "wp-content/themes" "wp-content/plugins" "wp-admin" "wp-includes"; do
-  if [[ -d "$path/$dir" && ! -L "$path/$dir" ]]; then
-    chattr -R "$cong_tac" -- "$path/$dir" 2>/dev/null
+_wptt_chattr_try_install_e2fsprogs() {
+  # Không tốn tài nguyên cài đặt nếu kernel rõ ràng không cấp CAP_LINUX_IMMUTABLE
+  if declare -F _wptt_has_cap_linux_immutable >/dev/null 2>&1; then
+    _wptt_has_cap_linux_immutable || return 1
   fi
-done
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q e2fsprogs >/dev/null 2>&1 || return 1
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q e2fsprogs >/dev/null 2>&1 || return 1
+  elif command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq e2fsprogs >/dev/null 2>&1 || return 1
+  else
+    return 1
+  fi
+  command -v chattr >/dev/null 2>&1
+}
 
-# 2. Khoá/Mở khoá các file PHP ở thư mục gốc (wp-config.php, wp-login.php...)
-if [[ -d "$path" && ! -L "$path" ]]; then
-  # Dùng -exec {} + để tối ưu hiệu suất, thay vì vòng lặp for
-  find "$path" -maxdepth 1 -type f -name "*.php" -exec chattr "$cong_tac" -- {} + 2>/dev/null
-fi
+_wptt_chattr_fallback_probe() {
+  local probe_dir="${1:-}"
+  [[ "${WPTT_CHATTR_FORCE_DISABLE:-0}" == "1" ]] && return 1
+  command -v chattr >/dev/null 2>&1 || return 1
+  [[ -d "$probe_dir" && ! -L "$probe_dir" ]] || return 1
+  local probe_file=""
+  probe_file="$(mktemp -p "$probe_dir" ".wptt_chattr_probe.XXXXXX" 2>/dev/null || printf '')"
+  [[ -n "$probe_file" && -f "$probe_file" ]] || return 1
+  local rc=1
+  if chattr +i -- "$probe_file" >/dev/null 2>&1; then
+    chattr -i -- "$probe_file" >/dev/null 2>&1 || true
+    rc=0
+  fi
+  /bin/rm -f -- "$probe_file" >/dev/null 2>&1 || true
+  return "$rc"
+}
 
-# 3. Khoá/Mở khoá các file index.php trong thư mục uploads
-if [[ -d "$path/wp-content/uploads" && ! -L "$path/wp-content/uploads" ]]; then
-  find "$path/wp-content/uploads" -type f -name "index.php" -exec chattr "$cong_tac" -- {} + 2>/dev/null
-fi
+_wptt_chattr_file_lock_main() {
+  local domain_thuc_thi="${1:-}"
+  local action="${2:-}"
 
-if [[ "${2:-}" = 'off' ]];then #chạy all cho nó nhanh
-	chattr -R -i -- "$path" 2>/dev/null || true
+  # Chốt chặn bảo mật: chỉ chấp nhận tên miền hợp lệ đã đăng ký trong /etc/wptt/vhost/ (chống Path Traversal)
+  if [[ -z "$domain_thuc_thi" || "$domain_thuc_thi" == *".."* || "$domain_thuc_thi" == */* || "$domain_thuc_thi" == -* ]] \
+    || [[ ! "$domain_thuc_thi" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z0-9-]{2,}$ ]] \
+    || [[ ! -f "/etc/wptt/vhost/.${domain_thuc_thi}.conf" ]]; then
+    if declare -F wptt_logs >/dev/null 2>&1; then
+      wptt_logs "WARN" "wptt-chattr-file-lock: Từ chối tên miền không hợp lệ hoặc chưa đăng ký vhost: ${domain_thuc_thi}" 2>/dev/null || true
+    fi
+    return 1
+  fi
+
+  local cong_tac=""
+  if [[ "$action" == "on" ]]; then
+    cong_tac="+i"
+  elif [[ "$action" == "off" ]]; then
+    cong_tac="-i"
+  else
+    return 1
+  fi
+
+  local site_path="/usr/local/lsws/${domain_thuc_thi}/html"
+  if [[ ! -d "$site_path" || -L "$site_path" ]]; then
+    return 1
+  fi
+
+  # Thử cài e2fsprogs nếu thiếu lệnh chattr (chỉ khi môi trường có thể dùng được)
+  if ! command -v chattr >/dev/null 2>&1; then
+    _wptt_chattr_try_install_e2fsprogs || true
+  fi
+
+  # Kiểm tra khả năng hỗ trợ thực tế trên filesystem của website; không hỗ trợ thì bypass an toàn
+  local is_supported=1
+  if declare -F wptt_chattr_supported >/dev/null 2>&1; then
+    wptt_chattr_supported "$site_path" && is_supported=0 || is_supported=1
+  else
+    _wptt_chattr_fallback_probe "$site_path" && is_supported=0 || is_supported=1
+  fi
+
+  if ((is_supported != 0)); then
+    local reason="Hệ thống tệp hoặc môi trường không hỗ trợ chattr +i"
+    if declare -F wptt_chattr_unsupported_reason >/dev/null 2>&1; then
+      reason="$(wptt_chattr_unsupported_reason "$site_path")"
+    fi
+    if declare -F wptt_logs >/dev/null 2>&1; then
+      wptt_logs "WARN" "wptt-chattr-file-lock: Bypass chattr (${action}) cho ${domain_thuc_thi} — ${reason}" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  # 1. Khoá/Mở khoá các thư mục cốt lõi (chống symlink escape)
+  local dir=""
+  for dir in "wp-content/themes" "wp-content/plugins" "wp-admin" "wp-includes"; do
+    if [[ -d "${site_path}/${dir}" && ! -L "${site_path}/${dir}" ]]; then
+      chattr -R "$cong_tac" -- "${site_path}/${dir}" 2>/dev/null || true
+    fi
+  done
+
+  # 2. Khoá/Mở khoá các file PHP ở thư mục gốc (wp-config.php, wp-login.php...)
+  find "$site_path" -maxdepth 1 -type f -name "*.php" -exec chattr "$cong_tac" -- {} + 2>/dev/null || true
+
+  # 3. Khoá/Mở khoá các file index.php trong thư mục uploads
+  if [[ -d "${site_path}/wp-content/uploads" && ! -L "${site_path}/wp-content/uploads" ]]; then
+    find "${site_path}/wp-content/uploads" -type f -name "index.php" -exec chattr "$cong_tac" -- {} + 2>/dev/null || true
+  fi
+
+  # 4. Khi tắt (off): quét gỡ toàn bộ cờ +i còn sót trong thư mục mã nguồn
+  if [[ "$action" == "off" ]]; then
+    chattr -R -i -- "$site_path" 2>/dev/null || true
+  fi
+
+  return 0
+}
+
+_wptt_chattr_file_lock_main "$@"
+_wptt_chattr_file_lock_rc=$?
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return "$_wptt_chattr_file_lock_rc"
+else
+  exit "$_wptt_chattr_file_lock_rc"
 fi

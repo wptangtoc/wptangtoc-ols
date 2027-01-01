@@ -1,0 +1,145 @@
+#!/bin/bash
+# ==============================================================================
+# WPTangToc OLS Library: Kiểm tra hỗ trợ chattr +i (Immutable) theo Filesystem
+# & Kernel Capability (CAP_LINUX_IMMUTABLE).
+# ==============================================================================
+# Môi trường container (OpenVZ, LXC unprivileged, Docker mặc định) hoặc filesystem
+# không hỗ trợ thuộc tính immutable (FUSE, NFS, overlayfs, tmpfs, virtiofs...) sẽ
+# thất bại khi gọi chattr +i. Thư viện này phát hiện chính xác theo từng
+# filesystem (có cache theo device ID để tránh lặp I/O khi xử lý hàng loạt domain).
+# ==============================================================================
+
+# Include guard (lũy đẳng khi bị source nhiều lần)
+if [[ -n "${_WPTT_LIB_CHATTR_LOADED:-}" ]]; then
+  if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+  fi
+  exit 0
+fi
+_WPTT_LIB_CHATTR_LOADED=1
+
+if [[ "${BASH_VERSINFO[0]:-0}" -ge 4 ]]; then
+  declare -gA _WPTT_CHATTR_SUPPORT_CACHE 2>/dev/null || declare -A _WPTT_CHATTR_SUPPORT_CACHE=()
+fi
+
+# Predicate nội bộ: kiểm tra tiến trình hiện tại có capability CAP_LINUX_IMMUTABLE (bit 9 = 0x200) không
+_wptt_has_cap_linux_immutable() {
+  [[ -r /proc/self/status ]] || return 0
+  local line="" cap_hex=""
+  while IFS= read -r line; do
+    if [[ "$line" == CapEff:* ]]; then
+      cap_hex="${line#CapEff:}"
+      cap_hex="${cap_hex//[[:space:]]/}"
+      break
+    fi
+  done </proc/self/status
+
+  [[ -n "$cap_hex" && "$cap_hex" =~ ^[0-9a-fA-F]+$ ]] || return 0
+  # Bit 9 (1 << 9 = 0x200) là CAP_LINUX_IMMUTABLE trong linux/capability.h
+  (((16#${cap_hex} & 0x200) != 0))
+}
+
+# Predicate: kiểm tra thực tế chattr +i có hoạt động trên thư mục/filesystem mục tiêu hay không.
+# Trả về: 0 (hỗ trợ) | 1 (không hỗ trợ / bị chặn / tắt thủ công). Không in ra stdout/stderr.
+wptt_chattr_supported() {
+  # Cho phép tắt thủ công qua biến môi trường (hữu ích cho quản trị viên & kiểm thử)
+  if [[ "${WPTT_CHATTR_FORCE_DISABLE:-0}" == "1" ]]; then
+    return 1
+  fi
+
+  command -v chattr >/dev/null 2>&1 || return 1
+
+  # Chốt chặn nhanh: nếu kernel không cấp CAP_LINUX_IMMUTABLE thì chắc chắn không thể chattr +i
+  _wptt_has_cap_linux_immutable || return 1
+
+  local target_path="${1:-}"
+  if [[ -z "$target_path" ]]; then
+    if [[ -d "/usr/local/lsws" && ! -L "/usr/local/lsws" ]]; then
+      target_path="/usr/local/lsws"
+    elif [[ -d "/etc/wptt/tmp" && ! -L "/etc/wptt/tmp" ]]; then
+      target_path="/etc/wptt/tmp"
+    else
+      target_path="/tmp"
+    fi
+  fi
+
+  local probe_dir="$target_path"
+  if [[ -f "$probe_dir" ]]; then
+    probe_dir="$(dirname -- "$probe_dir")"
+  fi
+  [[ -d "$probe_dir" && ! -L "$probe_dir" ]] || return 1
+
+  # Tra cứu cache theo device ID của filesystem (tránh probe lặp lại khi duyệt nhiều domain)
+  local dev_id=""
+  dev_id="$(stat -c '%d' -- "$probe_dir" 2>/dev/null || printf '')"
+  if [[ -n "$dev_id" && "${BASH_VERSINFO[0]:-0}" -ge 4 ]]; then
+    if [[ -n "${_WPTT_CHATTR_SUPPORT_CACHE[$dev_id]+_}" ]]; then
+      return "${_WPTT_CHATTR_SUPPORT_CACHE[$dev_id]}"
+    fi
+  fi
+
+  # Thử nghiệm nguyên tử bằng file tạm (O_CREAT|O_EXCL, mode 0600) trên đúng filesystem đích
+  local probe_file=""
+  probe_file="$(mktemp -p "$probe_dir" ".wptt_chattr_probe.XXXXXX" 2>/dev/null || printf '')"
+
+  # Nếu thư mục đích đang bị khóa immutable hoặc read-only, thử thư mục cha nếu cùng filesystem
+  if [[ -z "$probe_file" ]]; then
+    local parent_dir="" parent_dev=""
+    parent_dir="$(dirname -- "$probe_dir")"
+    if [[ -d "$parent_dir" && ! -L "$parent_dir" && "$parent_dir" != "$probe_dir" ]]; then
+      parent_dev="$(stat -c '%d' -- "$parent_dir" 2>/dev/null || printf '')"
+      if [[ -n "$dev_id" && "$parent_dev" == "$dev_id" ]]; then
+        probe_file="$(mktemp -p "$parent_dir" ".wptt_chattr_probe.XXXXXX" 2>/dev/null || printf '')"
+      fi
+    fi
+  fi
+
+  if [[ -z "$probe_file" || ! -f "$probe_file" ]]; then
+    return 1
+  fi
+
+  local rc=1
+  if chattr +i -- "$probe_file" >/dev/null 2>&1; then
+    chattr -i -- "$probe_file" >/dev/null 2>&1 || true
+    rc=0
+  fi
+  /bin/rm -f -- "$probe_file" >/dev/null 2>&1 || true
+
+  if [[ -n "$dev_id" && "${BASH_VERSINFO[0]:-0}" -ge 4 ]]; then
+    _WPTT_CHATTR_SUPPORT_CACHE[$dev_id]="$rc"
+  fi
+  return "$rc"
+}
+
+# Trả về lý do ngắn gọn (tiếng Việt) khi môi trường không hỗ trợ chattr +i
+wptt_chattr_unsupported_reason() {
+  local target_path="${1:-/usr/local/lsws}"
+  if [[ "${WPTT_CHATTR_FORCE_DISABLE:-0}" == "1" ]]; then
+    printf '%s\n' "Đã tắt thủ công qua biến WPTT_CHATTR_FORCE_DISABLE=1"
+    return 0
+  fi
+  if ! command -v chattr >/dev/null 2>&1; then
+    printf '%s\n' "Chưa cài đặt lệnh chattr (gói e2fsprogs)"
+    return 0
+  fi
+  if ! _wptt_has_cap_linux_immutable; then
+    printf '%s\n' "Thiếu quyền CAP_LINUX_IMMUTABLE (container OpenVZ/LXC/Docker hoặc không phải root)"
+    return 0
+  fi
+
+  local probe_dir="$target_path"
+  [[ -f "$probe_dir" ]] && probe_dir="$(dirname -- "$probe_dir")"
+  local fs_type="" virt_type=""
+  [[ -d "$probe_dir" ]] && fs_type="$(stat -f -c '%T' -- "$probe_dir" 2>/dev/null || printf '')"
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    virt_type="$(systemd-detect-virt 2>/dev/null || printf '')"
+  fi
+
+  if [[ -n "$fs_type" && -n "$virt_type" && "$virt_type" != "none" ]]; then
+    printf 'Filesystem (%s) hoặc môi trường %s không hỗ trợ chattr +i\n' "$fs_type" "$virt_type"
+  elif [[ -n "$fs_type" ]]; then
+    printf 'Filesystem (%s) không hỗ trợ thuộc tính immutable (chattr +i)\n' "$fs_type"
+  else
+    printf '%s\n' "Hệ thống tệp hoặc môi trường container không hỗ trợ chattr +i"
+  fi
+}

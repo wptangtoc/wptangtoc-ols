@@ -19,6 +19,10 @@ EOF
 # NẠP CẤU HÌNH, NGÔN NGỮ VÀ MÀU SẮC
 # ==============================================================================
 . /etc/wptt/core-functions
+if [[ -r /etc/wptt/lib/wptt-chattr ]]; then
+  # shellcheck source=/dev/null
+  . /etc/wptt/lib/wptt-chattr 2>/dev/null || true
+fi
 wptt_load_main_conf 2>/dev/null
 [[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
 . /etc/wptt/echo-color 2>/dev/null
@@ -41,6 +45,14 @@ if [[ $IS_BACKGROUND -eq 0 ]]; then
   echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
   center_text "${C_YELLOW}Bảo mật ➜ Bật / Tắt Lock Down (Đóng băng File/Folder)${C_RESET}"
   echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
+
+  # Kiểm tra sớm khả năng hỗ trợ chattr +i để thông báo minh bạch cho quản trị viên
+  if declare -F wptt_chattr_supported >/dev/null 2>&1 && ! wptt_chattr_supported "/usr/local/lsws"; then
+    echo -e "${C_YELLOW}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+    left_text "${C_YELLOW}[Tương thích] Môi trường không hỗ trợ chattr +i (CAP_LINUX_IMMUTABLE / FS).${C_RESET}" 2
+    left_text "Hệ thống sẽ tự động bypass chattr và bảo vệ bằng phân quyền chmod chỉ đọc." 2
+    echo -e "${C_YELLOW}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}\n"
+  fi
 fi
 
 # ==============================================================================
@@ -398,6 +410,9 @@ fi
 # ==============================================================================
 # THỰC THI HÀNG LOẠT (HOẶC ĐƠN LẺ)
 # ==============================================================================
+chattr_bypassed_any=0
+chattr_bypass_reason=""
+
 for DOMAIN in "${DOMAIN_LIST[@]}"; do
   path_conf="/etc/wptt/vhost/.$DOMAIN.conf"
   path="/usr/local/lsws/$DOMAIN/html"
@@ -405,40 +420,56 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
   [[ ! -d "$path" ]] && continue
   [[ $IS_BACKGROUND -eq 0 ]] && _runing "$action_text cho $DOMAIN"
 
+  domain_chattr_ok=0
+  if declare -F wptt_chattr_supported >/dev/null 2>&1 && wptt_chattr_supported "$path"; then
+    domain_chattr_ok=1
+  fi
+
   if [[ "$wp_action" == "bat" ]]; then
     # =====================================
     # THỰC THI BẬT LOCK DOWN
     # =====================================
     if [[ $IS_BACKGROUND -eq 0 ]]; then
-      pkill -f "/etc/wptt/bao-mat/wptt-lock-down $DOMAIN auto_on" 2>/dev/null
+      pkill -f "/etc/wptt/bao-mat/wptt-lock-down $DOMAIN auto_on" 2>/dev/null || true
     fi
 
-    find "$path" -type f -print0 | xargs -0 -r chmod 404
-    find "$path" -type d -print0 | xargs -0 -r chmod 515
+    find "$path" -type f -print0 | xargs -0 -r chmod 404 --
+    find "$path" -type d -print0 | xargs -0 -r chmod 515 --
 
-    [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]] && chmod 400 "$path/wp-config.php"
-    [[ -f "$path/wp-content/preload-wptangtoc-url.txt" && ! -L "$path/wp-content/preload-wptangtoc-url.txt" ]] && chmod 644 "$path/wp-content/preload-wptangtoc-url.txt"
-    [[ -f "$path/wp-content/preload-wptangtoc.json" && ! -L "$path/wp-content/preload-wptangtoc.json" ]] && chmod 644 "$path/wp-content/preload-wptangtoc.json"
+    [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]] && chmod 400 -- "$path/wp-config.php"
+    [[ -f "$path/wp-content/preload-wptangtoc-url.txt" && ! -L "$path/wp-content/preload-wptangtoc-url.txt" ]] && chmod 644 -- "$path/wp-content/preload-wptangtoc-url.txt"
+    [[ -f "$path/wp-content/preload-wptangtoc.json" && ! -L "$path/wp-content/preload-wptangtoc.json" ]] && chmod 644 -- "$path/wp-content/preload-wptangtoc.json"
 
     if [[ -d "$path/wp-content/uploads" && ! -L "$path/wp-content/uploads" ]]; then
-      find "$path/wp-content/uploads" -type d -print0 | xargs -0 -r chmod 755
-      find "$path/wp-content/uploads" -type f -name "index.php" -print0 | xargs -0 -r chmod 404
+      find "$path/wp-content/uploads" -type d -print0 | xargs -0 -r chmod 755 --
+      find "$path/wp-content/uploads" -type f -name "index.php" -print0 | xargs -0 -r chmod 404 --
     fi
 
     for bypass_dir in "cache" "litespeed"; do
       if [[ -d "$path/wp-content/$bypass_dir" && ! -L "$path/wp-content/$bypass_dir" ]]; then
-        find "$path/wp-content/$bypass_dir" -type d -print0 | xargs -0 -r chmod 755
-        find "$path/wp-content/$bypass_dir" -type f -print0 | xargs -0 -r chmod 644
+        find "$path/wp-content/$bypass_dir" -type d -print0 | xargs -0 -r chmod 755 --
+        find "$path/wp-content/$bypass_dir" -type f -print0 | xargs -0 -r chmod 644 --
       fi
     done
 
     if [[ -d "$path/wp-content/database" && ! -L "$path/wp-content/database" ]]; then
-      chmod 755 "$path/wp-content/database"
-      find "$path/wp-content/database" -type f -print0 | xargs -0 -r chmod 644
-      find "$path/wp-content/database" -type f -name ".ht.sqlite*" -print0 | xargs -0 -r chmod 644
+      chmod 755 -- "$path/wp-content/database"
+      find "$path/wp-content/database" -type f -print0 | xargs -0 -r chmod 644 --
+      find "$path/wp-content/database" -type f -name ".ht.sqlite*" -print0 | xargs -0 -r chmod 644 --
     fi
 
-    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$DOMAIN" on >/dev/null 2>&1
+    if ((domain_chattr_ok == 1)); then
+      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$DOMAIN" on >/dev/null 2>&1 || true
+      wptt_logs "INFO" "$action_text Lock Down website $DOMAIN (chế độ đầy đủ: chmod + chattr +i)"
+    else
+      chattr_bypassed_any=1
+      if declare -F wptt_chattr_unsupported_reason >/dev/null 2>&1; then
+        chattr_bypass_reason="$(wptt_chattr_unsupported_reason "$path")"
+      else
+        chattr_bypass_reason="Hệ thống tệp hoặc container không hỗ trợ chattr +i"
+      fi
+      wptt_logs "WARN" "$action_text Lock Down website $DOMAIN (bypass chattr +i, áp dụng chmod — ${chattr_bypass_reason})"
+    fi
 
     wptt_atomic_edit_config "$path_conf" "lock_down=1"
 
@@ -446,22 +477,24 @@ for DOMAIN in "${DOMAIN_LIST[@]}"; do
     # =====================================
     # THỰC THI TẮT LOCK DOWN
     # =====================================
-    /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$DOMAIN" off >/dev/null 2>&1
-    find "$path" -type f -print0 | xargs -0 -r chmod 644
-    find "$path" -type d -print0 | xargs -0 -r chmod 755
+    if ((domain_chattr_ok == 1)); then
+      /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$DOMAIN" off >/dev/null 2>&1 || true
+    fi
+    find "$path" -type f -print0 | xargs -0 -r chmod 644 --
+    find "$path" -type d -print0 | xargs -0 -r chmod 755 --
 
-    [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]] && chmod 600 "$path/wp-config.php"
+    [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]] && chmod 600 -- "$path/wp-config.php"
 
     wptt_atomic_edit_config "$path_conf" "lock_down" "delete"
 
     if [[ "$timer_input" -gt 0 ]]; then
-      pkill -f "/etc/wptt/bao-mat/wptt-lock-down $DOMAIN auto_on" 2>/dev/null
+      pkill -f "/etc/wptt/bao-mat/wptt-lock-down $DOMAIN auto_on" 2>/dev/null || true
       nohup bash -c 'sleep "$1"; /bin/bash /etc/wptt/bao-mat/wptt-lock-down "$2" auto_on >/dev/null 2>&1' _ "$((timer_input * 60))" "$DOMAIN" >/dev/null 2>&1 &
       disown -h $! 2>/dev/null
     fi
+    wptt_logs "INFO" "$action_text Lock Down website $DOMAIN"
   fi
 
-  wptt_logs "INFO" "$action_text Lock Down website $DOMAIN"
   [[ $IS_BACKGROUND -eq 0 ]] && _rundone "$action_text cho $DOMAIN"
 done
 
@@ -470,6 +503,16 @@ done
 # ==============================================================================
 if [[ $IS_BACKGROUND -eq 0 && $CLI_MODE -eq 0 ]]; then
   if [[ "$wp_action" == "bat" ]]; then
+    if ((chattr_bypassed_any == 1)); then
+      echo -e "\n${C_YELLOW}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
+      center_text "${C_YELLOW}CHẾ ĐỘ TƯƠNG THÍCH: ĐÃ BYPASS CHATTR +i${C_RESET}"
+      echo -e "${C_YELLOW}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
+      left_text "  Website đã được khóa bằng phân quyền chỉ đọc (chmod 404/515/400)." 2
+      left_text "  Thuộc tính đóng băng cấp kernel (chattr +i) đã tự động bỏ qua vì:" 2
+      left_text "  ➤ ${C_YELLOW}${chattr_bypass_reason}${C_RESET}" 2
+      left_text "  Để dùng đầy đủ chattr +i, cần VPS KVM / máy chủ riêng (ext4/xfs/btrfs)." 2
+      echo -e "${C_YELLOW}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+    fi
     echo -e "\n${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
     center_text "${C_RED}LƯU Ý KHI BẬT LOCKDOWN${C_RESET}"
     echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
