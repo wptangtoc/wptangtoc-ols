@@ -20,7 +20,7 @@ curl -sO https://wptangtoc.com/share/wptangtoc-ols && bash wptangtoc-ols --auto
 | Hệ điều hành nền | AlmaLinux 9 GenericCloud (`x86_64`), filesystem XFS |
 | Định dạng phân phối | `qcow2.gz` (nén gzip/pigz, `cluster_size=65536`) |
 | Dung lượng đĩa ảo | 20 GB (tự động mở rộng phân vùng gốc qua `cloud-utils-growpart` + `cloud-init`) |
-| Nền tảng ảo hóa | Khuyến nghị KVM|
+| Nền tảng ảo hóa | **KVM** (khuyên dùng cho đóng gói OS Template `.qcow2`; bản thân WPTangToc OLS vẫn hỗ trợ cài đặt trực tiếp trên cả ảo hóa toàn phần và ảo hóa một phần) |
 | Tích hợp Cloud | `cloud-init` và `qemu-guest-agent` (đã enable sẵn) |
 | Cấu hình tối thiểu | 1 vCPU, 1 GB RAM (khuyến nghị từ 2 GB RAM), ổ đĩa từ 20 GB |
 | Xác thực đăng nhập | User `root` bằng **mật khẩu do hãng cấp** hoặc **SSH key** |
@@ -161,7 +161,7 @@ Nếu hạ tầng của hãng **chỉ cho phép đăng nhập bằng SSH key** (
 
 ### 3.5. Tự động đồng bộ bản mới bằng Cron (Không cần Docker)
 
-Các script dưới đây chỉ dùng công cụ có sẵn trên node hypervisor (`curl`, `sha256sum`, `gzip`, `flock`, `awk`, `qemu-img`), có khóa chống chạy chồng chéo và chỉ tải lại khi mã SHA-256 trên GitHub thay đổi. Nếu gặp lúc GitHub Actions đang build (tạm trả về `404`), script sẽ thoát an toàn mà không làm hỏng template hiện tại.
+Các script dưới đây chỉ dùng công cụ có sẵn trên node hypervisor (`curl`, `sha256sum`, `gzip`, `awk`, `qemu-img`) và chỉ tải lại khi mã SHA-256 trên GitHub thay đổi. Nếu gặp lúc GitHub Actions đang build (tạm trả về `404`), script sẽ thoát an toàn mà không làm hỏng template hiện tại.
 
 #### 3.5.1. Cron tự động cho Proxmox VE
 
@@ -177,13 +177,9 @@ TEMPLATE_NAME="wptangtoc-ols"
 STORAGE="local-lvm"
 BRIDGE="vmbr0"
 STATE_FILE="/var/lib/wptt-cloud-image.sha256"
-LOCK_FILE="/var/lock/sync-wptt-proxmox.lock"
 
 BASE="https://github.com/wptangtoc/wptangtoc-ols/releases/latest/download"
 FILE="wptangtoc-ols-almalinux9-x86_64.qcow2.gz"
-
-exec 9>"$LOCK_FILE"
-flock -n 9 || exit 0
 
 # Kiểm tra SHA-256 mới nhất (nếu đang build tạm 404 thì thoát êm, lần sau thử lại)
 REMOTE_SHA_LINE="$(curl -fsSL --max-time 30 "${BASE}/${FILE}.sha256")" || exit 0
@@ -234,13 +230,9 @@ TEMPLATE_DIR="/var/virtualizor/kvm"
 TARGET_FORMAT="raw"
 TARGET_FILE="${TEMPLATE_DIR}/wptangtoc-ols.img"
 STATE_FILE="/var/lib/wptt-cloud-image.sha256"
-LOCK_FILE="/var/lock/sync-wptt-virtualizor.lock"
 
 BASE="https://github.com/wptangtoc/wptangtoc-ols/releases/latest/download"
 FILE="wptangtoc-ols-almalinux9-x86_64.qcow2.gz"
-
-exec 9>"$LOCK_FILE"
-flock -n 9 || exit 0
 
 REMOTE_SHA_LINE="$(curl -fsSL --max-time 30 "${BASE}/${FILE}.sha256")" || exit 0
 REMOTE_SHA="$(awk '{print $1}' <<<"$REMOTE_SHA_LINE")"
@@ -276,14 +268,14 @@ printf '%s\n' "$REMOTE_SHA" >"$STATE_FILE"
 
 #### 3.5.3. Lịch chạy Cron khuyến nghị
 
-Chạy kiểm tra mỗi ngày một lần vào khung giờ thấp điểm (ví dụ 03:30 sáng):
+Chạy kiểm tra mỗi tuần một lần vào khung giờ thấp điểm (ví dụ 03:30 sáng Chủ nhật hàng tuần):
 
 ```cron
 # Proxmox VE
-30 3 * * * root /usr/local/sbin/sync-wptt-proxmox.sh >> /var/log/wptt-template-sync.log 2>&1
+30 3 * * 0 root /usr/local/sbin/sync-wptt-proxmox.sh >> /var/log/wptt-template-sync.log 2>&1
 
 # Hoặc Virtualizor KVM
-30 3 * * * root /usr/local/sbin/sync-wptt-virtualizor.sh >> /var/log/wptt-template-sync.log 2>&1
+30 3 * * 0 root /usr/local/sbin/sync-wptt-virtualizor.sh >> /var/log/wptt-template-sync.log 2>&1
 ```
 
 ---
