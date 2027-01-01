@@ -1,3 +1,21 @@
+## 🚀 Phiên bản 8.5.3.1
+
+## WPTangToc OLS 8.5.3.1
+
+### 🚀 Tính năng mới
+- **Mẫu Cloud Image (Beta):** Bổ sung bản thử nghiệm Cloud Image template, giúp quản trị viên triển khai và khởi tạo máy chủ chạy WPTangToc OLS nhanh chóng, thuận tiện hơn.
+
+### 🐛 Sửa lỗi
+- **Kiểm tra hợp lệ cổng (Port):** Ngăn chặn tình trạng giá trị cổng bằng `0` vượt qua bước kiểm tra dữ liệu đầu vào, giúp hạn chế cấu hình mạng sai lệch và tăng tính an toàn cho hệ thống.
+- **Tương thích Hotlinking & Security Lockdown:** Khắc phục xung đột giữa tính năng chống trộm băng thông (Hotlinking) và chế độ khóa bảo mật (Lockdown), đảm bảo các lớp bảo vệ website hoạt động ổn định và đồng bộ cùng nhau.
+
+
+---
+*Bản phát hành bao gồm toàn bộ chữ ký xác thực GPG, SHA256SUMS và Full Source Code.*
+
+
+---
+
 ## 🚀 Phiên bản 8.5.3.0
 
 ## WPTangToc OLS 8.5.3.0
