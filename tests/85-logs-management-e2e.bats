@@ -895,6 +895,74 @@ setup() {
   wptt_assert_no_world_writable "/etc/wptt/vhost"
 }
 
+@test "E2E 5c [Regression: Preserve OLS error.log & Survive Full lswsctrl restart]: Xóa logs & bật/tắt log server KHÔNG xóa /usr/local/lsws/logs/error.log và OLS sống khỏe sau restart thật" {
+  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" && -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  local ols_err_log="/usr/local/lsws/logs/error.log"
+  local ols_user="" ols_grp=""
+  ols_user="$(_ols_worker_user)"
+  ols_grp="$(_ols_group)"
+
+  # Đảm bảo trạng thái đầu vào: /usr/local/lsws/logs/error.log tồn tại thật và có dữ liệu
+  [[ -d "/usr/local/lsws/logs" ]]
+  if [[ ! -f "$ols_err_log" ]]; then
+    : >"$ols_err_log"
+    /bin/chown -h -- "${ols_user}:${ols_grp}" "$ols_err_log"
+  fi
+  printf 'OLS_REGRESSION_ERR_SEED_85\n' >>"$ols_err_log"
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  [[ "$(stat -c '%s' -- "$ols_err_log")" -gt 0 ]]
+  local err_inode_before=""
+  err_inode_before="$(stat -c '%i' -- "$ols_err_log")"
+
+  # 1. Chạy wptt-xoa-logs (cả thủ công lẫn cron) -> phải truncate tại chỗ (giữ nguyên file & inode), TUYỆT ĐỐI không xóa mất error.log
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT"
+  wptt_assert_status 0
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  [[ "$(stat -c '%i' -- "$ols_err_log")" == "$err_inode_before" ]]
+  [[ "$(stat -c '%s' -- "$ols_err_log")" -eq 0 ]]
+  [[ "$(stat -c '%U:%G' -- "$ols_err_log")" == "${ols_user}:${ols_grp}" ]]
+
+  printf 'OLS_REGRESSION_ERR_CRON_85\n' >>"$ols_err_log"
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT" "cron"
+  wptt_assert_status 0
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  [[ "$(stat -c '%i' -- "$ols_err_log")" == "$err_inode_before" ]]
+  [[ "$(stat -c '%s' -- "$ols_err_log")" -eq 0 ]]
+  [[ "$(stat -c '%U:%G' -- "$ols_err_log")" == "${ols_user}:${ols_grp}" ]]
+
+  # 2. Bật -> Tắt Access Log Server (cả chuẩn lẫn fallback minimal-off) & Tắt log domain -> KHÔNG được xóa error.log hay block errorlog
+  local step_i=0
+  for step_i in 1 2; do
+    run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
+    wptt_assert_status 0
+    [[ -d "/usr/local/lsws/logs" ]]
+    [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+    grep -q '^errorlog logs/error.log {' "$OLS_HTTPD_CONF"
+  done
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "all" "off"
+  wptt_assert_status 0
+  [[ -d "/usr/local/lsws/logs" ]]
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  grep -q '^errorlog logs/error.log {' "$OLS_HTTPD_CONF"
+
+  # 3. CHỐT CHẶN HỒI QUY THẬT: Restart hoàn toàn OpenLiteSpeed (lswsctrl restart) -> OLS KHÔNG ĐƯỢC SẬP!
+  _assert_ols_syntax_strict
+  run wptt_run_close_fds /usr/local/lsws/bin/lswsctrl restart
+  wptt_assert_status 0
+
+  _wait_ols_ready
+  systemctl is-active --quiet lsws
+  pgrep -x litespeed >/dev/null 2>&1
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  _assert_ols_syntax_strict
+  _wait_http_200 "$DOM_A" "/"
+  _wait_http_200 "$DOM_B" "/"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+}
+
 @test "E2E 6 [Scheduled Auto-Clean Logs (Daily/Weekly/Monthly) & Real Cron Command]: Thiết lập hẹn giờ, kiểm tra đầu vào sai, thực thi cron thật và gỡ bỏ" {
   /bin/rm -f -- "$AUTOLOG_CRON"
 
