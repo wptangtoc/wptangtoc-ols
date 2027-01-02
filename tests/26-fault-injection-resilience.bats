@@ -10,6 +10,7 @@
 #   5. Rollback file bí mật khi xác thực API Cloudflare thất bại
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 setup() {

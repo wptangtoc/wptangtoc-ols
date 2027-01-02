@@ -5,6 +5,7 @@
 #           (wptt-them-database) và an toàn file tạm .cnf trên User Panel
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 export CI="true"
 
 in_log_neu_loi() {
