@@ -162,9 +162,10 @@ teardown_file() {
   touch /usr/local/lsws/conf/disablewebconsole
   wptt_run_detached /usr/local/lsws/bin/lswsctrl restart || true
 
-  # Mở WebAdmin trên cổng 29182 -> bắt buộc socket :29182 thực sự LISTEN
-  run wptt_run_close_fds bash -c 'printf "1\n29182\n\n" | bash "$1"' _ "$MO_WEBGUI"
+  # Mở WebAdmin trên cổng 29182 -> ép CI=true GITHUB_ACTIONS=true tường minh để nhất quán giữa local LXD và GitHub Actions
+  run wptt_run_close_fds bash -c 'printf "29182\n" | CI=true GITHUB_ACTIONS=true bash "$1"' _ "$MO_WEBGUI"
   wptt_assert_status 0
+  grep -qE 'address[[:space:]]+(\*:|\[ANY\]:)29182([[:space:]]|$)' "$ADMIN_CONF"
 
   local tries=0 listening=0
   while (( tries < 15 )); do
@@ -202,7 +203,7 @@ listener adminListener{
 EOF
   chown lsadm:lsadm -- "$ADMIN_CONF" 2>/dev/null || true
 
-  run wptt_run_close_fds bash -c 'printf "29183\n\n" | bash "$1"' _ "$DOI_PORT_WEBGUI"
+  run wptt_run_close_fds bash -c 'printf "29183\n" | CI=true GITHUB_ACTIONS=true bash "$1"' _ "$DOI_PORT_WEBGUI"
   wptt_assert_status 0
 
   grep -qF "${STATE_DIR}/custom_le.key" "$ADMIN_CONF"
@@ -223,7 +224,7 @@ EOF
   (( listening == 1 ))
 
   # 3. Đóng WebAdmin -> chống Fail-Open trên OLS 1.9.6+: cổng 29183 BẮT BUỘC đóng hẳn trên ss -tln
-  run wptt_run_close_fds bash -c 'printf "1\n\n" | bash "$1"' _ "$DONG_WEBGUI"
+  run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$DONG_WEBGUI" </dev/null
   wptt_assert_status 0
   [[ -f /usr/local/lsws/conf/disablewebconsole ]]
   grep -qiE '^[[:space:]]*disableWebAdmin[[:space:]]+1' "$HTTPD_CONF"
@@ -257,7 +258,7 @@ EOF
   sed -i -E '1,/^[[:space:]]*Match[[:space:]]+/ s/^[[:space:]]*ClientAliveInterval[[:space:]]+[1-9].*/#ClientAliveInterval 0/' "$SSHD_CONF"
 
   # 1. BẬT giữ kết nối 24h -> chèn ở phần Global (trước Match) và pass sshd -t
-  run wptt_run_close_fds bash -c 'printf "1\n" | bash "$1"' _ "$SSH_TIMEOUT_SCRIPT"
+  run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$SSH_TIMEOUT_SCRIPT" </dev/null
   wptt_assert_status 0
   run /usr/sbin/sshd -t -f "$SSHD_CONF"
   wptt_assert_status 0
@@ -265,7 +266,7 @@ EOF
   awk '/^Match User root/{exit} /^[[:space:]]*ClientAliveInterval[[:space:]]+28800/{found=1} END{exit !found}' "$SSHD_CONF"
 
   # 2. TẮT giữ kết nối -> chỉ tắt ở phần Global, BẮT BUỘC giữ nguyên ClientAliveInterval 60 & ClientAliveCountMax 2 trong Match User root
-  run wptt_run_close_fds bash -c 'printf "1\n" | bash "$1"' _ "$SSH_TIMEOUT_SCRIPT"
+  run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$SSH_TIMEOUT_SCRIPT" </dev/null
   wptt_assert_status 0
   run /usr/sbin/sshd -t -f "$SSHD_CONF"
   wptt_assert_status 0
@@ -307,7 +308,7 @@ EOF
   touch /var/swap.1
   printf '/var/swap.1 none swap defaults 0 0\n/dev/sdb1 /mnt/data_swap_1 ext4 defaults,noauto 0 0\n' >>/etc/fstab
 
-  run wptt_run_close_fds bash -c 'printf "1\n" | CI=true bash "$1"' _ "$XOA_SWAP_SCRIPT"
+  run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$XOA_SWAP_SCRIPT" </dev/null
   wptt_assert_status 0
   [[ ! -e /var/swap.1 ]]
   run ! grep -qE '^[[:space:]]*/var/swap\.1([[:space:]]|$)' /etc/fstab
@@ -404,8 +405,8 @@ EOF
   done
   [[ "$body_before" == *"CLASSIC82_RENDER_OK"* ]]
 
-  # Chạy wptt-clean-ma-nguon thật (1=Đồng ý clean, 2=Bỏ qua Yara, Enter=Đưa web hoạt động, Enter=Thoát)
-  run wptt_run_close_fds bash -c 'printf "1\n2\n\n\n" | bash "$1" "$2"' _ "$CLEAN_SCRIPT" "$DOM_CLEAN"
+  # Chạy wptt-clean-ma-nguon thật (ép tắt CI để điều khiển rõ: 1=Đồng ý clean, 2=Bỏ qua Yara, Enter=Đưa web hoạt động, Enter=Thoát)
+  run wptt_run_close_fds bash -c 'printf "1\n2\n\n\n" | CI="" GITHUB_ACTIONS="" bash "$1" "$2"' _ "$CLEAN_SCRIPT" "$DOM_CLEAN"
   wptt_assert_status 0
 
   # Backdoor PHP trong uploads PHẢI bị tiêu diệt, nhưng index.php của standalone theme PHẢI còn nguyên và web render HTTP 200 (không trắng trang 0-byte!)
