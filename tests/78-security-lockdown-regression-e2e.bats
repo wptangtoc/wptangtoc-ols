@@ -246,8 +246,9 @@ EOF
 @test "E2E 5 [Fix BUG-5 — wptt-clean-ma-nguon]: 0 thư mục tạm WP-CLI rò rỉ trong /tmp, /etc/wptt/tmp hoặc vhost sau khi chạy" {
   rm -rf -- /tmp/wp-cli-cache-* /etc/wptt/tmp/wptt_clean_wpcli_* "/usr/local/lsws/${DOM}"/.wptt_clean_wpcli_* 2>/dev/null || true
 
-  run wptt_run_close_fds env CI=true bash /etc/wptt/wptt-clean-ma-nguon "$DOM" <<<$'n\n'
-  # Không quan tâm exit code nếu hủy sớm, điều kiện bắt buộc là 0 thư mục tạm rò rỉ
+  # Tắt CI để điều khiển trực tiếp: 1=Đồng ý clean, 2=Bỏ qua quét YARA (tránh treo 5+ phút), Enter=Đưa web hoạt động & thoát
+  run wptt_run_close_fds bash -c 'printf "1\n2\n\n\n" | CI="" GITHUB_ACTIONS="" timeout 90 bash /etc/wptt/wptt-clean-ma-nguon "$1"' _ "$DOM"
+  # Điều kiện bắt buộc là 0 thư mục tạm WP-CLI rò rỉ
   local leaks=()
   shopt -s nullglob
   leaks=(/tmp/wp-cli-cache-* /etc/wptt/tmp/wptt_clean_wpcli_* "/usr/local/lsws/${DOM}"/.wptt_clean_wpcli_*)
@@ -282,4 +283,110 @@ EOF
   # 2. wptt-webp với domain không tồn tại -> phải trả exit != 0 (không thành công giả)
   run wptt_run_close_fds env CI=true bash /etc/wptt/wptt-webp "khong-ton-tai-webp78.test"
   [[ "$status" -ne 0 ]]
+}
+
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+@test "E2E 7 [Security Regression — Lockdown Preserves Migration SQL 600]: wptt-lock-down on/off giữ giatuan-wptangtoc.sql mode 600:root và chặn HTTP 200" {
+  _CLN_MIG_SQL78="/usr/local/lsws/${DOM}/html/giatuan-wptangtoc.sql"
+
+  _cleanup_mig78() {
+    wptt_run_detached timeout 60 bash /etc/wptt/bao-mat/wptt-lock-down "$DOM" off </dev/null || true
+    /bin/rm -f -- "${_CLN_MIG_SQL78:-}" 2>/dev/null || true
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_mig78"
+
+  printf -- "-- SENSITIVE_MIGRATION_DUMP_78\n" >"$_CLN_MIG_SQL78"
+  chown root:root -- "$_CLN_MIG_SQL78"
+  chmod 600 -- "$_CLN_MIG_SQL78"
+
+  run wptt_run_close_fds timeout 60 bash /etc/wptt/bao-mat/wptt-lock-down "$DOM" on </dev/null
+  wptt_assert_status 0
+  [[ "$(stat -c '%a:%U' "$_CLN_MIG_SQL78")" == "600:root" ]]
+
+  local http_code=""
+  http_code="$(curl -s -o /dev/null -w '%{http_code}' --resolve "${DOM}:80:127.0.0.1" "http://${DOM}/giatuan-wptangtoc.sql")"
+  [[ "$http_code" != "200" ]]
+
+  run wptt_run_close_fds timeout 60 bash /etc/wptt/bao-mat/wptt-lock-down "$DOM" off </dev/null
+  wptt_assert_status 0
+  [[ "$(stat -c '%a:%U' "$_CLN_MIG_SQL78")" == "600:root" ]]
+}
+
+@test "E2E 8 [Regression — Lockdown Leading-Zero Timer '08']: Mở khóa Lockdown kèm hẹn giờ '08' phút không lỗi Octal và kích hoạt đúng tiến trình auto_on" {
+  _cleanup_ldoct78() {
+    local pid=""
+    for pid in $(pgrep -f "wptt-lock-down ${DOM} auto_on" 2>/dev/null || true); do
+      [[ "$pid" != "$$" ]] && kill "$pid" 2>/dev/null || true
+    done
+    wptt_run_detached timeout 60 bash /etc/wptt/bao-mat/wptt-lock-down "$DOM" off </dev/null || true
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_ldoct78"
+
+  run wptt_run_close_fds timeout 60 bash /etc/wptt/bao-mat/wptt-lock-down "$DOM" on </dev/null
+  wptt_assert_status 0
+
+  run wptt_run_close_fds bash -c 'printf "1\n08\n" | timeout 30 bash /etc/wptt/bao-mat/wptt-lock-down "$1"' _ "$DOM"
+  wptt_assert_status 0
+
+  # Kiểm chứng thuần trạng thái: tiến trình hẹn giờ tự khóa nền thực sự đang chạy
+  run pgrep -f "wptt-lock-down ${DOM} auto_on"
+  wptt_assert_status 0
+}
+
+@test "E2E 9 [Regression — mod-ddos-litespeed Brace Integrity]: Bật/Tắt Under Attack không sinh dấu '}' dư khoảng trắng và không xóa block virtualhost kế tiếp" {
+  _CLN_HTTPD_CONF78="/usr/local/lsws/conf/httpd_config.conf"
+  _CLN_HTTPD_BAK78="/etc/wptt/tmp/reg78_ddos_httpd.bak.$$"
+  _CLN_WPTT_BAK78="/etc/wptt/tmp/reg78_ddos_wptt.bak.$$"
+  /bin/cp -fp -- "$_CLN_HTTPD_CONF78" "$_CLN_HTTPD_BAK78"
+  /bin/cp -fp -- /etc/wptt/.wptt.conf "$_CLN_WPTT_BAK78"
+
+  _cleanup_ddos78() {
+    if [[ -f "${_CLN_HTTPD_BAK78:-}" ]]; then
+      /bin/cp -fp -- "$_CLN_HTTPD_BAK78" "$_CLN_HTTPD_CONF78"
+      /bin/rm -f -- "$_CLN_HTTPD_BAK78"
+    fi
+    if [[ -f "${_CLN_WPTT_BAK78:-}" ]]; then
+      /bin/cp -fp -- "$_CLN_WPTT_BAK78" /etc/wptt/.wptt.conf
+      chmod 600 -- /etc/wptt/.wptt.conf
+      /bin/rm -f -- "$_CLN_WPTT_BAK78"
+    fi
+    _sync_reload_ols
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_ddos78"
+
+  run wptt_run_close_fds env CI=true timeout 60 bash /etc/wptt/bao-mat/mod-ddos-litespeed </dev/null
+  wptt_assert_status 0
+
+  local tmp_cfg="/etc/wptt/tmp/reg78_ddos_reordered.$$"
+  awk '
+    /^perClientConnLimit \{/,/^\}$/ { next }
+    /^lsrecaptcha  \{/,/^\}$/ { next }
+    { print }
+  ' "$_CLN_HTTPD_CONF78" >"$tmp_cfg"
+  cat >>"$tmp_cfg" <<EOF
+virtualhost reg78-eaten.test {
+  vhRoot                  /usr/local/lsws/${DOM}/
+  configFile              /usr/local/lsws/conf/vhosts/${DOM}/${DOM}.conf
+  allowSymbolLink         1
+  enableScript            1
+  restrained              1
+}
+EOF
+  /bin/mv -f -- "$tmp_cfg" "$_CLN_HTTPD_CONF78"
+  [[ "$(grep -c '^virtualhost reg78-eaten\.test ' "$_CLN_HTTPD_CONF78")" -eq 1 ]]
+
+  run wptt_run_close_fds env CI=true timeout 60 bash /etc/wptt/bao-mat/mod-ddos-litespeed </dev/null
+  wptt_assert_status 0
+
+  local trailing_braces=""
+  trailing_braces="$(awk '/^tuning /{f=1} f && /^\}[ ]+$/{c++; f=0} END{print c+0}' "$_CLN_HTTPD_CONF78")"
+  [[ "$trailing_braces" -eq 0 ]]
+  [[ "$(grep -c '^virtualhost reg78-eaten\.test ' "$_CLN_HTTPD_CONF78")" -eq 1 ]]
+  /usr/local/lsws/bin/openlitespeed -t
 }

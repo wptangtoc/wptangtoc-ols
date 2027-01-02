@@ -1043,7 +1043,8 @@ EOF_BADSQL
   printf '%s\n%s\n' "$DOM_BAD" "$DOM_KEEP" >"/usr/local/lsws/${DOM_BAD}/html/danh-sach-website-wptangtoc-ols.txt"
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$RSYNC_GET_SCRIPT"
-  wptt_assert_status 0
+  # Fail-safe: có site SQL lỗi phải trả mã thoát khác 0 (không báo thành công giả) nhưng vẫn bảo toàn các site khác
+  [[ "$status" -ne 0 ]]
   # File danh sách đã được tiêu thụ; file SQL lỗi vẫn nằm nguyên vì nhánh bypass bỏ qua bước xóa/kết nối DB
   wptt_assert_file_absent "/usr/local/lsws/${DOM_BAD}/html/danh-sach-website-wptangtoc-ols.txt"
   wptt_assert_file_nonempty "/usr/local/lsws/${DOM_BAD}/html/giatuan-wptangtoc.sql"

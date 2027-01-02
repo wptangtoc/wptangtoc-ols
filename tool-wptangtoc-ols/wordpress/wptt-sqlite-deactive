@@ -67,13 +67,27 @@ USER_VHOST=$(grep 'User_name_vhost' "/etc/wptt/vhost/.$DOMAIN.conf" 2>/dev/null 
 [[ -z "$USER_VHOST" ]] && USER_VHOST="nobody"
 
 # =========================================================
-# HÀM CẤP CỨU ROLLBACK (Khôi phục lại SQLite nếu MariaDB lỗi)
+# HÀM CẤP CỨU ROLLBACK & DỌN FILE TẠM AN TOÀN (CHỐNG RÒ RỈ SQL)
 # =========================================================
+FILE_SQL=""
+BACKUP_FILE=""
+
+_wptt_sqlite_deactive_cleanup() {
+  if [[ -n "${FILE_SQL:-}" && -f "$FILE_SQL" ]]; then
+    /bin/rm -f -- "${FILE_SQL:?}" 2>/dev/null || true
+  fi
+  if [[ -n "${BACKUP_FILE:-}" && -f "$BACKUP_FILE" ]]; then
+    /bin/rm -f -- "${BACKUP_FILE:?}" 2>/dev/null || true
+  fi
+}
+trap '_wptt_sqlite_deactive_cleanup' EXIT INT TERM HUP
+
 function wptt_rollback_to_sqlite() {
   echo -e "\n❌ CÓ LỖI XẢY RA TRONG QUÁ TRÌNH NẠP DATA VÀO MARIADB!"
   echo "Đang tự động khôi phục (Rollback) lại trạng thái SQLite..."
-  mv "$PATH_HTML/wp-content/db.php.bak" "$PATH_HTML/wp-content/db.php"
-  killall -9 lsphp >/dev/null 2>&1
+  [[ -f "$PATH_HTML/wp-content/db.php.bak" ]] && mv -f -- "$PATH_HTML/wp-content/db.php.bak" "$PATH_HTML/wp-content/db.php"
+  _wptt_sqlite_deactive_cleanup
+  pkill -9 -u "$USER_VHOST" >/dev/null 2>&1 || true
   echo "✅ Đã Rollback an toàn! Web vẫn đang chạy bằng SQLite. Hãy kiểm tra lại file sql."
   wptt_quay_ve_menu "$MENU_ROUTE" 1 "enter"
 }
@@ -83,7 +97,7 @@ echo "🔄 KHỞI ĐỘNG CỖ MÁY PHỤC HỒI TỪ SQLITE VỀ MARIADB CHO $D
 echo "==========================================================="
 
 cd "$PATH_HTML" || exit 1
-killall -9 lsphp >/dev/null 2>&1
+pkill -9 -u "$USER_VHOST" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------
 # 1. NẠP GÓI WP-CLI-SQLITE-COMMAND (Bản v1.1.4 Ổn định)
@@ -107,18 +121,25 @@ wp plugin install "$DOWNLOAD_URL" --force --allow-root --skip-packages --path="$
 chown -hR "$USER_VHOST:$USER_VHOST" "$PATH_HTML/wp-content/plugins/sqlite-database-integration" 2>/dev/null
 
 # ---------------------------------------------------------
-# 2. XUẤT DATA TỪ SQLITE VÀ CONVERT SANG MARIA-DB
+# 2. XUẤT DATA TỪ SQLITE VÀ CONVERT SANG MARIA-DB (TRONG /etc/wptt/tmp MODE 600)
 # ---------------------------------------------------------
 echo "[2/6] Đang trích xuất dữ liệu từ SQLite hiện tại và convert chuẩn MariaDB..."
-FILE_SQL="chuyendoi_sqlite_to_mariadb.sql"
+/bin/mkdir -p -m 700 /etc/wptt/tmp 2>/dev/null || true
+FILE_SQL="$(umask 077 && mktemp -p /etc/wptt/tmp "wptt_sqlite_exp_${DOMAIN}_XXXXXX.sql")"
+BACKUP_FILE="$(umask 077 && mktemp -p /etc/wptt/tmp "wptt_sqlite_bak_${DOMAIN}_XXXXXX.sql")"
+chmod 600 -- "$FILE_SQL" "$BACKUP_FILE"
 
 # Lệnh này ĐẶC BIỆT KHÔNG DÙNG --skip-packages vì nó CẦN gói wp-cli vừa cài để chạy
-if ! wp sqlite export "$FILE_SQL" --enable-ast-driver --allow-root --quiet --path="$PATH_HTML"; then
+if ! wp sqlite export "$FILE_SQL" --enable-ast-driver --allow-root --quiet --path="$PATH_HTML" || [[ ! -s "$FILE_SQL" ]]; then
+  _wptt_sqlite_deactive_cleanup
   echo "❌ Lỗi: Không thể export Database từ SQLite. Vui lòng kiểm tra lại."
   exit 1
 fi
-BACKUP_FILE="/root/backup_${DOMAIN}_sqlite_$(date +%s).sql"
-cp "$FILE_SQL" "$BACKUP_FILE"
+(
+  umask 077
+  /bin/cp -f -- "$FILE_SQL" "$BACKUP_FILE"
+  chmod 600 -- "$BACKUP_FILE"
+)
 
 # ---------------------------------------------------------
 # 3. GẠT CẦU DAO: TẮT CHẾ ĐỘ SQLITE
@@ -126,7 +147,7 @@ cp "$FILE_SQL" "$BACKUP_FILE"
 echo "[3/6] Đang ngắt cầu dao SQLite (Vô hiệu hóa db.php)..."
 mv "$PATH_HTML/wp-content/db.php" "$PATH_HTML/wp-content/db.php.bak"
 
-killall -9 lsphp >/dev/null 2>&1
+pkill -9 -u "$USER_VHOST" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------
 # 4. DỌN SẠCH MARIADB CŨ VÀ BƠM DỮ LIỆU TỪ SQLITE VÀO
@@ -147,9 +168,9 @@ if [[ $? -eq 0 ]]; then
   # 6. DỌN DẸP CHIẾN TRƯỜNG & PHỤC HỒI RAM MARIADB
   # ---------------------------------------------------------
   echo "[6/6] Dọn dẹp chiến trường và bung lại sức mạnh MariaDB..."
-  rm -f "${FILE_SQL:?}" "${BACKUP_FILE:?}"
-  rm -f "${PATH_HTML:?}/wp-content/db.php.bak"
-  rm -rf "${PATH_HTML:?}/wp-content/database"
+  _wptt_sqlite_deactive_cleanup
+  rm -f -- "${PATH_HTML:?}/wp-content/db.php.bak"
+  rm -rf -- "${PATH_HTML:?}/wp-content/database"
 
   # Kích hoạt WPTangToc Auto-Tune để lấy lại RAM cho MariaDB
   echo '100' >/etc/wptt/.ram_hien_tai

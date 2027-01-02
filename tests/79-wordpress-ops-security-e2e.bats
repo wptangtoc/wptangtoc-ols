@@ -732,6 +732,19 @@ setup() {
   _wait_http_code "$DOM_A" "/" "200"
 }
 
+@test "E2E 5B [Regression — Admin File Edit Toggle Idempotency]: chinh-sua-truc-tiep-admin-wordpress off chạy 2 lần liên tiếp đều exit 0" {
+  local admin_edit_script="/etc/wptt/wordpress/chinh-sua-truc-tiep-admin-wordpress"
+  run wptt_run_close_fds env CI=true timeout 30 bash "$admin_edit_script" "$DOM_B" on </dev/null
+  wptt_assert_status 0
+
+  run wptt_run_close_fds env CI=true timeout 30 bash "$admin_edit_script" "$DOM_B" off </dev/null
+  wptt_assert_status 0
+
+  run wptt_run_close_fds env CI=true timeout 30 bash "$admin_edit_script" "$DOM_B" off </dev/null
+  wptt_assert_status 0
+  _wait_http_code "$DOM_B" "/" "200"
+}
+
 @test "E2E 6 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót cron/tmp" {
   run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0

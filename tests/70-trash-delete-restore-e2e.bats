@@ -714,6 +714,79 @@ setup() {
 }
 
 # ==============================================================================
+# TEST 5B: REGRESSION — KHÔI PHỤC THÙNG RÁC VỚI .php_version CHƯA CÀI PHẢI FALLBACK AN TOÀN
+# ==============================================================================
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+@test "E2E 5B [Regression — Missing PHP Version Fallback]: wptt-trash-restore tự fallback sang LSPHP khả dụng và giữ openlitespeed -t PASS" {
+  _CLN_DOM_PHP70="tr-phpfb-70.test"
+
+  _cleanup_phpfb70() {
+    local vconf="/usr/local/lsws/conf/vhosts/${_CLN_DOM_PHP70}/${_CLN_DOM_PHP70}.conf"
+    if [[ -f "$vconf" ]]; then
+      local inst_php=""
+      inst_php="$(find /usr/local/lsws -maxdepth 3 -path '/usr/local/lsws/lsphp*/bin/lsphp' -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+      if [[ -n "$inst_php" ]]; then
+        sed -E -i "s|/lsphp[0-9]+/bin/lsphp|${inst_php#/usr/local/lsws}|g" "$vconf" 2>/dev/null || true
+      fi
+    fi
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_PHP70}.conf" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "$_CLN_DOM_PHP70" </dev/null || true
+    fi
+    shopt -s nullglob
+    local td="" tdb=""
+    for td in "${TRASH_DIR_ROOT}/${_CLN_DOM_PHP70}_"*; do
+      [[ -d "$td" ]] || continue
+      if [[ -f "${td}/.trash_db_name" ]]; then
+        tdb="$(tr -d '\r\n' <"${td}/.trash_db_name" 2>/dev/null || true)"
+        [[ -n "$tdb" && "$tdb" =~ ^[a-zA-Z0-9_]+$ ]] && _mariadb_admin_query "DROP DATABASE IF EXISTS \`${tdb}\`;" >/dev/null 2>&1 || true
+      fi
+      /bin/rm -rf -- "${td:?}" 2>/dev/null || true
+    done
+    shopt -u nullglob
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_phpfb70"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash "$THEM_SCRIPT" "$_CLN_DOM_PHP70" </dev/null
+  wptt_assert_status 0
+
+  run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash "$1" "$2"' _ "$XOA_SCRIPT" "$_CLN_DOM_PHP70"
+  wptt_assert_status 0
+
+  local trash_dir=""
+  trash_dir="$(find "$TRASH_DIR_ROOT" -maxdepth 1 -type d -name "${_CLN_DOM_PHP70}_*" | head -n 1)"
+  [[ -d "$trash_dir" ]]
+
+  # Giả lập .php_version trỏ sang PHP 7.4 không tồn tại trên máy chủ
+  printf '7.4\n' >"${trash_dir}/.php_version"
+
+  local trash_idx=""
+  trash_idx="$(bash -c '
+    i=1
+    for d in /usr/local/.wptt_trash/*; do
+      [[ -d "$d" ]] || continue
+      if [[ "$d" == "$1" ]]; then echo "$i"; exit 0; fi
+      ((++i))
+    done
+    exit 1
+  ' _ "$trash_dir")"
+  [[ "$trash_idx" =~ ^[0-9]+$ ]]
+
+  run wptt_run_close_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash "$1"' _ "$TRASH_RESTORE" "$trash_idx"
+  wptt_assert_status 0
+
+  local php_rel=""
+  php_rel="$(grep -o '/lsphp[0-9]*/bin/lsphp' "/usr/local/lsws/conf/vhosts/${_CLN_DOM_PHP70}/${_CLN_DOM_PHP70}.conf" | head -n 1)"
+  [[ -n "$php_rel" && -x "/usr/local/lsws${php_rel}" ]]
+  /usr/local/lsws/bin/openlitespeed -t
+}
+
+# ==============================================================================
 # TEST 6: TẮT THÙNG RÁC (HARD DELETE) -> XÓA VĨNH VIỄN KHÔNG TẠO RÁC, SITEA VẪN 200
 # ==============================================================================
 @test "E2E 6 [Hard Delete when Trash OFF]: Tắt Trash -> xóa siteB xóa vĩnh viễn sạch DB/User/Vhost, không tạo rác, siteA vẫn 200" {

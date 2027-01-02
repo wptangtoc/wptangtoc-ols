@@ -918,6 +918,45 @@ setup() {
   _wait_ols_ready
 }
 
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+@test "E2E 6B [Regression — Subfolder DB Cleanup on Parent Delete]: wptt-xoa-website xóa sạch DB subfolder lưu ở file ẩn .domain__sub.conf" {
+  _CLN_DOM_SUB74="xoa-sub-74.test"
+  local sub_slug="shopsub74"
+  _CLN_SUB_DB74=""
+
+  _cleanup_xoasub74() {
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_SUB74}.conf" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$_CLN_DOM_SUB74" </dev/null || true
+    fi
+    if [[ -n "${_CLN_SUB_DB74:-}" && "$_CLN_SUB_DB74" =~ ^[a-zA-Z0-9_]+$ ]]; then
+      _db_exec_root "DROP DATABASE IF EXISTS \`${_CLN_SUB_DB74}\`;" >/dev/null 2>&1 || true
+    fi
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_xoasub74"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash "$THEM_WEB_SCRIPT" "$_CLN_DOM_SUB74" </dev/null
+  wptt_assert_status 0
+
+  run wptt_run_close_fds env CI=true timeout 45 bash /etc/wptt/domain/wptt-subfolder-website "$_CLN_DOM_SUB74" "$sub_slug" </dev/null
+  wptt_assert_status 0
+
+  _CLN_SUB_DB74="$(awk -F'=' '/^DB_Name_web=/{gsub(/[\x27" ]/, "", $2); print $2; exit}' "/etc/wptt/${_CLN_DOM_SUB74}-wptt/.${_CLN_DOM_SUB74}__${sub_slug}.conf")"
+  [[ -n "$_CLN_SUB_DB74" ]]
+  _assert_db_exists "$_CLN_SUB_DB74"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash "$XOA_WEB_SCRIPT" "$_CLN_DOM_SUB74" </dev/null
+  wptt_assert_status 0
+
+  _assert_db_not_exists "$_CLN_SUB_DB74"
+  _CLN_SUB_DB74=""
+}
+
 @test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t, sshd -t, dịch vụ sống, quyền 600, 0 mount rác & 0 file tạm rò rỉ" {
   run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0

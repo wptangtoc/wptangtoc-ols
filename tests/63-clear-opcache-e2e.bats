@@ -349,6 +349,10 @@ setup() {
 }
 
 teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
   # Đảm bảo DOM_A luôn được mở khóa Lockdown & dọn .htaccess/uploads phụ sau mỗi test (atomic edit giữ mode 600)
   local need_reload=0
   if [[ -d "/usr/local/lsws/${DOM_A}/html" ]]; then
@@ -687,6 +691,33 @@ EOF
     printf '\n[LỖI IDEMPOTENCY] Sau 2 lần clear-opcache không nhận được INDEX_A_OK (body=%s)\n' "$body" >&3
     return 1
   }
+}
+
+# ==============================================================================
+# 9B. SECURITY REGRESSION: SYMLINK ESCAPE IN wp-content/litespeed
+# ==============================================================================
+
+@test "9B. [Security Regression — Symlink Escape] wptt_xoa_opcache không tạo hoặc chown file bên ngoài docroot qua symlink wp-content/litespeed" {
+  _CLN_WEB_ROOT="/usr/local/lsws/${DOM_A}/html"
+  _CLN_OUTSIDE_DIR="/etc/wptt/tmp/opcache_symlink_escape_63_$$"
+
+  _cleanup_opcache_sym63() {
+    chattr -a -- "${_CLN_OUTSIDE_DIR}" 2>/dev/null || true
+    /bin/rm -f -- "${_CLN_WEB_ROOT}/wp-content/litespeed" 2>/dev/null || true
+    /bin/rm -rf -- "${_CLN_OUTSIDE_DIR:?}" 2>/dev/null || true
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_opcache_sym63"
+
+  /bin/rm -rf -- "$_CLN_OUTSIDE_DIR" "${_CLN_WEB_ROOT}/wp-content/litespeed"
+  /bin/mkdir -p -- "$_CLN_OUTSIDE_DIR" "${_CLN_WEB_ROOT}/wp-content"
+  chattr +a -- "$_CLN_OUTSIDE_DIR"
+  ln -s "$_CLN_OUTSIDE_DIR" "${_CLN_WEB_ROOT}/wp-content/litespeed"
+
+  run _run_close_extra_fds timeout 20 bash -c '. /etc/wptt/cache/lib-opcache-clear; wptt_xoa_opcache "$1"' _ "$DOM_A" </dev/null
+
+  local created_count=""
+  created_count="$(find "$_CLN_OUTSIDE_DIR" -mindepth 1 -maxdepth 1 | wc -l)"
+  [[ "$created_count" -eq 0 ]]
 }
 
 # ==============================================================================

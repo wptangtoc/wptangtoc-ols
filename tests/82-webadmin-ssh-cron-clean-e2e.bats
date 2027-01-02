@@ -409,7 +409,7 @@ EOF
   run wptt_run_close_fds bash -c 'printf "1\n2\n\n\n" | CI="" GITHUB_ACTIONS="" bash "$1" "$2"' _ "$CLEAN_SCRIPT" "$DOM_CLEAN"
   wptt_assert_status 0
 
-  # Backdoor PHP trong uploads PHẢI bị tiêu diệt, nhưng index.php của standalone theme PHẢI còn nguyên và web render HTTP 200 (không trắng trang 0-byte!)
+  # Backdoor PHP trong uploads PHẢI bị tiêu diệt, nhưng index.php của standalone theme PHẢI còn nguyên
   [[ ! -e "${root_dir}/wp-content/uploads/rogue82.php" ]]
   [[ -f "${root_dir}/wp-content/themes/classic82/index.php" ]]
 
@@ -429,4 +429,52 @@ EOF
   local clean_leaks=(/etc/wptt/tmp/wptt_clean_wpcli_* "/usr/local/lsws/${DOM_CLEAN}"/.wptt_clean_wpcli_*)
   shopt -u nullglob
   [[ "${#clean_leaks[@]}" -eq 0 ]]
+}
+
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+@test "E2E 5 [Regression — WebAdmin Port Collision Guard]: wptt-doi-port-webadmin từ chối cổng TCP đang bận và giữ nguyên admin_config.conf" {
+  _CLN_ADMIN_CONF82="/usr/local/lsws/admin/conf/admin_config.conf"
+  _CLN_DISABLE_FLAG82="/usr/local/lsws/conf/disablewebconsole"
+  _CLN_BAK_ADMIN82="/etc/wptt/tmp/reg82_admin_conf.bak.$$"
+  _CLN_HAD_DISABLE82=0
+  [[ -f "$_CLN_DISABLE_FLAG82" ]] && _CLN_HAD_DISABLE82=1
+  /bin/cp -fp -- "$_CLN_ADMIN_CONF82" "$_CLN_BAK_ADMIN82"
+  _CLN_ORIG_PORT82="$(awk -F'=' '/^port_webgui_openlitespeed=/{print $2; exit}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+  _CLN_DUMMY_PID82=""
+
+  _cleanup_webadmin82() {
+    [[ -n "${_CLN_DUMMY_PID82:-}" ]] && kill "$_CLN_DUMMY_PID82" 2>/dev/null || true
+    if [[ -f "${_CLN_BAK_ADMIN82:-}" ]]; then
+      /bin/cp -fp -- "$_CLN_BAK_ADMIN82" "$_CLN_ADMIN_CONF82"
+      /bin/rm -f -- "$_CLN_BAK_ADMIN82"
+    fi
+    bash -c '. /etc/wptt/core-functions 2>/dev/null; if [[ -n "$1" ]]; then wptt_atomic_edit_config /etc/wptt/.wptt.conf "port_webgui_openlitespeed=$1"; else wptt_atomic_edit_config /etc/wptt/.wptt.conf "port_webgui_openlitespeed" "delete"; fi' _ "${_CLN_ORIG_PORT82:-}" >/dev/null 2>&1 || true
+    if ((_CLN_HAD_DISABLE82 == 1)); then
+      touch "$_CLN_DISABLE_FLAG82"
+    fi
+    wptt_run_detached /usr/local/lsws/bin/lswsctrl restart || true
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_webadmin82"
+
+  /bin/rm -f -- "$_CLN_DISABLE_FLAG82"
+
+  wptt_run_detached python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",29999)); s.listen(1); time.sleep(45)' </dev/null &
+  _CLN_DUMMY_PID82=$!
+  sleep 1
+
+  local before_addr=""
+  before_addr="$(awk '/address/{print $2; exit}' "$_CLN_ADMIN_CONF82")"
+
+  run wptt_run_close_fds bash -c 'printf "29999\n\n" | timeout 45 bash /etc/wptt/webadmin/wptt-doi-port-webadmin'
+  [[ "$status" -ne 0 ]]
+
+  local after_addr=""
+  after_addr="$(awk '/address/{print $2; exit}' "$_CLN_ADMIN_CONF82")"
+  [[ "$after_addr" == "$before_addr" ]]
 }

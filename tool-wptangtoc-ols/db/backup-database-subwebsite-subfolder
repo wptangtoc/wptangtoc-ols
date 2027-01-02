@@ -1,7 +1,8 @@
 #!/bin/bash
 set -o pipefail
 umask 077
-. /etc/wptt/core-functions 2>/dev/null
+. /etc/wptt/core-functions 2>/dev/null || true
+wptt_load_main_conf 2>/dev/null || true
 
 _parse_wp_config() {
 	local key="$1"
@@ -11,64 +12,155 @@ _parse_wp_config() {
 		| sed -E "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]${key}['\"][[:space:]]*,[[:space:]]*['\"]//;s/['\"][[:space:]]*\)[[:space:]]*;.*//"
 }
 
+_escape_cnf_val() {
+	local v="$1"
+	v="${v//\\/\\\\}"
+	v="${v//\"/\\\"}"
+	printf '%s' "$v"
+}
+
 tmp_cnf=""
+tmp_sql=""
 _wptt_subdb_cleanup() {
 	if [[ -n "${tmp_cnf:-}" && -f "$tmp_cnf" ]]; then
 		case "$tmp_cnf" in
 			/etc/wptt/tmp/wptt_subdb_?*.cnf) /bin/rm -f -- "${tmp_cnf:?}" 2>/dev/null || true ;;
 		esac
 	fi
+	if [[ -n "${tmp_sql:-}" && -f "$tmp_sql" ]]; then
+		case "$tmp_sql" in
+			/etc/wptt/tmp/wptt_subdb_?*.sql) /bin/rm -f -- "${tmp_sql:?}" 2>/dev/null || true ;;
+		esac
+	fi
 }
 trap _wptt_subdb_cleanup EXIT INT TERM HUP
 
-mkdir -p /etc/wptt/tmp
-chmod 700 /etc/wptt/tmp
+/bin/mkdir -p /etc/wptt/tmp
+/bin/chmod 700 /etc/wptt/tmp
 
 while IFS= read -r -d '' entry; do
 	path="${entry%/wp-config.php}"
 
-	# bypass website gốc (chỉ lấy subfolder nằm sâu bên trong /usr/local/lsws/<domain>/html/<subfolder>)
-	thumuc="$(echo "$path" | cut -f7 -d '/')"
-	domain="$(echo "$path" | cut -f5 -d '/')"
-	if [[ -z "$thumuc" || -z "$domain" ]]; then
+	# Chỉ xử lý subfolder nằm trực tiếp bên trong /usr/local/lsws/<domain>/html/<subfolder>
+	domain="$(printf '%s' "$path" | cut -f5 -d '/')"
+	html_seg="$(printf '%s' "$path" | cut -f6 -d '/')"
+	thumuc="$(printf '%s' "$path" | cut -f7 -d '/')"
+	if [[ -z "$domain" || "$html_seg" != "html" || -z "$thumuc" ]]; then
+		continue
+	fi
+	if [[ ! "$domain" =~ ^[a-zA-Z0-9._-]+$ || "$domain" == -* || "$domain" == *..* ]]; then
+		continue
+	fi
+	if [[ ! "$thumuc" =~ ^[a-zA-Z0-9._-]+$ || "$thumuc" == -* || "$thumuc" == *..* ]]; then
 		continue
 	fi
 
-	if [[ -f "$path/wp-config.php" && ! -L "$path/wp-config.php" ]]; then
-		db_user="$(_parse_wp_config "DB_USER" "$path/wp-config.php")"
-		db_pass="$(_parse_wp_config "DB_PASSWORD" "$path/wp-config.php")"
-		db_name="$(_parse_wp_config "DB_NAME" "$path/wp-config.php")"
-		db_host="$(_parse_wp_config "DB_HOST" "$path/wp-config.php")"
-		[[ -z "$db_host" ]] && db_host="localhost"
-		[[ -z "$db_user" || -z "$db_name" ]] && continue
+	# Chống symlink escape ở toàn bộ chuỗi thư mục cha và wp-config.php
+	doc_root="/usr/local/lsws/${domain}/html"
+	if [[ -L "/usr/local/lsws/${domain}" || -L "$doc_root" || -L "$path" || -L "${path}/wp-config.php" ]]; then
+		continue
+	fi
+	[[ -f "${path}/wp-config.php" ]] || continue
 
-		db_pass_esc="${db_pass//\\/\\\\}"
-		db_pass_esc="${db_pass_esc//\"/\\\"}"
+	real_doc_root="$(realpath -e -- "$doc_root" 2>/dev/null || true)"
+	real_path="$(realpath -e -- "$path" 2>/dev/null || true)"
+	if [[ -z "$real_doc_root" || -z "$real_path" || "$real_path" != "${real_doc_root}/"* ]]; then
+		continue
+	fi
 
-		tmp_cnf="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_subdb_XXXXXX.cnf)" || continue
-		chmod 600 -- "$tmp_cnf" 2>/dev/null || true
-		cat >"$tmp_cnf" <<EOF
-[client]
-user="${db_user}"
-password="${db_pass_esc}"
-host="${db_host}"
-EOF
-		/bin/rm -f -- "${path:?}/giatuan-wptangtoc.sql"
-		(umask 077 && mariadb-dump --defaults-extra-file="$tmp_cnf" "$db_name" --single-transaction --quick --lock-tables=false >"$path/giatuan-wptangtoc.sql")
-		/bin/chown root:root -- "$path/giatuan-wptangtoc.sql" 2>/dev/null || true
-		/bin/chmod 600 -- "$path/giatuan-wptangtoc.sql" 2>/dev/null || true
-		/bin/rm -f -- "${tmp_cnf:?}"
+	db_user="$(_parse_wp_config "DB_USER" "$path/wp-config.php")"
+	db_pass="$(_parse_wp_config "DB_PASSWORD" "$path/wp-config.php")"
+	db_name="$(_parse_wp_config "DB_NAME" "$path/wp-config.php")"
+	db_host="$(_parse_wp_config "DB_HOST" "$path/wp-config.php")"
+	[[ -z "$db_host" ]] && db_host="localhost"
+
+	# Whitelist nghiêm ngặt chống option injection vào mariadb-dump & INI injection vào $tmp_cnf
+	if [[ ! "$db_name" =~ ^[a-zA-Z0-9_]+$ ]]; then
+		continue
+	fi
+	if [[ ! "$db_user" =~ ^[a-zA-Z0-9_.-]+$ || "$db_user" == -* ]]; then
+		continue
+	fi
+	# Chặn lợi dụng tài khoản quản trị (unix_socket root / database_admin_username) từ wp-config.php của user
+	if [[ "$db_user" == "root" ]] || [[ -n "${database_admin_username:-}" && "$db_user" == "$database_admin_username" ]]; then
+		continue
+	fi
+
+	# Phân tách an toàn DB_HOST của WordPress: unix socket (:path hoặc host:/path), host:port, hoặc host thuần
+	cnf_conn_lines=""
+	if [[ "$db_host" == *:* ]]; then
+		host_part="${db_host%%:*}"
+		tail_part="${db_host#*:}"
+		if [[ "$tail_part" == /* ]]; then
+			if [[ ! "$tail_part" =~ ^/[a-zA-Z0-9._/-]+$ || "$tail_part" == *..* ]]; then
+				continue
+			fi
+			sock_esc="$(_escape_cnf_val "$tail_part")"
+			cnf_conn_lines="socket=\"${sock_esc}\""$'\n'"protocol=socket"
+		elif [[ "$tail_part" =~ ^[0-9]+$ && "$host_part" =~ ^[a-zA-Z0-9._-]+$ && "$host_part" != -* ]]; then
+			host_esc="$(_escape_cnf_val "$host_part")"
+			cnf_conn_lines="host=\"${host_esc}\""$'\n'"port=${tail_part}"
+		else
+			continue
+		fi
+	else
+		if [[ ! "$db_host" =~ ^[a-zA-Z0-9._-]+$ || "$db_host" == -* ]]; then
+			continue
+		fi
+		host_esc="$(_escape_cnf_val "$db_host")"
+		cnf_conn_lines="host=\"${host_esc}\""
+	fi
+
+	db_user_esc="$(_escape_cnf_val "$db_user")"
+	db_pass_esc="$(_escape_cnf_val "$db_pass")"
+
+	tmp_cnf="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_subdb_XXXXXX.cnf)" || continue
+	/bin/chmod 600 -- "$tmp_cnf" 2>/dev/null || true
+	printf '[client]\nuser="%s"\npassword="%s"\n%s\n' "$db_user_esc" "$db_pass_esc" "$cnf_conn_lines" >"$tmp_cnf"
+
+	tmp_sql="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_subdb_XXXXXX.sql)" || {
+		/bin/rm -f -- "${tmp_cnf:?}" 2>/dev/null || true
 		tmp_cnf=""
+		continue
+	}
+	/bin/chmod 600 -- "$tmp_sql" 2>/dev/null || true
+
+	out_sql="${path}/giatuan-wptangtoc.sql"
+	if [[ -L "$out_sql" ]]; then
+		/bin/rm -f -- "${tmp_cnf:?}" "${tmp_sql:?}" 2>/dev/null || true
+		tmp_cnf=""
+		tmp_sql=""
+		continue
+	fi
+
+	if (umask 077 && mariadb-dump --defaults-extra-file="$tmp_cnf" --single-transaction --quick --lock-tables=false -- "$db_name" >"$tmp_sql") && [[ -s "$tmp_sql" ]]; then
+		/bin/chown root:root -- "$tmp_sql" 2>/dev/null || true
+		/bin/chmod 600 -- "$tmp_sql" 2>/dev/null || true
+		if [[ ! -L "$out_sql" ]]; then
+			/bin/mv -fT -- "$tmp_sql" "$out_sql" 2>/dev/null || {
+				/bin/cp -f -- "$tmp_sql" "$out_sql" 2>/dev/null || true
+				/bin/rm -f -- "${tmp_sql:?}" 2>/dev/null || true
+			}
+			/bin/chown -h root:root -- "$out_sql" 2>/dev/null || true
+			/bin/chmod 600 -- "$out_sql" 2>/dev/null || true
+		fi
+		tmp_sql=""
 
 		sub_list="/usr/local/lsws/${domain}/html/subfolder-wptt.txt"
 		if [[ ! -L "$sub_list" ]]; then
 			touch -- "$sub_list" 2>/dev/null || true
-			/bin/chown root:root -- "$sub_list" 2>/dev/null || true
+			/bin/chown -h root:root -- "$sub_list" 2>/dev/null || true
 			/bin/chmod 600 -- "$sub_list" 2>/dev/null || true
 			if ! grep -qxF -- "$thumuc" "$sub_list" 2>/dev/null; then
 				printf '%s\n' "$thumuc" >>"$sub_list"
 			fi
 		fi
+	else
+		/bin/rm -f -- "${tmp_sql:?}" 2>/dev/null || true
+		tmp_sql=""
 	fi
-done < <(find /usr/local/lsws -type f -name 'wp-config.php' -print0)
+
+	/bin/rm -f -- "${tmp_cnf:?}" 2>/dev/null || true
+	tmp_cnf=""
+done < <(find /usr/local/lsws -mindepth 4 -maxdepth 5 -type f -name 'wp-config.php' -print0)
 

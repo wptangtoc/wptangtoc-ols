@@ -3931,6 +3931,124 @@ wptt_move_database_safe() {
   return 1
 }
 
+# Tráo đổi dữ liệu từ DB tạm (src_db) sang DB đích (dst_db) có bảo vệ & rollback qua trash_db.
+# - Fast-path O(1): RENAME TABLE khi CẢ src_db và dst_db đều không có TRIGGER/VIEW/ROUTINE/EVENT.
+# - Safe-path: dùng wptt_move_database_safe sao lưu dst_db -> trash_db, tái tạo dst_db (giữ nguyên charset/collation & GRANTS),
+#   đổ src_db -> dst_db (bảo toàn TRIGGER/VIEW/ROUTINE/EVENT), lỗi thì rollback từ trash_db -> dst_db.
+# - Tự động dọn sạch src_db và trash_db khi kết thúc (thành công hay thất bại).
+wptt_swap_database_safe() {
+  local cnf_file="${1:-}"
+  local src_db="${2:-}"
+  local dst_db="${3:-}"
+  local trash_db="${4:-}"
+
+  [[ -n "$cnf_file" && -f "$cnf_file" ]] || return 1
+  [[ -n "$src_db" && "$src_db" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+  [[ -n "$dst_db" && "$dst_db" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+  [[ -n "$trash_db" && "$trash_db" =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+  [[ "$src_db" != "$dst_db" && "$src_db" != "$trash_db" && "$dst_db" != "$trash_db" ]] || return 1
+
+  local db_cli=""
+  if command -v mariadb >/dev/null 2>&1; then
+    db_cli="mariadb"
+  elif command -v mysql >/dev/null 2>&1; then
+    db_cli="mysql"
+  else
+    return 1
+  fi
+
+  "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+    -e "DROP DATABASE IF EXISTS \`${trash_db}\`; CREATE DATABASE \`${trash_db}\`;" >/dev/null 2>&1 || return 1
+
+  local complex_count=""
+  complex_count="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -s -e "
+    SELECT
+      (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA IN ('${src_db}','${dst_db}')) +
+      (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA IN ('${src_db}','${dst_db}')) +
+      (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ('${src_db}','${dst_db}')) +
+      (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA IN ('${src_db}','${dst_db}'));
+  " 2>/dev/null || printf '1')"
+  [[ "$complex_count" =~ ^[0-9]+$ ]] || complex_count=1
+
+  if ((complex_count == 0)); then
+    local old_tables="" new_tables="" rename_query="RENAME TABLE " t=""
+    old_tables="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -B -e \
+      "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${dst_db}' AND TABLE_TYPE='BASE TABLE';" 2>/dev/null || true)"
+    new_tables="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -B -e \
+      "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='${src_db}' AND TABLE_TYPE='BASE TABLE';" 2>/dev/null || true)"
+
+    if [[ -n "$old_tables" ]]; then
+      while IFS= read -r t; do
+        [[ -n "$t" ]] && rename_query+="\`${dst_db}\`.\`${t}\` TO \`${trash_db}\`.\`${t}\`, "
+      done <<<"$old_tables"
+    fi
+    if [[ -n "$new_tables" ]]; then
+      while IFS= read -r t; do
+        [[ -n "$t" ]] && rename_query+="\`${src_db}\`.\`${t}\` TO \`${dst_db}\`.\`${t}\`, "
+      done <<<"$new_tables"
+    fi
+
+    if [[ "$rename_query" == "RENAME TABLE " ]]; then
+      "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+        -e "DROP DATABASE IF EXISTS \`${trash_db}\`; DROP DATABASE IF EXISTS \`${src_db}\`;" >/dev/null 2>&1 || true
+      return 0
+    fi
+
+    rename_query="${rename_query%, }"
+    if "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -e "${rename_query};" >/dev/null 2>&1; then
+      "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+        -e "DROP DATABASE IF EXISTS \`${trash_db}\`; DROP DATABASE IF EXISTS \`${src_db}\`;" >/dev/null 2>&1 || true
+      return 0
+    fi
+  fi
+
+  # Safe-path cho DB chứa TRIGGER/VIEW/ROUTINE/EVENT hoặc khi RENAME TABLE thất bại:
+  # 1) Sao lưu toàn bộ dst_db hiện tại vào trash_db trước khi động vào dst_db
+  if ! wptt_move_database_safe "$cnf_file" "$dst_db" "$trash_db"; then
+    "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+      -e "DROP DATABASE IF EXISTS \`${trash_db}\`; DROP DATABASE IF EXISTS \`${src_db}\`;" >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  # 2) Ghi nhớ charset/collation của dst_db để tái tạo sạch (GRANTS trên dst_db.* trong mysql.db vẫn giữ nguyên)
+  local db_charset="" db_collation="" create_sql=""
+  db_charset="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -s -e \
+    "SELECT DEFAULT_CHARACTER_SET_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${dst_db}';" 2>/dev/null || true)"
+  db_collation="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -s -e \
+    "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${dst_db}';" 2>/dev/null || true)"
+  if [[ "$db_charset" =~ ^[a-zA-Z0-9_]+$ && "$db_collation" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    create_sql="CREATE DATABASE \`${dst_db}\` CHARACTER SET ${db_charset} COLLATE ${db_collation};"
+  else
+    create_sql="CREATE DATABASE \`${dst_db}\`;"
+  fi
+
+  if ! "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+    -e "DROP DATABASE IF EXISTS \`${dst_db}\`; ${create_sql}" >/dev/null 2>&1; then
+    "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+      -e "CREATE DATABASE IF NOT EXISTS \`${dst_db}\`;" >/dev/null 2>&1 || true
+    wptt_move_database_safe "$cnf_file" "$trash_db" "$dst_db" >/dev/null 2>&1 || true
+    "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+      -e "DROP DATABASE IF EXISTS \`${trash_db}\`; DROP DATABASE IF EXISTS \`${src_db}\`;" >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  # 3) Nạp toàn bộ bảng + TRIGGER/VIEW/ROUTINE/EVENT từ src_db sang dst_db
+  if wptt_move_database_safe "$cnf_file" "$src_db" "$dst_db"; then
+    "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+      -e "DROP DATABASE IF EXISTS \`${trash_db}\`; DROP DATABASE IF EXISTS \`${src_db}\`;" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  # Rollback: khôi phục lại dữ liệu cũ từ trash_db về dst_db
+  "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+    -e "DROP DATABASE IF EXISTS \`${dst_db}\`; ${create_sql}" >/dev/null 2>&1 || true
+  wptt_move_database_safe "$cnf_file" "$trash_db" "$dst_db" >/dev/null 2>&1 || true
+  "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+    -e "DROP DATABASE IF EXISTS \`${trash_db}\`; DROP DATABASE IF EXISTS \`${src_db}\`;" >/dev/null 2>&1 || true
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "wptt_swap_database_safe thất bại (${src_db} -> ${dst_db}), đã rollback từ ${trash_db}" 2>/dev/null || true
+  return 1
+}
+
 # ==============================================================================
 # CHUẨN HÓA & KIỂM ĐỊNH SỐ TỰ NHIÊN / PORT (CHỐNG BẪY OCTAL 01/08/09 & TRÀN 64-BIT)
 # ==============================================================================

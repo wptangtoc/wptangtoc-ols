@@ -32,7 +32,7 @@ wptt_check_mariadb "${1:-}"
 wptt_check_lsws "${1:-}"
 
 
-domain_them="$(find /usr/local/lsws/*/html -maxdepth 1 -type f -name 'danh-sach-website-wptangtoc-ols.txt' -exec cat -- {} + 2>/dev/null | sed 's/\r$//' | awk 'NF' | sort -u)"
+domain_them="$(find /usr/local/lsws/*/html -maxdepth 1 -type f -user root -group root -name 'danh-sach-website-wptangtoc-ols.txt' -exec cat -- {} + 2>/dev/null | sed 's/\r$//' | awk 'NF' | sort -u)"
 
 if [[ -z "$domain_them" ]]; then
   echo -e "${C_RED}❌ Lỗi: Không tìm thấy danh sách website nào vừa được di cư về!${C_RESET}"
@@ -42,7 +42,7 @@ if [[ -z "$domain_them" ]]; then
 fi
 
 # Dọn dẹp danh sách tạm
-find /usr/local/lsws/*/html/ -maxdepth 1 -type f -name "danh-sach-website-wptangtoc-ols.txt" -delete 2>/dev/null || true
+find /usr/local/lsws/*/html/ -maxdepth 1 -type f -user root -group root -name "danh-sach-website-wptangtoc-ols.txt" -delete 2>/dev/null || true
 
 # # Lấy danh sách domain đã có trên máy chủ
 # domain_da_co=()
@@ -128,6 +128,21 @@ done
 # ==============================================================================
 # BƯỚC 1: KHỞI TẠO VHOST & SUBFOLDER (Dùng O(1) Lookup)
 # ==============================================================================
+# Chụp lại danh sách file migration thật sự do root:root tạo trước khi wptt-themwebsite chạy chown -R
+declare -A sql_trusted_map
+declare -A sub_trusted_map
+for NAME in $domain_them; do
+    if [[ ! "$NAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)$ || "$NAME" == *..* ]]; then
+        continue
+    fi
+    if [[ -f "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" && ! -L "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" && "$(stat -c '%u:%g' -- "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" 2>/dev/null)" == "0:0" ]]; then
+        sql_trusted_map["$NAME"]=1
+    fi
+    if [[ -f "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" && ! -L "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" && "$(stat -c '%u:%g' -- "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" 2>/dev/null)" == "0:0" ]]; then
+        sub_trusted_map["$NAME"]=1
+    fi
+done
+
 for NAME in $domain_them; do
     if [[ ! "$NAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)$ || "$NAME" == *..* ]]; then
         _runloi "Tên miền không hợp lệ ($NAME) - Bỏ qua."
@@ -142,6 +157,16 @@ for NAME in $domain_them; do
         # CHỐNG VĂNG TIẾN TRÌNH: Dùng bash thay vì source (.)
         bash /etc/wptt/domain/wptt-themwebsite "$NAME" >/dev/null 2>&1
         
+        # Khóa lại quyền root:root 600 cho file migration sau khi wptt-themwebsite chạy chown -R
+        if [[ -n "${sql_trusted_map[$NAME]:-}" && -f "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" && ! -L "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" ]]; then
+            /bin/chown root:root -- "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" 2>/dev/null || true
+            /bin/chmod 600 -- "/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql" 2>/dev/null || true
+        fi
+        if [[ -n "${sub_trusted_map[$NAME]:-}" && -f "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" && ! -L "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" ]]; then
+            /bin/chown root:root -- "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" 2>/dev/null || true
+            /bin/chmod 600 -- "/usr/local/lsws/$NAME/html/subfolder-wptt.txt" 2>/dev/null || true
+        fi
+
         # EDGE BUG BYPASS: Kiểm tra xem file cấu hình vhost có thực sự được tạo không
         if [[ ! -f "/etc/wptt/vhost/.$NAME.conf" ]]; then
             _runloi "Khởi tạo website: $NAME"
@@ -163,9 +188,9 @@ for NAME in $domain_them; do
 
         rm -f "/usr/local/lsws/${NAME:?}/html/index.html"
 
-        # Xử lý Subfolder (Nếu có)
+        # Xử lý Subfolder (Nếu có và file danh sách do root tạo)
         sub_file="/usr/local/lsws/$NAME/html/subfolder-wptt.txt"
-        if [[ -f "$sub_file" ]]; then
+        if [[ -n "${sub_trusted_map[$NAME]:-}" && -f "$sub_file" && ! -L "$sub_file" ]]; then
             while IFS= read -r thumuc || [[ -n "$thumuc" ]]; do
                 thumuc="${thumuc%$'\r'}"
                 if [[ ! "$thumuc" =~ ^[a-zA-Z0-9._-]+$ || "$thumuc" == "." || "$thumuc" == ".." || "$thumuc" == *..* ]]; then
@@ -212,6 +237,7 @@ max_allowed_packet=1G
 EOF
 
 unset password_database_root database_admin_password # Giải biến root bảo mật
+wptt_rsync_failed=0
 
 
 for NAME in $domain_them; do
@@ -220,7 +246,7 @@ for NAME in $domain_them; do
   fi
   sql_file="/usr/local/lsws/$NAME/html/giatuan-wptangtoc.sql"
 
-  if [[ -f "$sql_file" ]]; then
+  if [[ -f "$sql_file" && ! -L "$sql_file" && "$(stat -c '%u:%g' -- "$sql_file" 2>/dev/null)" == "0:0" ]]; then
     print_border_top "${C_GREEN}"
     left_text "➜ Get xử lý Website: ${C_BOLD_WHITE}$NAME${C_RESET}"
 
@@ -247,16 +273,20 @@ for NAME in $domain_them; do
       wptt_abort_db_injection "Mật khẩu User Database chứa ký tự cấm!" "" "return" || continue
     fi
 
-    # Khởi tạo Database & User trong 1 luồng Heredoc duy nhất
+    # Đảm bảo DB/User đích sẵn sàng nhưng KHÔNG DROP DB live trước khi import thành công
+    DB_TEMP_RSYNC="${DB_Name_web}_temp"
+    DB_TRASH_RSYNC="${DB_Name_web}_trash"
     if ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false <<EOF_SQL
-DROP DATABASE IF EXISTS \`${DB_Name_web}\`;
 CREATE DATABASE IF NOT EXISTS \`${DB_Name_web}\`;
+DROP DATABASE IF EXISTS \`${DB_TEMP_RSYNC}\`;
+CREATE DATABASE \`${DB_TEMP_RSYNC}\`;
 DROP USER IF EXISTS '${DB_User_web}'@'localhost';
 CREATE USER IF NOT EXISTS '${DB_User_web}'@'localhost' IDENTIFIED BY '${password_database_website_giai_ma}';
 GRANT ALL PRIVILEGES ON \`${DB_Name_web}\`.* TO '${DB_User_web}'@'localhost';
 FLUSH PRIVILEGES;
 EOF_SQL
     then
+      wptt_rsync_failed=1
       _runloi "Lỗi khởi tạo Database/User cho website $NAME! Đã Bypass (Bỏ qua)."
       echo ""
       print_border_bot
@@ -264,7 +294,7 @@ EOF_SQL
       continue
     fi
 
-    # Import SQL siêu tốc với PV Tàng Hình và BẮT LỖI PIPELINE
+    # Import SQL siêu tốc vào DB tạm (Atomic Swap, bảo toàn 100% DB live nếu file SQL hỏng)
     _runing "Import website $NAME"
     import_success=true
 
@@ -274,7 +304,7 @@ EOF_SQL
         echo "$INIT_SQL"
         pv -N "Import Database" -p -t -e -r -b -w 78 "$sql_file"
         echo "$END_SQL"
-      ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false "$DB_Name_web" 2>/dev/null; then
+      ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false "$DB_TEMP_RSYNC" 2>/dev/null; then
         import_success=false
       fi
     else
@@ -282,15 +312,27 @@ EOF_SQL
         echo "$INIT_SQL"
         cat "$sql_file"
         echo "$END_SQL"
-      ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false "$DB_Name_web" 2>/dev/null; then
+      ) | mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false "$DB_TEMP_RSYNC" 2>/dev/null; then
         import_success=false
       fi
     fi
     set +o pipefail
 
+    if [ "$import_success" = true ]; then
+      if declare -F wptt_swap_database_safe >/dev/null 2>&1; then
+        if ! wptt_swap_database_safe "$TEMP_CNF_ROOT" "$DB_TEMP_RSYNC" "$DB_Name_web" "$DB_TRASH_RSYNC"; then
+          import_success=false
+        fi
+      else
+        import_success=false
+      fi
+    fi
+
     if [ "$import_success" = false ]; then
+      mariadb --defaults-extra-file="$TEMP_CNF_ROOT" --ssl-verify-server-cert=false -e "DROP DATABASE IF EXISTS \`${DB_TEMP_RSYNC}\`; DROP DATABASE IF EXISTS \`${DB_TRASH_RSYNC}\`;" 2>/dev/null || true
+      wptt_rsync_failed=1
       _runloi "Import website $NAME"
-      echo -e "${C_RED:-}Lỗi Import SQL cho $NAME (File hỏng/MariaDB sập)! Đã Bypass (Bỏ qua).${C_RESET:-}"
+      echo -e "${C_RED:-}Lỗi Import SQL cho $NAME (File hỏng/MariaDB sập)! DB hiện tại được bảo toàn.${C_RESET:-}"
       echo ""
       print_border_bot
       echo ""
@@ -363,6 +405,9 @@ accesslog $VH_ROOT/logs/access.log {
     tmp_ht_proxy="$(wptt_atomic_begin "/usr/local/lsws/$NAME/html/.htaccess" 2>/dev/null || true)"
     if [[ -n "$tmp_ht_proxy" && -f "$tmp_ht_proxy" ]]; then
       sed -i -e '/^#begin-proxy-wptangtoc/,/^#end-proxy-wptangtoc$/d' "$tmp_ht_proxy"
+      if [[ ! -s "$tmp_ht_proxy" ]]; then
+        printf '# Cleaned proxy rules by WPTangToc OLS\n' >"$tmp_ht_proxy"
+      fi
       wptt_atomic_commit "$tmp_ht_proxy" "/usr/local/lsws/$NAME/html/.htaccess" >/dev/null 2>&1 || /bin/rm -f -- "$tmp_ht_proxy" 2>/dev/null || true
     fi
   fi
@@ -406,4 +451,4 @@ if [[ "$CI" != "true" ]];then
 echo -en "\n${C_GREEN}➜ nhấn [enter] để quay lại menu chuyển website...${C_RESET}"
 read -r _
 fi
-wptt_quay_ve_menu "${1:-}" 0
+wptt_quay_ve_menu "${1:-}" "$wptt_rsync_failed"

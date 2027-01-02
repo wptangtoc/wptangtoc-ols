@@ -737,8 +737,31 @@ _runing "Nhân bản dữ liệu và đồng bộ cấu hình" "từ $NAME sang 
 if [[ -f "/etc/wptt/vhost/.$NAME.conf" ]]; then wptt_load_vhost_conf "$NAME"; fi
 php_ver_chon="${phien_ban_php_domain:-83}"
 php_ver_chon="${php_ver_chon//[-._]/}"
+[[ "$php_ver_chon" =~ ^[0-9]+$ ]] || php_ver_chon="83"
 
-sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/vhosts/$NAME2/$NAME2.conf"
+# Chốt phiên bản LSPHP thực sự đang cài trên máy chủ TRƯỚC khi ghi vhost đích
+# (tránh trỏ sang binary không tồn tại khiến OpenLiteSpeed rơi về static file handler cho .php)
+if [[ ! -x "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" ]]; then
+  fallback_lsphp="$(ls -1 /usr/local/lsws/lsphp*/bin/lsphp 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [[ -n "$fallback_lsphp" && -x "$fallback_lsphp" ]]; then
+    fallback_ver="${fallback_lsphp#/usr/local/lsws/lsphp}"
+    fallback_ver="${fallback_ver%%/bin/lsphp}"
+    if [[ "$fallback_ver" =~ ^[0-9]+$ ]]; then
+      declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Clone ${NAME} -> ${NAME2}: lsphp${php_ver_chon} không tồn tại, tự động fallback sang lsphp${fallback_ver}" 2>/dev/null || true
+      php_ver_chon="$fallback_ver"
+    fi
+  fi
+fi
+
+vhost_dst_conf="/usr/local/lsws/conf/vhosts/$NAME2/$NAME2.conf"
+if [[ -f "$vhost_dst_conf" && -x "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" ]]; then
+  tmp_vhost_dst="$(wptt_atomic_begin "$vhost_dst_conf" 2>/dev/null || true)"
+  if [[ -n "$tmp_vhost_dst" && -f "$tmp_vhost_dst" ]]; then
+    sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "$tmp_vhost_dst"
+    wptt_atomic_commit_with_rollback "$tmp_vhost_dst" "$vhost_dst_conf" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1 \
+      || /bin/rm -f -- "$tmp_vhost_dst" 2>/dev/null || true
+  fi
+fi
 
 PHP_EXEC=("/usr/local/lsws/lsphp${php_ver_chon}/bin/php")
 if [[ ! -x "${PHP_EXEC[0]}" ]]; then

@@ -408,6 +408,10 @@ setup() {
 }
 
 teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
   _cleanup_flock_holder
 }
 
@@ -1113,6 +1117,105 @@ teardown() {
   run _curl_site_http "$DOM_B" "WPTT Backup Beta"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+}
+
+# ==============================================================================
+# TEST 8B: SECURITY REGRESSION — ZIP BACKUP KHÔNG DEREFERENCE SYMLINK LỘ SECRET ROOT
+# ==============================================================================
+@test "E2E 8B [Security Regression — Zip Symlink Leak]: wptt-saoluu định dạng zip giữ nguyên symlink (-y), không đóng gói nội dung /etc/wptt/.wptt.conf" {
+  _CLN_DOM_SYM="bk-zipsym-69.test"
+  _CLN_BK_DIR="${BACKUP_ROOT}/${_CLN_DOM_SYM}"
+  _CLN_ORIG_FMT="$(awk -F'=' '/^dinh_dang_nen_ma_nguon=/{gsub(/[\x27" ]/, "", $2); print $2; exit}' /etc/wptt/.wptt.conf 2>/dev/null || true)"
+
+  _cleanup_zipsym69() {
+    bash -c '. /etc/wptt/core-functions 2>/dev/null; if [[ -n "$1" ]]; then wptt_atomic_edit_config /etc/wptt/.wptt.conf "dinh_dang_nen_ma_nguon=$1"; else wptt_atomic_edit_config /etc/wptt/.wptt.conf "dinh_dang_nen_ma_nguon" "delete"; fi' _ "${_CLN_ORIG_FMT:-}" >/dev/null 2>&1 || true
+    /bin/rm -rf -- "${_CLN_BK_DIR:?}" 2>/dev/null || true
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_SYM}.conf" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$_CLN_DOM_SYM" </dev/null || true
+    fi
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_zipsym69"
+
+  # Chuyển tạm sang định dạng zip mặc định (xóa dinh_dang_nen_ma_nguon)
+  bash -c '. /etc/wptt/core-functions && wptt_atomic_edit_config /etc/wptt/.wptt.conf "dinh_dang_nen_ma_nguon" "delete"'
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_SYM" </dev/null
+  wptt_assert_status 0
+
+  ln -s /etc/wptt/.wptt.conf "/usr/local/lsws/${_CLN_DOM_SYM}/html/leak_wptt_conf.txt"
+
+  run wptt_run_close_fds env CI=true timeout 60 bash "$SAOLUU_SCRIPT" "$_CLN_DOM_SYM" </dev/null
+  wptt_assert_status 0
+
+  local zfile=""
+  zfile="$(_latest_backup_file "$_CLN_DOM_SYM" "*.zip")"
+  [[ -n "$zfile" && -f "$zfile" ]]
+
+  # Symlink tuyệt đối không được dereference thành nội dung bí mật của root
+  run bash -c 'unzip -p "$1" leak_wptt_conf.txt 2>/dev/null | grep -q "database_admin_password"' _ "$zfile"
+  [[ "$status" -ne 0 ]]
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  /usr/local/lsws/bin/openlitespeed -t
+}
+
+# ==============================================================================
+# TEST 8C: SECURITY & DATA REGRESSION — KHÔI PHỤC TRÊN SITE LOCKDOWN GIỮ 600/400 & RECONNECT DB
+# ==============================================================================
+@test "E2E 8C [Regression — Restore Under Lockdown]: wptt-khoiphuc khi lock_down=1 giữ wp-config.php không world-readable (600/400) và cập nhật đúng DB mới" {
+  _CLN_DOM_LK="bk-lockkp-69.test"
+  _CLN_HTML_LK="/usr/local/lsws/${_CLN_DOM_LK}/html"
+  _CLN_BK_LK="${BACKUP_ROOT}/${_CLN_DOM_LK}"
+
+  _cleanup_lockkp69() {
+    if [[ -d "${_CLN_HTML_LK:-}" ]]; then
+      chattr -R -i -- "$_CLN_HTML_LK" 2>/dev/null || true
+      chmod -R u+rwX -- "$_CLN_HTML_LK" 2>/dev/null || true
+    fi
+    /bin/rm -rf -- "${_CLN_BK_LK:?}" 2>/dev/null || true
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_LK}.conf" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$_CLN_DOM_LK" </dev/null || true
+    fi
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_lockkp69"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_LK" </dev/null
+  wptt_assert_status 0
+
+  local real_db=""
+  real_db="$(_read_vhost_field "$_CLN_DOM_LK" "DB_Name_web")"
+  [[ -n "$real_db" ]]
+
+  printf '<?php // mock wp-load\n' >"${_CLN_HTML_LK}/wp-load.php"
+  cat >"${_CLN_HTML_LK}/wp-config.php" <<'PHP'
+<?php
+define( 'DB_NAME', 'stale_backup_db' );
+define( 'DB_USER', 'stale_backup_user' );
+define( 'DB_PASSWORD', 'stale_backup_pass' );
+define( 'DB_HOST', 'localhost' );
+PHP
+
+  /bin/mkdir -p -- "$_CLN_BK_LK"
+  (cd "$_CLN_HTML_LK" && zip -qr "${_CLN_BK_LK}/${_CLN_DOM_LK}12gio_01_01_2026.zip" .)
+  {
+    printf -- "-- MariaDB dump\n"
+    printf 'CREATE TABLE wp_reg_lock69 (id INT PRIMARY KEY, val VARCHAR(100));\n'
+    local i
+    for i in $(seq 1 80); do
+      printf "INSERT INTO wp_reg_lock69 VALUES (%d, 'row_padding_value_1234567890_abcdefghij');\n" "$i"
+    done
+  } >"${_CLN_BK_LK}/${_CLN_DOM_LK}12gio_01_01_2026.sql"
+  chmod 600 -- "${_CLN_BK_LK}/${_CLN_DOM_LK}12gio_01_01_2026.zip" "${_CLN_BK_LK}/${_CLN_DOM_LK}12gio_01_01_2026.sql"
+
+  bash -c '. /etc/wptt/core-functions && wptt_atomic_edit_config "/etc/wptt/vhost/.""$1"".conf" "lock_down=1"' _ "$_CLN_DOM_LK"
+
+  run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true timeout 90 bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$_CLN_DOM_LK"
+  wptt_assert_status 0
+
+  local wp_perm=""
+  wp_perm="$(stat -c '%a' "${_CLN_HTML_LK}/wp-config.php")"
+  [[ "$wp_perm" == "600" || "$wp_perm" == "400" ]]
+  grep -qF "$real_db" "${_CLN_HTML_LK}/wp-config.php"
+  /usr/local/lsws/bin/openlitespeed -t
 }
 
 # ==============================================================================

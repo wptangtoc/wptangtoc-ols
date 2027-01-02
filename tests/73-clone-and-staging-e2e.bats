@@ -454,6 +454,115 @@ setup() {
   [[ "$output" == "200" ]]
 }
 
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+# ==============================================================================
+# TEST 4B: REGRESSION — CLONE FALLBACK KHI PHP NGUỒN KHÔNG CÀI TRÊN MÁY CHỦ
+# ==============================================================================
+@test "E2E 4B [Regression — Clone Missing PHP Fallback]: wptt-sao-chep-website tự fallback sang lsphp khả dụng và giữ openlitespeed -t PASS" {
+  _CLN_DOM_S73="cl-phpsrc-73.test"
+  _CLN_DOM_D73="cl-phpdst-73.test"
+
+  _cleanup_clonephp73() {
+    local d=""
+    for d in "$_CLN_DOM_D73" "$_CLN_DOM_S73"; do
+      local vconf="/usr/local/lsws/conf/vhosts/${d}/${d}.conf"
+      if [[ -f "$vconf" ]]; then
+        local inst_php=""
+        inst_php="$(find /usr/local/lsws -maxdepth 3 -path '/usr/local/lsws/lsphp*/bin/lsphp' -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+        [[ -n "$inst_php" ]] && sed -E -i "s|/lsphp[0-9]+/bin/lsphp|${inst_php#/usr/local/lsws}|g" "$vconf" 2>/dev/null || true
+      fi
+      if [[ -f "/etc/wptt/vhost/.${d}.conf" ]]; then
+        wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
+      fi
+    done
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_clonephp73"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_S73" </dev/null
+  wptt_assert_status 0
+
+  bash -c '. /etc/wptt/core-functions && wptt_atomic_edit_config "/etc/wptt/vhost/.""$1"".conf" "phien_ban_php_domain=7.4"' _ "$_CLN_DOM_S73"
+
+  run wptt_run_close_fds env CI=true timeout 90 bash /etc/wptt/wptt-sao-chep-website "$_CLN_DOM_S73" "$_CLN_DOM_D73" </dev/null
+  wptt_assert_status 0
+
+  local php_rel=""
+  php_rel="$(grep -o '/lsphp[0-9]*/bin/lsphp' "/usr/local/lsws/conf/vhosts/${_CLN_DOM_D73}/${_CLN_DOM_D73}.conf" | head -n 1)"
+  [[ -n "$php_rel" && -x "/usr/local/lsws${php_rel}" ]]
+  /usr/local/lsws/bin/openlitespeed -t
+}
+
+# ==============================================================================
+# TEST 4C: REGRESSION — STAGING PUSH FAIL-SAFE BẢO TOÀN PRODUCTION KHI DUMP STAGING LỖI
+# ==============================================================================
+@test "E2E 4C [Regression — Staging Push Fail-Safe]: Đẩy bản nháp lỗi DB nguồn phải thoát != 0 và bảo toàn 100% DB + mã nguồn production" {
+  _CLN_DOM_PROD73="stg-prod-73.test"
+  _CLN_DOM_STG73="stg-draft-73.test"
+
+  _cleanup_stgpush73() {
+    local d=""
+    for d in "$_CLN_DOM_STG73" "$_CLN_DOM_PROD73"; do
+      if [[ -f "/etc/wptt/vhost/.${d}.conf" ]]; then
+        wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
+      fi
+    done
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_stgpush73"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_PROD73" </dev/null
+  wptt_assert_status 0
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_STG73" </dev/null
+  wptt_assert_status 0
+
+  bash -c '. /etc/wptt/core-functions && wptt_atomic_edit_config "/etc/wptt/vhost/.""$1"".conf" "domain_gia_lap=1"' _ "$_CLN_DOM_STG73"
+
+  local prod_db="" stg_db=""
+  prod_db="$(_read_vhost_field "$_CLN_DOM_PROD73" "DB_Name_web")"
+  stg_db="$(_read_vhost_field "$_CLN_DOM_STG73" "DB_Name_web")"
+  [[ -n "$prod_db" && -n "$stg_db" ]]
+
+  _mariadb_admin_query "USE \`${prod_db}\`; CREATE TABLE wp_orders_73 (id INT PRIMARY KEY, total INT); INSERT INTO wp_orders_73 VALUES (1, 999999);"
+  printf 'LIVE_PRODUCTION_SENTINEL_73\n' >"/usr/local/lsws/${_CLN_DOM_PROD73}/html/live_sentinel_73.txt"
+
+  # Xóa DB bản nháp để mô phỏng nguồn staging bị hỏng
+  _mariadb_admin_query "DROP DATABASE IF EXISTS \`${stg_db}\`;"
+
+  local stg_idx="" prod_idx=""
+  stg_idx="$(
+    for fp in /etc/wptt/vhost/.*.conf; do
+      [[ -f "$fp" && "$fp" != *"/..conf" ]] || continue
+      local d="${fp##*/.}"; d="${d%.conf}"
+      [[ "$d" == ?*.?* ]] || continue
+      if grep -q 'domain_gia_lap=1' "$fp" 2>/dev/null || [[ "$d" == *".wptangtoc-ols.com" ]]; then
+        printf '%s\n' "$d"
+      fi
+    done | grep -nx "$_CLN_DOM_STG73" | cut -d: -f1
+  )"
+  prod_idx="$(
+    for fp in /etc/wptt/vhost/.*.conf; do
+      [[ -f "$fp" && "$fp" != *"/..conf" ]] || continue
+      local d="${fp##*/.}"; d="${d%.conf}"
+      [[ "$d" == ?*.?* && "$d" != *".wptangtoc-ols.com" ]] || continue
+      grep -q 'domain_gia_lap=1' "$fp" && continue
+      printf '%s\n' "$d"
+    done | grep -nx "$_CLN_DOM_PROD73" | cut -d: -f1
+  )"
+  [[ -n "$stg_idx" && -n "$prod_idx" ]]
+
+  run wptt_run_close_fds bash -c 'printf "%s\n%s\n" "$1" "$2" | CI=true timeout 45 bash /etc/wptt/gia-lap-website/gia-lap-website-dua-vao-website-chinh' _ "$stg_idx" "$prod_idx"
+  [[ "$status" -ne 0 ]]
+
+  # Production DB & mã nguồn phải còn nguyên vẹn 100%
+  [[ "$(_mariadb_admin_query "SELECT COUNT(*) FROM \`${prod_db}\`.wp_orders_73;")" == "1" ]]
+  [[ -f "/usr/local/lsws/${_CLN_DOM_PROD73}/html/live_sentinel_73.txt" ]]
+}
+
 # ==============================================================================
 # TEST 5: TOÀN VẸN HỆ THỐNG, OLS EXTUSER CÔ LẬP, QUYỀN 600 & KHÔNG RÒ FILE TẠM
 # ==============================================================================

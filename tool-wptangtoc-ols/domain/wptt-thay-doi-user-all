@@ -71,24 +71,31 @@ for filepath in /etc/wptt/vhost/.*.conf; do
       continue
     fi
 
-    # Tự động sinh User mới an toàn (Lấy tên miền + 4 ký tự random)
+    # Tự động sinh User mới an toàn (bắt đầu bằng chữ cái nếu domain bắt đầu bằng số để luôn hợp lệ trên mọi Linux distro)
     random_suffix=$(openssl rand -base64 32 | tr -dc 'a-z0-9' | head -c 4)
-    USER_CLEAN=${NAME//[-._]/}
-    USER="${USER_CLEAN}${random_suffix}"
-    
-    # Cắt gọn chuẩn 32 ký tự Linux
-    if ((${#USER} > 32)); then USER=$(echo "$USER" | cut -c 1-32); fi
+    USER_CLEAN="${NAME//[-._]/}"
+    USER_CLEAN="${USER_CLEAN,,}"
+    [[ "$USER_CLEAN" =~ ^[a-z] ]] || USER_CLEAN="u${USER_CLEAN}"
+    USER="${USER_CLEAN:0:28}${random_suffix}"
 
     # Nếu trùng User (Hiếm khi xảy ra), sinh lại
     while id "$USER" &>/dev/null; do
       random_suffix=$(openssl rand -base64 32 | tr -dc 'a-z0-9' | head -c 4)
-      USER="${USER_CLEAN}${random_suffix}"
-      if ((${#USER} > 32)); then USER=$(echo "$USER" | cut -c 1-32); fi
+      USER="${USER_CLEAN:0:28}${random_suffix}"
     done
 
     echo -e "   ${C_GREEN}➜ Đổi từ: $User_name_vhost -> $USER${C_RESET}"
 
-    # 1. Tháo Jail và Namespace OLS
+    # 1. Tạo User mới TRƯỚC khi xóa User cũ (Fail-safe: nếu useradd thất bại, tuyệt đối giữ nguyên User đang chạy)
+    if ! useradd -M -d "/usr/local/lsws/$NAME" -s /sbin/nologin "$USER" >/dev/null 2>&1 || ! id "$USER" >/dev/null 2>&1; then
+      echo -e "   ${C_RED}➜ Bỏ qua $NAME: Không thể khởi tạo user mới '$USER' (giữ nguyên '$User_name_vhost').${C_RESET}"
+      wptt_logs "ERROR" "wptt-thay-doi-user-all: useradd '$USER' thất bại cho $NAME, giữ nguyên '$User_name_vhost'"
+      ((tien_do++))
+      continue
+    fi
+    usermod -L "$USER" >/dev/null 2>&1 || true
+
+    # 2. Tháo Jail và Namespace OLS
     JAIL_PATH="/usr/local/lsws/$NAME"
     if [[ -d "$JAIL_PATH/etc/wptt" ]]; then
       umount -fl "$JAIL_PATH/etc/wptt" 2>/dev/null || true
@@ -115,7 +122,7 @@ for filepath in /etc/wptt/vhost/.*.conf; do
       rm -f -- "/tmp/lshttpd/${NAMEPHP:?}.sock"* "/usr/local/lsws/extapp-sock/${NAMEPHP:?}.sock"*
     fi
 
-    # 2. Xử tử User cũ
+    # 3. Xử tử User cũ (chỉ sau khi User mới đã được tạo thành công)
     pkill -9 -u "$User_name_vhost" >/dev/null 2>&1
     crontab -r -u "$User_name_vhost" >/dev/null 2>&1
     gpasswd -d "$User_name_vhost" wptangtoc-ols >/dev/null 2>&1 || true
@@ -143,16 +150,40 @@ for filepath in /etc/wptt/vhost/.*.conf; do
       fi
     fi
 
-    # 3. Khởi tạo User mới
-	useradd -m -d "/usr/local/lsws/$NAME" -s /sbin/nologin "$USER" >/dev/null 2>&1
-    cp -rf /etc/skel/. /usr/local/lsws/"$NAME"
+    # 3b. Sao chép /etc/skel và tạo .bashrc an toàn (chống symlink overwrite file root)
+    shopt -s dotglob nullglob
+    for skel_item in /etc/skel/*; do
+      skel_base="$(basename -- "$skel_item")"
+      [[ "$skel_base" == "." || "$skel_base" == ".." ]] && continue
+      skel_dst="/usr/local/lsws/${NAME}/${skel_base}"
+      if [[ -L "$skel_dst" ]]; then
+        /bin/rm -f -- "$skel_dst"
+      fi
+      if [[ ! -e "$skel_dst" ]]; then
+        /bin/cp -a -- "$skel_item" "$skel_dst" 2>/dev/null || true
+      fi
+    done
+    shopt -u dotglob nullglob
 
-    # Cập nhật bashrc
-    sed -i '/wptangtoc/d; /wptt/d; /return/d' /usr/local/lsws/"$NAME"/.bashrc
-    echo '[[ $- != *i* ]] && return' >>/usr/local/lsws/"$NAME"/.bashrc
-    echo "alias 1='exec wptangtoc-user'" >>/usr/local/lsws/"$NAME"/.bashrc
-    echo "alias 11='exec wptangtoc-user'" >>/usr/local/lsws/"$NAME"/.bashrc
-    echo ". /etc/wptt-user/wptt-status" >>/usr/local/lsws/"$NAME"/.bashrc
+    bashrc_path="/usr/local/lsws/${NAME}/.bashrc"
+    if [[ -L "$bashrc_path" ]]; then
+      /bin/rm -f -- "$bashrc_path"
+    fi
+    tmp_bashrc="$(umask 022 && mktemp -p /etc/wptt/tmp wptt_bashrc_XXXXXX)"
+    if [[ -f "$bashrc_path" && ! -L "$bashrc_path" ]]; then
+      sed '/wptangtoc/d; /wptt/d; /return/d' "$bashrc_path" >"$tmp_bashrc" 2>/dev/null || true
+    elif [[ -f /etc/skel/.bashrc && ! -L /etc/skel/.bashrc ]]; then
+      sed '/wptangtoc/d; /wptt/d; /return/d' /etc/skel/.bashrc >"$tmp_bashrc" 2>/dev/null || true
+    fi
+    {
+      printf '%s\n' '[[ $- != *i* ]] && return'
+      printf '%s\n' "alias 1='exec wptangtoc-user'"
+      printf '%s\n' "alias 11='exec wptangtoc-user'"
+      printf '%s\n' ". /etc/wptt-user/wptt-status"
+    } >>"$tmp_bashrc"
+    chown -h -- "$USER:$USER" "$tmp_bashrc" 2>/dev/null || true
+    chmod 644 -- "$tmp_bashrc" 2>/dev/null || true
+    /bin/mv -fT -- "$tmp_bashrc" "$bashrc_path"
 
     chmod 755 /usr/local/lsws/"$NAME"
 

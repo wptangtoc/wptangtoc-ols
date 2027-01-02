@@ -64,6 +64,34 @@ if declare -F wptt_ols_is_at_least >/dev/null 2>&1 && wptt_ols_is_at_least "1.9.
   zstdStaticCompressLevel 6"
 fi
 
+# Xóa an toàn các khối top-level tuning / perClientConnLimit / lsrecaptcha theo chiều sâu ngoặc nhọn
+# (chịu được khoảng trắng thừa cuối dòng '}' và không bao giờ nuốt khối virtualhost kế tiếp)
+_wptt_ddos_strip_blocks() {
+  local src_file="$1"
+  local dst_file="$2"
+  awk '
+    BEGIN { skip = 0; depth = 0 }
+    {
+      if (!skip && $0 ~ /^[[:space:]]*(tuning|perClientConnLimit|lsrecaptcha)[[:space:]]*\{[[:space:]]*$/) {
+        skip = 1
+        depth = 1
+        next
+      }
+      if (skip) {
+        opens = gsub(/\{/, "{")
+        closes = gsub(/\}/, "}")
+        depth += opens - closes
+        if (depth <= 0) {
+          skip = 0
+          depth = 0
+        }
+        next
+      }
+      print
+    }
+  ' "$src_file" >"$dst_file"
+}
+
 # ==============================================================================
 # NHÁNH 1: ĐANG TẮT -> HỎI ĐỂ BẬT LÊN
 # ==============================================================================
@@ -79,9 +107,16 @@ if [[ $is_under_attack -eq 0 ]]; then
     fi
     max_client_max=$((work_cpucore * cpucore * 12))
 
-    # 1. Cấu hình lại khối Tuning (Giảm Timeout chống Slowloris)
-    sed -i -e '/^tuning /,/^}$/d' "$config_file"
-    cat <<EOF >>"$config_file"
+    # Cập nhật nguyên tử httpd_config.conf kèm openlitespeed -t & rollback
+    tmp_cfg="$(wptt_atomic_begin "$config_file" 2>/dev/null || true)"
+    if [[ -z "$tmp_cfg" || ! -f "$tmp_cfg" ]]; then
+      _runloi "Cấu hình bóp nghẹt băng thông và bật reCAPTCHA"
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
+    fi
+
+    _wptt_ddos_strip_blocks "$config_file" "$tmp_cfg"
+
+    cat <<EOF >>"$tmp_cfg"
 tuning  {
   maxConnections          $max_client_max
   maxSSLConnections       $max_client_max
@@ -113,15 +148,7 @@ tuning  {
 
   quicEnable              1
   quicShmDir              /dev/shm
-} 
-EOF
-
-    # 2. Xóa cấu hình giới hạn cũ và lsrecaptcha
-    sed -i -e '/^perClientConnLimit /,/^}$/d' "$config_file"
-    sed -i -e '/^lsrecaptcha /,/^}$/d' "$config_file"
-
-    # 3. Tiêm cấu hình Giới hạn siêu ngặt nghèo
-    cat <<EOF >>"$config_file"
+}
 perClientConnLimit {
   staticReqPerSec         40
   dynReqPerSec            3
@@ -141,6 +168,12 @@ lsrecaptcha  {
   }
 }
 EOF
+
+    if ! wptt_atomic_commit_with_rollback "$tmp_cfg" "$config_file" /usr/local/lsws/bin/openlitespeed -t; then
+      _runloi "Cấu hình bóp nghẹt băng thông và bật reCAPTCHA"
+      wptt_logs "ERROR" "mod-ddos-litespeed: Cấu hình OLS không hợp lệ khi bật chống DDoS — đã rollback."
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
+    fi
 
     # Cập nhật biến môi trường
     wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "mod_chong_ddos=1"
@@ -180,9 +213,16 @@ else
       wptt_calc_ols_tuning
     fi
 
-    # 1. Cấu hình lại khối Tuning (Timeout bình thường)
-    sed -i -e '/^tuning /,/^}$/d' "$config_file"
-    cat <<EOF >>"$config_file"
+    # Cập nhật nguyên tử httpd_config.conf kèm openlitespeed -t & rollback
+    tmp_cfg="$(wptt_atomic_begin "$config_file" 2>/dev/null || true)"
+    if [[ -z "$tmp_cfg" || ! -f "$tmp_cfg" ]]; then
+      _runloi "Gỡ bỏ giới hạn và khôi phục hiệu suất tối đa"
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
+    fi
+
+    _wptt_ddos_strip_blocks "$config_file" "$tmp_cfg"
+
+    cat <<EOF >>"$tmp_cfg"
 tuning  {
   maxConnections          ${WPTT_MAX_CONN:-$((work_cpucore * cpucore * 3))}
   maxSSLConnections       ${WPTT_MAX_SSL_CONN:-$((work_cpucore * cpucore * 3))}
@@ -214,20 +254,18 @@ tuning  {
 
   quicEnable              1
   quicShmDir              /dev/shm
-} 
-EOF
-
-    # 2. Xóa cấu hình giới hạn ngặt nghèo và lsrecaptcha
-    sed -i -e '/^perClientConnLimit /,/^}$/d' "$config_file"
-    sed -i -e '/^lsrecaptcha /,/^}$/d' "$config_file"
-
-    # 3. Tiêm lại giới hạn siêu rộng (Gần như không giới hạn)
-    cat <<EOF >>"$config_file"
+}
 perClientConnLimit  {
   softLimit               100000
   hardLimit               150000
 }
 EOF
+
+    if ! wptt_atomic_commit_with_rollback "$tmp_cfg" "$config_file" /usr/local/lsws/bin/openlitespeed -t; then
+      _runloi "Gỡ bỏ giới hạn và khôi phục hiệu suất tối đa"
+      wptt_logs "ERROR" "mod-ddos-litespeed: Cấu hình OLS không hợp lệ khi tắt chống DDoS — đã rollback."
+      wptt_quay_ve_menu "${1:-}" 1 "enter"
+    fi
 
     # Đồng bộ lại toàn bộ OLS & VHosts theo chuẩn 4 chiều
     (/bin/bash /etc/wptt/cau-hinh/wptt-auto-tune --ols-only --no-reload >/dev/null 2>&1) || true

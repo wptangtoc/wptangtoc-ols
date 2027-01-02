@@ -84,12 +84,19 @@ if [[ -z "$USER" ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-if [[ ! "$USER" =~ ^[a-zA-Z0-9]+$ ]]; then
+if [[ ! "$USER" =~ ^[a-zA-Z][a-zA-Z0-9]{0,31}$ ]]; then
   echoDo "Lỗi: Username '$USER' không hợp lệ."
-  echo "Username chỉ được phép chứa các chữ cái (a-z, A-Z) và số (0-9)."
-  echo "Không được chứa khoảng trắng hoặc bất kỳ ký tự đặc biệt nào (như !@#$%^&*()_+-=[]{}|;':\",./<>?)."
+  echo "Username phải bắt đầu bằng chữ cái (a-z, A-Z) và chỉ chứa chữ cái hoặc số (0-9), tối đa 32 ký tự."
+  echo "Không được toàn số, không bắt đầu bằng số và không chứa ký tự đặc biệt."
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
+
+case "${USER,,}" in
+  root | nobody | nogroup | lsadm | lswrkr | mysql | mariadb | www-data | sshd | daemon | bin | sys)
+    echoDo "Lỗi: Username '$USER' là tài khoản hệ thống được bảo vệ, không được phép sử dụng."
+    wptt_quay_ve_menu "${1:-}" 1 "enter"
+    ;;
+esac
 
 if ((${#USER} > 32)); then
   echoDo "Lỗi: Username '$USER' không hợp lệ (tối đa 32 ký tự)."
@@ -106,12 +113,93 @@ if ! wptt_xac_nhan "Xác nhận bạn muốn Thay đổi username cho website ${
   wptt_quay_ve_menu "${1:-}" 0
 fi
 
-_runing "Xoá user cũ $User_name_vhost của website $NAME"
 if [[ -z "${User_name_vhost:-}" ]]; then
-  _runloi "Xoá user cũ $User_name_vhost của website $NAME"
+  _runloi "Kiểm tra user cũ của website $NAME"
   echoDo "Không xác định được username cũ của website $NAME."
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
+
+# =================================================================
+# [GIAO DỊCH AN TOÀN] Tạo user mới TRƯỚC khi chạm/xóa user cũ đang chạy
+# =================================================================
+_runing "Thêm user mới $USER cho website $NAME"
+if ! useradd -M -d "/usr/local/lsws/$NAME" -s /sbin/nologin "$USER" >/dev/null 2>&1 || ! id "$USER" &>/dev/null; then
+  _runloi "Thêm user mới $USER cho website $NAME"
+  echoDo "Lỗi: Hệ điều hành từ chối tạo user '$USER'. Đã giữ nguyên user cũ '$User_name_vhost' để bảo vệ website."
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+usermod -L "$USER" >/dev/null 2>&1 || true
+
+# Chép /etc/skel an toàn (chống ghi đè xuyên symlink dotfile tại vhRoot)
+if [[ -d /etc/skel ]]; then
+  shopt -s dotglob nullglob
+  for skel_f in /etc/skel/*; do
+    [[ -f "$skel_f" && ! -L "$skel_f" ]] || continue
+    skel_dest="/usr/local/lsws/$NAME/${skel_f##*/}"
+    [[ -L "$skel_dest" ]] && continue
+    /bin/cp -f -- "$skel_f" "$skel_dest" 2>/dev/null || true
+  done
+  shopt -u dotglob nullglob
+fi
+
+# Chỉ chown file thật (bỏ qua symlink và dùng -h để chống leo thang đặc quyền sang /etc/wptt/.wptt.conf)
+find "/usr/local/lsws/$NAME" -maxdepth 1 -name ".*" ! -name "." ! -name ".." ! -type l -exec chown -h -- "$USER:$USER" {} +
+
+if [[ -f "/usr/local/lsws/$NAME/.bashrc" && ! -L "/usr/local/lsws/$NAME/.bashrc" ]]; then
+  sed -i '/wptangtoc/d' "/usr/local/lsws/$NAME/.bashrc"
+  sed -i '/wptt/d' "/usr/local/lsws/$NAME/.bashrc"
+  sed -i '/return/d' "/usr/local/lsws/$NAME/.bashrc"
+  echo '[[ $- != *i* ]] && return' >>"/usr/local/lsws/$NAME/.bashrc"
+  echo "alias 1='wptangtoc-user'" >>"/usr/local/lsws/$NAME/.bashrc"
+  echo "alias 11='wptangtoc-user'" >>"/usr/local/lsws/$NAME/.bashrc"
+  echo ". /etc/wptt-user/wptt-status" >>"/usr/local/lsws/$NAME/.bashrc"
+fi
+
+chmod 755 "/usr/local/lsws/$NAME"
+_rundone "Thêm user mới $USER cho website $NAME"
+
+_runing "Cập nhật cấu hình OpenLiteSpeed sang User $USER"
+# Cập nhật vhost.conf & httpd_config.conf TRƯỚC khi userdel user cũ để openlitespeed -t luôn hợp lệ ở mọi bước trung gian
+vhost_conf_file="/usr/local/lsws/conf/vhosts/$NAME/$NAME.conf"
+if [[ -f "$vhost_conf_file" ]]; then
+  tmp_vhost_conf="$(wptt_atomic_begin "$vhost_conf_file" 2>/dev/null || true)"
+  if [[ -n "$tmp_vhost_conf" && -f "$tmp_vhost_conf" ]]; then
+    sed -i '/extUser/d' "$tmp_vhost_conf"
+    sed -i '/extGroup/d' "$tmp_vhost_conf"
+    sed -i "/instances/a extGroup                 $USER" "$tmp_vhost_conf"
+    sed -i "/instances/a extUser                 $USER" "$tmp_vhost_conf"
+    wptt_atomic_commit_with_rollback "$tmp_vhost_conf" "$vhost_conf_file" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1 \
+      || /bin/rm -f -- "$tmp_vhost_conf" 2>/dev/null || true
+  fi
+fi
+
+NAME_ESC="${NAME//./\\.}"
+ols_httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+prev_ka_reqs="$(awk -v d="$NAME" '$1=="virtualhost" && $2==d {f=1;next} f && /^[[:space:]]*\}/ {exit} f && /^[[:space:]]*maxKeepAliveReq[[:space:]]+/ {print $2; exit}' "$ols_httpd_conf" 2>/dev/null || true)"
+[[ "$prev_ka_reqs" =~ ^[0-9]+$ ]] || prev_ka_reqs="1000"
+
+tmp_httpd="$(wptt_atomic_begin "$ols_httpd_conf" 2>/dev/null || true)"
+if [[ -n "$tmp_httpd" && -f "$tmp_httpd" ]]; then
+  sed -i -E "/^[[:space:]]*virtualhost[[:space:]]+${NAME_ESC}[[:space:]]*\{/,/^[[:space:]]*\}[[:space:]]*$/d" "$tmp_httpd"
+  cat <<EOF >>"$tmp_httpd"
+virtualhost $NAME {
+  vhRoot                  /usr/local/lsws/$NAME/
+  configFile              /usr/local/lsws/conf/vhosts/$NAME/$NAME.conf
+  allowSymbolLink         1
+  enableScript            1
+  restrained              1
+  maxKeepAliveReq         $prev_ka_reqs
+  setUIDMode              2
+  user                    $USER
+  group                   $USER
+}
+EOF
+  wptt_atomic_commit_with_rollback "$tmp_httpd" "$ols_httpd_conf" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1 \
+    || /bin/rm -f -- "$tmp_httpd" 2>/dev/null || true
+fi
+_rundone "Cập nhật cấu hình OpenLiteSpeed sang User $USER"
+
+_runing "Xoá user cũ $User_name_vhost của website $NAME"
 
 # =================================================================
 # [VÁ LỖI TỬ HUYỆT JAIL & OLS NAMESPACE] Tháo mọi ống nối trước khi kill user cũ
@@ -191,40 +279,12 @@ fi
 
 _rundone "Xoá user cũ $User_name_vhost của website $NAME"
 
-_runing "Thêm user mới $USER cho website $NAME"
-
-check_ky_tu2=$(echo "$USER" | wc -c)
-if (($check_ky_tu2 > 32)); then
-  USER=$(echo "$USER" | cut -c 1-30)
-fi
-
-useradd -m -d "/usr/local/lsws/$NAME" -s /sbin/nologin "$USER" >/dev/null 2>&1
-usermod -L "$USER" >/dev/null 2>&1
-
-cp -rf /etc/skel/. /usr/local/lsws/"$NAME"
-
-find /usr/local/lsws/"$NAME" -maxdepth 1 -name ".*" ! -name "." ! -name ".." -exec chown "$USER:$USER" {} +
-
-sed -i '/wptangtoc/d' /usr/local/lsws/"$NAME"/.bashrc
-sed -i '/wptt/d' /usr/local/lsws/"$NAME"/.bashrc
-sed -i '/return/d' /usr/local/lsws/"$NAME"/.bashrc
-echo '[[ $- != *i* ]] && return' >>/usr/local/lsws/"$NAME"/.bashrc
-echo "alias 1='wptangtoc-user'" >>/usr/local/lsws/"$NAME"/.bashrc
-echo "alias 11='wptangtoc-user'" >>/usr/local/lsws/"$NAME"/.bashrc
-echo ". /etc/wptt-user/wptt-status" >>/usr/local/lsws/"$NAME"/.bashrc
-
-if ! id "$USER" &>/dev/null; then
-  _runloi "Thêm user mới $USER cho website $NAME"
-  wptt_quay_ve_menu "${1:-}" 1
-fi
-
-chmod 755 /usr/local/lsws/"$NAME"
-
 if [[ "${lock_down:-}" == "1" ]]; then
   /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" off >/dev/null 2>&1 || true
 fi
 
 ionice -c 3 nice -n 19 chown -Rh "$USER":"$USER" /usr/local/lsws/"$NAME"/html
+find "/usr/local/lsws/$NAME/html" -type f \( -name 'giatuan-wptangtoc.sql' -o -name 'danh-sach-website-wptangtoc-ols.txt' -o -name 'subfolder-wptt.txt' \) -exec chown -h root:root -- {} + -exec chmod 600 -- {} + 2>/dev/null || true
 if [[ -d "/usr/local/lsws/$NAME/backup-website" ]]; then
   ionice -c 3 nice -n 19 chown -Rh "$USER":"$USER" /usr/local/lsws/"$NAME"/backup-website
 fi
@@ -239,32 +299,7 @@ if [[ "${lock_down:-}" == "1" ]]; then
   /bin/bash /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on >/dev/null 2>&1 || true
 fi
 
-_rundone "Thêm user mới $USER cho website $NAME"
-
 _runing "Thiết lập chuyển đổi từ User $User_name_vhost thành User $USER của website $NAME"
-NAME_ESC="${NAME//./\\.}"
-sed -i -E "/^[[:space:]]*virtualhost[[:space:]]+${NAME_ESC}[[:space:]]*\{/,/^[[:space:]]*\}[[:space:]]*$/d" /usr/local/lsws/conf/httpd_config.conf
-
-work_cpucore='1024'
-cpucore=$(grep -c ^processor /proc/cpuinfo)
-max_client=$(expr $work_cpucore \* "$cpucore" \* 2)
-
-echo "virtualhost $NAME {
-  vhRoot                  /usr/local/lsws/$NAME/
-  configFile              /usr/local/lsws/conf/vhosts/$NAME/$NAME.conf
-  allowSymbolLink         1
-  enableScript            1
-  restrained              1
-  maxKeepAliveReq         1000
-  setUIDMode              2
-  user                    $USER
-  group                   $USER
-}" >>/usr/local/lsws/conf/httpd_config.conf
-
-sed -i '/extUser/d' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-sed -i '/extGroup/d' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-sed -i "/instances/a extGroup                 $USER" /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-sed -i "/instances/a extUser                 $USER" /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
 
 #usermod -a -G wptangtoc-ols $USER
 

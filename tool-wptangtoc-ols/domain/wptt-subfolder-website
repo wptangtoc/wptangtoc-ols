@@ -84,22 +84,11 @@ fi
 # fi
 
 _runing "Khởi tạo subfolder website $NAME/$ten_subfolder"
-name_db=${NAME//[-._]/}
-ramdom_db=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 6)
-
-database=${name_db}_${ten_subfolder}_${ramdom_db}_dbname
-
-check_ky_tu_database_name=$(echo "$database" | wc -c)
-if (($check_ky_tu_database_name > 60)); then
-  database=$(echo "$database" | cut -c 1-60)
-fi
-
-#fix loi database không support dấu - ngang chuyển - thành _ thấp để tương thích tạo db
-database=$(echo "$database" | sed 's/-/_/g')
-
-if declare -F wptt_apply_db_credentials_naming >/dev/null 2>&1; then
-  wptt_apply_db_credentials_naming "$NAME" "subfolder" database || true
-fi
+name_db="${NAME//[-._]/}"
+ten_subfolder_db="${ten_subfolder//-/_}"
+# Cắt phần prefix tối đa 44 ký tự TRƯỚC khi nối _<6-char-rand>_dbname để tổng <= 58 ký tự và không bao giờ mất hậu tố ngẫu nhiên
+db_prefix="${name_db}_${ten_subfolder_db}"
+db_prefix="${db_prefix:0:44}"
 WPTT_DB_COLLATE="utf8mb4_unicode_ci"
 if declare -F wptt_get_db_collation >/dev/null 2>&1; then
   WPTT_DB_COLLATE="$(wptt_get_db_collation "$NAME" "subfolder")"
@@ -180,10 +169,14 @@ fi
 old_umask=$(umask)
 umask 077
 TEMP_CNF_ROOT=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
+root_user_esc="${database_admin_username//\\/\\\\}"
+root_user_esc="${root_user_esc//\"/\\\"}"
+root_pass_esc="${password_database_root//\\/\\\\}"
+root_pass_esc="${root_pass_esc//\"/\\\"}"
 cat >"$TEMP_CNF_ROOT" <<EOF
 [client]
-user="${database_admin_username}"
-password="${password_database_root}"
+user="${root_user_esc}"
+password="${root_pass_esc}"
 host=localhost
 max_allowed_packet=1G
 default-character-set=utf8mb4
@@ -193,6 +186,7 @@ quick
 quote-names
 max_allowed_packet=1G
 EOF
+unset root_user_esc root_pass_esc
 umask "$old_umask"
 
 if [[ -z "$TEMP_CNF_ROOT" || ! -f "$TEMP_CNF_ROOT" ]]; then
@@ -201,7 +195,38 @@ if [[ -z "$TEMP_CNF_ROOT" || ! -f "$TEMP_CNF_ROOT" ]]; then
   wptt_quay_ve_menu "${1:-}" 1 "enter"
 fi
 
-if ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "DROP DATABASE IF EXISTS \`${database}\`; CREATE DATABASE IF NOT EXISTS \`${database}\` CHARACTER SET utf8mb4 COLLATE ${WPTT_DB_COLLATE}; GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${DB_User_web}'@'localhost'; FLUSH PRIVILEGES;"; then
+# Sinh tên database bảo toàn hậu tố ngẫu nhiên và kiểm tra không trùng lặp trong MariaDB (tuyệt đối không DROP DB đã có)
+database=""
+db_gen_attempt=0
+while ((db_gen_attempt < 10)); do
+  ((db_gen_attempt++))
+  ramdom_db="$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 6)"
+  cand_db="${db_prefix}_${ramdom_db}_dbname"
+  cand_db="${cand_db//-/_}"
+  if declare -F wptt_apply_db_credentials_naming >/dev/null 2>&1; then
+    wptt_apply_db_credentials_naming "$NAME" "subfolder" cand_db || true
+  fi
+  cand_db="${cand_db//-/_}"
+  if [[ -z "$cand_db" || ! "$cand_db" =~ ^[a-zA-Z0-9_]+$ || ${#cand_db} -gt 64 ]]; then
+    continue
+  fi
+  db_exists_check="$(mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -NBe \
+    "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '${cand_db}' LIMIT 1;" 2>/dev/null || printf 'ERR')"
+  if [[ -z "$db_exists_check" ]]; then
+    database="$cand_db"
+    break
+  fi
+done
+
+if [[ -z "$database" ]]; then
+  rm -f "${TEMP_CNF_ROOT:?}"
+  TEMP_CNF_ROOT=""
+  _runloi "Khởi tạo subfolder website $NAME/$ten_subfolder"
+  echoDo "Lỗi: Không thể sinh tên cơ sở dữ liệu duy nhất cho $NAME/$ten_subfolder!"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+
+if ! mariadb --defaults-extra-file="$TEMP_CNF_ROOT" -e "CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE ${WPTT_DB_COLLATE}; GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${DB_User_web}'@'localhost'; FLUSH PRIVILEGES;"; then
   rm -f "${TEMP_CNF_ROOT:?}"
   TEMP_CNF_ROOT=""
   _runloi "Khởi tạo subfolder website $NAME/$ten_subfolder"

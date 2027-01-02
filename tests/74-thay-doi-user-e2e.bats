@@ -368,6 +368,72 @@ setup() {
   wptt_assert_status 0
 }
 
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+@test "E2E 4B [Regression — Invalid Numeric Username Preserves Live User]: Từ chối username thuần số (12345) và tuyệt đối không xóa user Linux đang chạy" {
+  _CLN_DOM_NUM74="cu-num-74.test"
+
+  _cleanup_cunum74() {
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_NUM74}.conf" ]]; then
+      local old_u=""
+      old_u="$(_vhost_conf_val "$_CLN_DOM_NUM74" "User_name_vhost" 2>/dev/null || true)"
+      if [[ -n "$old_u" ]] && ! id "$old_u" >/dev/null 2>&1; then
+        useradd -M -d "/usr/local/lsws/${_CLN_DOM_NUM74}" -s /sbin/nologin "$old_u" >/dev/null 2>&1 || true
+      fi
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$_CLN_DOM_NUM74" </dev/null || true
+    fi
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_cunum74"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_NUM74" </dev/null
+  wptt_assert_status 0
+
+  local old_user=""
+  old_user="$(_vhost_conf_val "$_CLN_DOM_NUM74" "User_name_vhost")"
+  [[ -n "$old_user" ]]
+  id "$old_user" >/dev/null 2>&1
+
+  run wptt_run_close_fds bash -c 'printf "%s\n12345\n1\n" "$2" | timeout 60 bash "$1"' _ "$CHANGE_USER_SCRIPT" "$_CLN_DOM_NUM74"
+  [[ "$status" -ne 0 ]]
+
+  id "$old_user" >/dev/null 2>&1
+  /usr/local/lsws/bin/openlitespeed -t
+}
+
+@test "E2E 4C [Security Regression — Dotfile Symlink Chown Guard]: wptt-thay-doi-user không đi theo symlink dotfile để chown /etc/wptt/.wptt.conf" {
+  _CLN_DOM_SYM74="cu-sym-74.test"
+  _CLN_NEW_U74="cusym74u9"
+
+  _cleanup_cusym74() {
+    chown root:root /etc/wptt/.wptt.conf 2>/dev/null || true
+    chmod 600 /etc/wptt/.wptt.conf 2>/dev/null || true
+    /bin/rm -f -- "/usr/local/lsws/${_CLN_DOM_SYM74}/.evil_dot_74" 2>/dev/null || true
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_SYM74}.conf" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$_CLN_DOM_SYM74" </dev/null || true
+    fi
+    if id "${_CLN_NEW_U74:-}" >/dev/null 2>&1; then
+      userdel -f "$_CLN_NEW_U74" >/dev/null 2>&1 || true
+    fi
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_cusym74"
+
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_SYM74" </dev/null
+  wptt_assert_status 0
+
+  ln -sf /etc/wptt/.wptt.conf "/usr/local/lsws/${_CLN_DOM_SYM74}/.evil_dot_74"
+
+  run wptt_run_close_fds bash -c 'printf "%s\n%s\n1\n" "$2" "$3" | timeout 60 bash "$1"' _ "$CHANGE_USER_SCRIPT" "$_CLN_DOM_SYM74" "$_CLN_NEW_U74"
+  wptt_assert_status 0
+
+  [[ "$(stat -c '%a:%U:%G' /etc/wptt/.wptt.conf)" == "600:root:root" ]]
+  /usr/local/lsws/bin/openlitespeed -t
+}
+
 @test "E2E 5 [System Integrity & Zero Leaks]: OLS -t, sshd -t pass, dịch vụ sống, quyền 600 & 0 file tạm sshd_config rò rỉ" {
   wptt_assert_system_invariants "$DOM_A"
   wptt_assert_system_invariants "$DOM_B"

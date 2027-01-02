@@ -55,13 +55,31 @@ unset port_checkssh
 port_checkssh=$(grep -E '^\s*Port\s+[0-9]+' /etc/ssh/sshd_config | awk '{print $2}' | head -n 1)
 port_checkssh=${port_checkssh:-22} # Trả về 22 nếu kết quả rỗng
 
-port_webgui_openlitespeed=$(cat /usr/local/lsws/admin/conf/admin_config.conf | grep "address" | cut -f2 -d":")
-port_webgui_openlitespeed=${port_webgui_openlitespeed:-19019} # Trả về 0 nếu kết quả rỗng
+port_webgui_openlitespeed="$(awk -F':' '/address/{gsub(/[[:space:]]/, "", $NF); print $NF; exit}' /usr/local/lsws/admin/conf/admin_config.conf 2>/dev/null || true)"
+port_webgui_openlitespeed=${port_webgui_openlitespeed:-19019}
 
 if [[ "$port" = "22" || "$port" = "$port_checkssh" || "$port" = "80" || "$port" = "443" || "$port" = "$port_webgui_openlitespeed" ]]; then
   echo "Ban vui long chon cong port khac cong port nay da duoc su dung"
   sleep 3
 	wptt_quay_ve_menu "${1:-}" 1
+fi
+
+# Preflight: từ chối cổng TCP đang bị dịch vụ khác chiếm dụng trước khi sửa admin_config.conf/firewall
+_wptt_webadmin_port_in_use() {
+  local check_p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -H -tln 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\])${check_p}$"
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -tln 2>/dev/null | awk 'NR>2 {print $4}' | grep -Eq "(:|\\])${check_p}$"
+  else
+    return 1
+  fi
+}
+
+if _wptt_webadmin_port_in_use "$port"; then
+  _runloi "Kiểm tra cổng WebAdmin $port"
+  echo -e "${C_RED:-}Lỗi: Cổng TCP ${port} hiện đang bị một dịch vụ khác chiếm dụng trên máy chủ. Vui lòng chọn cổng khác!${C_RESET:-}"
+  wptt_quay_ve_menu "${1:-}" 1
 fi
 
 _runing "Đổi port webguiadmin thành $port"
@@ -89,6 +107,10 @@ fi
 admin_bind="*"
 [[ -n "$ipv6" ]] && admin_bind="[ANY]"
 
+/bin/mkdir -p -m 700 /etc/wptt/tmp 2>/dev/null || true
+bak_admin_conf="$(umask 077 && mktemp -p /etc/wptt/tmp admin_conf_bak_XXXXXX 2>/dev/null || true)"
+[[ -n "$bak_admin_conf" ]] && /bin/cp -fp -- "$admin_conf" "$bak_admin_conf" 2>/dev/null || true
+
 tmp_admin_conf="$(wptt_atomic_begin "$admin_conf" 2>/dev/null || true)"
 if [[ -n "$tmp_admin_conf" && -f "$tmp_admin_conf" ]]; then
   sed -i -e '/^listener adminListener/,/^}$/d' "$tmp_admin_conf"
@@ -104,11 +126,39 @@ if [[ -n "$tmp_admin_conf" && -f "$tmp_admin_conf" ]]; then
     printf '}\n'
   } >>"$tmp_admin_conf"
   if ! wptt_atomic_commit "$tmp_admin_conf" "$admin_conf" >/dev/null 2>&1; then
-    /bin/rm -f -- "$tmp_admin_conf" 2>/dev/null || true
+    /bin/rm -f -- "$tmp_admin_conf" "${bak_admin_conf:-}" 2>/dev/null || true
     _runloi "Đổi port webguiadmin thành $port"
     wptt_quay_ve_menu "${1:-}" 1 "enter"
   fi
 fi
+
+/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
+
+# Xác nhận thực tế WebAdmin đã bind thành công trên cổng mới; lỗi thì rollback ngay trước khi chạm firewall
+webadmin_bound=0
+for _bind_try in 1 2 3 4 5 6; do
+  if _wptt_webadmin_port_in_use "$port"; then
+    webadmin_bound=1
+    break
+  fi
+  sleep 0.5
+done
+
+if ((webadmin_bound == 0)); then
+  if [[ -n "${bak_admin_conf:-}" && -f "$bak_admin_conf" ]]; then
+    rb_admin_tmp="$(wptt_atomic_begin "$admin_conf" 2>/dev/null || true)"
+    if [[ -n "$rb_admin_tmp" && -f "$rb_admin_tmp" ]]; then
+      /bin/cp -f -- "$bak_admin_conf" "$rb_admin_tmp" 2>/dev/null || true
+      wptt_atomic_commit "$rb_admin_tmp" "$admin_conf" >/dev/null 2>&1 || /bin/rm -f -- "$rb_admin_tmp" 2>/dev/null || true
+    fi
+    /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1 || true
+  fi
+  /bin/rm -f -- "${bak_admin_conf:-}" 2>/dev/null || true
+  _runloi "Đổi port webguiadmin thành $port"
+  echo -e "${C_RED:-}Lỗi: OpenLiteSpeed không thể bind cổng WebAdmin ${port}. Đã tự động rollback về cổng cũ ${port_webgui_openlitespeed}!${C_RESET:-}"
+  wptt_quay_ve_menu "${1:-}" 1 "enter"
+fi
+/bin/rm -f -- "${bak_admin_conf:-}" 2>/dev/null || true
 
 if systemctl is-active --quiet firewalld 2>/dev/null; then
 	firewall-cmd --permanent --zone=public --add-port="$port"/tcp >/dev/null 2>&1
@@ -135,8 +185,6 @@ if [[ -f /etc/csf/csf.conf ]]; then
     csf -e >/dev/null 2>&1
   fi
 fi
-
-/usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
 
 wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "port_webgui_openlitespeed=$port"
 

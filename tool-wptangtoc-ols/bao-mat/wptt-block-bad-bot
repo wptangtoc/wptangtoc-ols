@@ -2,173 +2,1288 @@
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
 # @since: 2026
+#
+# Lưu ý kỹ thuật: Không đặt `set -eu` toàn cục trước khi source thư viện
+# /etc/wptt/core-functions và /etc/wptt/echo-color vì các hàm legacy có thể
+# tham chiếu biến chưa khởi tạo; mọi lệnh hệ thống quan trọng được kiểm tra
+# mã trả về tường minh và dùng `set -Eo pipefail`.
 
+set -Eo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+# ==============================================================================
+# HƯỚNG DẪN TÍNH NĂNG
+# ==============================================================================
 function huong_dan() {
   cat <<'EOF'
-  Tính năng Chống Bad Bots [Công cụ cào dữ liệu và Máy quét mã độc]
+  Tính năng Chống Bad Bots 2 Lớp [WPTangToc OLS] (.htaccess OpenLiteSpeed + Fail2ban):
   🛡️ Mục đích:
-  Các công cụ SEO [Ahrefs, Semrush, MJ12bot...]và các công cụ rà quét của Hacker [sqlmap, Nmap...] liên tục cào dữ liệu website của bạn với tốc độ hàng ngàn truy vấn mỗi phút. Chúng không mang lại khách hàng mà chỉ làm máy chủ cạn kiệt CPU, RAM và Băng thông.
+  Ngăn chặn các bot SEO rác [Ahrefs, Semrush, MJ12bot, Bytespider...] và công cụ
+  rà quét lỗ hổng [sqlmap, Nmap, Nikto, nuclei, wpscan...] bào mòn CPU, RAM, băng thông.
 
-  ⚙️ Cơ chế hoạt động:
-  Thay vì dựa vào file robots.txt [thứ mà các bot xấu luôn phớt lờ], tính năng này sử dụng Fail2ban để đọc trực tiếp trong file log.
-  * Danh sách đen bao gồm: Các bot SEO rác, Bot cào dữ liệu TQ/Nga, Công cụ rà quét lỗ hổng.
-  * Hành động: Bất kỳ IP nào sử dụng User-Agent nằm trong danh sách đen, CHỈ CẦN TRUY CẬP 1 LẦN DUY NHẤT sẽ bị Tường lửa Ipset khóa ngay lập tức.
-  * Thời gian khóa: 24 tiếng [86400 giây].
+  ⚙️ Cơ chế Phòng thủ 2 Lớp [Defense-in-Depth]:
+- Lớp 1 [OpenLiteSpeed .htaccess]: Chặn tức thì bằng mã 403 Forbidden ngay tại
+  tầng Web Server [trước WordPress/PHP/MariaDB]. Hoạt động hiệu quả kể cả sau Cloudflare.
+- Lớp 2 [Fail2ban + Tường lửa]: Đọc access.log riêng từng website, phát hiện
+  User-Agent xấu là khóa cứng IP 24 tiếng [86400s] ngay từ lần truy cập đầu tiên.
+
+  Bạn có thể Bật/Tắt cho từng website, thao tác đồng loạt hoặc chạy qua CLI:
+    wptt-block-bad-bot <domain|all> <on|off> [--dry-run]
 EOF
 }
 
-. /etc/wptt/core-functions 2>/dev/null # Nạp thư viện UX Bo Cong
-wptt_load_main_conf 2>/dev/null
-[[ -z "$ngon_ngu" ]] && ngon_ngu='vi'
-. /etc/wptt/echo-color 2>/dev/null
+# ==============================================================================
+# DỌN DẸP TÀI NGUYÊN TẠM (AN TOÀN TRƯỚC KHI EXIT HOẶC EXEC)
+# ==============================================================================
+tmp_dir=""
+
+cleanup_tmp() {
+  if [[ -n "${tmp_dir:-}" && -d "$tmp_dir" ]]; then
+    case "$tmp_dir" in
+      /etc/wptt/tmp/*) /bin/rm -rf -- "${tmp_dir:?}" ;;
+    esac
+    tmp_dir=""
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  cleanup_tmp
+  exit "$rc"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+init_tmp_dir() {
+  if [[ -z "${tmp_dir:-}" || ! -d "$tmp_dir" ]]; then
+    /bin/mkdir -p -m 700 /etc/wptt/tmp || return 1
+    tmp_dir=$(mktemp -d /etc/wptt/tmp/wptt-badbots.XXXXXX) || return 1
+  fi
+}
+
+# ==============================================================================
+# NẠP THƯ VIỆN WPTANGTOC OLS
+# ==============================================================================
+# shellcheck source=/dev/null
+. /etc/wptt/core-functions 2>/dev/null || true
+if declare -F wptt_load_main_conf >/dev/null 2>&1; then
+  wptt_load_main_conf 2>/dev/null || true
+fi
+[[ -z "${ngon_ngu:-}" ]] && ngon_ngu='vi'
+# shellcheck source=/dev/null
+. /etc/wptt/echo-color 2>/dev/null || true
 
 export box_inner_width=78
 
-clear
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_YELLOW}BẢO MẬT ➜ Chống Cào Dữ Liệu (Bad Bots) & Trình Quét Lỗ Hổng${C_RESET}"
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+# ==============================================================================
+# DANH SÁCH BAD BOTS CHUẨN (NGUỒN DUY NHẤT CHO CẢ .HTACCESS & FAIL2BAN)
+# ==============================================================================
+# Nhóm 1: SEO Scrapers & Backlink Crawlers (tiêu tốn PHP/DB nhiều nhất)
+readonly BADBOTS_SEO='AhrefsBot|SemrushBot|MJ12bot|DotBot|BLEXBot|MegaIndex|Barkrowler|DataForSeoBot|Serpstatbot|SeznamBot|ZoominfoBot|Rogerbot|SiteAuditBot|Screaming\sFrog|Seekport'
+# Nhóm 2: Bot cào dữ liệu hung hãn / AI Scraper không tôn trọng crawl-delay
+readonly BADBOTS_CRAWL='Baiduspider|YandexBot|PetalBot|Bytespider|Sogou|AspiegelBot|CCBot|360Spider|Mail\.RU_Bot|Panscient|netestate'
+# Nhóm 3: Trình rà quét lỗ hổng & công cụ tấn công tự động
+readonly BADBOTS_HACK='sqlmap|Nmap|Nikto|ZmEu|Jorgee|masscan|httpx|nuclei|DirBuster|gobuster|feroxbuster|ffuf|wpscan|Acunetix|Netsparker|Havij|zgrab|Morfeus|HTTrack|Scrapy|libwww-perl'
+
+readonly BADBOTS_ALL="${BADBOTS_SEO}|${BADBOTS_CRAWL}|${BADBOTS_HACK}"
+readonly HTACCESS_BEGIN="# BEGIN WPTangToc BadBots"
+readonly HTACCESS_END="# END WPTangToc BadBots"
+readonly JAIL_LOCAL="/etc/fail2ban/jail.local"
+readonly LEGACY_F2B_FILTER="/etc/fail2ban/filter.d/wptangtoc-badbots.conf"
 
 # ==============================================================================
-# KIỂM TRA TRẠNG THÁI HIỆN TẠI VÀ IN BẢNG THÔNG BÁO
+# PHÂN TÍCH THAM SỐ DÒNG LỆNH (HỖ TRỢ CLI_MODE, MENU ROUTE & --dry-run)
 # ==============================================================================
-check=$(grep '#begin-badbots-wptangtoc' /etc/fail2ban/jail.local 2>/dev/null)
+DRY_RUN=0
+POS_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run|-n) DRY_RUN=1 ;;
+    *) POS_ARGS+=("$arg") ;;
+  esac
+done
 
-echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-if [[ -n "$check" ]]; then
-  left_text "Trạng thái    : ${C_GREEN}ĐÃ KÍCH HOẠT${C_RESET}" 2
-  echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  left_text "Mọi IP sử dụng User-Agent thuộc Danh sách đen (Ahrefs," 2
-  left_text "Semrush, sqlmap, Nmap...) truy cập vào website sẽ bị khóa" 2
-  left_text "chặn đứng ngay từ ${C_YELLOW}lần đầu tiên (Khóa 24 tiếng)${C_RESET}." 2
-else
-  left_text "Trạng thái    : ${C_RED}CHƯA KÍCH HOẠT${C_RESET}" 2
-  echo -e "${C_CYAN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-  left_text "Kích hoạt để chặn đứng các bot SEO rác, công cụ cào dữ liệu," 2
-  left_text "và trình dò tìm lỗ hổng bào mòn tài nguyên máy chủ của bạn." 2
+ARG1="${POS_ARGS[0]:-}"
+ARG2="${POS_ARGS[1]:-}"
+WPTT_MENU_ROUTE="$ARG1"
+
+if [[ $EUID -ne 0 ]]; then
+  printf '%b❌ Lỗi: Script yêu cầu quyền root để cấu hình OpenLiteSpeed và Fail2ban.%b\n' "${C_RED:-}" "${C_RESET:-}" >&2
+  exit 1
 fi
-echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯\n${C_RESET}"
+
+# Nhận diện OS & group tương thích cho OpenLiteSpeed (Ubuntu/Debian vs RHEL)
+OS_FAMILY="rhel"
+LSWS_GROUP="nobody"
+if [[ -r /etc/os-release ]] && grep -qiE '^(ID|ID_LIKE)=.*(ubuntu|debian)' /etc/os-release; then
+  OS_FAMILY="debian"
+  LSWS_GROUP="nogroup"
+fi
 
 # ==============================================================================
-# XỬ LÝ NHÁNH 1: ĐANG BẬT -> YÊU CẦU TẮT
+# CÁC HÀM TIỆN ÍCH AN TOÀN (VALIDATION, ATOMIC WRITE, CHECK TRẠNG THÁI)
 # ==============================================================================
-if [[ -n "$check" ]]; then
-  if ! wptt_xac_nhan "Tính năng Chống Bad Bots đang BẬT. Bạn có muốn TẮT không?" "Các Bot cào dữ liệu sẽ có thể truy cập lại vào Website của bạn." "" "Đồng ý Tắt" "Giữ nguyên (Hủy)"; then
-    echo -e "${C_YELLOW}Đã hủy thao tác.${C_RESET}\n"
-    wptt_quay_ve_menu "${1:-}" 0
+exit_to_menu() {
+  local route="${1:-$WPTT_MENU_ROUTE}"
+  local code="${2:-0}"
+  local wait_mode="${3:-}"
+  cleanup_tmp
+  if [[ "${CLI_MODE:-0}" -eq 1 ]]; then
+    exit "$code"
+  fi
+  if declare -F wptt_quay_ve_menu >/dev/null 2>&1; then
+    if [[ -n "$wait_mode" ]]; then
+      wptt_quay_ve_menu "$route" "$code" "$wait_mode"
+    else
+      wptt_quay_ve_menu "$route" "$code"
+    fi
+  fi
+  exit "$code"
+}
+
+exec_security_menu() {
+  cleanup_tmp
+  if [[ "${CLI_MODE:-0}" -eq 1 ]]; then
+    exit "${1:-0}"
+  fi
+  exec /etc/wptt/wptt-bao-mat-main 1
+}
+
+validate_domain() {
+  local d="${1:-}"
+  [[ -n "$d" && ${#d} -le 253 ]] || return 1
+  [[ "$d" != -* && "$d" != *..* && "$d" != */* ]] || return 1
+  [[ "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]]
+}
+
+get_domain_key() {
+  local domain="$1"
+  printf '%s' "${domain//[^a-zA-Z0-9]/wp}"
+}
+
+# Tên jail tối đa 20 ký tự (an toàn cho giới hạn 31 ký tự của ipset: f2b-<name>-t)
+# Dùng hash 6 ký tự khi quá dài để tránh trùng giữa các domain có chung tiền tố.
+get_jail_name() {
+  local domain="$1"
+  local key
+  key=$(get_domain_key "$domain")
+  local base="badbot-${key}"
+  if (( ${#base} <= 20 )); then
+    printf '%s' "$base"
+  else
+    local hash
+    if command -v sha256sum >/dev/null 2>&1; then
+      hash=$(printf '%s' "$domain" | sha256sum | cut -c 1-6)
+    else
+      hash=$(printf '%s' "$domain" | cksum | awk '{printf "%06x", $1 % 16777216}')
+    fi
+    printf '%s-%s' "${base:0:13}" "$hash"
+  fi
+}
+
+get_filter_path() {
+  local key
+  key=$(get_domain_key "$1")
+  printf '/etc/fail2ban/filter.d/badbots-%s.conf' "$key"
+}
+
+has_htaccess_badbots() {
+  local ht="/usr/local/lsws/${1}/html/.htaccess"
+  [[ -f "$ht" && ! -L "$ht" ]] && grep -qxF -- "$HTACCESS_BEGIN" "$ht" 2>/dev/null
+}
+
+has_fail2ban_badbots() {
+  local fp key
+  fp=$(get_filter_path "$1")
+  key=$(get_domain_key "$1")
+  [[ -f "$fp" ]] && [[ -f "$JAIL_LOCAL" ]] && grep -qxF -- "#begin-badbots-website-${key}" "$JAIL_LOCAL" 2>/dev/null
+}
+
+has_legacy_global_badbots() {
+  ([[ -f "$JAIL_LOCAL" ]] && grep -qxF -- "#begin-badbots-wptangtoc" "$JAIL_LOCAL" 2>/dev/null) || [[ -f "$LEGACY_F2B_FILTER" ]]
+}
+
+# Bảo vệ chống symlink attack trong webroot do user kiểm soát
+is_safe_htaccess_target() {
+  local domain="$1"
+  local webroot="/usr/local/lsws/${domain}/html"
+  local ht="${webroot}/.htaccess"
+
+  [[ -d "$webroot" && ! -L "$webroot" ]] || return 1
+  [[ ! -L "$ht" ]] || return 1
+
+  if command -v realpath >/dev/null 2>&1; then
+    local real_root real_ht
+    real_root=$(realpath -e "$webroot" 2>/dev/null) || return 1
+    real_ht=$(realpath -m "$ht" 2>/dev/null) || return 1
+    [[ "$real_ht" == "${real_root}/.htaccess" ]] || return 1
+  fi
+  return 0
+}
+
+# Ghi thay thế file nguyên tử trên cùng filesystem, giữ nguyên owner/mode/SELinux context
+atomic_replace_file() {
+  local src_file="$1"
+  local dest_file="$2"
+  local fallback_owner="${3:-0:0}"
+  local fallback_mode="${4:-644}"
+
+  local dest_dir="${dest_file%/*}"
+  [[ -d "$dest_dir" ]] || return 1
+
+  local owner_group="$fallback_owner"
+  local file_mode="$fallback_mode"
+  if [[ -f "$dest_file" && ! -L "$dest_file" ]]; then
+    owner_group=$(stat -c '%u:%g' "$dest_file" 2>/dev/null || printf '%s' "$fallback_owner")
+    file_mode=$(stat -c '%a' "$dest_file" 2>/dev/null || printf '%s' "$fallback_mode")
   fi
 
-  echo ""
-  _runing "Vô hiệu hóa Rule chặn Bad Bots trên Fail2Ban"
-  sed -i -e '/^#begin-badbots-wptangtoc/,/^#end-badbots-wptangtoc$/d' /etc/fail2ban/jail.local
-  rm -f /etc/fail2ban/filter.d/wptangtoc-badbots.conf
+  local stage_file
+  stage_file=$(mktemp -p "$dest_dir" ".wptt_atomic.XXXXXX") || return 1
 
-  if command -v fail2ban-client >/dev/null 2>&1; then
-    fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1
+  if ! /bin/cp -- "$src_file" "$stage_file"; then
+    /bin/rm -f -- "$stage_file"
+    return 1
   fi
-	/bin/bash /etc/wptt/fail2ban/remove-fail2ban >/dev/null 2>&1 #nếu không có ruleset nào còn tồn tại thì remove fail2ban cho tiết kiệm tài nguyên
-  _rundone "Vô hiệu hóa Rule chặn Bad Bots trên Fail2Ban"
 
-  sleep 2
-  wptt_quay_ve_menu "${1:-}" 0
-fi
+  /bin/chown -- "$owner_group" "$stage_file" 2>/dev/null || true
+  /bin/chmod -- "$file_mode" "$stage_file" 2>/dev/null || true
+
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon -q "$stage_file" 2>/dev/null || true
+  fi
+
+  if ! /bin/mv -T -- "$stage_file" "$dest_file"; then
+    /bin/rm -f -- "$stage_file"
+    return 1
+  fi
+  return 0
+}
+
+normalize_ols_test_output() {
+  # Bỏ timestamp đầu dòng của OpenLiteSpeed để so sánh chính xác trước/sau khi sửa
+  sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9:.]+[[:space:]]+//'
+}
 
 # ==============================================================================
-# XỬ LÝ NHÁNH 2: ĐANG TẮT -> YÊU CẦU BẬT
+# CÁC HÀM XỬ LÝ LỚP 1 (.HTACCESS + OPENLITESPEED VHOST)
 # ==============================================================================
-if ! wptt_xac_nhan "Bạn có muốn KÍCH HOẠT bảo vệ Chống Bad Bots không?" "Hệ thống sẽ thiết lập Tường lửa chặn 1-hit-ban với các User-Agent xấu." "" "Đồng ý Bật" "Hủy thao tác"; then
-  echo -e "${C_YELLOW}Đã hủy thao tác.${C_RESET}\n"
-  wptt_quay_ve_menu "${1:-}" 0
-fi
+generate_htaccess_block() {
+  cat <<EOF
+${HTACCESS_BEGIN}
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteCond %{HTTP_USER_AGENT} (${BADBOTS_SEO}) [NC,OR]
+RewriteCond %{HTTP_USER_AGENT} (${BADBOTS_CRAWL}) [NC,OR]
+RewriteCond %{HTTP_USER_AGENT} (${BADBOTS_HACK}) [NC]
+RewriteRule ^ - [F,L]
+</IfModule>
+${HTACCESS_END}
+EOF
+}
 
-# ------------------------------------------------------------------------------
-# 1. KIỂM TRA BẢO MẬT: BẬT CLOUDFLARE REAL IP ĐỂ CHỐNG KHÓA NHẦM IP CDN
-# ------------------------------------------------------------------------------
-if ! grep -q '103.21.244.0' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
-  echo -e "\n${C_RED}[CẢNH BÁO QUAN TRỌNG]${C_RESET}"
-  echo -e "Hệ thống phát hiện máy chủ ${C_YELLOW}CHƯA BẬT${C_RESET} Show Real IP cho Cloudflare CDN."
-  echo "Fail2ban chặn theo Log toàn cục, nếu không lấy được Real IP, nó sẽ khóa nhầm IP của Cloudflare!"
-  if wptt_xac_nhan "Bạn có muốn KÍCH HOẠT Cloudflare Real IP ngay bây giờ không?" "Khuyên dùng để lấy IP thực của Client, chống sập web." "" "Đồng ý kích hoạt" "Bỏ qua rủi ro"; then
-    _runing "Cấu hình Cloudflare Show Real IP"
-    #chạy subshell đỡ chèn biến linh tinh
-    (bash /etc/wptt/cloudflare-cdn-ip-show-real >/dev/null 2>&1)
-    _rundone "Cấu hình Cloudflare Show Real IP"
+apply_htaccess_badbots() {
+  local domain="$1"
+  local webroot="/usr/local/lsws/${domain}/html"
+  local ht="${webroot}/.htaccess"
+
+  if ! is_safe_htaccess_target "$domain"; then
+    wptt_logs "ERROR" "Từ chối sửa .htaccess cho ${domain}: đường dẫn không hợp lệ hoặc phát hiện symlink" 2>/dev/null || true
+    return 1
   fi
-fi
 
-echo ""
-_runing "Cài đặt thư viện cần thiết fail2ban (Ipset & Pyinotify)"
-/bin/bash /etc/wptt/fail2ban/install-failban >/dev/null 2>&1
-if grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  dpkg -s python3-pyinotify ipset >/dev/null 2>&1 || {
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update >/dev/null 2>&1
-    apt-get install -y python3-pyinotify ipset >/dev/null 2>&1
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Chèn khối %s lên đầu %s\n' "$HTACCESS_BEGIN" "$ht"
+    return 0
+  fi
+
+  init_tmp_dir || return 1
+  local cleaned_file="${tmp_dir}/ht_clean_${domain}"
+  local new_file="${tmp_dir}/ht_new_${domain}"
+
+  if [[ -f "$ht" ]]; then
+    # Gỡ bản cũ trước để đảm bảo tính lũy đẳng (idempotent)
+    awk -v b="$HTACCESS_BEGIN" -v e="$HTACCESS_END" '
+      $0 == b { skip=1; next }
+      $0 == e { skip=0; next }
+      !skip { print }
+    ' "$ht" > "$cleaned_file" || return 1
+  else
+    : > "$cleaned_file"
+  fi
+
+  # Luôn chèn lên ĐẦU .htaccess (trước # BEGIN WordPress) để chặn trước khi gọi PHP
+  {
+    generate_htaccess_block
+    if [[ -s "$cleaned_file" ]]; then
+      printf '\n'
+      cat "$cleaned_file"
+    fi
+  } > "$new_file" || return 1
+
+  local webroot_owner
+  webroot_owner=$(stat -c '%u:%g' "$webroot" 2>/dev/null || printf 'nobody:%s' "$LSWS_GROUP")
+
+  atomic_replace_file "$new_file" "$ht" "$webroot_owner" "644" || return 1
+  return 0
+}
+
+remove_htaccess_badbots() {
+  local domain="$1"
+  local ht="/usr/local/lsws/${domain}/html/.htaccess"
+
+  [[ -f "$ht" ]] || return 0
+  if ! is_safe_htaccess_target "$domain"; then
+    wptt_logs "ERROR" "Từ chối gỡ .htaccess cho ${domain}: phát hiện symlink bất thường" 2>/dev/null || true
+    return 1
+  fi
+
+  grep -qxF -- "$HTACCESS_BEGIN" "$ht" 2>/dev/null || return 0
+
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Gỡ khối %s khỏi %s\n' "$HTACCESS_BEGIN" "$ht"
+    return 0
+  fi
+
+  init_tmp_dir || return 1
+  local new_file="${tmp_dir}/ht_rm_${domain}"
+
+  awk -v b="$HTACCESS_BEGIN" -v e="$HTACCESS_END" '
+    $0 == b { skip=1; next }
+    $0 == e { skip=0; trim_blank=1; next }
+    trim_blank && /^[[:space:]]*$/ { trim_blank=0; next }
+    { trim_blank=0 }
+    !skip { print }
+  ' "$ht" > "$new_file" || return 1
+
+  local webroot_owner
+  webroot_owner=$(stat -c '%u:%g' "/usr/local/lsws/${domain}/html" 2>/dev/null || printf 'nobody:%s' "$LSWS_GROUP")
+
+  atomic_replace_file "$new_file" "$ht" "$webroot_owner" "644" || return 1
+  return 0
+}
+
+# Đảm bảo vhost OLS đã có thư mục logs, accesslog riêng và autoLoadHtaccess; rollback nếu phát sinh lỗi mới
+ensure_vhost_ready_for_badbots() {
+  local domain="$1"
+  local vhost_conf="/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf"
+  [[ -f "$vhost_conf" ]] || {
+    wptt_logs "ERROR" "Không tìm thấy file vhost: ${vhost_conf}" 2>/dev/null || true
+    return 1
   }
-else
-  rpm -q python3-inotify ipset >/dev/null 2>&1 || {
-    dnf install -y python3-inotify ipset >/dev/null 2>&1
-  }
-fi
-_rundone "Cài đặt thư viện cần thiết fail2ban (Ipset & Pyinotify)"
+
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Tạo /usr/local/lsws/%s/logs và kiểm tra accesslog + autoLoadHtaccess trong %s\n' "$domain" "$vhost_conf"
+    return 0
+  fi
+
+  # 1) Tạo thư mục logs và access.log TRƯỚC khi sửa vhost & kiểm tra openlitespeed -t
+  local log_dir="/usr/local/lsws/${domain}/logs"
+  if [[ -L "$log_dir" ]]; then
+    wptt_logs "ERROR" "Từ chối thao tác: ${log_dir} là symlink bất thường" 2>/dev/null || true
+    return 1
+  fi
+  /bin/mkdir -p -- "$log_dir" || return 1
+  touch "${log_dir}/access.log" || return 1
+  /bin/chown -hR -- "nobody:${LSWS_GROUP}" "$log_dir" || return 1
+  /bin/chmod -- 700 "$log_dir" || return 1
+  /bin/chmod -- 640 "${log_dir}/access.log" || return 1
+
+  init_tmp_dir || return 1
+  local backup_file="${tmp_dir}/vhost_bak_${domain}.conf"
+  local work_file="${tmp_dir}/vhost_new_${domain}.conf"
+  /bin/cp -p -- "$vhost_conf" "$backup_file" || return 1
+  /bin/cp -- "$vhost_conf" "$work_file" || return 1
+
+  # 2) Đo baseline của openlitespeed -t TRƯỚC khi chỉnh sửa để tránh rollback oan do lỗi sẵn ở vhost khác
+  local ols_bin="/usr/local/lsws/bin/openlitespeed"
+  local baseline_ok=1
+  local baseline_norm=""
+  if [[ -x "$ols_bin" ]]; then
+    local baseline_raw=""
+    if ! baseline_raw=$("$ols_bin" -t 2>&1); then
+      baseline_ok=0
+      baseline_norm=$(printf '%s\n' "$baseline_raw" | normalize_ols_test_output)
+    fi
+  fi
+
+  local modified=0
+
+  # 3) Bật accesslog riêng nếu vhost chưa tách log
+  if ! grep -qE '^[[:space:]]*accesslog[[:space:]]' "$work_file"; then
+    awk '
+      /^[[:space:]]*(errorlog|accesslog)[[:space:]]/ {
+        if ($0 ~ /\}[[:space:]]*$/) { next }
+        skip = 1
+        next
+      }
+      skip && /^[[:space:]]*\}[[:space:]]*$/ { skip = 0; next }
+      !skip { print }
+    ' "$work_file" > "${work_file}.step1" && /bin/mv -- "${work_file}.step1" "$work_file"
+
+    cat <<'EOF' >> "$work_file"
+
+errorlog $VH_ROOT/logs/error.log {
+  useServer               1
+  logLevel                ERROR
+  rollingSize             10M
+}
+
+accesslog $VH_ROOT/logs/access.log {
+  useServer               0
+  rollingSize             10M
+  keepDays                30
+  compressArchive         1
+}
+EOF
+    modified=1
+  fi
+
+  # 4) Đảm bảo rewrite + autoLoadHtaccess được bật để OLS đọc .htaccess
+  if ! grep -qE '^[[:space:]]*rewrite[[:space:]]*\{' "$work_file"; then
+    cat <<'EOF' >> "$work_file"
+
+rewrite  {
+  enable                  1
+  autoLoadHtaccess        1
+}
+EOF
+    modified=1
+  elif awk '
+    /^[[:space:]]*rewrite[[:space:]]*\{/ { in_rw=1 }
+    in_rw && /^[[:space:]]*(enable|autoLoadHtaccess)[[:space:]]+0([[:space:]]|$)/ { found=1 }
+    in_rw && /^[[:space:]]*\}[[:space:]]*$/ { in_rw=0 }
+    END { exit(found ? 0 : 1) }
+  ' "$work_file"; then
+    awk '
+      /^[[:space:]]*rewrite[[:space:]]*\{/ { in_rw=1 }
+      in_rw && /^[[:space:]]*enable[[:space:]]+0([[:space:]]|$)/ { sub(/0/, "1") }
+      in_rw && /^[[:space:]]*autoLoadHtaccess[[:space:]]+0([[:space:]]|$)/ { sub(/0/, "1") }
+      in_rw && /^[[:space:]]*\}[[:space:]]*$/ { in_rw=0 }
+      { print }
+    ' "$work_file" > "${work_file}.step2" && /bin/mv -- "${work_file}.step2" "$work_file"
+    modified=1
+  fi
+
+  # 5) Thay thế nguyên tử + kiểm chứng openlitespeed -t có ghi rõ chi tiết lỗi
+  if (( modified == 1 )); then
+    atomic_replace_file "$work_file" "$vhost_conf" "lsadm:lsadm" "640" || return 1
+
+    if [[ -x "$ols_bin" ]]; then
+      local post_raw=""
+      if ! post_raw=$("$ols_bin" -t 2>&1); then
+        local post_norm=""
+        post_norm=$(printf '%s\n' "$post_raw" | normalize_ols_test_output)
+
+        if (( baseline_ok == 1 )) || [[ "$post_norm" != "$baseline_norm" ]]; then
+          atomic_replace_file "$backup_file" "$vhost_conf" "lsadm:lsadm" "640" || true
+          local err_detail
+          err_detail=$(printf '%s\n' "$post_raw" | grep -iE 'ERROR|FAIL' | head -n 3 | tr '\n' ' ')
+          [[ -z "$err_detail" ]] && err_detail=$(printf '%s\n' "$post_raw" | head -n 3 | tr '\n' ' ')
+          wptt_logs "ERROR" "OLS -t thất bại khi sửa ${vhost_conf}, đã rollback. Chi tiết: ${err_detail}" 2>/dev/null || true
+          return 1
+        else
+          wptt_logs "WARN" "OLS -t có lỗi tồn đọng sẵn trên máy chủ (không phát sinh từ ${vhost_conf})" 2>/dev/null || true
+        fi
+      fi
+    fi
+  fi
+
+  return 0
+}
+
+cleanup_vhost_logs_if_unused() {
+  local domain="$1"
+  local vhost_conf="/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf"
+  local key
+  key=$(get_domain_key "$domain")
+
+  # Kiểm tra người dùng có chủ động bật log domain trong WPTangToc hay không
+  bat_log_domain=""
+  if [[ -f "/etc/wptt/vhost/.${domain}.conf" ]] && declare -F wptt_load_vhost_conf >/dev/null 2>&1; then
+    wptt_load_vhost_conf "$domain" 2>/dev/null || true
+  fi
+  [[ -n "${bat_log_domain:-}" ]] && return 0
+
+  # QUAN TRỌNG: Không gỡ accesslog nếu tính năng Chống DDoS hoặc jail Fail2ban khác vẫn đang dùng
+  if [[ -f "/etc/fail2ban/filter.d/ddos-${key}.conf" ]]; then
+    return 0
+  fi
+  if [[ -f "$JAIL_LOCAL" ]] && grep -qF -- "/usr/local/lsws/${domain}/logs/" "$JAIL_LOCAL" 2>/dev/null; then
+    return 0
+  fi
+
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Gỡ block accesslog khỏi %s và dọn /usr/local/lsws/%s/logs\n' "$vhost_conf" "$domain"
+    return 0
+  fi
+
+  if [[ -f "$vhost_conf" ]]; then
+    init_tmp_dir || return 1
+    local backup_file="${tmp_dir}/vhost_off_bak_${domain}.conf"
+    local work_file="${tmp_dir}/vhost_off_new_${domain}.conf"
+    /bin/cp -p -- "$vhost_conf" "$backup_file" || return 1
+
+    local ols_bin="/usr/local/lsws/bin/openlitespeed"
+    local baseline_ok=1
+    local baseline_norm=""
+    if [[ -x "$ols_bin" ]]; then
+      local baseline_raw=""
+      if ! baseline_raw=$("$ols_bin" -t 2>&1); then
+        baseline_ok=0
+        baseline_norm=$(printf '%s\n' "$baseline_raw" | normalize_ols_test_output)
+      fi
+    fi
+
+    awk '
+      /^[[:space:]]*(errorlog|accesslog)[[:space:]]/ {
+        if ($0 ~ /\}[[:space:]]*$/) { next }
+        skip = 1
+        next
+      }
+      skip && /^[[:space:]]*\}[[:space:]]*$/ { skip = 0; next }
+      !skip { print }
+    ' "$vhost_conf" > "$work_file" || return 1
+
+    atomic_replace_file "$work_file" "$vhost_conf" "lsadm:lsadm" "640" || return 1
+
+    if [[ -x "$ols_bin" ]]; then
+      local post_raw=""
+      if ! post_raw=$("$ols_bin" -t 2>&1); then
+        local post_norm=""
+        post_norm=$(printf '%s\n' "$post_raw" | normalize_ols_test_output)
+        if (( baseline_ok == 1 )) || [[ "$post_norm" != "$baseline_norm" ]]; then
+          atomic_replace_file "$backup_file" "$vhost_conf" "lsadm:lsadm" "640" || true
+          local err_detail
+          err_detail=$(printf '%s\n' "$post_raw" | grep -iE 'ERROR|FAIL' | head -n 3 | tr '\n' ' ')
+          wptt_logs "ERROR" "OLS -t thất bại khi gỡ accesslog khỏi ${vhost_conf}, đã rollback. Chi tiết: ${err_detail}" 2>/dev/null || true
+          return 1
+        fi
+      fi
+    fi
+  fi
+
+  local log_dir="/usr/local/lsws/${domain}/logs"
+  case "$log_dir" in
+    /usr/local/lsws/*/logs)
+      [[ -d "$log_dir" && ! -L "$log_dir" ]] && /bin/rm -rf -- "${log_dir:?}"
+      ;;
+  esac
+
+  if [[ ! -d /usr/local/lsws/logs ]]; then
+    /bin/mkdir -p /usr/local/lsws/logs
+    /bin/chown "root:${LSWS_GROUP}" /usr/local/lsws/logs 2>/dev/null || true
+  fi
+  return 0
+}
 
 # ==============================================================================
-# XÁC ĐỊNH TƯỜNG LỬA VÀ BƠM LUẬT FAIL2BAN
+# CÁC HÀM XỬ LÝ LỚP 2 (FAIL2BAN + TƯỜNG LỬA + TƯƠNG THÍCH NGƯỢC)
 # ==============================================================================
-_runing "Kết nối Tường lửa và bơm luật (Rules) chặn Bots"
-rule_fail2ban_name="badbots-wptt"
+DEPS_INSTALLED=0
 
-# FIX LỖI CÚ PHÁP \n BẰNG CÁCH DÙNG BIẾN NHIỀU DÒNG CHUẨN
-if [[ -f /etc/csf/csf.conf ]]; then
-  action_thuc_thi_block="iptables-multiport[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
-           iptables-multiport[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
-elif systemctl is-active --quiet nftables.service 2>/dev/null; then
-  action_thuc_thi_block="nftables-allports[name=$rule_fail2ban_name]"
-elif systemctl is-active --quiet firewalld.service 2>/dev/null; then
-  action_thuc_thi_block="firewallcmd-ipset[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
-           firewallcmd-ipset[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
-else
-  action_thuc_thi_block="iptables-multiport[actname=block-tcp, name=$rule_fail2ban_name-t, port=\"80,443\", protocol=\"tcp\"]
-           iptables-multiport[actname=block-udp, name=$rule_fail2ban_name-u, port=\"80,443\", protocol=\"udp\"]"
-fi
+install_dependencies() {
+  (( DEPS_INSTALLED == 1 )) && return 0
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Cài đặt fail2ban, pyinotify và ipset nếu chưa có\n'
+    DEPS_INSTALLED=1
+    return 0
+  fi
 
-# Đảm bảo có ít nhất 1 file log tồn tại để Fail2ban không bị Crash
-mkdir -p /usr/local/lsws/logs
-touch /usr/local/lsws/logs/access.log
+  local task="Kiểm tra và cài đặt gói phụ thuộc Fail2ban (Ipset & Pyinotify)"
+  _runing "$task"
 
-# Ghi cấu hình Jail
-cat <<EOF >>"/etc/fail2ban/jail.local"
+  if [[ -f /etc/wptt/fail2ban/install-failban ]]; then
+    /bin/bash /etc/wptt/fail2ban/install-failban >/dev/null 2>&1 || true
+  fi
 
-#begin-badbots-wptangtoc
-[wptangtoc-badbots]
+  if [[ "$OS_FAMILY" == "debian" ]]; then
+    if ! dpkg -s python3-pyinotify ipset >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update >/dev/null 2>&1 || true
+      apt-get install -y python3-pyinotify ipset >/dev/null 2>&1 || {
+        _runloi "$task"
+        return 1
+      }
+    fi
+  else
+    if ! rpm -q python3-inotify ipset >/dev/null 2>&1; then
+      dnf install -y python3-inotify ipset >/dev/null 2>&1 || {
+        _runloi "$task"
+        return 1
+      }
+    fi
+  fi
+
+  if ! command -v fail2ban-client >/dev/null 2>&1; then
+    _runloi "$task"
+    wptt_logs "ERROR" "Không tìm thấy fail2ban-client sau khi cài đặt" 2>/dev/null || true
+    return 1
+  fi
+
+  DEPS_INSTALLED=1
+  _rundone "$task"
+  return 0
+}
+
+build_fail2ban_action() {
+  local rule_name="$1"
+  if [[ -f /etc/csf/csf.conf ]]; then
+    printf 'iptables-multiport[actname=block-tcp, name=%s-t, port="80,443", protocol="tcp"]\n          iptables-multiport[actname=block-udp, name=%s-u, port="80,443", protocol="udp"]' "$rule_name" "$rule_name"
+  elif systemctl is-active --quiet nftables.service 2>/dev/null; then
+    printf 'nftables-allports[name=%s]' "$rule_name"
+  elif systemctl is-active --quiet firewalld.service 2>/dev/null; then
+    printf 'firewallcmd-ipset[actname=block-tcp, name=%s-t, port="80,443", protocol="tcp"]\n          firewallcmd-ipset[actname=block-udp, name=%s-u, port="80,443", protocol="udp"]' "$rule_name" "$rule_name"
+  else
+    printf 'iptables-multiport[actname=block-tcp, name=%s-t, port="80,443", protocol="tcp"]\n          iptables-multiport[actname=block-udp, name=%s-u, port="80,443", protocol="udp"]' "$rule_name" "$rule_name"
+  fi
+}
+
+# Gỡ sạch block cấu hình toàn cục cũ (nếu nâng cấp từ bản cũ)
+migrate_legacy_global_badbots() {
+  has_legacy_global_badbots || return 0
+
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Gỡ rule Bad Bots toàn cục phiên bản cũ (#begin-badbots-wptangtoc)\n'
+    return 0
+  fi
+
+  local task="Chuyển đổi rule Bad Bots toàn cục cũ sang cấu hình theo từng website"
+  _runing "$task"
+  init_tmp_dir || { _runloi "$task"; return 1; }
+
+  if [[ -f "$JAIL_LOCAL" ]]; then
+    local new_jail="${tmp_dir}/jail_migrate.local"
+    awk '
+      /^#begin-badbots-wptangtoc$/ { skip=1; next }
+      /^#end-badbots-wptangtoc$/   { skip=0; next }
+      !skip { print }
+    ' "$JAIL_LOCAL" > "$new_jail" && atomic_replace_file "$new_jail" "$JAIL_LOCAL" "0:0" "644"
+  fi
+  /bin/rm -f -- "$LEGACY_F2B_FILTER"
+  need_f2b_reload=1
+  wptt_logs "INFO" "Đã dọn rule Bad Bots toàn cục cũ để chuyển sang cơ chế theo domain" 2>/dev/null || true
+  _rundone "$task"
+}
+
+strip_domain_jail_block() {
+  local key="$1"
+  [[ -f "$JAIL_LOCAL" ]] || return 0
+
+  init_tmp_dir || return 1
+  local begin_marker="#begin-badbots-website-${key}"
+  local end_marker="#end-badbots-website-${key}"
+  local new_jail="${tmp_dir}/jail_strip_${key}.local"
+
+  awk -v b="$begin_marker" -v e="$end_marker" '
+    $0 == b { skip=1; next }
+    $0 == e { skip=0; next }
+    !skip { print }
+  ' "$JAIL_LOCAL" > "$new_jail" || return 1
+
+  atomic_replace_file "$new_jail" "$JAIL_LOCAL" "0:0" "644"
+}
+
+apply_fail2ban_badbots() {
+  local domain="$1"
+  local key filter_path rule_name action_block
+  key=$(get_domain_key "$domain")
+  filter_path=$(get_filter_path "$domain")
+  rule_name=$(get_jail_name "$domain")
+
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Tạo filter %s và jail [%s] trong %s\n' "$filter_path" "$rule_name" "$JAIL_LOCAL"
+    return 0
+  fi
+
+  init_tmp_dir || return 1
+  /bin/mkdir -p /etc/fail2ban/filter.d || return 1
+  [[ -f "$JAIL_LOCAL" ]] || touch "$JAIL_LOCAL"
+
+  # 1) Ghi file filter nguyên tử (khớp chính xác cột User-Agent, không ReDoS, không bắt nhầm Referer/URL)
+  local tmp_filter="${tmp_dir}/filter_${key}.conf"
+  cat <<EOF > "$tmp_filter"
+[Definition]
+badbots = ${BADBOTS_ALL}
+failregex = ^<HOST> \S+ \S+ \[[^\]]+\] "(?:GET|POST|DELETE|PUT|PATCH|HEAD|OPTIONS) [^"]*" \d+ \S+ "[^"]*" "[^"]*(?i:%(badbots)s)[^"]*"
+ignoreregex =
+EOF
+  atomic_replace_file "$tmp_filter" "$filter_path" "0:0" "644" || return 1
+
+  # 2) Gỡ block cũ (nếu có) trước khi ghi mới để đảm bảo idempotent
+  action_block=$(build_fail2ban_action "$rule_name")
+  local tmp_jail="${tmp_dir}/jail_add_${key}.local"
+  local begin_marker="#begin-badbots-website-${key}"
+  local end_marker="#end-badbots-website-${key}"
+
+  awk -v b="$begin_marker" -v e="$end_marker" '
+    $0 == b { skip=1; next }
+    $0 == e { skip=0; next }
+    !skip { print }
+  ' "$JAIL_LOCAL" > "$tmp_jail" || return 1
+
+  cat <<EOF >> "$tmp_jail"
+
+${begin_marker}
+[${rule_name}]
 enabled = true
-action = $action_thuc_thi_block
-filter = wptangtoc-badbots
-logpath = /usr/local/lsws/*/logs/access.log
-          /usr/local/lsws/logs/access.log
+action = ${action_block}
+filter = badbots-${key}
+logpath = /usr/local/lsws/${domain}/logs/access.log
 backend = pyinotify
 maxretry = 1
 bantime = 86400
 findtime = 60
-#end-badbots-wptangtoc
+${end_marker}
 EOF
 
-# Tạo bộ lọc Regex nhận diện Bad Bots độc quyền của WPTangToc
-# Cải tiến failregex bắt mọi phương thức HTTP
-echo '[Definition]
-badbots = AhrefsBot|SemrushBot|MJ12bot|DotBot|Baiduspider|YandexBot|PetalBot|BLEXBot|MegaIndex|SeznamBot|ZoominfoBot|Barkrowler|DataForSeoBot|Serpstatbot|sqlmap|Nmap|Zmeu|Jorgee|masscan|httpx|nuclei|DirBuster|Panscient|netestate
-failregex = ^<HOST> .* "(GET|POST|DELETE|PUT|PATCH|HEAD|OPTIONS) .* HTTP\/.*" .* ".*(?:%(badbots)s).*"$
-ignoreregex =' >/etc/fail2ban/filter.d/wptangtoc-badbots.conf
+  atomic_replace_file "$tmp_jail" "$JAIL_LOCAL" "0:0" "644" || return 1
+  return 0
+}
 
-fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1
-_rundone "Kết nối Tường lửa và bơm luật (Rules) chặn Bots"
+remove_fail2ban_badbots() {
+  local domain="$1"
+  local key filter_path
+  key=$(get_domain_key "$domain")
+  filter_path=$(get_filter_path "$domain")
 
-echo -e "\n${C_GREEN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
-center_text "${C_BOLD_WHITE}HOÀN TẤT THIẾT LẬP BẢO VỆ${C_RESET}"
-echo -e "${C_GREEN}├──────────────────────────────────────────────────────────────────────────────┤${C_RESET}"
-left_text "Máy chủ đã được đặt trong trạng thái phòng thủ chống lại" 2
-left_text "các trình thu thập dữ liệu rác và công cụ rà quét lỗ hổng." 2
-echo -e "${C_GREEN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
+  if (( DRY_RUN == 1 )); then
+    printf '  [DRY-RUN] Xóa jail #begin-badbots-website-%s và filter %s\n' "$key" "$filter_path"
+    return 0
+  fi
 
-sleep 3
-wptt_quay_ve_menu "${1:-}" 0
+  strip_domain_jail_block "$key" || return 1
+  /bin/rm -f -- "${filter_path:?}"
+  return 0
+}
+
+# ==============================================================================
+# KIỂM TRA CLOUDFLARE REAL IP (CHỈ HỎI 1 LẦN / PHIÊN, KHÔNG TREO CLI_MODE)
+# ==============================================================================
+CF_PROMPTED=0
+
+check_cloudflare_real_ip() {
+  local domain="$1"
+  (( CF_PROMPTED == 1 )) && return 0
+
+  if grep -qF '103.21.244.0' /usr/local/lsws/conf/httpd_config.conf 2>/dev/null; then
+    CF_PROMPTED=1
+    return 0
+  fi
+
+  local trace_output=""
+  trace_output=$(curl -Is --connect-timeout 4 --max-time 8 "https://${domain}/cdn-cgi/trace" 2>/dev/null || true)
+  if ! grep -Eqi 'cloudflare|cf-ray' <<< "$trace_output"; then
+    return 0
+  fi
+
+  CF_PROMPTED=1
+
+  if (( CLI_MODE == 1 || DRY_RUN == 1 )); then
+    printf '%b[CẢNH BÁO] Phát hiện %s dùng Cloudflare CDN nhưng chưa bật Real IP (chế độ CLI/Dry-Run sẽ tiếp tục).%b\n' "${C_YELLOW:-}" "$domain" "${C_RESET:-}"
+    wptt_logs "WARN" "Phát hiện ${domain} dùng Cloudflare CDN chưa bật Real IP khi kích hoạt Bad Bots" 2>/dev/null || true
+    return 0
+  fi
+
+  printf '\n%b[CẢNH BÁO] Phát hiện %s dùng Cloudflare CDN nhưng chưa bật Show Real IP!%b\n' "${C_RED:-}" "$domain" "${C_RESET:-}"
+  printf 'Nếu chưa bật Real IP, Fail2ban có thể chặn nhầm dải IP của Cloudflare.\n'
+  printf 'Lưu ý: Lớp 1 (.htaccess) vẫn hoạt động an toàn ngay cả khi sau Cloudflare.\n'
+
+  if wptt_xac_nhan "Bạn có muốn kích hoạt Cloudflare Show Real IP ngay bây giờ không?" \
+    "Xác định đúng IP thật của Client khi dùng Cloudflare CDN" \
+    "Khuyến nghị bật trước khi dùng Fail2ban" \
+    "Đồng ý kích hoạt" "Bỏ qua & tiếp tục"; then
+    local task_cf="Kích hoạt Cloudflare Show Real IP"
+    _runing "$task_cf"
+    if /bin/bash /etc/wptt/cloudflare-cdn-ip-show-real >/dev/null 2>&1; then
+      _rundone "$task_cf"
+    else
+      _runloi "$task_cf"
+    fi
+  fi
+}
+
+# ==============================================================================
+# HÀM THỰC THI BẬT / TẮT CHỐNG BAD BOTS 2 LỚP CHO 1 DOMAIN
+# ==============================================================================
+need_lsws_reload=0
+need_f2b_reload=0
+badbots_disabled=0
+had_process_error=0
+
+process_badbots() {
+  local target_domain="$1"
+  local action="$2" # "bat" hoặc "tat"
+
+  if ! validate_domain "$target_domain"; then
+    wptt_logs "ERROR" "Tên miền không hợp lệ: ${target_domain}" 2>/dev/null || true
+    had_process_error=1
+    return 1
+  fi
+
+  local ht_on=0 f2b_on=0
+  has_htaccess_badbots "$target_domain" && ht_on=1
+  has_fail2ban_badbots "$target_domain" && f2b_on=1
+
+  if [[ "$action" == "bat" ]]; then
+    # Đã bật đủ cả 2 lớp thì bỏ qua; nếu chỉ mới có 1 lớp thì tự chữa lành (re-sync)
+    if (( ht_on == 1 && f2b_on == 1 )); then
+      return 0
+    fi
+
+    check_cloudflare_real_ip "$target_domain"
+
+    local ui_task="Kích hoạt Chống Bad Bots 2 lớp (.htaccess + Fail2ban) cho ${target_domain}"
+    _runing "$ui_task"
+
+    if ! ensure_vhost_ready_for_badbots "$target_domain"; then
+      _runloi "$ui_task"
+      had_process_error=1
+      return 1
+    fi
+
+    if ! apply_htaccess_badbots "$target_domain"; then
+      _runloi "$ui_task"
+      had_process_error=1
+      return 1
+    fi
+
+    if ! apply_fail2ban_badbots "$target_domain"; then
+      _runloi "$ui_task"
+      had_process_error=1
+      return 1
+    fi
+
+    need_lsws_reload=1
+    need_f2b_reload=1
+    (( DRY_RUN == 0 )) && wptt_logs "INFO" "Bật Chống Bad Bots 2 lớp cho ${target_domain}" 2>/dev/null || true
+    _rundone "$ui_task"
+
+  elif [[ "$action" == "tat" ]]; then
+    if (( ht_on == 0 && f2b_on == 0 )); then
+      return 0
+    fi
+
+    local ui_task="Tắt (Hủy) Chống Bad Bots 2 lớp cho ${target_domain}"
+    _runing "$ui_task"
+
+    local had_err=0
+    if ! remove_htaccess_badbots "$target_domain"; then
+      had_err=1
+    fi
+    if ! remove_fail2ban_badbots "$target_domain"; then
+      had_err=1
+    fi
+    if ! cleanup_vhost_logs_if_unused "$target_domain"; then
+      had_err=1
+    fi
+
+    if (( had_err == 1 )); then
+      _runloi "$ui_task"
+      had_process_error=1
+      return 1
+    fi
+
+    need_lsws_reload=1
+    need_f2b_reload=1
+    badbots_disabled=1
+    (( DRY_RUN == 0 )) && wptt_logs "INFO" "Tắt Chống Bad Bots 2 lớp cho ${target_domain}" 2>/dev/null || true
+    _rundone "$ui_task"
+  fi
+  return 0
+}
+
+# ==============================================================================
+# HÀM MENU LỌC THÔNG MINH (HIỂN THỊ TRẠNG THÁI 2 LỚP + FZF) - CHUẨN UX 78PX
+# ==============================================================================
+lua_chon_NAME() {
+  unset NAME selects
+  selects=()
+  local i=1
+
+  shopt -s nullglob
+  local filepath
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+
+    local domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+
+    if validate_domain "$domain"; then
+      local ht_on=0 f2b_on=0
+      has_htaccess_badbots "$domain" && ht_on=1
+      has_fail2ban_badbots "$domain" && f2b_on=1
+
+      local status_text status_color
+      if (( ht_on == 1 && f2b_on == 1 )); then
+        status_text="[BẬT - 2 lớp]"
+        status_color="${C_GREEN:-}"
+      elif (( ht_on == 1 )); then
+        status_text="[BẬT - .htaccess]"
+        status_color="${C_YELLOW:-}"
+      elif (( f2b_on == 1 )); then
+        status_text="[BẬT - Fail2ban]"
+        status_color="${C_YELLOW:-}"
+      else
+        status_text="[Đang TẮT]"
+        status_color="${C_RED:-}"
+      fi
+      selects+=("${domain}|${status_text}|${status_color}")
+    fi
+  done
+  shopt -u nullglob
+
+  if [[ ${#selects[@]} -eq 0 ]]; then
+    printf '\n%b❌ Lỗi: Không có website nào hợp lệ trên hệ thống để cấu hình!%b\n' "${C_RED:-}" "${C_RESET:-}"
+    sleep 3
+    exec_security_menu 1
+  fi
+
+  mapfile -t selects < <(printf '%s\n' "${selects[@]}" | sort -uV)
+
+  local num_domains=${#selects[@]}
+  if (( num_domains >= 2 )); then
+    selects+=("TẤT CẢ WEBSITE (Thao tác đồng loạt)")
+  fi
+
+  if has_legacy_global_badbots; then
+    printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+    left_text "Lưu ý: Phát hiện luật Bad Bots toàn cục cũ (#begin-badbots-wptangtoc)." 2
+    left_text "Hệ thống sẽ tự động chuyển đổi sạch khi bạn cấu hình theo từng website." 2
+    printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+  fi
+
+  # RENDER BOX CHỌN DOMAIN (UX CHUẨN 78PX)
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  local title_text="Nhập lựa chọn website cấu hình Chống Bad Bots (2 lớp):"
+  local len=${#title_text}
+  local pad_r=$((box_inner_width - len - 2))
+  (( pad_r < 0 )) && pad_r=0
+
+  printf '%b│%b  %b%s%b%*s%b│%b\n' "${C_CYAN:-}" "${C_RESET:-}" "${C_YELLOW:-}" "$title_text" "${C_RESET:-}" "$pad_r" "" "${C_CYAN:-}" "${C_RESET:-}"
+
+  local line_len=$((len + 3))
+  local pad_line_r=$((box_inner_width - line_len))
+  (( pad_line_r < 0 )) && pad_line_r=0
+  local short_line
+  short_line=$(printf '%*s' "$line_len" "" | sed 's/ /─/g')
+  printf '%b├%s%*s│%b\n' "${C_CYAN:-}" "$short_line" "$pad_line_r" "" "${C_RESET:-}"
+
+  local val
+  for val in "${selects[@]}"; do
+    if [[ "$val" == "TẤT CẢ WEBSITE (Thao tác đồng loạt)" ]]; then
+      printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+      local clean_row item_row pad
+      clean_row=$(printf "  %3d) [ĐỒNG LOẠT] Bật / Tắt Bad Bots cho toàn bộ hệ thống" "$i")
+      item_row=$(printf "  %b%3d)%b [%bĐỒNG LOẠT%b] Bật / Tắt Bad Bots cho toàn bộ hệ thống" "${C_RED:-}" "$i" "${C_RESET:-}" "${C_RED:-}" "${C_RESET:-}")
+      pad=$((box_inner_width - ${#clean_row}))
+      (( pad < 0 )) && pad=0
+      printf '%b│%b%s%*s%b│%b\n' "${C_CYAN:-}" "${C_RESET:-}" "$item_row" "$pad" "" "${C_CYAN:-}" "${C_RESET:-}"
+    else
+      local d s c display_d clean_row item_row pad
+      IFS='|' read -r d s c <<< "$val"
+      display_d="$d"
+      if (( ${#display_d} > 34 )); then
+        display_d="${display_d:0:31}..."
+      fi
+      clean_row=$(printf "  %3d) %-34s %s" "$i" "$display_d" "$s")
+      item_row=$(printf "  %b%3d)%b %b%-34s%b %b%s%b" "${C_CYAN:-}" "$i" "${C_RESET:-}" "${C_BOLD_WHITE:-}" "$display_d" "${C_RESET:-}" "$c" "$s" "${C_RESET:-}")
+      pad=$((box_inner_width - ${#clean_row}))
+      (( pad < 0 )) && pad=0
+      printf '%b│%b%s%*s%b│%b\n' "${C_CYAN:-}" "${C_RESET:-}" "$item_row" "$pad" "" "${C_CYAN:-}" "${C_RESET:-}"
+    fi
+    ((i++))
+  done
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+  local fzf_installed=0
+  command -v fzf >/dev/null 2>&1 && fzf_installed=1
+  local max_opt=${#selects[@]}
+  local prompt_msg="Nhập lựa chọn của bạn (1-${max_opt}) [00=Tìm Nhanh | 0=Thoát]: "
+
+  while true; do
+    printf '%b%s%b' "${C_CYAN:-}" "$prompt_msg" "${C_RESET:-}"
+    if ! read -r REPLY; then exit 1; fi
+    REPLY="${REPLY// /}"
+    REPLY="${REPLY,,}"
+
+    case "$REPLY" in
+      0) exec_security_menu 0 ;;
+      00)
+        if (( fzf_installed == 1 )); then
+          local fzf_list=()
+          for val in "${selects[@]}"; do
+            if [[ "$val" != "TẤT CẢ WEBSITE (Thao tác đồng loạt)" ]]; then
+              local d s c
+              IFS='|' read -r d s c <<< "$val"
+              fzf_list+=("${d} ${s}")
+            fi
+          done
+          local sel
+          sel=$(printf '%s\n' "${fzf_list[@]}" | nl -w 3 -s ': ' | fzf --prompt="Tìm nhanh >> " --height=40% --border=rounded --color=border:red --cycle --reverse || true)
+          if [[ -n "$sel" ]]; then
+            NAME=$(printf '%s\n' "$sel" | sed 's/^[[:space:]]*[0-9]\+:[[:space:]]*//' | awk '{print $1}')
+            [[ -n "$NAME" ]] && return 0
+          fi
+        else
+          printf '%bCông cụ fzf chưa được cài đặt trên hệ thống.%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+        fi
+        ;;
+      *)
+        if [[ "$REPLY" =~ ^[0-9]+$ ]] && (( 10#$REPLY >= 1 && 10#$REPLY <= ${#selects[@]} )); then
+          val="${selects[$((10#$REPLY - 1))]}"
+          if [[ "$val" == "TẤT CẢ WEBSITE (Thao tác đồng loạt)" ]]; then
+            NAME="ALL_MASS"
+          else
+            NAME="${val%|*|*}"
+          fi
+          return 0
+        elif validate_domain "$REPLY"; then
+          NAME="$REPLY"
+          return 0
+        fi
+        ;;
+    esac
+  done
+}
+
+# ==============================================================================
+# GIAO DIỆN TIÊU ĐỀ & PHÂN LUỒNG CLI / INTERACTIVE
+# ==============================================================================
+CLI_MODE=0
+CLI_ACTION=""
+NAME=""
+
+if [[ "$ARG1" == "all" && "$ARG2" == "on" ]]; then
+  NAME="all_on"
+  CLI_MODE=1
+elif [[ "$ARG1" == "all" && "$ARG2" == "off" ]]; then
+  NAME="all_off"
+  CLI_MODE=1
+elif [[ -n "$ARG1" && "$ARG1" != "98" && ( "$ARG2" == "on" || "$ARG2" == "off" ) ]]; then
+  NAME="$ARG1"
+  CLI_MODE=1
+  [[ "$ARG2" == "on" ]] && CLI_ACTION="bat" || CLI_ACTION="tat"
+fi
+
+if (( CLI_MODE == 0 )); then
+  clear
+  printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+  center_text "${C_YELLOW:-}BẢO MẬT ➜ Bật / Tắt Chống Bad Bots (OLS .htaccess + Fail2ban)${C_RESET:-}"
+  printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+  if [[ -n "$ARG1" && "$ARG1" != "98" ]]; then
+    NAME="$ARG1"
+  else
+    lua_chon_NAME
+  fi
+fi
+
+# Tách tên chuẩn nếu lọt chuỗi dư
+NAME="${NAME%% *}"
+if [[ "$NAME" == "0" || -z "$NAME" ]]; then
+  exit_to_menu "$WPTT_MENU_ROUTE" 0
+fi
+
+# ==============================================================================
+# THỰC THI NHÁNH ĐỒNG LOẠT HOẶC TỪNG WEBSITE
+# ==============================================================================
+mass_action=""
+printf '\n'
+
+if [[ "$NAME" == "ALL_MASS" || "$NAME" == "all_on" || "$NAME" == "all_off" ]]; then
+  if [[ "$NAME" == "all_on" && $CLI_MODE -eq 1 ]]; then
+    mass_action="bat"
+  elif [[ "$NAME" == "all_off" && $CLI_MODE -eq 1 ]]; then
+    mass_action="tat"
+  else
+    printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+    center_text "${C_YELLOW:-}THAO TÁC ĐỒNG LOẠT: CHỐNG BAD BOTS (2 LỚP)${C_RESET:-}"
+    printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+    left_text "  Áp dụng đồng thời Lớp 1 (.htaccess 403) + Lớp 2 (Fail2ban 24h)" 2
+    left_text "  cho toàn bộ website đang hoạt động trên máy chủ:" 2
+    printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+    str_opt1="  1) BẬT ĐỒNG LOẠT (Chặn Bad Bots 2 lớp cho tất cả website)"
+    pad_opt1=$((box_inner_width - ${#str_opt1}))
+    (( pad_opt1 < 0 )) && pad_opt1=0
+    printf '%b│%b  %b1)%b %bBẬT ĐỒNG LOẠT%b (Chặn Bad Bots 2 lớp cho tất cả website)%*s%b│%b\n' \
+      "${C_CYAN:-}" "${C_RESET:-}" "${C_GREEN:-}" "${C_RESET:-}" "${C_BOLD_WHITE:-}" "${C_RESET:-}" "$pad_opt1" "" "${C_CYAN:-}" "${C_RESET:-}"
+
+    str_opt2="  2) TẮT ĐỒNG LOẠT (Gỡ luật .htaccess & Fail2ban trên tất cả website)"
+    pad_opt2=$((box_inner_width - ${#str_opt2}))
+    (( pad_opt2 < 0 )) && pad_opt2=0
+    printf '%b│%b  %b2)%b %bTẮT ĐỒNG LOẠT%b (Gỡ luật .htaccess & Fail2ban trên tất cả website)%*s%b│%b\n' \
+      "${C_CYAN:-}" "${C_RESET:-}" "${C_RED:-}" "${C_RESET:-}" "${C_BOLD_WHITE:-}" "${C_RESET:-}" "$pad_opt2" "" "${C_CYAN:-}" "${C_RESET:-}"
+
+    printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+    printf '%bNhập lựa chọn của bạn (1-2) [0=Thoát]: %b' "${C_CYAN:-}" "${C_RESET:-}"
+    read -r mass_choice || exit 1
+
+    if [[ "$mass_choice" == "1" ]]; then
+      mass_action="bat"
+    elif [[ "$mass_choice" == "2" ]]; then
+      mass_action="tat"
+    else
+      printf '%bĐã hủy thao tác.%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+      sleep 1
+      exec_security_menu 0
+    fi
+  fi
+
+  migrate_legacy_global_badbots
+  if [[ "$mass_action" == "bat" ]]; then
+    install_dependencies || exit_to_menu "$WPTT_MENU_ROUTE" 1 "enter"
+  fi
+
+  shopt -s nullglob
+  for filepath in /etc/wptt/vhost/.*.conf; do
+    [[ ! -f "$filepath" || "$filepath" == *"/..conf" ]] && continue
+    domain="${filepath##*/}"
+    domain="${domain%.conf}"
+    domain="${domain#.}"
+    if validate_domain "$domain"; then
+      process_badbots "$domain" "$mass_action" || true
+    fi
+  done
+  shopt -u nullglob
+
+else
+  if ! validate_domain "$NAME" || [[ ! -f "/etc/wptt/vhost/.${NAME}.conf" ]]; then
+    printf '\n%b❌ Tên miền "%s" không tồn tại hoặc không hợp lệ!%b\n' "${C_RED:-}" "$NAME" "${C_RESET:-}"
+    sleep 2
+    exec_security_menu 1
+  fi
+
+  if (( CLI_MODE == 1 )); then
+    migrate_legacy_global_badbots
+    if [[ "$CLI_ACTION" == "bat" ]]; then
+      install_dependencies || exit 1
+    fi
+    process_badbots "$NAME" "$CLI_ACTION" || exit 1
+  else
+    ht_state=0 f2b_state=0
+    has_htaccess_badbots "$NAME" && ht_state=1
+    has_fail2ban_badbots "$NAME" && f2b_state=1
+
+    printf '%b╭──────────────────────────────────────────────────────────────────────────────╮%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+    center_text "${C_YELLOW:-}XÁC NHẬN CẤU HÌNH CHỐNG BAD BOTS (2 LỚP)${C_RESET:-}"
+    printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+    if (( ht_state == 1 && f2b_state == 1 )); then
+      left_text "  Website ${NAME}: ĐANG BẬT đủ 2 lớp (.htaccess + Fail2ban)." 2
+      printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+      str_opt1="  1) TẮT CHỐNG BAD BOTS (Gỡ luật .htaccess và xóa rule Fail2ban)"
+      pad_opt1=$((box_inner_width - ${#str_opt1}))
+      (( pad_opt1 < 0 )) && pad_opt1=0
+      printf '%b│%b  %b1)%b %bTẮT CHỐNG BAD BOTS%b (Gỡ luật .htaccess và xóa rule Fail2ban)%*s%b│%b\n' \
+        "${C_CYAN:-}" "${C_RESET:-}" "${C_RED:-}" "${C_RESET:-}" "${C_BOLD_WHITE:-}" "${C_RESET:-}" "$pad_opt1" "" "${C_CYAN:-}" "${C_RESET:-}"
+
+      str_opt2="  2) Không làm gì cả (Giữ nguyên cấu hình)"
+      pad_opt2=$((box_inner_width - ${#str_opt2}))
+      (( pad_opt2 < 0 )) && pad_opt2=0
+      printf '%b│%b  %b2)%b Không làm gì cả (Giữ nguyên cấu hình)%*s%b│%b\n' \
+        "${C_CYAN:-}" "${C_RESET:-}" "${C_YELLOW:-}" "${C_RESET:-}" "$pad_opt2" "" "${C_CYAN:-}" "${C_RESET:-}"
+
+      printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+      printf '%bNhập lựa chọn của bạn (1-2) [0=Thoát]: %b' "${C_CYAN:-}" "${C_RESET:-}"
+      read -r single_choice || exit 1
+
+      if [[ "$single_choice" == "1" ]]; then
+        migrate_legacy_global_badbots
+        process_badbots "$NAME" "tat" || true
+      else
+        printf '%bĐã hủy thao tác.%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+        sleep 1
+      fi
+    else
+      if (( ht_state == 1 || f2b_state == 1 )); then
+        left_text "  Website ${NAME}: Đang bật dở dang 1/2 lớp (Khuyên đồng bộ lại)." 2
+      else
+        left_text "  Website ${NAME}: Hiện ĐANG TẮT chế độ Chống Bad Bots." 2
+      fi
+      printf '%b├──────────────────────────────────────────────────────────────────────────────┤%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+      str_opt1="  1) BẬT CHỐNG BAD BOTS (Chặn 403 .htaccess + Khóa IP Fail2ban 24h)"
+      pad_opt1=$((box_inner_width - ${#str_opt1}))
+      (( pad_opt1 < 0 )) && pad_opt1=0
+      printf '%b│%b  %b1)%b %bBẬT CHỐNG BAD BOTS%b (Chặn 403 .htaccess + Khóa IP Fail2ban 24h)%*s%b│%b\n' \
+        "${C_CYAN:-}" "${C_RESET:-}" "${C_GREEN:-}" "${C_RESET:-}" "${C_BOLD_WHITE:-}" "${C_RESET:-}" "$pad_opt1" "" "${C_CYAN:-}" "${C_RESET:-}"
+
+      if (( ht_state == 1 || f2b_state == 1 )); then
+        str_opt2="  2) TẮT HOÀN TOÀN (Gỡ sạch cả .htaccess và Fail2ban)"
+        pad_opt2=$((box_inner_width - ${#str_opt2}))
+        (( pad_opt2 < 0 )) && pad_opt2=0
+        printf '%b│%b  %b2)%b %bTẮT HOÀN TOÀN%b (Gỡ sạch cả .htaccess và Fail2ban)%*s%b│%b\n' \
+          "${C_CYAN:-}" "${C_RESET:-}" "${C_RED:-}" "${C_RESET:-}" "${C_BOLD_WHITE:-}" "${C_RESET:-}" "$pad_opt2" "" "${C_CYAN:-}" "${C_RESET:-}"
+      else
+        str_opt2="  2) Không làm gì cả (Hủy thao tác)"
+        pad_opt2=$((box_inner_width - ${#str_opt2}))
+        (( pad_opt2 < 0 )) && pad_opt2=0
+        printf '%b│%b  %b2)%b Không làm gì cả (Hủy thao tác)%*s%b│%b\n' \
+          "${C_CYAN:-}" "${C_RESET:-}" "${C_YELLOW:-}" "${C_RESET:-}" "$pad_opt2" "" "${C_CYAN:-}" "${C_RESET:-}"
+      fi
+
+      printf '%b╰──────────────────────────────────────────────────────────────────────────────╯%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+      printf '%bNhập lựa chọn của bạn (1-2) [0=Thoát]: %b' "${C_CYAN:-}" "${C_RESET:-}"
+      read -r single_choice || exit 1
+
+      if [[ "$single_choice" == "1" ]]; then
+        migrate_legacy_global_badbots
+        install_dependencies || exit_to_menu "$WPTT_MENU_ROUTE" 1 "enter"
+        process_badbots "$NAME" "bat" || true
+      elif [[ "$single_choice" == "2" && ( $ht_state -eq 1 || $f2b_state -eq 1 ) ]]; then
+        migrate_legacy_global_badbots
+        process_badbots "$NAME" "tat" || true
+      else
+        printf '%bĐã hủy thao tác.%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+        sleep 1
+      fi
+    fi
+  fi
+fi
+
+# ==============================================================================
+# NẠP LẠI DỊCH VỤ (GRACEFUL RELOAD) & DỌN FAIL2BAN NẾU TRỐNG JAIL
+# ==============================================================================
+if (( DRY_RUN == 1 )); then
+  printf '\n%b[DRY-RUN] Không thay đổi file cấu hình và không reload dịch vụ.%b\n' "${C_YELLOW:-}" "${C_RESET:-}"
+  exit_to_menu "$WPTT_MENU_ROUTE" 0
+fi
+
+if (( need_lsws_reload == 1 || need_f2b_reload == 1 )); then
+  printf '\n%b➜ Đang nạp lại quy tắc OpenLiteSpeed và Fail2ban...%b\n' "${C_CYAN:-}" "${C_RESET:-}"
+
+  if (( need_lsws_reload == 1 )); then
+    if declare -F wptt_smart_reload_lsws >/dev/null 2>&1; then
+      wptt_smart_reload_lsws >/dev/null 2>&1 || true
+    elif [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
+      /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if (( need_f2b_reload == 1 )) && command -v fail2ban-client >/dev/null 2>&1; then
+    fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban >/dev/null 2>&1 || true
+  fi
+
+  # Gọi remove-fail2ban SAU khi reload để trạng thái jail trên RAM đã cập nhật
+  if (( badbots_disabled == 1 )) && [[ -f /etc/wptt/fail2ban/remove-fail2ban ]]; then
+    /bin/bash /etc/wptt/fail2ban/remove-fail2ban >/dev/null 2>&1 || true
+  fi
+
+  if (( had_process_error == 0 )); then
+    _rundone "Hoàn tất thao tác Cấu hình Chống Bad Bots (2 lớp)"
+  fi
+fi
+
+printf '\n'
+if (( had_process_error == 1 )); then
+  exit_to_menu "$WPTT_MENU_ROUTE" 1 "enter"
+fi
+exit_to_menu "$WPTT_MENU_ROUTE" 0

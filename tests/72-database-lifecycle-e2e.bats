@@ -661,6 +661,177 @@ setup() {
   [[ "$output" == "200" ]]
 }
 
+teardown() {
+  if [[ -n "${_WPTT_TEST_CLEANUP_FN:-}" ]] && declare -F "$_WPTT_TEST_CLEANUP_FN" >/dev/null 2>&1; then
+    "$_WPTT_TEST_CLEANUP_FN" || true
+    _WPTT_TEST_CLEANUP_FN=""
+  fi
+}
+
+# ==============================================================================
+# TEST 7B: REGRESSION — IMPORT DATABASE CHỨA MARIADB TRIGGER (KHÔNG LỖI ERROR 1435)
+# ==============================================================================
+@test "E2E 7B [Regression — DB Import with TRIGGER]: wptt-nhapdatabase khôi phục trọn vẹn dữ liệu và bảo toàn MariaDB TRIGGER" {
+  _CLN_DOM_TRG72="db-trig-72.test"
+  _CLN_BDIR_TRG72="${BACKUP_ROOT}/${_CLN_DOM_TRG72}"
+
+  _cleanup_trig72() {
+    /bin/rm -rf -- "${_CLN_BDIR_TRG72:?}" 2>/dev/null || true
+    if [[ -f "/etc/wptt/vhost/.${_CLN_DOM_TRG72}.conf" ]]; then
+      wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$_CLN_DOM_TRG72" </dev/null || true
+    fi
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_trig72"
+
+  run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$_CLN_DOM_TRG72" </dev/null
+  wptt_assert_status 0
+
+  local trg_db=""
+  trg_db="$(_read_vhost_field "$_CLN_DOM_TRG72" "DB_Name_web")"
+  [[ -n "$trg_db" ]]
+
+  _mariadb_admin_query "
+    USE \`${trg_db}\`;
+    CREATE TABLE items72 (id INT PRIMARY KEY, name VARCHAR(64));
+    CREATE TABLE audit72 (id INT AUTO_INCREMENT PRIMARY KEY, item_id INT);
+    CREATE TRIGGER trg_items72_ai AFTER INSERT ON items72 FOR EACH ROW INSERT INTO audit72 (item_id) VALUES (NEW.id);
+    INSERT INTO items72 VALUES (1, 'OLD_ITEM_72');
+  "
+
+  /bin/mkdir -p -- "$_CLN_BDIR_TRG72"
+  local dump_file="${_CLN_BDIR_TRG72}/${_CLN_DOM_TRG72}_trig.sql"
+  bash -c '
+    set -euo pipefail
+    . /etc/wptt/core-functions 2>/dev/null
+    wptt_load_main_conf 2>/dev/null
+    p="$(wptt_giai_ma "$database_admin_password" 2>/dev/null || printf "%s" "$database_admin_password")"
+    cnf="$(umask 077 && mktemp -p /etc/wptt/tmp trig_dump72_XXXXXX.cnf)"
+    trap '\''/bin/rm -f -- "$cnf"'\'' EXIT
+    printf "[client]\nuser=\"%s\"\npassword=\"%s\"\nhost=localhost\n" "$database_admin_username" "$p" >"$cnf"
+    mariadb-dump --defaults-extra-file="$cnf" --single-transaction --triggers --routines "$1" >"$2"
+  ' _ "$trg_db" "$dump_file"
+  sed -i 's/OLD_ITEM_72/NEW_RESTORED_72/g' "$dump_file"
+  local i
+  for i in $(seq 1 120); do
+    printf -- "-- padding line %04d for 3KB check\n" "$i" >>"$dump_file"
+  done
+  chmod 600 -- "$dump_file"
+
+  local idx_trg=""
+  idx_trg="$(_find_tenmien_index "$_CLN_DOM_TRG72")"
+  run _run_close_extra_fds bash -c 'printf "%s\n1\n" "$2" | CI=true timeout 45 bash "$1"' _ "$DB_IMPORT_SCRIPT" "$idx_trg"
+  wptt_assert_status 0
+
+  [[ "$(_mariadb_admin_query "SELECT name FROM \`${trg_db}\`.items72 WHERE id=1;")" == "NEW_RESTORED_72" ]]
+  [[ "$(_mariadb_admin_query "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='${trg_db}' AND TRIGGER_NAME='trg_items72_ai';")" == "1" ]]
+}
+
+# ==============================================================================
+# TEST 7C: REGRESSION — wptt-ket-noi BATCH KHÔNG RÒ RỈ lock_down & HỖ TRỢ SUBFOLDER CHỨA "__"
+# ==============================================================================
+@test "E2E 7C [Regression — wptt-ket-noi Batch Lockdown & Subfolder '__']: Không rò lock_down giữa các site và nối đúng subfolder có '__'" {
+  _CLN_DOM_LK72="aa-kn-lock72.test"
+  _CLN_DOM_OPEN72="zz-kn-open72.test"
+  local sub_name="my__shop"
+  _CLN_SUB_CONF_DIR72="/etc/wptt/${_CLN_DOM_OPEN72}-wptt"
+  local sub_conf="${_CLN_SUB_CONF_DIR72}/.${_CLN_DOM_OPEN72}__${sub_name}.conf"
+  local sub_dir="/usr/local/lsws/${_CLN_DOM_OPEN72}/html/${sub_name}"
+
+  _cleanup_kn72() {
+    /bin/rm -rf -- "${_CLN_SUB_CONF_DIR72:?}" 2>/dev/null || true
+    local d=""
+    for d in "$_CLN_DOM_OPEN72" "$_CLN_DOM_LK72"; do
+      local wpc="/usr/local/lsws/${d}/html/wp-config.php"
+      if [[ -f "$wpc" ]]; then
+        chattr -i -- "$wpc" 2>/dev/null || true
+        chmod 600 -- "$wpc" 2>/dev/null || true
+      fi
+      if [[ -f "/etc/wptt/vhost/.${d}.conf" ]]; then
+        wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/domain/wptt-xoa-website "$d" </dev/null || true
+      fi
+    done
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_kn72"
+
+  local d="" u=""
+  for d in "$_CLN_DOM_LK72" "$_CLN_DOM_OPEN72"; do
+    run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 timeout 60 bash /etc/wptt/domain/wptt-themwebsite "$d" </dev/null
+    wptt_assert_status 0
+    cat >"/usr/local/lsws/${d}/html/wp-config.php" <<'PHP'
+<?php
+define( 'DB_NAME', 'stale_db' );
+define( 'DB_USER', 'stale_user' );
+define( 'DB_PASSWORD', 'stale_pass' );
+define( 'DB_HOST', 'localhost' );
+PHP
+    u="$(_read_vhost_field "$d" "User_name_vhost")"
+    chown -- "${u}:${u}" "/usr/local/lsws/${d}/html/wp-config.php"
+    chmod 600 -- "/usr/local/lsws/${d}/html/wp-config.php"
+  done
+
+  # 1. Kiểm chứng batch mode không rò lock_down=1 từ _CLN_DOM_LK72 sang _CLN_DOM_OPEN72
+  bash -c '. /etc/wptt/core-functions && wptt_atomic_edit_config "/etc/wptt/vhost/.""$1"".conf" "lock_down=1"' _ "$_CLN_DOM_LK72"
+
+  run _run_close_extra_fds env CI=true timeout 60 bash "$DB_CONNECT_SCRIPT" "Tất cả website" </dev/null
+  wptt_assert_status 0
+
+  local open_cfg="/usr/local/lsws/${_CLN_DOM_OPEN72}/html/wp-config.php"
+  wptt_assert_file_mode "$open_cfg" "600"
+  local open_attr=""
+  open_attr="$(lsattr "$open_cfg" 2>/dev/null | awk '{print $1}')"
+  [[ "$open_attr" != *i* ]]
+
+  # 2. Kiểm chứng subfolder chứa "__" được đồng bộ đúng wp-config.php
+  /bin/mkdir -p -- "$_CLN_SUB_CONF_DIR72" "$sub_dir"
+  cat >"$sub_conf" <<'EOF'
+DB_Name_web=sub_double_expected_db72
+DB_User_web=sub_double_expected_user72
+DB_Password_web=sub_pass_72
+EOF
+  chmod 600 -- "$sub_conf"
+  cat >"${sub_dir}/wp-config.php" <<'PHP'
+<?php
+define( 'DB_NAME', 'old_stale_sub_db' );
+define( 'DB_USER', 'old_stale_sub_user' );
+define( 'DB_PASSWORD', 'old_stale_sub_pass' );
+define( 'DB_HOST', 'localhost' );
+PHP
+
+  run _run_close_extra_fds env CI=true timeout 60 bash "$DB_CONNECT_SCRIPT" "$_CLN_DOM_OPEN72" </dev/null
+  wptt_assert_status 0
+  grep -qF 'sub_double_expected_db72' "${sub_dir}/wp-config.php"
+  grep -qF 'sub_double_expected_user72' "${sub_dir}/wp-config.php"
+}
+
+# ==============================================================================
+# TEST 7D: REGRESSION — wptt-xoa-database KHÔNG BỊ BẪY OCTAL KHI NHẬP 010 / 08
+# ==============================================================================
+@test "E2E 7D [Regression — Delete DB Leading-Zero Octal Guard]: Nhập 010 xóa đúng DB #10 (giữ #8); nhập 08 xóa đúng DB #8 không crash" {
+  _cleanup_oct72() {
+    local n=""
+    for n in 01 02 03 04 05 06 07 08 09 10; do
+      _mariadb_admin_query "DROP DATABASE IF EXISTS \`aaaa_oct72_${n}_dbname\`;" >/dev/null 2>&1 || true
+    done
+  }
+  _WPTT_TEST_CLEANUP_FN="_cleanup_oct72"
+
+  local n=""
+  for n in 01 02 03 04 05 06 07 08 09 10; do
+    _mariadb_admin_query "CREATE DATABASE IF NOT EXISTS \`aaaa_oct72_${n}_dbname\`;"
+  done
+
+  # 010 phải trỏ đúng vị trí thập phân #10 (aaaa_oct72_10_dbname), không xóa nhầm #8 (bát phân)
+  run _run_close_extra_fds bash -c 'printf "010\n" | CI=true timeout 20 bash "$1"' _ "$DB_DEL_SCRIPT"
+  wptt_assert_status 0
+  _db_exists "aaaa_oct72_08_dbname"
+  if _db_exists "aaaa_oct72_10_dbname"; then return 1; fi
+
+  # 08 phải được hiểu đúng là số 8 thập phân (không crash lỗi octal 08)
+  run _run_close_extra_fds bash -c 'printf "08\n" | CI=true timeout 20 bash "$1"' _ "$DB_DEL_SCRIPT"
+  wptt_assert_status 0
+  if _db_exists "aaaa_oct72_08_dbname"; then return 1; fi
+}
+
 # ==============================================================================
 # TEST 8: BACKUP ALL DATABASES TRONG MÔI TRƯỜNG CROND & TOÀN VẸN HỆ THỐNG
 # ==============================================================================

@@ -221,16 +221,53 @@ fi
 rm -f -- "$TEMP_CNF_ROOT"
 TEMP_CNF_ROOT=""
 
-if [[ -f "$full_trash_path"/.php_version ]]; then #thay đổi phiên bản đúng với phiên bản php hồi xưa sử dụng
-  unset php_version_cham
-  php_version_cham=$(cat "$full_trash_path"/.php_version)
-  php_ver_chon="${php_version_cham//./}" #chuyển từ ví dụ như 8.3 thành 83
-  sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
-  wptt_atomic_edit_config "/etc/wptt/vhost/.$domain.conf" "phien_ban_php_domain=$php_version_cham"
+if [[ -f "$full_trash_path/.php_version" ]]; then #thay đổi phiên bản đúng với phiên bản php hồi xưa sử dụng
+  php_version_cham="$(tr -d '[:space:]' <"$full_trash_path/.php_version" 2>/dev/null || true)"
+  php_ver_chon="${php_version_cham//[-._]/}"
+  [[ "$php_ver_chon" =~ ^[0-9]+$ ]] || php_ver_chon=""
+
+  # Nếu phiên bản PHP cũ không còn được cài trên máy chủ -> fallback sang LSPHP khả dụng cao nhất
+  # (tránh trỏ vhost sang binary không tồn tại gây lỗi openlitespeed -t hoặc trả source PHP dạng tĩnh)
+  if [[ -z "$php_ver_chon" || ! -x "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" ]]; then
+    fallback_lsphp=""
+    _cand_lsphp=()
+    shopt -s nullglob
+    _cand_lsphp=(/usr/local/lsws/lsphp*/bin/lsphp)
+    shopt -u nullglob
+    if ((${#_cand_lsphp[@]} > 0)); then
+      fallback_lsphp="$(printf '%s\n' "${_cand_lsphp[@]}" | sort -V | tail -n 1)"
+    fi
+    if [[ -n "$fallback_lsphp" && -x "$fallback_lsphp" ]]; then
+      fallback_ver="${fallback_lsphp#/usr/local/lsws/lsphp}"
+      fallback_ver="${fallback_ver%%/bin/lsphp}"
+      if [[ "$fallback_ver" =~ ^[0-9]+$ ]]; then
+        declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "WARN" "Trash restore ${domain}: lsphp${php_ver_chon:-unknown} không tồn tại, tự động fallback sang lsphp${fallback_ver}" 2>/dev/null || true
+        php_ver_chon="$fallback_ver"
+        if ((${#fallback_ver} >= 2)); then
+          php_version_cham="${fallback_ver:0:${#fallback_ver}-1}.${fallback_ver: -1}"
+        else
+          php_version_cham="$fallback_ver"
+        fi
+      fi
+    fi
+  fi
+
+  vhost_restore_conf="/usr/local/lsws/conf/vhosts/$domain/$domain.conf"
+  if [[ -n "$php_ver_chon" && -x "/usr/local/lsws/lsphp${php_ver_chon}/bin/lsphp" && -f "$vhost_restore_conf" ]]; then
+    tmp_vhost_restore="$(wptt_atomic_begin "$vhost_restore_conf" 2>/dev/null || true)"
+    if [[ -n "$tmp_vhost_restore" && -f "$tmp_vhost_restore" ]]; then
+      sed -E -i "s|/lsphp[0-9]+/bin/lsphp|/lsphp${php_ver_chon}/bin/lsphp|g" "$tmp_vhost_restore"
+      if wptt_atomic_commit_with_rollback "$tmp_vhost_restore" "$vhost_restore_conf" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+        [[ -n "$php_version_cham" ]] && wptt_atomic_edit_config "/etc/wptt/vhost/.$domain.conf" "phien_ban_php_domain=$php_version_cham"
+      else
+        /bin/rm -f -- "$tmp_vhost_restore" 2>/dev/null || true
+      fi
+    fi
+  fi
 fi
 
 if [[ -n "$full_trash_path" && -d "$full_trash_path" ]]; then
-  rm -rf "${full_trash_path:?}"
+  /bin/rm -rf -- "${full_trash_path:?}"
 fi
 
 # Dọn dẹp xác thùng rác và sửa phân quyền
