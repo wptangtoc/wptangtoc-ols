@@ -456,13 +456,26 @@ teardown() {
   _wait_body_contains "$DOM_A" "/probe.php" "INI:memory_limit="
   _wait_header_match "$DOM_A" "/probe.php" "^X-Php-Emit:[[:space:]]*from-php-86"
 
-  # Input guards: tên miền độc hại / không tồn tại phải bị bỏ qua an toàn với --debug
+  # Input guards: tên miền độc hại / không tồn tại phải bị bỏ qua an toàn, không tạo state/vhost hay sửa vhost hiện có
+  local vconf_a_hash="" vconf_b_hash=""
+  vconf_a_hash="$(sha256sum "$(_vhost_conf_path "$DOM_A")" | awk '{print $1}')"
+  vconf_b_hash="$(sha256sum "$(_vhost_conf_path "$DOM_B")" | awk '{print $1}')"
+
   run wptt_run_close_fds bash "$SYNC_SCRIPT" --debug --no-reload "-evil.test" "a..b.test" "bad/path.test" "nonexistent-86.test"
   wptt_assert_status 0
-  wptt_assert_output_contains "Tên miền không hợp lệ: -evil.test"
-  wptt_assert_output_contains "Tên miền không hợp lệ: a..b.test"
-  wptt_assert_output_contains "Tên miền không hợp lệ: bad/path.test"
-  wptt_assert_output_contains "Không tìm thấy file Vhost"
+
+  wptt_assert_file_absent "${SYNC_STATE_DIR}/-evil.test.headers"
+  wptt_assert_file_absent "${SYNC_STATE_DIR}/a..b.test.headers"
+  wptt_assert_file_absent "${SYNC_STATE_DIR}/nonexistent-86.test.headers"
+  wptt_assert_file_absent "/usr/local/lsws/conf/vhosts/nonexistent-86.test"
+  [[ "$(sha256sum "$(_vhost_conf_path "$DOM_A")" | awk '{print $1}')" == "$vconf_a_hash" ]]
+  [[ "$(sha256sum "$(_vhost_conf_path "$DOM_B")" | awk '{print $1}')" == "$vconf_b_hash" ]]
+  shopt -s nullglob
+  local leaked_e1=(/etc/wptt/tmp/htaccess_sync_*)
+  shopt -u nullglob
+  [[ "${#leaked_e1[@]}" -eq 0 ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -510,15 +523,16 @@ php_value wptt_unknown_ini_86 999
 EOF
 )"
 
+  local log_lines_before_e2=0
+  if [[ -f "$WPTT_LOG_FILE" ]]; then
+    log_lines_before_e2="$(wc -l < "$WPTT_LOG_FILE" | tr -d '[:space:]')"
+  fi
+
   run _sync_now "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_contains "[SECURITY-BLOCKED]"
-  wptt_assert_output_contains "open_basedir"
-  wptt_assert_output_contains "disable_functions"
-  wptt_assert_output_contains "allow_url_include"
-  wptt_assert_output_contains "auto_prepend_file"
-  wptt_assert_output_contains "error_log không an toàn"
-  wptt_assert_output_contains "Bỏ qua chỉ thị PHP ngoài danh sách cho phép"
+
+  wptt_assert_file_nonempty "$WPTT_LOG_FILE"
+  tail -n "+$((log_lines_before_e2 + 1))" "$WPTT_LOG_FILE" | grep -Fq "SECURITY-BLOCKED"
 
   run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
@@ -536,9 +550,11 @@ EOF
   run ! grep -Fq "disable_functions" "$vconf_a"
   run ! grep -Fq "allow_url_include" "$vconf_a"
   run ! grep -Fq "auto_prepend_file" "$vconf_a"
+  run ! grep -Fq "auto_append_file" "$vconf_a"
   run ! grep -Fq "/tmp/outside-domain.log" "$vconf_a"
   run ! grep -Fq "../escape.log" "$vconf_a"
   run ! grep -Fq "wptt_unknown_ini_86" "$vconf_a"
+  wptt_assert_system_invariants "$DOM_A"
 
   [[ -f "${SYNC_STATE_DIR}/${DOM_A}.php_override" ]]
   wptt_assert_file_mode "${SYNC_STATE_DIR}/${DOM_A}.php_override" "600"
@@ -597,7 +613,7 @@ EOF
 
   run _sync_now "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_contains "OLS extraHeaders không hỗ trợ điều kiện biến môi trường"
+  run ! grep -Fq "X-Cond-Skip" "$vconf_a"
 
   run wptt_run_close_fds "$OLS_BIN" -t
   wptt_assert_status 0
@@ -1059,17 +1075,18 @@ php_value memory_limit 160M${cr}
 
   run _sync_now "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_contains "[SECURITY-CRITICAL]"
-  wptt_assert_output_contains "AuthType"
-  wptt_assert_output_contains "Require valid-user"
-  wptt_assert_output_contains "[WARN]"
-  wptt_assert_output_contains "Satisfy"
-  wptt_assert_output_contains "[SECURITY-BLOCKED]"
 
-  [[ -f "$WPTT_LOG_FILE" ]]
-  tail -n "+$((log_lines_before + 1))" "$WPTT_LOG_FILE" | grep -Fq "SECURITY-CRITICAL"
+  wptt_assert_file_nonempty "$WPTT_LOG_FILE"
+  local log_slice_e9=""
+  log_slice_e9="$(tail -n "+$((log_lines_before + 1))" "$WPTT_LOG_FILE")"
+  grep -Fq "SECURITY-CRITICAL" <<<"$log_slice_e9"
+  grep -Fq "SECURITY-BLOCKED" <<<"$log_slice_e9"
+  grep -Fq "[WARN]" <<<"$log_slice_e9"
   run ! grep -Fq "hacked86" "$vconf_a"
   run ! grep -Fq "extProcessor hacked86" "$vconf_a"
+  run ! grep -Fq "AuthType" "$vconf_a"
+  run ! grep -Fq "Satisfy" "$vconf_a"
+  /usr/local/lsws/bin/openlitespeed -t
   [[ -f "${vconf_a}.wptt_sync.bak" ]]
   # Xác nhận ghi đè nguyên tử giữ nguyên owner (lsadm) và mode (750) của file vhost
   [[ "$(stat -c '%U' -- "$vconf_a")" == "lsadm" ]]
@@ -1080,10 +1097,10 @@ php_value memory_limit 160M${cr}
   _wait_ols_reload_idle
   _wait_header_match "$DOM_A" "/" "^X-Clean-86:[[:space:]]*safe-val-86"
 
-  # 2. Cờ --quiet ẩn hoàn toàn cảnh báo [WPTT-HTACCESS] trên stderr
+  # 2. Cờ --quiet ẩn hoàn toàn cảnh báo trên stdout/stderr
   run wptt_run_close_fds bash "$SYNC_SCRIPT" --quiet --no-reload "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_not_contains "[WPTT-HTACCESS]"
+  [[ -z "$output" ]]
 
   # 3. Tính lũy đẳng (Idempotency): chạy lần 2 không sửa file (giữ nguyên hash & mtime, đúng 1 block)
   local hash_before mtime_before hash_after mtime_after
@@ -1093,7 +1110,6 @@ php_value memory_limit 160M${cr}
 
   run wptt_run_close_fds bash "$SYNC_SCRIPT" --debug --quiet "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_contains "đã đồng bộ sẵn, không cần ghi lại"
 
   hash_after="$(sha256sum "$vconf_a" | awk '{print $1}')"
   mtime_after="$(stat -c '%Y' "$vconf_a")"
@@ -1132,6 +1148,12 @@ php_value memory_limit 160M${cr}
   run ! grep -Fq "X-Clean-86" "$vconf_a"
   _wait_header_absent "$DOM_A" "/" "^X-Clean-86:"
   _wait_header_match "$DOM_A" "/" "^X-Content-Type-Options:[[:space:]]*nosniff"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  shopt -s nullglob
+  local leaked_e9=(/etc/wptt/tmp/htaccess_sync_*)
+  shopt -u nullglob
+  [[ "${#leaked_e9[@]}" -eq 0 ]]
 }
 
 # ==============================================================================
@@ -1157,8 +1179,6 @@ EOF
   # 1. Chuyển .htaccess sang Vhost (autoLoadHtaccess 0) -> tự gọi wptt-htaccess-sync
   run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_VHOST_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_rundone "Thiết lập chuyển htaccess sang vhosts"
-  wptt_assert_no_runloi
 
   grep -q 'autoLoadHtaccess[[:space:]]\+0' "$vconf_a"
   grep -q '^vhost_chuyen_htaccess=1$' "/etc/wptt/vhost/.${DOM_A}.conf"
@@ -1177,8 +1197,6 @@ EOF
   # 2. Khôi phục Vhost về .htaccess (autoLoadHtaccess 1) -> tự gọi lại wptt-htaccess-sync
   run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_HTACCESS_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_rundone "Thiết lập chuyển vhost về .htaccess"
-  wptt_assert_no_runloi
 
   grep -q 'autoLoadHtaccess[[:space:]]\+1' "$vconf_a"
   run ! grep -q '^vhost_chuyen_htaccess=' "/etc/wptt/vhost/.${DOM_A}.conf"
@@ -1193,11 +1211,9 @@ EOF
   _wait_body_contains "$DOM_A" "/probe.php" "INI:max_input_vars=3210"
 
   # Toàn vẹn hệ thống & quyền thư mục state (chạy độc lập với bài test Watcher)
-  run wptt_run_close_fds "$OLS_BIN" -t
-  wptt_assert_status 0
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
+  wptt_assert_system_invariants "$DOM_A"
   wptt_assert_file_mode "$SYNC_STATE_DIR" "700"
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_no_world_writable "$SYNC_STATE_DIR"
 
   shopt -s nullglob
   local leaked_tmp=(/etc/wptt/tmp/htaccess_sync_*)
@@ -1256,4 +1272,106 @@ EOF
   local leaked_tmp=(/etc/wptt/tmp/htaccess_sync_*)
   shopt -u nullglob
   [[ "${#leaked_tmp[@]}" -eq 0 ]]
+}
+
+# ==============================================================================
+# E2E 12: Edge Bugs — Nested Context phpIniOverride, Symlink .htaccess & Uploads Whitelist Round-Trip
+# ==============================================================================
+@test "E2E 12 [Edge Bugs: Nested Context phpIniOverride, Symlink .htaccess Escape & Uploads Whitelist Round-Trip]: Bảo toàn context lồng, chặn symlink ngoài docroot & giữ Whitelist Uploads" {
+  [[ -f "$(_vhost_conf_path "$DOM_A")" && -f "$(_vhost_conf_path "$DOM_B")" ]] || skip "Cần chạy E2E 1 trước"
+
+  # Tạm dừng watcher để kiểm thử cô lập không bị race inotify
+  systemctl stop wptt-htaccess.service 2>/dev/null || true
+
+  local vconf_a vconf_b html_a html_b fake_pma="${STATE_DIR}/fake_pma_86" outside_ht="${STATE_DIR}/outside_ht_86.conf"
+  vconf_a="$(_vhost_conf_path "$DOM_A")"
+  vconf_b="$(_vhost_conf_path "$DOM_B")"
+  html_a="$(_html_dir_path "$DOM_A")"
+  html_b="$(_html_dir_path "$DOM_B")"
+
+  /bin/cp -a -- "$vconf_a" "${STATE_DIR}/vconf_a_e2e12.bak"
+  /bin/mkdir -p -- "$fake_pma"
+
+  # 1. Nested context /phpmyadmin/ có phpIniOverride open_basedir riêng:
+  #    wptt-htaccess-sync KHÔNG được xóa block lồng này và KHÔNG được đẩy open_basedir của pma lên top-level làm chết PHP site chính!
+  cat >>"$vconf_a" <<EOF
+
+context /phpmyadmin/ {
+  location                ${fake_pma}
+  allowBrowse             1
+  phpIniOverride  {
+    php_admin_value open_basedir "${fake_pma}:/tmp"
+  }
+}
+EOF
+  _write_site_file "$DOM_A" ".htaccess" $'Header set X-Nested-Safe-86 "ok"\nphp_value memory_limit 192M\n'
+
+  run _sync_now "$DOM_A"
+  wptt_assert_status 0
+  run wptt_run_close_fds "$OLS_BIN" -t
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+
+  local pma_block="" hoisted=""
+  pma_block="$(awk '/^context \/phpmyadmin\/ \{/,/^\}/' "$vconf_a")"
+  [[ "$pma_block" == *"phpIniOverride"* ]]
+  [[ "$pma_block" == *"open_basedir \"${fake_pma}:/tmp\""* ]]
+
+  hoisted="$(awk '
+    /^context \/phpmyadmin\/ \{/ { in_pma = 1; next }
+    in_pma && /^\}/ { in_pma = 0; next }
+    !in_pma && /open_basedir/ && /fake_pma_86/ { print }
+  ' "$vconf_a")"
+  [[ -z "$hoisted" ]]
+
+  # PHP trên DOM_A vẫn chạy HTTP 200 bình thường (không bị khóa HTTP 500 bởi open_basedir của phpMyAdmin!)
+  _wait_http_status "$DOM_A" "/probe.php" "200"
+  _wait_body_contains "$DOM_A" "/probe.php" "INI:memory_limit=192M"
+
+  # Khôi phục vconf_a sạch trước khi test Uploads Whitelist round-trip
+  /bin/cp -a -- "${STATE_DIR}/vconf_a_e2e12.bak" "$vconf_a"
+  /bin/rm -rf -- "$fake_pma" "${STATE_DIR}/vconf_a_e2e12.bak"
+
+  # 2. Symlink .htaccess trỏ ra ngoài docroot -> wptt-htaccess-sync BẮT BUỘC từ chối, không tiêm header lạ
+  printf 'Header set X-Symlink-Escaped-86 "LEAKED"\n' >"$outside_ht"
+  /bin/rm -f -- "${html_b}/.htaccess"
+  /bin/ln -s "$outside_ht" "${html_b}/.htaccess"
+
+  run _sync_now "$DOM_B"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  run ! grep -Fq "X-Symlink-Escaped-86" "$vconf_b"
+  _wait_header_absent "$DOM_B" "/" "^X-Symlink-Escaped-86:"
+  /bin/rm -f -- "${html_b}/.htaccess" "$outside_ht"
+  _write_site_file "$DOM_B" ".htaccess" ""
+
+  # 3. Bảo toàn # BEGIN WPTT_UPLOADS_WHITELIST qua chu trình chuyển .htaccess <-> Vhost
+  printf '<?php // wp marker\n' >"${html_a}/wp-load.php"
+  _write_site_file "$DOM_A" ".htaccess" $'<IfModule mod_rewrite.c>\nRewriteEngine On\n</IfModule>\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/bao-mat/wptt-bao-mat-uploads "$DOM_A"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  _wait_http_status "$DOM_A" "/wp-content/uploads/shell.php" "403"
+
+  run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_VHOST_SCRIPT" "$DOM_A"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  grep -q '^# BEGIN WPTT_UPLOADS_WHITELIST$' "$vconf_a"
+  _wait_http_status "$DOM_A" "/wp-content/uploads/shell.php" "403"
+  [[ ! -e "${vconf_a}.bak-wptt" ]]
+
+  run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_HTACCESS_SCRIPT" "$DOM_A"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  grep -q '^# BEGIN WPTT_UPLOADS_WHITELIST$' "$vconf_a"
+  _wait_http_status "$DOM_A" "/wp-content/uploads/shell.php" "403"
+  wptt_assert_file_absent "${vconf_a}.bak-wptt"
+
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "$SYNC_STATE_DIR"
+  shopt -s nullglob
+  local leaked_e12=(/etc/wptt/tmp/htaccess_sync_*)
+  shopt -u nullglob
+  [[ "${#leaked_e12[@]}" -eq 0 ]]
 }

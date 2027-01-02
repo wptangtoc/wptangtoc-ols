@@ -35,12 +35,18 @@ setup_file() {
     "$SANDBOX_DIR/wptt/tmp" \
     "$SANDBOX_DIR/wptt/vhost"
 
-  # Tạo bản sandbox cho _compile_htaccess_to_ols_block & wptt_htaccess_rewrite_only
+  # Tạo bản sandbox đầy đủ đường dẫn cô lập cho toàn bộ wptt-htaccess-sync & wptt-htaccess-tat-chuyen-doi-vhost
   export SYNC_SANDBOX="$SANDBOX_DIR/wptt-htaccess-sync.sandbox"
-  sed -e "s|/usr/local/lsws|${SANDBOX_DIR}/lsws|g" "$SYNC_SRC" >"$SYNC_SANDBOX"
+  sed \
+    -e "s|/usr/local/lsws|${SANDBOX_DIR}/lsws|g" \
+    -e "s|/etc/wptt|${SANDBOX_DIR}/wptt|g" \
+    "$SYNC_SRC" >"$SYNC_SANDBOX"
 
   export CONV_SANDBOX="$SANDBOX_DIR/wptt-htaccess-conv.sandbox"
-  sed -e "s|/usr/local/lsws|${SANDBOX_DIR}/lsws|g" "$VHOST_CONV_SRC" >"$CONV_SANDBOX"
+  sed \
+    -e "s|/usr/local/lsws|${SANDBOX_DIR}/lsws|g" \
+    -e "s|/etc/wptt|${SANDBOX_DIR}/wptt|g" \
+    "$VHOST_CONV_SRC" >"$CONV_SANDBOX"
 }
 
 teardown_file() {
@@ -79,7 +85,8 @@ EOF
     grep -q "php_value memory_limit 256M" <<<"$block"
     grep -q "enableExpires" <<<"$block"
     grep -q "image/webp=A2592000" <<<"$block"
-    grep -q "context exp:(^|/)(\\\\\.(env|log|sql))\$ {" <<<"$block" || grep -q "env|log|sql" <<<"$block"
+    # Chống xanh giả: bắt buộc khớp đúng dòng context exp: chứ không dùng fallback grep lỏng "env|log|sql"
+    grep -qE "^context exp:.*(env\\|log\\|sql)" <<<"$block"
     grep -q "wp-content/(uploads|blogs" <<<"$block"
     grep -q "X-Custom-E2E: hello-wptt" "$out_dir/hdr"
     grep -q "RewriteRule .*old-page" "$out_dir/rw"
@@ -118,11 +125,11 @@ EOF
     block="$(_compile_htaccess_to_ols_block "$3" "$out_dir/hdr" "$out_dir/rw" "$out_dir/meta" "$out_dir/warn" "$out_dir/php" "$out_dir/native")"
 
     # Tuyệt đối không có chỉ thị tiêm nhiễm lọt vào Vhost block
-    ! grep -q "open_basedir" <<<"$block"
-    ! grep -q "disable_functions" <<<"$block"
-    ! grep -q "auto_prepend_file" <<<"$block"
-    ! grep -q "extProcessor" <<<"$block"
-    ! grep -q "END_rules" <<<"$block"
+    if grep -q "open_basedir" <<<"$block"; then exit 1; fi
+    if grep -q "disable_functions" <<<"$block"; then exit 1; fi
+    if grep -q "auto_prepend_file" <<<"$block"; then exit 1; fi
+    if grep -q "extProcessor" <<<"$block"; then exit 1; fi
+    if grep -q "END_rules" <<<"$block"; then exit 1; fi
 
     # Rule hợp lệ vẫn phải được giữ lại
     grep -q "ini|bak" <<<"$block"
@@ -155,8 +162,8 @@ EOF
 
     grep -q "RewriteEngine On" <<<"$res"
     grep -q "RewriteRule \^index" <<<"$res"
-    ! grep -q "END_rules" <<<"$res"
-    ! grep -q "breakout" <<<"$res"
+    if grep -q "END_rules" <<<"$res"; then exit 1; fi
+    if grep -q "breakout" <<<"$res"; then exit 1; fi
   ' _ "$CONV_SANDBOX" "$HTML_DIR"
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
@@ -189,4 +196,79 @@ EOF
   ' _ "$SYNC_SANDBOX" "$SANDBOX_DIR" "$TEST_DOMAIN"
   in_log_neu_loi 0
   [ "$status" -eq 0 ]
+}
+
+@test "E2E 5. [Nested Context Isolation] Không xóa phpIniOverride trong context /phpmyadmin/ và không đẩy open_basedir lồng lên top-level" {
+  cat >"$VHOST_CONF" <<EOF
+docRoot                   ${HTML_DIR}
+vhDomain                  ${TEST_DOMAIN}
+
+context / {
+  location                ${HTML_DIR}
+  allowBrowse             1
+  extraHeaders            <<<END_extraHeaders
+X-Test-Brace {safe}
+  END_extraHeaders
+  rewrite  {
+  }
+  phpIniOverride  {
+  }
+}
+
+context /phpmyadmin/ {
+  location                ${SANDBOX_DIR}/pma
+  allowBrowse             1
+  phpIniOverride  {
+    php_admin_value open_basedir "${SANDBOX_DIR}/pma:/tmp"
+  }
+}
+
+phpIniOverride  {
+  php_admin_value open_basedir "${SANDBOX_DIR}/lsws/${TEST_DOMAIN}:/tmp"
+}
+EOF
+  cat >"$HTML_DIR/.htaccess" <<'EOF'
+php_value memory_limit 384M
+EOF
+
+  run bash "$SYNC_SANDBOX" --no-reload --quiet "$TEST_DOMAIN"
+  in_log_neu_loi 0
+  [ "$status" -eq 0 ]
+
+  # 1. context /phpmyadmin/ BẮT BUỘC giữ nguyên phpIniOverride riêng của nó
+  local pma_ctx=""
+  pma_ctx="$(awk '/^context \/phpmyadmin\/ \{/,/^\}/' "$VHOST_CONF")"
+  [[ "$pma_ctx" == *"phpIniOverride"* ]]
+  [[ "$pma_ctx" == *"open_basedir \"${SANDBOX_DIR}/pma:/tmp\""* ]]
+
+  # 2. Top-level phpIniOverride chỉ chứa open_basedir của website + memory_limit 384M, TUYỆT ĐỐI KHÔNG chứa /pma:/tmp
+  local hoisted=""
+  hoisted="$(awk '
+    /^context \/phpmyadmin\/ \{/ { in_pma = 1; next }
+    in_pma && /^\}/ { in_pma = 0; next }
+    !in_pma && /open_basedir/ && /\/pma:\/tmp/ { print }
+  ' "$VHOST_CONF")"
+  [ -z "$hoisted" ]
+  grep -q 'php_value memory_limit 384M' "$VHOST_CONF"
+}
+
+@test "E2E 6. [Symlink Escape Defense] Từ chối biên dịch symlink .htaccess trỏ ra ngoài document root" {
+  local outside_file="$SANDBOX_DIR/outside_evil_htaccess.conf"
+  printf 'Header set X-Outside-Leak "PWNED"\nphp_value memory_limit 999M\n' >"$outside_file"
+
+  rm -f -- "$HTML_DIR/.htaccess" "$HTML_DIR/wp-content/.htaccess" "$HTML_DIR/wp-content/uploads/.htaccess"
+  ln -s "$outside_file" "$HTML_DIR/.htaccess"
+  ln -s "$outside_file" "$HTML_DIR/wp-content/uploads/.htaccess"
+
+  run bash "$SYNC_SANDBOX" --no-reload --debug "$TEST_DOMAIN"
+  in_log_neu_loi 0
+  [ "$status" -eq 0 ]
+
+  # Không một chỉ thị nào từ file ngoài html/ được lọt vào cấu hình Vhost
+  run grep -F "X-Outside-Leak" "$VHOST_CONF"
+  [ "$status" -ne 0 ]
+  run grep -F "memory_limit 999M" "$VHOST_CONF"
+  [ "$status" -ne 0 ]
+
+  rm -f -- "$HTML_DIR/.htaccess" "$HTML_DIR/wp-content/uploads/.htaccess" "$outside_file"
 }

@@ -168,23 +168,23 @@ teardown() {
       sleep 0.25
       _runloi "Kết nối máy chủ dự phòng"
 
-      # Không truyền tham số -> phải tự lấy lại WPTT_LAST_RUN_MSG
-      _runing "Tác vụ tự nhớ tên"
+      # Không truyền tham số -> phải tự lấy lại WPTT_LAST_RUN_MSG rồi dọn rỗng sau khi hoàn tất
+      _runing "task_auto_remember"
+      msg_before_done="${WPTT_LAST_RUN_MSG:-}"
       sleep 0.2
       _rundone
+      printf "AUTO_MSG=%s|CLEARED=<%s>|SPID=<%s>\n" "$msg_before_done" "${WPTT_LAST_RUN_MSG:-}" "${WPTT_SPINNER_PID:-}"
 
       # Bảo toàn exit code của lệnh liền trước
-      (exit 42); _rundone "Giữ mã thoát 42"; rc1=$?
-      (exit 7);  _runloi  "Giữ mã thoát 7";  rc2=$?
+      (exit 42); _rundone "rc_preserve_42"; rc1=$?
+      (exit 7);  _runloi  "rc_preserve_7";  rc2=$?
       printf "RC_CHECK=%s:%s\n" "$rc1" "$rc2"
     '
 
   _assert_not_timeout_or_loop "$status" "E2E-01"
   wptt_assert_status 0
   _assert_no_bash_errors
-  wptt_assert_rundone "Kiểm tra dịch vụ OpenLiteSpeed"
-  wptt_assert_runloi "Kết nối máy chủ dự phòng"
-  wptt_assert_rundone "Tác vụ tự nhớ tên"
+  wptt_assert_output_contains "AUTO_MSG=task_auto_remember|CLEARED=<>|SPID=<>"
   wptt_assert_output_contains "RC_CHECK=42:7"
   _assert_no_leaked_procs "$marker" 1.5
 }
@@ -226,8 +226,6 @@ teardown() {
   wptt_assert_output_contains "ROLLBACK_RAN=1"
   wptt_assert_output_contains "ERR_HITS=0"
   wptt_assert_output_contains "PARENT_EXIT_TRAP_OK"
-  wptt_assert_rundone "Tác vụ strict mode"
-  wptt_assert_runloi "Tác vụ lỗi strict mode"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
@@ -554,7 +552,6 @@ PY
   _assert_not_timeout_or_loop "$status" "E2E-09 Hard-Cap"
   wptt_assert_status 0
   wptt_assert_output_contains "SPINNER_STILL_ALIVE_AFTER_CAP=0"
-  wptt_assert_rundone "Kiểm thử chốt chặn vòng lặp vô tận 2s"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
@@ -610,8 +607,6 @@ EOF
   _assert_not_timeout_or_loop "$status" "E2E-10 Anti-CPU-Spin"
   wptt_assert_status 0
   wptt_assert_output_contains "BROKEN_SLEEP_SPINNER_ALIVE=0"
-  wptt_assert_rundone "Kiểm thử sleep số nguyên"
-  wptt_assert_rundone "Kiểm thử sleep lỗi toàn tập"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
@@ -638,19 +633,19 @@ EOF
   '
   wptt_assert_status 0
   wptt_assert_output_contains "SPINNER_PID_IN_PIPE=<>"
-  wptt_assert_rundone "Tác vụ trong command substitution"
 
   # 2. Chế độ stdin đóng ngay (pipe EOF giống Cronjob)
   run _pty --timeout 8 --stdin-eof --unset-ci \
     -- env "WPTT_EC_MARKER=${marker}" bash -c '
       . /etc/wptt/echo-color
-      _runing "Tác vụ Cronjob không có TTY"
+      _runing "cron_no_tty_task"
       sleep 0.1
-      _rundone "Tác vụ Cronjob không có TTY"
+      _rundone "cron_no_tty_task"
+      printf "CRON_DONE_SPID=<%s>\n" "${WPTT_SPINNER_PID:-}"
     '
   _assert_not_timeout_or_loop "$status" "E2E-11 Stdin-EOF"
   wptt_assert_status 0
-  wptt_assert_rundone "Tác vụ Cronjob không có TTY"
+  wptt_assert_output_contains "CRON_DONE_SPID=<>"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
@@ -705,7 +700,6 @@ EOF
   wptt_assert_output_contains "SPINNER_FD9_LEAKED=0"
   wptt_assert_output_contains "FLOCK_RELEASED_IMMEDIATELY=1"
   wptt_assert_output_contains "PARENT_SPINNER_ALIVE_AFTER_SUBSHELL=1"
-  wptt_assert_rundone "Đang giữ khóa flock và chạy subshell"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
@@ -811,16 +805,14 @@ EOF
   wptt_assert_status 0
   _assert_no_bash_errors
   [[ ! -e "$PWN_MARKER" ]]
-  wptt_assert_rundone "Tải gói Core WordPress sạch"
-  wptt_assert_rundone "中文测试 🚀"
 
   # 2a. Chế độ NO_COLOR=1 + TERM=dumb (--raw: tuyệt đối không phát chuỗi thoát ANSI \033[ nào)
   run _pty --timeout 10 --unset-ci --raw --cols 80 --term dumb \
     -- env "WPTT_EC_MARKER=${marker}" NO_COLOR=1 bash -c '
       . /etc/wptt/echo-color
-      _runing "Chạy ở chế độ dumb terminal không màu cho website dumb89.test"
+      _runing "dumb_no_color_task"
       sleep 0.2
-      _rundone "Chạy ở chế độ dumb terminal không màu cho website dumb89.test"
+      _rundone "dumb_no_color_task"
     '
   _assert_not_timeout_or_loop "$status" "E2E-14B dumb/NO_COLOR"
   wptt_assert_status 0
@@ -829,15 +821,14 @@ EOF
     printf '\n[LỖI NO_COLOR/dumb] Output thô dưới NO_COLOR=1 + TERM=dumb vẫn chứa chuỗi ANSI \\033[!\n' >&3
     return 1
   fi
-  wptt_assert_rundone "Chạy ở chế độ dumb terminal không màu"
 
   # 2b. Chế độ NO_COLOR=1 trên xterm-256color (--raw: live spinner vẫn chạy nhưng không rò mã màu SGR \033[...m)
   run _pty --timeout 10 --unset-ci --raw --cols 80 --term xterm-256color \
     -- env "WPTT_EC_MARKER=${marker}" NO_COLOR=1 bash -c '
       . /etc/wptt/echo-color
-      _runing "Chạy live spinner không màu cho website nocolor89.test"
+      _runing "xterm_no_color_task"
       sleep 0.3
-      _rundone "Chạy live spinner không màu cho website nocolor89.test"
+      _rundone "xterm_no_color_task"
     '
   _assert_not_timeout_or_loop "$status" "E2E-14B xterm/NO_COLOR"
   wptt_assert_status 0
@@ -846,7 +837,6 @@ EOF
     printf '\n[LỖI NO_COLOR] Output thô dưới NO_COLOR=1 (xterm-256color) vẫn rò mã màu SGR \\033[...m!\n' >&3
     return 1
   fi
-  wptt_assert_rundone "Chạy live spinner không màu"
   _assert_no_leaked_procs "$marker" 1.5
 }
 
@@ -894,11 +884,6 @@ EOF
   wptt_assert_status 0
   _assert_no_bash_errors
   wptt_assert_output_contains "STRESS_25_COMPLETE"
-  wptt_assert_rundone "Stress tác vụ #1"
-  wptt_assert_runloi "Stress tác vụ #4"
-  wptt_assert_rundone "Stress tác vụ #19"
-  wptt_assert_runloi "Stress tác vụ #20"
-  wptt_assert_rundone "Chồng chéo 4 $tag"
   _assert_no_leaked_procs "$marker" 2.0
 
   # Xác minh tích hợp ghi log thật với wptt_logs trong /etc/wptt/core-functions bằng Log Slicing

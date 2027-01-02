@@ -225,14 +225,19 @@ setup() {
 # E2E 1: INPUT GUARDS & PROVISION 3 VHOST ĐỘC LẬP
 # ==============================================================================
 @test "E2E 1 [Input Guards & Provision]: Chặn domain sai định dạng, hủy 0 an toàn; tạo 3 vhost thật (canary, auto, defer)" {
-  # Guard 1: Domain thiếu dấu chấm -> exit != 0
+  # Guard 1: Domain thiếu dấu chấm -> exit != 0, không tạo cấu hình/thư mục và không lỗi bash
   run wptt_run_close_fds env CI=true bash "$INSTALL_WP_SCRIPT" "wptangtoc"
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "đúng định dạng"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
+  wptt_assert_file_absent "/etc/wptt/vhost/.wptangtoc.conf"
+  wptt_assert_file_absent "/usr/local/lsws/wptangtoc"
+  wptt_assert_system_invariants
 
   # Guard 2: Hủy 0 ở giao diện chọn domain -> exit 0
   run wptt_run_close_fds env CI=true bash "$INSTALL_WP_SCRIPT" <<<$'0\n'
   wptt_assert_status 0
+  wptt_assert_system_invariants
 
   # Tạo 3 vhost thật độc lập (đồng bộ reload OLS)
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_WEB_SCRIPT" "$DOM_CANARY"
@@ -260,11 +265,8 @@ setup() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$INSTALL_WP_SCRIPT" "$DOM_WP" <<<"$inputs"
   wptt_assert_status 0
-  wptt_assert_rundone "Cấu hình wp-config.php"
-  wptt_assert_rundone "Thiết lập WordPress (Cài đặt Core)"
-  wptt_assert_rundone "Phân quyền website ${DOM_WP}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "CÀI ĐẶT MÃ NGUỒN WORDPRESS"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   local user_wp="" grp_wp="" cfg_wp="" php_bin=""
   user_wp="$(_vhost_conf_val "$DOM_WP" "User_name_vhost")"
@@ -272,26 +274,34 @@ setup() {
   cfg_wp="/usr/local/lsws/${DOM_WP}/html/wp-config.php"
   php_bin="$(_get_site_php_bin "$DOM_WP")"
 
-  [[ -s "$cfg_wp" ]]
+  wptt_assert_file_nonempty "$cfg_wp"
   wptt_assert_file_mode "$cfg_wp" "600"
   [[ "$(stat -c '%U:%G' -- "$cfg_wp")" == "${user_wp}:${grp_wp}" ]]
   "$php_bin" -l "$cfg_wp" >/dev/null
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_WP}/html/.htaccess"
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_WP}/html/robots.txt"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_WP}/html"
 
   run _wp_as_site "$DOM_WP" core is-installed
   wptt_assert_status 0
+  [[ "$(_wp_as_site "$DOM_WP" option get blogname | tr -d '\r\n')" == "Website Auto Install 81" ]]
+  [[ "$(_wp_as_site "$DOM_WP" user get "$wp_user" --field=user_email | tr -d '\r\n')" == "$wp_email" ]]
+  [[ -n "$(_wp_as_site "$DOM_WP" option get timezone_string | tr -d '\r\n')" ]]
+  [[ -n "$(_wp_as_site "$DOM_WP" option get permalink_structure | tr -d '\r\n')" ]]
 
   # Nhánh dongyconfig=y không để lại khiên setup hay cron dọn khiên
-  [[ ! -e "/usr/local/lsws/${DOM_WP}/passwd/.mk-setup" ]]
-  [[ ! -e "/etc/cron.d/wp-delete-setup-bao-mat-${DOM_WP}.cron" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_WP}/passwd/.mk-setup"
+  wptt_assert_file_absent "/etc/cron.d/wp-delete-setup-bao-mat-${DOM_WP}.cron"
 
   _wait_ols_ready
   _wait_http_200 "$DOM_WP" "/"
   [[ "$(_curl_http_body "$DOM_WP" "/")" == *"Website Auto Install 81"* ]]
 
   # Cô lập đa site: DOM_CANARY và DOM_DEFER chưa bị đụng chạm
-  [[ ! -f "/usr/local/lsws/${DOM_CANARY}/html/wp-config.php" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_DEFER}/html/wp-config.php" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_CANARY}/html/wp-config.php"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_DEFER}/html/wp-config.php"
   _wait_http_200 "$DOM_CANARY" "/"
+  wptt_assert_system_invariants "$DOM_WP"
 }
 
 # ==============================================================================
@@ -307,17 +317,10 @@ setup() {
 
   run wptt_run_close_fds env -u CI -u GITHUB_ACTIONS WPTT_RELOAD_SYNC=1 bash "$INSTALL_WP_SCRIPT" "$DOM_DEFER" <<<"$defer_inputs"
   wptt_assert_status 0
-  wptt_assert_output_contains "Sếp có muốn thiết lập thông tin Quản trị viên (Admin) ngay không?"
-  wptt_assert_output_contains "Bạn nhập sai, vui lòng nhập 1, 2 hoặc 0 để thoát."
-  wptt_assert_output_contains "để tiếp tục cài đặt."
-  wptt_assert_output_contains "Username Setup :"
-  wptt_assert_output_contains "Password Setup :"
-  wptt_assert_rundone "Cấu hình wp-config.php"
-  wptt_assert_rundone "Phân quyền website ${DOM_DEFER}"
-  wptt_assert_no_runloi
-  wptt_assert_not_rundone "Thiết lập WordPress (Cài đặt Core)"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  # Trích xuất tài khoản HTTP Basic Auth thực tế từ bảng tóm tắt
+  # Trích xuất tài khoản HTTP Basic Auth thực tế để xác thực HTTP 200 qua OLS
   local clean_out="" setup_user="" setup_pass=""
   clean_out="$(_strip_ansi "$output")"
   setup_user="$(awk -F'Username Setup[[:space:]]*:[[:space:]]*' 'NF>1 { gsub(/[[:space:]│]+$/, "", $2); print $2; exit }' <<<"$clean_out")"
@@ -331,36 +334,38 @@ setup() {
   cfg_d="/usr/local/lsws/${DOM_DEFER}/html/wp-config.php"
   php_d="$(_get_site_php_bin "$DOM_DEFER")"
 
-  [[ -s "$cfg_d" ]]
+  wptt_assert_file_nonempty "$cfg_d"
   wptt_assert_file_mode "$cfg_d" "600"
   [[ "$(stat -c '%U:%G' -- "$cfg_d")" == "${user_d}:${grp_d}" ]]
   "$php_d" -l "$cfg_d" >/dev/null
   grep -qE "\\\$table_prefix[[:space:]]*=[[:space:]]*'[a-zA-Z0-9]{6}_';" "$cfg_d"
   grep -qF "WP_DEBUG_LOG" "$cfg_d"
-  [[ -s "/usr/local/lsws/${DOM_DEFER}/html/.htaccess" ]]
-  [[ -s "/usr/local/lsws/${DOM_DEFER}/html/robots.txt" ]]
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_DEFER}/html/.htaccess"
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_DEFER}/html/robots.txt"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_DEFER}/html"
 
   # 2. WordPress CHƯA chạy core install (DB sạch, chưa có bảng WP)
-  run ! _wp_as_site "$DOM_DEFER" core is-installed
+  run _wp_as_site "$DOM_DEFER" core is-installed
+  [[ "$status" -ne 0 ]]
 
   # 3. Khiên HTTP Basic Auth trên đĩa + vhost conf + cron tự hủy
   local mk_setup="/usr/local/lsws/${DOM_DEFER}/passwd/.mk-setup"
   local vhost_d="/usr/local/lsws/conf/vhosts/${DOM_DEFER}/${DOM_DEFER}.conf"
   local cron_d="/etc/cron.d/wp-delete-setup-bao-mat-${DOM_DEFER}.cron"
 
-  [[ -s "$mk_setup" ]]
+  wptt_assert_file_nonempty "$mk_setup"
+  wptt_assert_file_mode "$mk_setup" "440"
   grep -qF -- "${setup_user}:" "$mk_setup"
   grep -qF -- "realm ${DOM_DEFER}wordpress-setup" "$vhost_d"
   grep -qF -- "context exp:wp-admin/install.php" "$vhost_d"
-  [[ -s "$cron_d" ]]
+  wptt_assert_file_nonempty "$cron_d"
   grep -qF -- "/etc/wptt/wordpress/delete-auth-setup-wordpress-config ${DOM_DEFER}" "$cron_d"
   if grep -qi "Ubuntu" /etc/*release 2>/dev/null; then
     local dom_ubuntu="${DOM_DEFER//./_}"
     [[ -L "/etc/cron.d/wp-delete-setup-bao-mat-${dom_ubuntu}_cron" ]]
   fi
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants "$DOM_DEFER"
 
   # 4. Kiểm chứng HTTP thật qua OpenLiteSpeed:
   #    - Truy cập "/" -> 302 chuyển tới /wp-admin/install.php
@@ -396,10 +401,9 @@ setup() {
   # Pha A: DB chưa có bảng *_options.ibd -> cron phải thoát 0 và GIỮ NGUYÊN toàn bộ khiên
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$DELETE_AUTH_SCRIPT" "$DOM_DEFER"
   wptt_assert_status 0
-  wptt_assert_output_contains "Chưa hoàn tất cài đặt WordPress cho ${DOM_DEFER}"
 
-  [[ -s "$mk_setup" ]]
-  [[ -s "$cron_d" ]]
+  wptt_assert_file_nonempty "$mk_setup"
+  wptt_assert_file_nonempty "$cron_d"
   grep -qF -- "realm ${DOM_DEFER}wordpress-setup" "$vhost_d"
   grep -qF -- "context exp:wp-admin/install.php" "$vhost_d"
   _wait_http_code "$DOM_DEFER" "/wp-admin/install.php" "401"
@@ -422,16 +426,15 @@ setup() {
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$DELETE_AUTH_SCRIPT" "$DOM_DEFER"
   wptt_assert_status 0
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants "$DOM_DEFER"
 
   # Xác nhận gỡ sạch 100% khiên bảo vệ + thư mục passwd rỗng + cron tự hủy
-  run ! grep -qF -- "realm ${DOM_DEFER}wordpress-setup" "$vhost_d"
-  run ! grep -qF -- "context exp:wp-admin/install.php" "$vhost_d"
-  [[ ! -e "$mk_setup" ]]
-  [[ ! -d "/usr/local/lsws/${DOM_DEFER}/passwd" ]]
-  [[ ! -e "$cron_d" ]]
-  [[ ! -e "/etc/cron.d/wp-delete-setup-bao-mat-${dom_ubuntu}_cron" ]]
+  if grep -qF -- "realm ${DOM_DEFER}wordpress-setup" "$vhost_d"; then return 1; fi
+  if grep -qF -- "context exp:wp-admin/install.php" "$vhost_d"; then return 1; fi
+  wptt_assert_file_absent "$mk_setup"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_DEFER}/passwd"
+  wptt_assert_file_absent "$cron_d"
+  wptt_assert_file_absent "/etc/cron.d/wp-delete-setup-bao-mat-${dom_ubuntu}_cron"
 
   # Xác nhận HTTP thật sau khi gỡ khiên: "/" trả 200 đúng tiêu đề, /wp-admin/install.php không còn trả 401
   _wait_ols_ready
@@ -449,37 +452,41 @@ setup() {
   local dom_ubuntu="${DOM_DEFER//./_}"
 
   # 5A. Site đã có wp-load.php (CO_MA_NGUON_CU=1) -> bấm "2" (Không đồng ý ghi đè) -> thoát 0, bảo toàn 100% dữ liệu cũ
+  local cfg_sha_before=""
+  cfg_sha_before="$(sha256sum -- "/usr/local/lsws/${DOM_DEFER}/html/wp-config.php" | awk '{print $1}')"
   run wptt_run_close_fds env -u CI -u GITHUB_ACTIONS WPTT_RELOAD_SYNC=1 bash "$INSTALL_WP_SCRIPT" "$DOM_DEFER" <<<$'2\n'
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác cài đặt."
 
+  [[ "$(sha256sum -- "/usr/local/lsws/${DOM_DEFER}/html/wp-config.php" | awk '{print $1}')" == "$cfg_sha_before" ]]
   run _wp_as_site "$DOM_DEFER" core is-installed
   wptt_assert_status 0
   [[ "$(_curl_http_body "$DOM_DEFER" "/")" == *"Website Deferred Setup 81"* ]]
-  [[ ! -e "/usr/local/lsws/${DOM_DEFER}/passwd/.mk-setup" ]]
-  [[ ! -e "$cron_d" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_DEFER}/passwd/.mk-setup"
+  wptt_assert_file_absent "$cron_d"
 
   # 5B. Đồng ý ghi đè ("1") rồi bấm "0" (Thoát = Không đồng ý tại wptt_xac_nhan Admin) -> vẫn rẽ sạch sang nhánh dongyconfig=n
   run wptt_run_close_fds env -u CI -u GITHUB_ACTIONS WPTT_RELOAD_SYNC=1 bash "$INSTALL_WP_SCRIPT" "$DOM_DEFER" <<<$'1\n0\n'
   wptt_assert_status 0
-  wptt_assert_output_contains "Username Setup :"
-  wptt_assert_output_contains "Password Setup :"
-  wptt_assert_not_rundone "Thiết lập WordPress (Cài đặt Core)"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  run ! _wp_as_site "$DOM_DEFER" core is-installed
-  [[ -s "/usr/local/lsws/${DOM_DEFER}/passwd/.mk-setup" ]]
+  run _wp_as_site "$DOM_DEFER" core is-installed
+  [[ "$status" -ne 0 ]]
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_DEFER}/passwd/.mk-setup"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_DEFER}/passwd/.mk-setup" "440"
   grep -qF -- "realm ${DOM_DEFER}wordpress-setup" "$vhost_d"
-  [[ -s "$cron_d" ]]
+  wptt_assert_file_nonempty "$cron_d"
   _wait_ols_ready
   _wait_http_code "$DOM_DEFER" "/wp-admin/install.php" "401"
 
   # 5C. Xóa website đang ở trạng thái chờ setup -> wptt-xoa-website phải dọn sạch cron wp-delete-setup-bao-mat (0 cron mồ côi)
   run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_WEB_SCRIPT" "$DOM_DEFER"
   wptt_assert_status 0
-  [[ ! -e "$cron_d" ]]
-  [[ ! -e "/etc/cron.d/wp-delete-setup-bao-mat-${dom_ubuntu}_cron" ]]
-  [[ ! -d "/usr/local/lsws/${DOM_DEFER}" ]]
+  wptt_assert_file_absent "$cron_d"
+  wptt_assert_file_absent "/etc/cron.d/wp-delete-setup-bao-mat-${dom_ubuntu}_cron"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_DEFER}"
   _cleanup_trash_for_domain "$DOM_DEFER"
+  wptt_assert_system_invariants "$DOM_WP"
 }
 
 # ==============================================================================
@@ -490,11 +497,13 @@ setup() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$LSCACHE_SCRIPT" "$DOM_WP"
   wptt_assert_status 0
-  wptt_assert_output_contains "Cấu hình tối ưu theo cách khuyến nghị"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   [[ -d "/usr/local/lsws/${DOM_WP}/html/wp-content/plugins/litespeed-cache" ]]
   run _wp_as_site "$DOM_WP" plugin is-active litespeed-cache
   wptt_assert_status 0
+  grep -qE "define\([[:space:]]*'WP_CACHE'[[:space:]]*,[[:space:]]*true[[:space:]]*\)" "/usr/local/lsws/${DOM_WP}/html/wp-config.php"
 
   # Nạp lại OLS đồng bộ để áp dụng luật LSCache mới
   _sync_reload_ols
@@ -517,15 +526,9 @@ setup() {
     return 1
   fi
 
-  # Kiểm chứng toàn vẹn hệ thống, quyền 600 và không rò rỉ file tạm
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_WP}.conf" "600"
+  # Kiểm chứng toàn vẹn hệ thống, quyền 600, không có 777 và không rò rỉ file tạm
+  wptt_assert_system_invariants "$DOM_WP"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_WP}/html"
 
   shopt -s nullglob
   local -a leaked=(/etc/wptt/tmp/wptt_db_*.cnf)

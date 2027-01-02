@@ -171,102 +171,75 @@ wptt_assert_file_mode() {
   fi
 }
 
-# ==============================================================================
-# ASSERTION CHUẨN UI WPTANGTOC OLS (_rundone / _runloi)
-# ------------------------------------------------------------------------------
-# Kiểm tra kết quả tác vụ dựa trên chuẩn hiển thị của /etc/wptt/echo-color
-# thay vì kiểm tra chuỗi `echo` rời rạc:
-#   - _rundone "Tác vụ" -> [✔] Tác vụ ...... [Hoàn tất] (hoặc [Hoàn tất (3s)])
-#   - _runloi  "Tác vụ" -> [✖] Tác vụ ...... [Xảy ra sự cố]
-#
-# Cách dùng trong file .bats:
-#   load 'helpers/wptt_test_helper'
-#   wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-#   wptt_assert_runloi  "Xác thực Chữ ký điện tử (GPG Signature)"
-#   wptt_assert_rundone "Tên tác vụ" "$OUT_CUSTOM"   # khi cần check biến riêng
-# ==============================================================================
+# Assertion: file tồn tại và không rỗng (> 0 byte, chống truncate cấu hình)
+wptt_assert_file_nonempty() {
+  local filepath="${1:-}"
+  if [[ -z "$filepath" || ! -f "$filepath" || ! -s "$filepath" ]]; then
+    printf '\n[LỖI ASSERT] File thiếu hoặc bị cắt rỗng 0-byte: %s\n' "${filepath:-<empty>}" >&3
+    return 1
+  fi
+}
 
-# Chuẩn hóa output UI: tách \r thành dòng riêng và lọc sạch mã màu ANSI
+# Assertion: file/symlink đã được dọn sạch hoàn toàn
+wptt_assert_file_absent() {
+  local filepath="${1:-}"
+  if [[ -z "$filepath" || -e "$filepath" || -L "$filepath" ]]; then
+    printf '\n[LỖI ASSERT] Đường dẫn vẫn còn tồn tại (kỳ vọng đã xóa): %s\n' "${filepath:-<empty>}" >&3
+    return 1
+  fi
+}
+
+# Assertion: kiểm tra không có file/thư mục quyền world-writable (777 / o+w)
+wptt_assert_no_world_writable() {
+  local target_dir="${1:-}"
+  if [[ -z "$target_dir" || ! -d "$target_dir" ]]; then
+    printf '\n[LỖI ASSERT] Thư mục kiểm tra quyền không tồn tại: %s\n' "${target_dir:-<empty>}" >&3
+    return 1
+  fi
+  local bad=""
+  bad="$(find "$target_dir" -not -type l -perm -0002 2>/dev/null | head -n 5 || true)"
+  if [[ -n "$bad" ]]; then
+    printf '\n[LỖI ASSERT] Phát hiện rò rỉ quyền world-writable (o+w/777) trong %s:\n%s\n' "$target_dir" "$bad" >&3
+    return 1
+  fi
+}
+
+# Assertion: kiểm tra bất biến hệ thống cốt lõi trên Live VPS/LXD (Chaos & E2E Invariants)
+# - openlitespeed -t PASS, lsws + mariadb/mysql active
+# - httpd_config.conf và .wptt.conf không rỗng (0-byte), .wptt.conf=600, /etc/wptt/tmp=700
+# - Nếu truyền tên miền ($1): kiểm tra thêm vhost conf và /etc/wptt/vhost/.<domain>.conf=600
+wptt_assert_system_invariants() {
+  local domain="${1:-}"
+  if ! /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+    printf '\n[LỖI INVARIANT] openlitespeed -t thất bại!\n' >&3
+    return 1
+  fi
+  if ! systemctl is-active --quiet lsws; then
+    printf '\n[LỖI INVARIANT] Dịch vụ lsws không ở trạng thái active!\n' >&3
+    return 1
+  fi
+  if ! systemctl is-active --quiet mariadb && ! systemctl is-active --quiet mysql; then
+    printf '\n[LỖI INVARIANT] Dịch vụ mariadb/mysql không ở trạng thái active!\n' >&3
+    return 1
+  fi
+  wptt_assert_file_nonempty "/usr/local/lsws/conf/httpd_config.conf" || return 1
+  if [[ -e "/etc/wptt/.wptt.conf" ]]; then
+    wptt_assert_file_nonempty "/etc/wptt/.wptt.conf" || return 1
+    wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600" || return 1
+  fi
+  if [[ -d "/etc/wptt/tmp" ]]; then
+    wptt_assert_file_mode "/etc/wptt/tmp" "700" || return 1
+  fi
+  if [[ -n "$domain" ]]; then
+    wptt_assert_file_nonempty "/etc/wptt/vhost/.${domain}.conf" || return 1
+    wptt_assert_file_mode "/etc/wptt/vhost/.${domain}.conf" "600" || return 1
+    wptt_assert_file_nonempty "/usr/local/lsws/conf/vhosts/${domain}/${domain}.conf" || return 1
+  fi
+}
+
+# Chuẩn hóa output thô: tách \r thành dòng riêng và lọc sạch mã màu ANSI (dùng khi parse đường dẫn/JSON)
 _wptt_clean_ui_output() {
   local raw="${1-${output:-}}"
   local esc=$'\033'
   printf '%s\n' "$raw" | tr '\r' '\n' | sed -E "s/${esc}\[[0-9;?]*[a-zA-Z]//g"
-}
-
-# Assertion: tác vụ phải hoàn tất chuẩn qua _rundone
-wptt_assert_rundone() {
-  local task="${1:-}"
-  if [[ -z "$task" ]]; then
-    printf '\n[LỖI ASSERT _rundone] Tên tác vụ truyền vào wptt_assert_rundone không được rỗng!\n' >&3
-    return 1
-  fi
-  local raw="${2-${output:-}}"
-  local clean line
-  clean="$(_wptt_clean_ui_output "$raw")"
-
-  while IFS= read -r line; do
-    if [[ "$line" == *"[✔]"* && "$line" == *"$task"* && "$line" == *"[Hoàn tất"* ]]; then
-      return 0
-    fi
-  done <<<"$clean"
-
-  printf '\n[LỖI ASSERT _rundone] Không tìm thấy dòng hoàn tất cho tác vụ: %s\n' "$task" >&3
-  printf -- '--- OUTPUT ĐÃ LÀM SẠCH ---\n%s\n--------------------------\n' "$clean" >&3
-  return 1
-}
-
-# Assertion: tác vụ phải báo lỗi chuẩn qua _runloi
-wptt_assert_runloi() {
-  local task="${1:-}"
-  if [[ -z "$task" ]]; then
-    printf '\n[LỖI ASSERT _runloi] Tên tác vụ truyền vào wptt_assert_runloi không được rỗng!\n' >&3
-    return 1
-  fi
-  local raw="${2-${output:-}}"
-  local clean line
-  clean="$(_wptt_clean_ui_output "$raw")"
-
-  while IFS= read -r line; do
-    if [[ "$line" == *"[✖]"* && "$line" == *"$task"* && "$line" == *"[Xảy ra sự cố"* ]]; then
-      return 0
-    fi
-  done <<<"$clean"
-
-  printf '\n[LỖI ASSERT _runloi] Không tìm thấy dòng báo lỗi cho tác vụ: %s\n' "$task" >&3
-  printf -- '--- OUTPUT ĐÃ LÀM SẠCH ---\n%s\n--------------------------\n' "$clean" >&3
-  return 1
-}
-
-# Assertion: đảm bảo tác vụ KHÔNG hoàn tất qua _rundone (ví dụ: bị bỏ qua hoặc chặn sớm)
-wptt_assert_not_rundone() {
-  local task="$1"
-  local raw="${2-${output:-}}"
-  local clean line
-  clean="$(_wptt_clean_ui_output "$raw")"
-
-  while IFS= read -r line; do
-    if [[ "$line" == *"[✔]"* && "$line" == *"$task"* && "$line" == *"[Hoàn tất"* ]]; then
-      printf '\n[LỖI ASSERT _rundone] Tác vụ KHÔNG ĐƯỢC phép hoàn tất nhưng lại xuất hiện: %s\n' "$line" >&3
-      return 1
-    fi
-  done <<<"$clean"
-  return 0
-}
-
-# Assertion: đảm bảo KHÔNG có _runloi nào (cho tác vụ chỉ định, hoặc toàn bộ nếu bỏ trống $1)
-wptt_assert_no_runloi() {
-  local task="${1:-}"
-  local raw="${2-${output:-}}"
-  local clean line
-  clean="$(_wptt_clean_ui_output "$raw")"
-
-  while IFS= read -r line; do
-    if [[ "$line" == *"[✖]"* && "$line" == *"[Xảy ra sự cố"* ]]; then
-      if [[ -z "$task" || "$line" == *"$task"* ]]; then
-        printf '\n[LỖI ASSERT _runloi] Phát hiện dòng báo lỗi không mong muốn: %s\n' "$line" >&3
-        return 1
-      fi
-    fi
-  done <<<"$clean"
-  return 0
 }

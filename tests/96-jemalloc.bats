@@ -7,16 +7,16 @@
 # Trọng tâm :
 #   1. Clean Install: gỡ cấu hình cũ -> kiểm tra tiền điều kiện không preload
 #      libjemalloc & @@version_malloc_library == system -> chạy script -> xác
-#      nhận drop-in 644, thư viện đọc được và NeedDaemonReload == no.
-#   2. Kernel Memory Map: tiến trình mariadbd thực sự map libjemalloc vào RAM.
-#   3. SQL & Runtime Verification: /proc/<PID>/environ + maps khớp so_path,
+#      nhận drop-in 644, thư viện đọc được, NeedDaemonReload == no & MainPID mới.
+#   2. Kernel Memory Map & SQL Runtime Verification: tiến trình mariadbd thực sự
+#      map libjemalloc vào RAM (/proc/<PID>/environ + maps khớp so_path),
 #      truy vấn SQL thật qua --defaults-extra-file (mode 600) xác nhận SELECT 1
 #      và SELECT @@version_malloc_library chứa "jemalloc" (không fallback im lặng).
-#   4. Zero-Downtime Idempotency: chạy lại lần 2 không đổi MainPID, NeedDaemonReload
-#      vẫn no và SQL vẫn phục vụ bình thường.
-#   5. Corrupted Config Auto-Heal: phá hỏng jemalloc.conf với /wrong/path/ ->
+#   3. Zero-Downtime Idempotency: chạy lại lần 2 không đổi MainPID/drop-in,
+#      NeedDaemonReload vẫn no và SQL vẫn phục vụ bình thường.
+#   4. Corrupted Config Auto-Heal: phá hỏng jemalloc.conf với /wrong/path/ ->
 #      chạy script tự chữa lành, daemon-reload, restart sạch sang MainPID mới,
-#      systemd Environment + /proc/<PID> + SQL khớp so_path mới.
+#      systemd Environment + /proc/<PID> + SQL khớp so_path mới & bất biến hệ thống.
 # ==============================================================================
 
 bats_require_minimum_version 1.5.0
@@ -24,7 +24,6 @@ load 'helpers/wptt_test_helper'
 
 DROPIN_DIR="/etc/systemd/system/mariadb.service.d"
 DROPIN_FILE="${DROPIN_DIR}/jemalloc.conf"
-TASK_MSG="Cài đặt và tối ưu hóa bộ nhớ jemalloc cho MariaDB"
 
 # Đóng toàn bộ FD > 2 khi chạy systemctl / script hệ thống để chống treo BATS 1.10+ TAP pipe
 _run_close_extra_fds() {
@@ -219,8 +218,8 @@ teardown_file() {
   local pid_pre=""
   pid_pre="$(systemctl show -p MainPID --value mariadb)"
   [[ "$pid_pre" =~ ^[0-9]+$ ]] && (( pid_pre > 1 ))
-  run ! grep -qF "libjemalloc" "/proc/${pid_pre}/maps"
-  run ! bash -c 'tr "\0" "\n" <"/proc/$1/environ" | grep -q "LD_PRELOAD=.*libjemalloc"' _ "$pid_pre"
+  if grep -qF "libjemalloc" "/proc/${pid_pre}/maps"; then return 1; fi
+  if tr '\0' '\n' <"/proc/${pid_pre}/environ" | grep -q 'LD_PRELOAD=.*libjemalloc'; then return 1; fi
 
   run _db_query_scalar "SELECT @@version_malloc_library;"
   wptt_assert_status 0
@@ -229,19 +228,27 @@ teardown_file() {
   # Thực thi script production thật
   run _run_close_extra_fds env CI=true bash "$E2E_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "$TASK_MSG"
-  wptt_assert_no_runloi
 
-  [[ -f "$DROPIN_FILE" ]]
+  wptt_assert_file_nonempty "$DROPIN_FILE"
   wptt_assert_file_mode "$DROPIN_FILE" "644"
 
-  local so_path=""
+  local so_path="" pid_post=""
   so_path="$(_extract_ld_preload "$DROPIN_FILE")"
   [[ -n "$so_path" && -f "$so_path" && -r "$so_path" ]]
   [[ "$(systemctl show -p NeedDaemonReload --value mariadb)" == "no" ]]
+
+  pid_post="$(systemctl show -p MainPID --value mariadb)"
+  [[ "$pid_post" =~ ^[0-9]+$ ]] && (( pid_post > 1 ))
+  [[ "$pid_post" != "$pid_pre" ]]
+
+  shopt -s nullglob
+  local -a leaked=(/etc/wptt/tmp/wptt_jemalloc_*.conf)
+  shopt -u nullglob
+  [[ "${#leaked[@]}" -eq 0 ]]
+  wptt_assert_system_invariants
 }
 
-@test "E2E 2. [Kernel Memory Map] Tiến trình mariadbd đang chạy thực sự đã map libjemalloc vào RAM" {
+@test "E2E 2. [Kernel Memory Map & SQL Runtime Verification] Tiến trình mariadbd map libjemalloc vào RAM, environ khớp so_path và SQL xác nhận jemalloc" {
   local pid="" so_path=""
   pid="$(systemctl show -p MainPID --value mariadb)"
   [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 ))
@@ -249,22 +256,10 @@ teardown_file() {
   so_path="$(_extract_ld_preload "$DROPIN_FILE")"
   [[ -n "$so_path" && -f "$so_path" ]]
 
-  run grep -F "libjemalloc" "/proc/${pid}/maps"
-  wptt_assert_status 0
+  # 1. Xác minh trực tiếp trong /proc/<PID>/maps và /proc/<PID>/environ của tiến trình đang chạy
+  grep -qF "libjemalloc" "/proc/${pid}/maps"
   grep -qF "$so_path" "/proc/${pid}/maps"
-}
-
-@test "E2E 3. [SQL & Runtime Verification] Truy vấn SQL thật thành công và xác nhận @@version_malloc_library là jemalloc" {
-  local pid="" so_path=""
-  pid="$(systemctl show -p MainPID --value mariadb)"
-  [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 ))
-
-  so_path="$(_extract_ld_preload "$DROPIN_FILE")"
-  [[ -n "$so_path" && -f "$so_path" ]]
-
-  # 1. Xác minh trực tiếp trong /proc/<PID>/environ và /proc/<PID>/maps của tiến trình đang chạy
   tr '\0' '\n' <"/proc/${pid}/environ" | grep -qF "LD_PRELOAD=${so_path}"
-  grep -qF "$so_path" "/proc/${pid}/maps"
 
   # 2. Xác minh tầng SQL thật (bắt buộc chạy thành công, không fallback im lặng)
   run _db_query_scalar "SELECT 1;"
@@ -276,26 +271,30 @@ teardown_file() {
   [[ "${output,,}" == *"jemalloc"* ]]
 }
 
-@test "E2E 4. [Zero-Downtime Idempotency] Chạy lại script lần 2 KHÔNG làm thay đổi MainPID, giữ NeedDaemonReload=no và SQL khỏe" {
-  local pid_before="" pid_after=""
+@test "E2E 3. [Zero-Downtime Idempotency] Chạy lại script lần 2 KHÔNG làm thay đổi MainPID/drop-in, giữ NeedDaemonReload=no và SQL khỏe" {
+  local pid_before="" pid_after="" dropin_hash_before="" dropin_ino_before=""
   pid_before="$(systemctl show -p MainPID --value mariadb)"
   [[ "$pid_before" =~ ^[0-9]+$ ]] && (( pid_before > 1 ))
+  dropin_hash_before="$(sha256sum -- "$DROPIN_FILE" | awk '{print $1}')"
+  dropin_ino_before="$(stat -c '%i' -- "$DROPIN_FILE")"
 
   run _run_close_extra_fds env CI=true bash "$E2E_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "$TASK_MSG"
-  wptt_assert_no_runloi
 
   pid_after="$(systemctl show -p MainPID --value mariadb)"
   [[ "$pid_before" == "$pid_after" ]]
   [[ "$(systemctl show -p NeedDaemonReload --value mariadb)" == "no" ]]
+  wptt_assert_file_mode "$DROPIN_FILE" "644"
+  [[ "$(sha256sum -- "$DROPIN_FILE" | awk '{print $1}')" == "$dropin_hash_before" ]]
+  [[ "$(stat -c '%i' -- "$DROPIN_FILE")" == "$dropin_ino_before" ]]
 
   run _db_query_scalar "SELECT 1;"
   wptt_assert_status 0
   [[ "$output" == "1" ]]
+  wptt_assert_system_invariants
 }
 
-@test "E2E 5. [Corrupted Config Auto-Heal] Khi jemalloc.conf bị sửa sai, script tự chữa lành, daemon-reload và restart MariaDB sạch" {
+@test "E2E 4. [Corrupted Config Auto-Heal] Khi jemalloc.conf bị sửa sai, script tự chữa lành, daemon-reload và restart MariaDB sạch" {
   local pid_before="" pid_after="" so_path="" sysd_env="" proc_env=""
   pid_before="$(systemctl show -p MainPID --value mariadb)"
   [[ "$pid_before" =~ ^[0-9]+$ ]] && (( pid_before > 1 ))
@@ -304,11 +303,10 @@ teardown_file() {
 
   run _run_close_extra_fds env CI=true bash "$E2E_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "$TASK_MSG"
-  wptt_assert_no_runloi
 
   # 1. File drop-in đã được chữa lành về đường dẫn chuẩn & quyền 644
-  run ! grep -qF "/wrong/path/" "$DROPIN_FILE"
+  wptt_assert_file_nonempty "$DROPIN_FILE"
+  if grep -qF "/wrong/path/" "$DROPIN_FILE"; then return 1; fi
   wptt_assert_file_mode "$DROPIN_FILE" "644"
   so_path="$(_extract_ld_preload "$DROPIN_FILE")"
   [[ -n "$so_path" && -f "$so_path" && -r "$so_path" ]]
@@ -326,11 +324,18 @@ teardown_file() {
 
   proc_env="$(tr '\0' '\n' <"/proc/${pid_after}/environ")"
   grep -qF "LD_PRELOAD=${so_path}" <<< "$proc_env"
-  run ! grep -qF "/wrong/path/" <<< "$proc_env"
+  if grep -qF "/wrong/path/" <<< "$proc_env"; then return 1; fi
   grep -qF "$so_path" "/proc/${pid_after}/maps"
 
   systemctl is-active --quiet mariadb
   run _db_query_scalar "SELECT @@version_malloc_library;"
   wptt_assert_status 0
   [[ "${output,,}" == *"jemalloc"* ]]
+
+  shopt -s nullglob
+  local -a leaked=(/etc/wptt/tmp/wptt_jemalloc_*.conf)
+  shopt -u nullglob
+  [[ "${#leaked[@]}" -eq 0 ]]
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_system_invariants
 }

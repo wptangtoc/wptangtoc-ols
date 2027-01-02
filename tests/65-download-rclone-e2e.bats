@@ -488,7 +488,7 @@ setup() {
   rm -f -- "$RCLONE_CONF"
   run _run_close_extra_fds bash "$DOWNLOAD_SCRIPT" </dev/null
   wptt_assert_status 1
-  wptt_assert_output_contains "chưa kích hoạt Rclone"
+  [[ ! -s "$RCLONE_TRACE" ]]
 
   # Khi có rclone.conf nhưng thiếu section [wptangtoc] -> vẫn phải chặn
   mkdir -p /root/.config/rclone
@@ -496,10 +496,11 @@ setup() {
   chmod 600 "$RCLONE_CONF"
   run _run_close_extra_fds bash "$DOWNLOAD_SCRIPT" </dev/null
   wptt_assert_status 1
-  wptt_assert_output_contains "chưa kích hoạt Rclone"
+  [[ ! -s "$RCLONE_TRACE" ]]
+  _assert_no_dwn_tmp_leaked
 }
 
-@test "Download-Rclone 2. [Empty Cloud] Thư mục Cloud rỗng hoặc chỉ có file rác -> báo _runloi, thoát mã 1, không rò rỉ tmp" {
+@test "Download-Rclone 2. [Empty Cloud] Thư mục Cloud rỗng hoặc chỉ có file rác -> thoát mã 1, không tải file rác, không rò rỉ tmp" {
   _write_rclone_conf "drive"
   rm -rf -- "${CLOUD_ROOT:?}"/* "${BACKUP_ROOT}/${DOM_TEST:?}"/* 2>/dev/null || true
   mkdir -p -- "${CLOUD_ROOT}/wptangtoc_ols_backup/${DOM_TEST}"
@@ -512,8 +513,8 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Tải danh sách file từ Google Drive"
-  wptt_assert_output_contains "Không có file backup hợp lệ nào"
+  if grep -q '^COPYTO ' "$RCLONE_TRACE"; then return 1; fi
+  [[ ! -e "${BACKUP_ROOT}/${DOM_TEST}/readme.txt" ]]
   _assert_no_dwn_tmp_leaked
 }
 
@@ -542,11 +543,6 @@ setup() {
   : >"$RCLONE_TRACE"
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải danh sách file từ Google Drive"
-  wptt_assert_rundone "Đối chiếu khối lượng dữ liệu Cloud và Local"
-  wptt_assert_rundone "Rà quét cấu trúc nội tại (Integrity Check)"
-  wptt_assert_rundone "Hoàn tất và bảo mật file"
-  wptt_assert_output_contains "Dữ liệu đã vượt qua vòng kiểm duyệt"
 
   # 3. Xác nhận 2 lệnh COPYTO đã thực thi
   [[ "$(grep -c '^COPYTO ' "$RCLONE_TRACE")" -eq 2 ]]
@@ -608,7 +604,6 @@ setup() {
   # File 1 là 2026_backup.sql (mới nhất); nếu grep -F bắt nhầm 2026_backup.sql.gz sẽ fail ở Size Check!
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n2\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Đối chiếu khối lượng dữ liệu Cloud và Local"
   [[ -f "${BACKUP_ROOT}/${DOM_TEST}/2026_backup.sql" ]]
   wptt_assert_file_mode "${BACKUP_ROOT}/${DOM_TEST}/2026_backup.sql" "600"
   [[ "$(sha256sum "${BACKUP_ROOT}/${DOM_TEST}/2026_backup.sql" | awk '{print $1}')" == "$(sha256sum "$cdir/2026_backup.sql" | awk '{print $1}')" ]]
@@ -633,11 +628,11 @@ setup() {
     # Ghi nội dung rác (không phải định dạng zip/gzip/zstd hợp lệ) nhưng kích thước khớp 100% giữa Cloud & Local
     printf 'NOT_A_VALID_COMPRESSED_ARCHIVE_CORRUPTED_BYTES_1234567890\n' >"$cdir/$bad_name"
 
+    : >"$RCLONE_TRACE"
     run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
-    wptt_assert_runloi "Rà quét cấu trúc nội tại (Integrity Check)"
-    wptt_assert_output_contains "Lỗi tải xuống"
 
-    # Tuyệt đối KHÔNG di chuyển file hỏng sang /usr/local/backup-website và phải dọn sạch tmp
+    # Đã tải về tmp nhưng Integrity Check từ chối: tuyệt đối KHÔNG chuyển sang /usr/local/backup-website và dọn sạch tmp
+    grep -q '^COPYTO ' "$RCLONE_TRACE"
     [[ ! -e "${BACKUP_ROOT}/${DOM_TEST}/${bad_name}" ]]
     _assert_no_dwn_tmp_leaked
   done
@@ -657,14 +652,14 @@ setup() {
   local dom_idx
   dom_idx="$(_tenmien_index_for "$DOM_TEST")"
 
+  : >"$RCLONE_TRACE"
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   rm -f -- "$FAULT_TRUNCATE"
 
   grep -q '^COPYTO ' "$RCLONE_TRACE"
-  wptt_assert_runloi "Đối chiếu khối lượng dữ liệu Cloud và Local"
-  wptt_assert_output_contains "Bất đồng bộ dung lượng"
   [[ ! -e "${BACKUP_ROOT}/${DOM_TEST}/valid_but_truncated.sql.gz" ]]
   _assert_no_dwn_tmp_leaked
+  wptt_assert_system_invariants "$DOM_TEST"
 }
 
 @test "Download-Rclone 8. [Retry Resilience] Rớt mạng lần 1 tự retry thành công ở lần 2; rớt cả 3 lần thì hủy sạch không sót rác" {
@@ -703,7 +698,6 @@ setup() {
   rm -f -- "$FAULT_FAIL_COUNT"
 
   [[ "$(grep -c '^COPYTO ' "$RCLONE_TRACE")" -eq 3 ]]
-  wptt_assert_runloi "THẤT BẠI: Quá 3 lần rớt mạng. Đã hủy diệt file rác để bảo vệ hệ thống!"
   [[ ! -e "${BACKUP_ROOT}/${DOM_TEST}/retry_ok.sql.gz" ]]
   _assert_no_dwn_tmp_leaked
 }
@@ -721,7 +715,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải danh sách file từ S3 Storage"
   grep -q '^COPYTO src=wptangtoc:wptangtoc-ols-backup/dl-rclone-e2e.test/s3_backup.sql.gz ' "$RCLONE_TRACE"
   [[ -s "${BACKUP_ROOT}/${DOM_TEST}/s3_backup.sql.gz" ]]
 
@@ -734,7 +727,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải danh sách file từ OneDrive"
   grep -q '^COPYTO src=wptangtoc:wptangtoc_ols_backup/dl-rclone-e2e.test/od_backup.sql.gz ' "$RCLONE_TRACE"
   [[ -s "${BACKUP_ROOT}/${DOM_TEST}/od_backup.sql.gz" ]]
 
@@ -747,7 +739,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải danh sách file từ S3 Storage"
   grep -q '^COPYTO src=wptangtoc:wptangtoc-ols-backup/dl-rclone-e2e.test/alias_s3.sql.gz ' "$RCLONE_TRACE"
   [[ -s "${BACKUP_ROOT}/${DOM_TEST}/alias_s3.sql.gz" ]]
   _assert_no_dwn_tmp_leaked
@@ -771,9 +762,9 @@ setup() {
   run _run_close_extra_fds bash -c 'printf "%s\n1\n1\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$dom_idx" "$DOWNLOAD_SCRIPT"
   rm -f -- "$FAULT_HUGE_SIZE"
 
-  wptt_assert_runloi "TỪ CHỐI TẢI - Ổ CỨNG SẮP ĐẦY!"
-  # Tuyệt đối chưa từng gọi rclone copyto và chưa tạo thư mục tạm dwn_*
-  ! grep -q '^COPYTO ' "$RCLONE_TRACE"
+  # Tuyệt đối chưa từng gọi rclone copyto và chưa tạo file đích / thư mục tạm dwn_*
+  if grep -q '^COPYTO ' "$RCLONE_TRACE"; then return 1; fi
   [[ ! -e "${BACKUP_ROOT}/${DOM_TEST}/giant_backup.sql.gz" ]]
   _assert_no_dwn_tmp_leaked
+  wptt_assert_system_invariants "$DOM_TEST"
 }

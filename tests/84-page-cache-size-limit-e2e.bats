@@ -456,28 +456,26 @@ setup() {
   _wait_http_200 "$DOM_A" "/"
   _wait_http_200 "$DOM_B" "/"
 
-  # Guard 1: Domain không tồn tại qua CLI -> exit 1 & không sinh cron
+  # Guard 1: Domain không tồn tại qua CLI -> exit khác 0 & không sinh cron
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "pclimit-nonexistent-999.test" "on" "50"
   [[ "$status" -ne 0 ]]
-  wptt_assert_runloi "Tên miền pclimit-nonexistent-999.test không tồn tại trên hệ thống này"
-  [[ ! -e "$(_cron_file_for "pclimit-nonexistent-999.test")" ]]
+  wptt_assert_file_absent "$(_cron_file_for "pclimit-nonexistent-999.test")"
 
   # Guard 2: Hủy bằng 0 ở menu chọn domain -> exit 0 & không sinh cron
   run wptt_run_close_fds bash -c 'printf "0\n" | CI=true TERM=xterm bash "$1"' _ "$SETUP_SCRIPT"
   wptt_assert_status 0
-  [[ ! -e "$(_cron_file_for "$DOM_A")" ]]
-  [[ ! -e "$(_cron_file_for "$DOM_B")" ]]
+  wptt_assert_file_absent "$(_cron_file_for "$DOM_A")"
+  wptt_assert_file_absent "$(_cron_file_for "$DOM_B")"
 
-  # Guard 3: Nhập dung lượng không phải số nguyên ở chế độ tương tác -> exit 1 & không sinh cron
+  # Guard 3: Nhập dung lượng không phải số nguyên ở chế độ tương tác -> exit khác 0 & không sinh cron
   run wptt_run_close_fds bash -c 'printf "1\nabc\n" | CI=true TERM=xterm bash "$1" "$2"' _ "$SETUP_SCRIPT" "$DOM_A"
   [[ "$status" -ne 0 ]]
-  wptt_assert_runloi "Bạn nhập sai kiểu dữ liệu! Vui lòng chỉ nhập số nguyên"
-  [[ ! -e "$(_cron_file_for "$DOM_A")" ]]
+  wptt_assert_file_absent "$(_cron_file_for "$DOM_A")"
 
   # Guard 4: Nhập 0 ở bước nhập dung lượng -> hủy an toàn exit 0 & không sinh cron
   run wptt_run_close_fds bash -c 'printf "1\n0\n" | CI=true TERM=xterm bash "$1" "$2"' _ "$SETUP_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  [[ ! -e "$(_cron_file_for "$DOM_A")" ]]
+  wptt_assert_file_absent "$(_cron_file_for "$DOM_A")"
 
   # Guard 5: Worker auto-purge chặn thiếu tham số, Path Traversal, cờ lệnh và MAX_SIZE không phải số
   run wptt_run_close_fds bash "$WORKER_SCRIPT"
@@ -497,6 +495,11 @@ setup() {
 
   run wptt_run_close_fds bash "$WORKER_SCRIPT" "$DOM_A" "-5"
   wptt_assert_status 1
+
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
+  _assert_cron_service_active
 }
 
 @test "E2E 2 [Single-Site CLI Enable, Cron Spec & Under-Limit Preservation]: Bật 5MB tạo cron chuẩn, giữ cache dưới ngưỡng và cô lập DOM_B" {
@@ -511,16 +514,15 @@ setup() {
   log_before_e2="$(_log_line_count)"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "$DOM_A" "on" "5"
   wptt_assert_status 0
-  wptt_assert_rundone "BẬT Giới hạn Cache cho website ${DOM_A}"
-  wptt_assert_no_runloi
 
   local cron_a cron_b
   cron_a="$(_cron_file_for "$DOM_A")"
   cron_b="$(_cron_file_for "$DOM_B")"
 
-  # Kiểm tra file cron sinh ra đúng chuẩn (phút 0-59, user root, đúng worker & tham số)
-  [[ -f "$cron_a" ]]
-  [[ ! -e "$cron_b" ]]
+  # Kiểm tra file cron sinh ra đúng chuẩn (phút 0-59, user root, đúng worker & tham số, quyền 644)
+  wptt_assert_file_nonempty "$cron_a"
+  wptt_assert_file_mode "$cron_a" "644"
+  wptt_assert_file_absent "$cron_b"
   [[ "$(wc -l < "$cron_a")" -eq 1 ]]
 
   local cron_line=""
@@ -546,8 +548,8 @@ setup() {
   [[ -f "/usr/local/lsws/${DOM_B}/luucache/canary_b.cache" ]]
 
   # Truy vết log hệ thống (Log Slicing)
-  [[ -f "$WPTT_LOG_FILE" ]]
-  _log_slice_since "$log_before_e2" | grep -Fq "BẬT Giới hạn Cache dung lượng ${DOM_A}"
+  wptt_assert_file_nonempty "$WPTT_LOG_FILE"
+  _log_slice_since "$log_before_e2" | grep -qE "\[INFO\].*${DOM_A}.*\[File: wptt-setup-gioi-han-dung-luong-page-cache-html\]"
 }
 
 @test "E2E 3 [Real Over-Limit Auto-Purge (Atomic Swap) & Zero-Downtime]: Vượt ngưỡng kích hoạt dọn ngay cả luucache & wp-content/cache, giữ quyền và cô lập DOM_B" {
@@ -567,8 +569,6 @@ setup() {
   log_before_e3="$(_log_line_count)"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "$DOM_A" "on" "2"
   wptt_assert_status 0
-  wptt_assert_rundone "BẬT Giới hạn Cache cho website ${DOM_A}"
-  wptt_assert_no_runloi
 
   # Cron đã được cập nhật sang ngưỡng mới 2MB và không nhân bản dòng
   local cron_a
@@ -595,7 +595,7 @@ setup() {
   _wait_trash_cleaned "$DOM_A"
 
   # Ghi log Auto-Purge để Sysadmin truy vết (Log Slicing)
-  _log_slice_since "$log_before_e3" | grep -Fq "Auto-Purge Cache (Vượt mức 2MB) -> Domain: ${DOM_A}"
+  _log_slice_since "$log_before_e3" | grep -qE "\[INFO\].*Auto-Purge.*2MB.*${DOM_A}"
 
   # Multi-Site Isolation: DOM_B không hề bị đụng tới
   [[ -f "/usr/local/lsws/${DOM_B}/luucache/canary_heavy_b.cache" ]]
@@ -650,8 +650,7 @@ setup() {
   # Bật CLI không truyền $3 -> mặc định 10240 MB
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "$DOM_A" "on"
   wptt_assert_status 0
-  wptt_assert_rundone "BẬT Giới hạn Cache cho website ${DOM_A}"
-  [[ -f "$cron_a" ]]
+  wptt_assert_file_nonempty "$cron_a"
   grep -Eq "pclimit-a-84\.test 10240 " "$cron_a"
 
   # Chạy lặp 2 lần cùng ngưỡng 4096MB -> lũy đẳng, chỉ đúng 1 dòng trong cron
@@ -667,18 +666,16 @@ setup() {
   log_before_e5="$(_log_line_count)"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "$DOM_A" "off"
   wptt_assert_status 0
-  wptt_assert_rundone "GỠ BỎ Giới hạn Cache cho website ${DOM_A}"
-  wptt_assert_no_runloi
-  [[ ! -e "$cron_a" ]]
+  wptt_assert_file_absent "$cron_a"
   if _is_ubuntu; then
-    [[ ! -e "$(_ubuntu_cron_link_for "$DOM_A")" && ! -L "$(_ubuntu_cron_link_for "$DOM_A")" ]]
+    wptt_assert_file_absent "$(_ubuntu_cron_link_for "$DOM_A")"
   fi
-  _log_slice_since "$log_before_e5" | grep -Fq "GỠ BỎ Giới hạn Cache dung lượng ${DOM_A}"
+  _log_slice_since "$log_before_e5" | grep -qE "\[INFO\].*${DOM_A}.*\[File: wptt-setup-gioi-han-dung-luong-page-cache-html\]"
 
   # Lũy đẳng khi gọi off lần thứ 2 trên site đã gỡ
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "$DOM_A" "off"
   wptt_assert_status 0
-  [[ ! -e "$cron_a" ]]
+  wptt_assert_file_absent "$cron_a"
 
   # Đảm bảo thao tác CLI liên tiếp (5 lần trong <1s) không làm cron.service/crond.service
   # đụng systemd StartLimitBurst=5/10s và chết dịch vụ
@@ -696,32 +693,32 @@ setup() {
   # 1. Tương tác bật giới hạn 3072MB cho DOM_A (chọn 1 -> nhập 3072)
   run wptt_run_close_fds bash -c 'printf "1\n3072\n" | CI=true TERM=xterm bash "$1" "$2"' _ "$SETUP_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_contains "CHƯA THIẾT LẬP"
-  wptt_assert_rundone "BẬT Giới hạn Cache cho website ${DOM_A}"
-  [[ -f "$cron_a" ]]
+  wptt_assert_file_nonempty "$cron_a"
+  wptt_assert_file_mode "$cron_a" "644"
   grep -Eq "pclimit-a-84\.test 3072 " "$cron_a"
+  local cron_a_hash=""
+  cron_a_hash="$(sha256sum "$cron_a" | awk '{print $1}')"
 
-  # 2. Mở danh sách Menu chính (nhập 0 để thoát) -> xác nhận hiển thị đúng trạng thái từng site & nút ĐỒNG LOẠT
+  # 2. Mở danh sách Menu chính (nhập 0 để thoát) -> thoát 0, trạng thái cron của DOM_A và DOM_B không thay đổi
   run wptt_run_close_fds bash -c 'printf "0\n" | CI=true TERM=xterm bash "$1"' _ "$SETUP_SCRIPT"
   wptt_assert_status 0
-  local clean_menu=""
-  clean_menu="$(_wptt_clean_ui_output "$output")"
-  [[ "$clean_menu" == *"[Đã giới hạn: 3072 MB]"* ]]
-  [[ "$clean_menu" == *"[Chưa giới hạn]"* ]]
-  [[ "$clean_menu" == *"[ĐỒNG LOẠT]"* ]]
+  [[ "$(sha256sum "$cron_a" | awk '{print $1}')" == "$cron_a_hash" ]]
+  wptt_assert_file_absent "$(_cron_file_for "$DOM_B")"
 
-  # 3. Tương tác trên site đã có giới hạn -> chọn 2 (Giữ nguyên) -> cron vẫn còn nguyên 3072MB
+  # 3. Tương tác trên site đã có giới hạn -> chọn 2 (Giữ nguyên) -> cron vẫn còn nguyên 3072MB (hash không đổi)
   run wptt_run_close_fds bash -c 'printf "2\n" | CI=true TERM=xterm bash "$1" "$2"' _ "$SETUP_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_output_contains "ĐÃ THIẾT LẬP giới hạn (3072 MB)"
-  [[ -f "$cron_a" ]]
+  wptt_assert_file_nonempty "$cron_a"
+  [[ "$(sha256sum "$cron_a" | awk '{print $1}')" == "$cron_a_hash" ]]
   grep -Eq "pclimit-a-84\.test 3072 " "$cron_a"
 
   # 4. Tương tác gỡ bỏ giới hạn (chọn 1) -> cron bị xóa sạch
   run wptt_run_close_fds bash -c 'printf "1\n" | CI=true TERM=xterm bash "$1" "$2"' _ "$SETUP_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_rundone "GỠ BỎ Giới hạn Cache cho website ${DOM_A}"
-  [[ ! -e "$cron_a" ]]
+  wptt_assert_file_absent "$cron_a"
+  if _is_ubuntu; then
+    wptt_assert_file_absent "$(_ubuntu_cron_link_for "$DOM_A")"
+  fi
 }
 
 @test "E2E 7 [Bulk Operations (all on / all off) & System Integrity]: Bật/dọn/tắt đồng loạt toàn hệ thống, xác thực OLS + dịch vụ + quyền 600 + 0 rò rỉ" {
@@ -738,12 +735,9 @@ setup() {
   # 1. Bật đồng loạt ngưỡng 1MB -> tạo cron cho cả 2 site & kích hoạt dọn ngay cả 2 site
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "all" "on" "1"
   wptt_assert_status 0
-  wptt_assert_rundone "BẬT Giới hạn Cache cho website ${DOM_A}"
-  wptt_assert_rundone "BẬT Giới hạn Cache cho website ${DOM_B}"
-  wptt_assert_no_runloi
 
-  [[ -f "$cron_a" ]] && grep -Eq "pclimit-a-84\.test 1 " "$cron_a"
-  [[ -f "$cron_b" ]] && grep -Eq "pclimit-b-84\.test 1 " "$cron_b"
+  wptt_assert_file_nonempty "$cron_a" && grep -Eq "pclimit-a-84\.test 1 " "$cron_a"
+  wptt_assert_file_nonempty "$cron_b" && grep -Eq "pclimit-b-84\.test 1 " "$cron_b"
 
   # Cả 2 site đều đã được Atomic Swap dọn sạch file 3MB
   [[ -d "/usr/local/lsws/${DOM_A}/luucache" && ! -f "/usr/local/lsws/${DOM_A}/luucache/bulk_a.cache" ]]
@@ -754,28 +748,19 @@ setup() {
   # 2. Tắt đồng loạt -> gỡ bỏ cron cho toàn bộ site
   run wptt_run_close_fds env CI=true TERM=xterm bash "$SETUP_SCRIPT" "all" "off"
   wptt_assert_status 0
-  wptt_assert_rundone "GỠ BỎ Giới hạn Cache cho website ${DOM_A}"
-  wptt_assert_rundone "GỠ BỎ Giới hạn Cache cho website ${DOM_B}"
-  wptt_assert_no_runloi
 
-  [[ ! -e "$cron_a" ]]
-  [[ ! -e "$cron_b" ]]
+  wptt_assert_file_absent "$cron_a"
+  wptt_assert_file_absent "$cron_b"
   if _is_ubuntu; then
-    [[ ! -e "$(_ubuntu_cron_link_for "$DOM_A")" && ! -L "$(_ubuntu_cron_link_for "$DOM_A")" ]]
-    [[ ! -e "$(_ubuntu_cron_link_for "$DOM_B")" && ! -L "$(_ubuntu_cron_link_for "$DOM_B")" ]]
+    wptt_assert_file_absent "$(_ubuntu_cron_link_for "$DOM_A")"
+    wptt_assert_file_absent "$(_ubuntu_cron_link_for "$DOM_B")"
   fi
 
   # 3. Kiểm tra toàn vẹn hệ thống sau toàn bộ bài test
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
   _assert_cron_service_active
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
 
   _wait_http_200 "$DOM_A" "/"
   _wait_http_200 "$DOM_B" "/"

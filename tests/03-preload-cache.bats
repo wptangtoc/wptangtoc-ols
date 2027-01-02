@@ -232,31 +232,61 @@ setup() {
   export LANG="C.UTF-8"
 }
 
+_assert_no_preload_tmp_leaks() {
+  shopt -s nullglob
+  local -a fake_hosts=(/etc/wptt/tmp/wptt_hosts_fake_*)
+  shopt -u nullglob
+  [[ "${#fake_hosts[@]}" -eq 0 ]]
+}
+
 @test "Preload Cache: Chặn tên miền sai định dạng" {
   run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "tenmiensai"
   wptt_assert_status 1
-  wptt_assert_runloi "Domain tên miền nhập không đúng định dạng"
+  wptt_assert_file_absent "/etc/wptt/vhost/.tenmiensai.conf"
+  wptt_assert_file_absent "/usr/local/lsws/tenmiensai"
+  _assert_no_preload_tmp_leaks
+  wptt_assert_system_invariants "$TEST_DOMAIN"
 }
 
 @test "Preload Cache: Bắt lỗi Website không tồn tại" {
   run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "web-khong-ton-tai.com"
   wptt_assert_status 1
-  wptt_assert_runloi "Tên miền không tồn tại trên hệ thống này"
+  wptt_assert_file_absent "/etc/wptt/vhost/.web-khong-ton-tai.com.conf"
+  wptt_assert_file_absent "/usr/local/lsws/web-khong-ton-tai.com"
+  _assert_no_preload_tmp_leaks
+  wptt_assert_system_invariants "$TEST_DOMAIN"
 }
 
 @test "Preload Cache: Chạy thành công thông qua WP Sitemap (Nhận diện LSCache)" {
   rm -f -- "/usr/local/lsws/${TEST_DOMAIN}/html/wp-content/mu-plugins/disable-sitemap.php" 2>/dev/null || true
   _purge_site_cache "$TEST_DOMAIN"
 
+  # Xác minh điều kiện tiên quyết: WP Sitemap hoạt động (HTTP 200) và .htaccess có cấu hình LiteSpeed Cache
+  local scheme="" sm_code=""
+  scheme="$(_detect_site_scheme "$TEST_DOMAIN")"
+  sm_code="$(curl -kIs -L --max-redirs 3 -o /dev/null -w '%{http_code}' \
+    --connect-timeout 3 --max-time 5 \
+    --resolve "${TEST_DOMAIN}:80:127.0.0.1" \
+    --resolve "${TEST_DOMAIN}:443:127.0.0.1" \
+    "${scheme}://${TEST_DOMAIN}/wp-sitemap.xml" 2>/dev/null || true)"
+  [[ "$sm_code" == "200" ]]
+  grep -qi 'LiteSpeed' "/usr/local/lsws/${TEST_DOMAIN}/html/.htaccess"
+
   run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "$TEST_DOMAIN"
   wptt_assert_status 0
-  wptt_assert_rundone "Đang quét cấu trúc Sitemap..."
-  [[ "$output" == *"Xác nhận bạn đang sử dụng công nghệ"* && "$output" == *"LiteSpeed Cache"* ]]
-  wptt_assert_rundone "Preload cache thành công cho website: $TEST_DOMAIN"
+
+  # Xác minh thực tế luucache đã được nạp dữ liệu cache (không tính file .shm), giữ đúng quyền 2770 & sạch tmp
+  local cached_entry=""
+  cached_entry="$(find "/usr/local/lsws/${TEST_DOMAIN}/luucache" -type f ! -name '*.shm' -size +0c -print -quit 2>/dev/null || true)"
+  [[ -n "$cached_entry" ]]
+  wptt_assert_file_mode "/usr/local/lsws/${TEST_DOMAIN}/luucache" "2770"
+  _assert_no_preload_tmp_leaks
+  wptt_assert_system_invariants "$TEST_DOMAIN"
 }
 
 @test "Preload Cache: Nghiệm thu CACHE HIT có sitemap.xml thực tế trên bài viết Hello World" {
   _assert_cache_hit_hello_world "$TEST_DOMAIN"
+  wptt_assert_system_invariants "$TEST_DOMAIN"
 }
 
 @test "Preload Cache: Chạy Fallback Spider Crawl khi WordPress bị tắt Sitemap" {
@@ -280,7 +310,7 @@ setup() {
   _wait_ols_ready "$TEST_DOMAIN" 30 || true
   _wait_lscache_active "$TEST_DOMAIN" 30 || true
 
-  local scheme sm_code i=0
+  local scheme="" sm_code="" i=0
   scheme="$(_detect_site_scheme "$TEST_DOMAIN")"
   while ((i < 15)); do
     sm_code="$(curl -kIs -L --max-redirs 3 -o /dev/null -w '%{http_code}' \
@@ -292,15 +322,21 @@ setup() {
     sleep 1
     ((++i))
   done
+  [[ "$sm_code" != "200" ]]
 
   run wptt_run_close_fds env CI=true bash "$PRELOAD_SCRIPT" "$TEST_DOMAIN"
   wptt_assert_status 0
-  wptt_assert_runloi "Đang quét cấu trúc Sitemap..."
-  [[ "$output" == *"Tự động kích hoạt chế độ Spider Crawl"* ]]
-  [[ "$output" == *"Cào liên kết chế độ mặc định"* ]]
-  wptt_assert_rundone "Preload cache thành công cho website: $TEST_DOMAIN"
+
+  # Xác minh thực tế Spider Crawl đã nạp dữ liệu vào luucache và dọn sạch file fake hosts tạm
+  local cached_entry=""
+  cached_entry="$(find "/usr/local/lsws/${TEST_DOMAIN}/luucache" -type f ! -name '*.shm' -size +0c -print -quit 2>/dev/null || true)"
+  [[ -n "$cached_entry" ]]
+  wptt_assert_file_mode "/usr/local/lsws/${TEST_DOMAIN}/luucache" "2770"
+  _assert_no_preload_tmp_leaks
+  wptt_assert_system_invariants "$TEST_DOMAIN"
 }
 
 @test "Preload Cache: Nghiệm thu CACHE HIT Không có sitemap.xml thực tế trên bài viết Hello World" {
   _assert_cache_hit_hello_world "$TEST_DOMAIN"
+  wptt_assert_system_invariants "$TEST_DOMAIN"
 }

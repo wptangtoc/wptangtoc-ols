@@ -13,6 +13,7 @@
 #      - Chặn khôi phục đè khi website cùng domain đang tồn tại
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 setup() {
@@ -162,7 +163,7 @@ EOF
 
   # Thư mục còn hạn vẫn nguyên vẹn
   [[ -d "$TEST_TMP/trash/fresh.test_${new_ts}" ]]
-  ! grep -q 'db_fresh_test' "$TEST_TMP/mariadb.calls"
+  if grep -q 'db_fresh_test' "$TEST_TMP/mariadb.calls"; then return 1; fi
 }
 
 @test "Trash 5. [Fail-Safe] Khi MariaDB lỗi DROP DATABASE -> wptt-trash-cron KHÔNG xóa thư mục mã nguồn" {
@@ -213,7 +214,7 @@ EOF
 
   # Kiểm tra wptt-trash-set-days cập nhật .wptt.conf nguyên tử, không dùng sed -i trực tiếp
   grep -qF 'wptt_atomic_edit_config' <<<"$setdays_src"
-  ! grep -qE 'sed[[:space:]]+-i' <<<"$setdays_src"
+  run ! grep -qE 'sed[[:space:]]+-i' <<<"$setdays_src"
 }
 
 @test "Trash 7. [Expired Static Site & Zero Temp Leak] wptt-trash-cron xóa thư mục rác quá hạn không có .trash_db_name và không rò file .cnf" {
@@ -259,4 +260,92 @@ EOF
   cnf_leaks=("$TEST_TMP/tmp"/wptt_db_*.cnf)
   shopt -u nullglob
   [[ "${#cnf_leaks[@]}" -eq 0 ]]
+}
+
+@test "Trash 8. [DB Safe Move Fallback & Fail-Safe] wptt_move_database_safe tự fallback sang mariadb-dump khi có TRIGGER/VIEW và chặn mất dữ liệu khi dump lỗi" {
+  local core_fn_file="$TEST_TMP/wptt_move_db_fn.sh"
+  awk '/^wptt_move_database_safe\(\)[[:space:]]*\{/,/^\}$/' \
+    <(wptt_read_repo_file "tool-wptangtoc-ols/core-functions") >"$core_fn_file"
+  [[ -s "$core_fn_file" ]]
+
+  local fake_cnf="$TEST_TMP/db.cnf"
+  printf '[client]\nuser=root\n' >"$fake_cnf"
+
+  # 1. Khi DB có TRIGGER/VIEW (complex_count=2) -> KHÔNG gọi RENAME TABLE, bắt buộc đi qua mariadb-dump,
+  #    xóa DEFINER cũ + ánh xạ tiền tố schema DDL src_wp_db -> dst_trash_db nhưng bảo toàn nguyên vẹn INSERT INTO
+  wptt_mock_bin "mariadb" '
+    printf "MARIADB_ARGS:%s\n" "$*" >> "'"$TEST_TMP"'/db_calls.log"
+    if [[ "$*" == *"information_schema.SCHEMATA"* ]]; then
+      echo "0"
+      exit 0
+    fi
+    if [[ "$*" == *"information_schema.TRIGGERS"* ]]; then
+      echo "2"
+      exit 0
+    fi
+    if [[ "$*" == *"RENAME TABLE"* ]]; then
+      echo "FORBIDDEN_RENAME_CALLED" >> "'"$TEST_TMP"'/db_calls.log"
+      exit 1
+    fi
+    has_e=0
+    for arg in "$@"; do
+      [[ "$arg" == "-e" ]] && { has_e=1; break; }
+    done
+    if (( has_e == 0 )); then
+      cat > "'"$TEST_TMP"'/imported.sql" || true
+    fi
+    exit 0
+  '
+  cat >"$TEST_TMP/mock_dump.sql" <<'EOSQL'
+LOCK TABLES `t1` WRITE;
+INSERT INTO `t1` VALUES
+(1,'Keep literal DEFINER=`old_u`@`localhost` and src_wp_db.t1 intact');
+UNLOCK TABLES;
+/*!50003 CREATE*/ /*!50017 DEFINER=`old_u`@`localhost`*/ /*!50003 TRIGGER src_wp_db.tr1 AFTER INSERT ON `src_wp_db`.t1 FOR EACH ROW SET @x=1 */;
+/*!50013 DEFINER=`old_u`@`localhost` SQL SECURITY DEFINER */
+/*!50001 VIEW `v1` AS select `id` from `src_wp_db`.`t1` */;
+EOSQL
+
+  wptt_mock_bin "mariadb-dump" '
+    printf "DUMP_ARGS:%s\n" "$*" >> "'"$TEST_TMP"'/db_calls.log"
+    cat "'"$TEST_TMP"'/mock_dump.sql"
+    exit 0
+  '
+
+  run bash -c '
+    . "$1"
+    wptt_move_database_safe "$2" "src_wp_db" "dst_trash_db"
+  ' _ "$core_fn_file" "$fake_cnf"
+  wptt_assert_status 0
+  grep -qF "DUMP_ARGS:" "$TEST_TMP/db_calls.log"
+  grep -q -- "--triggers" "$TEST_TMP/db_calls.log"
+  grep -q -- "--routines" "$TEST_TMP/db_calls.log"
+  if grep -qF "FORBIDDEN_RENAME_CALLED" "$TEST_TMP/db_calls.log"; then return 1; fi
+  grep -qF 'TRIGGER `dst_trash_db`.tr1 AFTER INSERT ON `dst_trash_db`.t1' "$TEST_TMP/imported.sql"
+  grep -qF 'from `dst_trash_db`.`t1`' "$TEST_TMP/imported.sql"
+  grep -qF "Keep literal DEFINER=\`old_u\`@\`localhost\` and src_wp_db.t1 intact" "$TEST_TMP/imported.sql"
+  if grep -v '^(' "$TEST_TMP/imported.sql" | grep -q 'DEFINER='; then return 1; fi
+
+  # 2. Khi mariadb-dump thất bại giữa chừng -> trả mã lỗi != 0 để ngăn DROP DATABASE nguồn VÀ dọn sạch DB đích rỗng vừa tạo
+  : >"$TEST_TMP/db_calls.log"
+  wptt_mock_bin "mariadb-dump" 'exit 1'
+  run bash -c '
+    . "$1"
+    wptt_move_database_safe "$2" "src_wp_db" "dst_trash_db"
+  ' _ "$core_fn_file" "$fake_cnf"
+  wptt_assert_status 1
+  grep -qF 'DROP DATABASE IF EXISTS `dst_trash_db`' "$TEST_TMP/db_calls.log"
+}
+
+@test "Trash 9. [Leading-Zero & Safe Drop Guard] wptt-trash-restore chuẩn hóa 10#choice (01/08/09) và cả 2 chiều xóa/khôi phục đều bảo vệ DROP DATABASE qua wptt_move_database_safe" {
+  local restore_src xoa_src
+  restore_src="$(wptt_read_repo_file "tool-wptangtoc-ols/trash/wptt-trash-restore")"
+  xoa_src="$(wptt_read_repo_file "tool-wptangtoc-ols/domain/wptt-xoa-website")"
+
+  # 1. wptt-trash-restore phải ép kiểu thập phân 10#$choice trước khi tra cứu associative array trash_list[$choice]
+  grep -qF 'choice=$((10#$choice))' <<<"$restore_src"
+
+  # 2. Cả wptt-xoa-website và wptt-trash-restore đều dùng wptt_move_database_safe thay vì RENAME TABLE mù
+  grep -qF 'wptt_move_database_safe' <<<"$restore_src"
+  grep -qF 'wptt_move_database_safe' <<<"$xoa_src"
 }

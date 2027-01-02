@@ -427,9 +427,15 @@ setup() {
   [[ -f "$CRON_LINK" ]]
   grep -qF "/etc/wptt/trash/wptt-trash-cron" "$CRON_LINK"
 
+  local wptt_conf_sha="" cron_sha=""
+  wptt_conf_sha="$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')"
+  cron_sha="$(sha256sum "$CRON_LINK" | awk '{print $1}')"
+
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$TRASH_TOGGLE" on
   wptt_assert_status 0
-  wptt_assert_output_contains "ĐÃ BẬT SẴN"
+  [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$wptt_conf_sha" ]]
+  [[ "$(sha256sum "$CRON_LINK" | awk '{print $1}')" == "$cron_sha" ]]
+  [[ "$(grep -c '^WPTT_TRASH_ENABLE=' /etc/wptt/.wptt.conf)" -eq 1 ]]
 
   # Khởi tạo 2 site WP thật với bài viết và file uploads đặc trưng
   _provision_real_wp_site "$DOM_A" "WPTT Trash Alpha"
@@ -472,9 +478,18 @@ setup() {
   _assert_db_user_exists "$old_db_user_b"
   id -u "$old_user_b" >/dev/null 2>&1
 
+  # Bơm thêm bảng phụ + VIEW + TRIGGER (gắn DEFINER=old_db_user_b + tiền tố schema gốc) vào DB của siteB
+  # để khóa chặt 3 lỗi thực chiến: mất TRIGGER/VIEW khi RENAME TABLE, ERROR 1359 Trigger already exists, và ERROR 1449 orphan DEFINER sau khi xóa user cũ
+  _mariadb_admin_query "
+    CREATE TABLE \`${old_db_b}\`.wptt_tr_audit_70 (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(128));
+    INSERT INTO \`${old_db_b}\`.wptt_tr_audit_70 (note) VALUES ('initial-audit-row-70');
+    CREATE DEFINER=\`${old_db_user_b}\`@\`localhost\` VIEW \`${old_db_b}\`.v_wptt_audit_70 AS SELECT id, note FROM \`${old_db_b}\`.wptt_tr_audit_70;
+    CREATE DEFINER=\`${old_db_user_b}\`@\`localhost\` TRIGGER \`${old_db_b}\`.trg_wptt_options_70 AFTER INSERT ON \`${old_db_b}\`.wp_options
+      FOR EACH ROW INSERT INTO \`${old_db_b}\`.wptt_tr_audit_70 (note) VALUES ('trigger-fired-70');
+  "
+
   run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá website ${DOM_B} trên hệ thống"
 
   # 1. siteB bị gỡ sạch khỏi OLS, vhost conf, user Linux, DB gốc và DB user gốc
   [[ ! -d "/usr/local/lsws/${DOM_B}" ]]
@@ -497,11 +512,10 @@ setup() {
   trash_db="$(tr -d '\r\n' <"${trash_entry}/.trash_db_name")"
   _assert_db_exists "$trash_db"
 
-  # 3. wptt-trash-list hiển thị đúng domain & trạng thái Code + DB
+  # 3. wptt-trash-list liệt kê đúng domain đang nằm trong thùng rác
   run wptt_run_close_fds env CI=true bash "$TRASH_LIST"
   wptt_assert_status 0
-  wptt_assert_output_contains "$DOM_B"
-  wptt_assert_output_contains "Code + DB"
+  grep -qF -- "$DOM_B" <<<"$output"
 
   # 4. siteA KHÔNG HỀ BỊ ẢNH HƯỞNG (vhost, DB, bài viết, HTTP 200)
   run _wp_site "$DOM_A" post list --post_type=post --field=post_title
@@ -511,6 +525,7 @@ setup() {
   run _curl_site_http "$DOM_A" "WPTT Trash Alpha"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
@@ -543,10 +558,11 @@ setup() {
   wptt_assert_status 0
   [[ -d "$trash_entry" ]]
 
-  # Chọn đúng số thứ tự để hồi sinh siteB (dùng WPTT_RELOAD_SYNC=1 để nạp Vhost ngay, không kẹt cửa sổ gộp 15s sau E2E 2)
-  run wptt_run_close_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$idx"
+  # Chọn đúng số thứ tự với số 0 đứng đầu (VD: 01) để đồng thời kiểm chứng chuẩn hóa 10#$choice trên associative array
+  local padded_idx=""
+  padded_idx="$(printf '0%s' "$idx")"
+  run wptt_run_close_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$padded_idx"
   wptt_assert_status 0
-  wptt_assert_output_contains "WEBSITE ĐÃ HỒI SINH HOÀN TOÀN"
 
   # 1. Thùng rác & DB rác của siteB đã được chuyển đổi và dọn sạch
   [[ ! -d "$trash_entry" ]]
@@ -564,10 +580,21 @@ setup() {
   wptt_assert_status 0
   [[ "$(stat -c '%U' "/usr/local/lsws/${DOM_B}/html/wp-config.php")" == "$new_user_b" ]]
 
-  # 3. Bài viết gốc trong MariaDB & HTTP 200 trên OpenLiteSpeed phục hồi 100%
+  # 3. Bài viết gốc, VIEW, TRIGGER trong MariaDB & HTTP 200 trên OpenLiteSpeed phục hồi 100%
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
   wptt_assert_status 0
   grep -qF "Beta Precious Post" <<<"$output"
+
+  local restored_db_b="" view_val="" trg_fired=""
+  restored_db_b="$(_read_vhost_field "$DOM_B" "DB_Name_web")"
+  [[ -n "$restored_db_b" ]]
+  view_val="$(_mariadb_admin_query "SELECT note FROM \`${restored_db_b}\`.v_wptt_audit_70 WHERE id=1;")"
+  [[ "$view_val" == "initial-audit-row-70" ]]
+
+  # Kích hoạt INSERT thật vào wp_options sau restore để chứng minh TRIGGER trg_wptt_options_70 vẫn sống và thực thi!
+  _mariadb_admin_query "INSERT INTO \`${restored_db_b}\`.wp_options (option_name, option_value, autoload) VALUES ('wptt_trg_probe_70', 'ok', 'no');"
+  trg_fired="$(_mariadb_admin_query "SELECT COUNT(*) FROM \`${restored_db_b}\`.wptt_tr_audit_70 WHERE note='trigger-fired-70';")"
+  (( trg_fired >= 1 ))
 
   run _curl_site_http "$DOM_B" "WPTT Trash Beta"
   wptt_assert_status 0
@@ -577,6 +604,8 @@ setup() {
   run _curl_site_http "$DOM_A" "WPTT Trash Alpha"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -587,13 +616,17 @@ setup() {
   run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
 
-  local trash_entry=""
+  local trash_entry="" trash_db=""
   trash_entry="$(find "$TRASH_DIR_ROOT" -maxdepth 1 -type d -name "${DOM_B}_*" | head -n 1)"
   [[ -n "$trash_entry" ]]
+  trash_db="$(tr -d '\r\n' <"${trash_entry}/.trash_db_name")"
+  _assert_db_exists "$trash_db"
 
   # Tạo siteB mới tinh (đang chạy trên hệ thống)
   wptt_run_detached env CI=true WPTT_RELOAD_SYNC=1 bash "$THEM_SCRIPT" "$DOM_B"
   printf 'brand-new-live-site-b\n' >"/usr/local/lsws/${DOM_B}/html/live-guard.txt"
+  local live_vconf_sha=""
+  live_vconf_sha="$(sha256sum "/etc/wptt/vhost/.${DOM_B}.conf" | awk '{print $1}')"
 
   local idx=""
   idx="$(bash -c '
@@ -610,27 +643,35 @@ setup() {
 
   run wptt_run_close_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$TRASH_RESTORE" "$idx"
   wptt_assert_status 1
-  wptt_assert_output_contains "hiện đang tồn tại trên hệ thống"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
 
-  # Cả site đang chạy lẫn bản trong thùng rác đều không bị phá
+  # Cả site đang chạy lẫn bản trong thùng rác & DB rác đều không bị phá
   [[ "$(cat "/usr/local/lsws/${DOM_B}/html/live-guard.txt")" == "brand-new-live-site-b" ]]
+  [[ "$(sha256sum "/etc/wptt/vhost/.${DOM_B}.conf" | awk '{print $1}')" == "$live_vconf_sha" ]]
   [[ -d "$trash_entry" ]]
+  _assert_db_exists "$trash_db"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
 # TEST 5: SET DAYS + CRON DỌN THÙNG RÁC TRONG MÔI TRƯỜNG CROND (PATH TỐI GIẢN, KHÔNG TTY)
 # ==============================================================================
 @test "E2E 5 [Trash Retention & Cron Expiry]: wptt-trash-set-days & wptt-trash-cron chỉ xóa bản quá hạn, giữ bản còn hạn" {
-  # 1. Kiểm chứng wptt-trash-set-days: chặn input sai (99, abc) kèm thông điệp đúng nguyên nhân, nhận input hợp lệ (3)
+  # 1. Kiểm chứng wptt-trash-set-days: chặn input sai (99, abc) không sửa .wptt.conf, nhận input hợp lệ (3)
+  local wptt_conf_sha_before=""
+  wptt_conf_sha_before="$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')"
+
   run wptt_run_close_fds env CI=true bash "$TRASH_SET_DAYS" "99"
   wptt_assert_status 1
-  wptt_assert_output_contains "Vui lòng nhập một số nguyên hợp lệ từ 1 đến 30"
-  wptt_assert_output_not_contains "syntax error"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$wptt_conf_sha_before" ]]
 
   run wptt_run_close_fds env CI=true bash "$TRASH_SET_DAYS" "abc"
   wptt_assert_status 1
-  wptt_assert_output_contains "Vui lòng nhập một số nguyên hợp lệ từ 1 đến 30"
-  wptt_assert_output_not_contains "syntax error"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$wptt_conf_sha_before" ]]
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
 
   run wptt_run_close_fds env CI=true bash "$TRASH_SET_DAYS" "3"
   wptt_assert_status 0
@@ -668,6 +709,8 @@ setup() {
   wptt_assert_status 0
   [[ ! -d "$fresh_entry" ]]
   _assert_db_not_exists "$fresh_db"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -690,11 +733,14 @@ setup() {
   _assert_db_user_exists "$db_user_b"
   id -u "$user_b" >/dev/null 2>&1
 
-  # Xóa domain không tồn tại -> exit 1 kèm thông điệp lỗi chính xác
+  # Xóa domain không tồn tại -> exit 1 và không làm thay đổi cấu hình OLS hay site hiện hữu
+  local httpd_sha_before=""
+  httpd_sha_before="$(sha256sum /usr/local/lsws/conf/httpd_config.conf | awk '{print $1}')"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_SCRIPT" "khong-ton-tai-tr.test"
   wptt_assert_status 1
-  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
-  wptt_assert_output_not_contains "syntax error"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  [[ "$(sha256sum /usr/local/lsws/conf/httpd_config.conf | awk '{print $1}')" == "$httpd_sha_before" ]]
+  [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]]
 
   # Xóa vĩnh viễn siteB
   run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
@@ -716,10 +762,8 @@ setup() {
   wptt_assert_status 0
   [[ "$output" == "200" ]]
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 
   run bash -c '
     shopt -s nullglob

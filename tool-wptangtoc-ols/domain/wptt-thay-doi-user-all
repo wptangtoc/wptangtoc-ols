@@ -118,7 +118,7 @@ for filepath in /etc/wptt/vhost/.*.conf; do
     # 2. Xử tử User cũ
     pkill -9 -u "$User_name_vhost" >/dev/null 2>&1
     crontab -r -u "$User_name_vhost" >/dev/null 2>&1
-    usermod -R wptangtoc-ols "$User_name_vhost" >/dev/null 2>&1
+    gpasswd -d "$User_name_vhost" wptangtoc-ols >/dev/null 2>&1 || true
     userdel -f "$User_name_vhost" >/dev/null 2>&1
     find /tmp /dev/shm /var/tmp -user "$User_name_vhost" -delete >/dev/null 2>&1
 
@@ -161,15 +161,19 @@ for filepath in /etc/wptt/vhost/.*.conf; do
     
     ionice -c 3 nice -n 19 chown -Rh "$USER":"$USER" /usr/local/lsws/"$NAME"/html >/dev/null 2>&1
     ionice -c 3 nice -n 19 chown -Rh "$USER":"$USER" /usr/local/lsws/"$NAME"/backup-website >/dev/null 2>&1
-    # chown root:root /usr/local/lsws/"$NAME"/.* 2>/dev/null
-		find /usr/local/lsws/"$NAME" -maxdepth 1 -name ".*" ! -name "." ! -name ".." -exec chown "$USER:$USER" {} +
+    # chown -h tránh giải tham chiếu symlink trên các dotfile tại vhRoot
+    find /usr/local/lsws/"$NAME" -maxdepth 1 -name ".*" ! -name "." ! -name ".." -exec chown -h "$USER:$USER" -- {} +
     chown root:root /usr/local/lsws/"$NAME"
     
     [[ $lock_down ]] && . /etc/wptt/bao-mat/wptt-chattr-file-lock "$NAME" on
 
-    # 5. Cập nhật cấu hình LiteSpeed
-    sed -i -e '/^virtualhost '"${NAME:?}"'/,/^}$/d' /usr/local/lsws/conf/httpd_config.conf
-    echo "virtualhost $NAME {
+    # 5. Cập nhật cấu hình LiteSpeed nguyên tử (escape dấu chấm + biên '{' tránh xóa nhầm vhost lân cận)
+    NAME_ESC="${NAME//./\\.}"
+    tmp_httpd="$(wptt_atomic_begin /usr/local/lsws/conf/httpd_config.conf 2>/dev/null || true)"
+    if [[ -n "$tmp_httpd" && -f "$tmp_httpd" ]]; then
+      sed -i -E "/^[[:space:]]*virtualhost[[:space:]]+${NAME_ESC}[[:space:]]*\{/,/^[[:space:]]*\}[[:space:]]*$/d" "$tmp_httpd"
+      cat <<EOF >>"$tmp_httpd"
+virtualhost $NAME {
   vhRoot                  /usr/local/lsws/$NAME/
   configFile              /usr/local/lsws/conf/vhosts/$NAME/$NAME.conf
   allowSymbolLink         1
@@ -179,14 +183,25 @@ for filepath in /etc/wptt/vhost/.*.conf; do
   setUIDMode              2
   user                    $USER
   group                   $USER
-}" >>/usr/local/lsws/conf/httpd_config.conf
+}
+EOF
+      wptt_atomic_commit_with_rollback "$tmp_httpd" /usr/local/lsws/conf/httpd_config.conf /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1 \
+        || /bin/rm -f -- "$tmp_httpd" 2>/dev/null || true
+    fi
 
-    sed -i '/extUser/d; /extGroup/d' /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-    sed -i "/instances/a extGroup                 $USER" /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
-    sed -i "/instances/a extUser                 $USER" /usr/local/lsws/conf/vhosts/"$NAME"/"$NAME".conf
+    vhost_conf_file="/usr/local/lsws/conf/vhosts/${NAME}/${NAME}.conf"
+    if [[ -f "$vhost_conf_file" ]]; then
+      tmp_vhost_conf="$(wptt_atomic_begin "$vhost_conf_file" 2>/dev/null || true)"
+      if [[ -n "$tmp_vhost_conf" && -f "$tmp_vhost_conf" ]]; then
+        sed -i '/extUser/d; /extGroup/d' "$tmp_vhost_conf"
+        sed -i "/instances/a extGroup                 $USER" "$tmp_vhost_conf"
+        sed -i "/instances/a extUser                 $USER" "$tmp_vhost_conf"
+        wptt_atomic_commit_with_rollback "$tmp_vhost_conf" "$vhost_conf_file" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1 \
+          || /bin/rm -f -- "$tmp_vhost_conf" 2>/dev/null || true
+      fi
+    fi
 
-    sed -i '/User_name_vhost/d' "$filepath"
-    echo "User_name_vhost=$USER" >>"$filepath"
+    wptt_atomic_edit_config "$filepath" "User_name_vhost=$USER"
 
 
 	if [[ -d /usr/local/lsws/$NAME/.lsns ]];then #phân quyền lại

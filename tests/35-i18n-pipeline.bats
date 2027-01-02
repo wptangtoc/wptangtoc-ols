@@ -269,7 +269,7 @@ CONF
   grep -qxE "ngon_ngu=('en'|en)" "$fake_wptt/.wptt.conf"
   grep -qx 'version_wptangtoc_ols=8.4.2.9' "$fake_wptt/.wptt.conf"
   grep -qx 'WPTT_TRASH_ENABLE=1' "$fake_wptt/.wptt.conf"
-  ! grep -q '^khong_dau_vi_ngon_ngu=' "$fake_wptt/.wptt.conf"
+  if grep -q '^khong_dau_vi_ngon_ngu=' "$fake_wptt/.wptt.conf"; then return 1; fi
   [[ ! -e "$fake_wptt/tmp/wptt_search_vi.idx" ]]
   [[ ! -e "$fake_wptt/tmp/wptt_search_vi.tsv" ]]
 }
@@ -404,10 +404,10 @@ PY
   [[ -f "$REPO_ROOT/tool-wptangtoc-ols/lang/vi_ascii.pack.gz" ]]
 
   # Đảm bảo không còn lệnh sed -i khử dấu phá hủy mã nguồn trong lang/ và các trình cập nhật
-  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-set-lang-vi-khong-dau"
-  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update"
-  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
-  ! grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update-wptangtoc-ols"
+  if grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-set-lang-vi-khong-dau"; then return 1; fi
+  if grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update"; then return 1; fi
+  if grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"; then return 1; fi
+  if grep -q "y/áàảãạ" "$REPO_ROOT/tool-wptangtoc-ols/wptt-update-wptangtoc-ols"; then return 1; fi
   grep -q 'wptt-switch-lang "vi_ascii"' "$REPO_ROOT/tool-wptangtoc-ols/lang/wptt-set-lang-vi-khong-dau"
 
   sed -e "s|/etc/wptt/tmp|$fake_wptt/tmp|g" \
@@ -436,7 +436,7 @@ CONF
   wptt_assert_status 0
 
   grep -qxE "ngon_ngu=('vi_ascii'|vi_ascii)" "$fake_wptt/.wptt.conf"
-  ! grep -q '^khong_dau_vi_ngon_ngu=' "$fake_wptt/.wptt.conf"
+  if grep -q '^khong_dau_vi_ngon_ngu=' "$fake_wptt/.wptt.conf"; then return 1; fi
   [[ "$(cat "$fake_wptt/lang/.applied_lang")" == "vi_ascii" ]]
 
   # UI trong search-wptangtoc và /usr/bin/wptangtoc đã bỏ dấu

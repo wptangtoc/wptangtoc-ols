@@ -226,13 +226,19 @@ setup() {
   bash -n "$INSTALL_F2B_SCRIPT"
   bash -n "$REMOVE_F2B_SCRIPT"
 
-  # Guard: domain không tồn tại -> phải thoát 1 sạch, không rơi vào menu tương tác
-  run wptt_run_close_fds timeout 15 env CI=true bash "$ADMIN_BF_SCRIPT" "khong-ton-tai-bf78.test" on </dev/null
+  # Guard: domain không tồn tại -> phải thoát 1 sạch, không rơi vào menu tương tác và không tạo filter/jail
+  local missing_dom="khong-ton-tai-bf78.test"
+  run wptt_run_close_fds timeout 15 env CI=true bash "$ADMIN_BF_SCRIPT" "$missing_dom" on </dev/null
   wptt_assert_status 1
-  wptt_assert_output_contains "Tên miền không tồn tại"
+  wptt_assert_file_absent "$(_filter_path_for_domain "$missing_dom")"
+  if [[ -f /etc/fail2ban/jail.local ]]; then
+    run ! grep -qF -- "[$(_jail_name_for_domain "$missing_dom")]" /etc/fail2ban/jail.local
+  fi
 
   _wait_http_200 "$DOM_A" "/wp-login.php"
   _wait_http_200 "$DOM_B" "/wp-login.php"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 2 [Enable Single Domain & Live Fail2ban Jail]: Bật chống Brute Force cho DOM_A -> Fail2ban active, jail chạy trên RAM & cô lập DOM_B" {
@@ -245,23 +251,24 @@ setup() {
   run wptt_run_close_fds timeout 180 env CI=true WPTT_RELOAD_SYNC=1 bash "$ADMIN_BF_SCRIPT" "$DOM_A" on </dev/null
   wptt_assert_status 0
 
-  # 1. Fail2ban service active và jail thực sự nạp lên RAM
+  # 1. Fail2ban service active và jail thực sự nạp lên RAM với đúng đường dẫn access.log
   systemctl is-active --quiet fail2ban
-  [[ -f "$filter_a" ]]
-  [[ ! -f "$filter_b" ]]
+  wptt_assert_file_nonempty "$filter_a"
+  wptt_assert_file_absent "$filter_b"
+  wptt_assert_file_nonempty "/etc/fail2ban/jail.local"
   grep -qF -- 'wp-login\.php' "$filter_a"
   grep -qF -- "[${jail_a}]" /etc/fail2ban/jail.local
   grep -qF -- "logpath = /usr/local/lsws/${DOM_A}/logs/access.log" /etc/fail2ban/jail.local
 
   run fail2ban-client status "$jail_a"
   wptt_assert_status 0
-  wptt_assert_output_contains "Status for the jail: ${jail_a}"
+  grep -qF -- "/usr/local/lsws/${DOM_A}/logs/access.log" <<<"$output"
 
-  # 2. VHost DOM_A được tách accesslog, file log tồn tại & openlitespeed -t pass
+  # 2. VHost DOM_A được tách accesslog, file log tồn tại & invariants xanh
   # shellcheck disable=SC2016
   grep -qF -- 'accesslog $VH_ROOT/logs/access.log' "$vconf_a"
   [[ -f "/usr/local/lsws/${DOM_A}/logs/access.log" ]]
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 @test "E2E 3 [Real Brute-Force Detection & Live Ban/Unban]: OLS ghi thật POST /wp-login.php khớp regex (>= 1 matched) và Fail2ban BAN thật IP 203.0.113.78" {
@@ -354,6 +361,8 @@ setup() {
 
   [[ -f "$filter_b" ]]
   fail2ban-client status "$jail_b" >/dev/null 2>&1
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 5 [Delete-Website Auto-Cleanup & Fail2ban GC]: Xóa DOM_B tự gọi wptt-admin-bao-mat off gỡ jail khỏi RAM và kích hoạt remove-fail2ban khi 0 jail" {
@@ -382,17 +391,15 @@ setup() {
     [[ ! -d /etc/fail2ban ]]
   fi
 
-  # DOM_A vẫn trả HTTP 200 bình thường & openlitespeed -t xanh
-  /usr/local/lsws/bin/openlitespeed -t
+  # DOM_A vẫn trả HTTP 200 bình thường & invariants xanh
+  wptt_assert_system_invariants "$DOM_A"
   _wait_http_200 "$DOM_A" "/"
 }
 
 @test "E2E 6 [System Integrity & Clean State]: openlitespeed -t PASS, lsws & mariadb active, quyền 600 và 0 file tạm Fail2ban rò rỉ" {
-  /usr/local/lsws/bin/openlitespeed -t
-  systemctl is-active --quiet lsws || systemctl is-active --quiet lshttpd || pgrep -x openlitespeed >/dev/null 2>&1
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
 
   local leaks=()
   shopt -s nullglob

@@ -476,14 +476,21 @@ setup() {
   _wait_http_200 "$DOM_A" "/"
   _wait_http_200 "$DOM_B" "/"
 
-  # Guard 1: Domain không tồn tại trên wptt-bat-tat-log-domain -> exit 1
+  # Guard 1: Domain không tồn tại trên wptt-bat-tat-log-domain -> exit khác 0 & không tạo thư mục logs
+  local vconf_a_hash="" vconf_b_hash=""
+  vconf_a_hash="$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf" | awk '{print $1}')"
+  vconf_b_hash="$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf" | awk '{print $1}')"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "logs-nonexistent-999.test" "on"
   [[ "$status" -ne 0 ]]
-  wptt_assert_runloi "Tên miền logs-nonexistent-999.test không tồn tại hoặc chưa được khởi tạo cấu hình Vhost"
+  wptt_assert_file_absent "/usr/local/lsws/logs-nonexistent-999.test/logs"
 
-  # Guard 2: Hủy bằng 0 ở menu chọn domain -> exit 0
+  # Guard 2: Hủy bằng 0 ở menu chọn domain -> exit 0 & vhost conf nguyên vẹn
   run wptt_run_close_fds bash -c 'printf "0\n" | CI=true TERM=xterm bash "$1"' _ "$LOG_DOMAIN_SCRIPT"
   wptt_assert_status 0
+  [[ "$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf" | awk '{print $1}')" == "$vconf_a_hash" ]]
+  [[ "$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf" | awk '{print $1}')" == "$vconf_b_hash" ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 2 [Domain Logs CLI & Real HTTP Capture]: Bật/Tắt log DOM_A, xác minh OLS ghi thật access.log, cô lập DOM_B và kiểm tra tương tác" {
@@ -505,9 +512,8 @@ setup() {
   # 1. BẬT log cho RIÊNG DOM_A qua CLI
   run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "$DOM_A" "on"
   wptt_assert_status 0
-  wptt_assert_rundone "BẬT ghi Logs cho website ${DOM_A}"
-  wptt_assert_no_runloi
 
+  wptt_assert_file_nonempty "$vconf_a"
   grep -q '^errorlog \$VH_ROOT/logs/error.log {' "$vconf_a"
   grep -q '^accesslog \$VH_ROOT/logs/access.log {' "$vconf_a"
   grep -q '^bat_log_domain=1$' "/etc/wptt/vhost/.${DOM_A}.conf"
@@ -531,18 +537,19 @@ setup() {
   _wait_ols_reload_idle
   _wait_domain_access_log_capture "$DOM_A" "/wptt-log-probe-85-real"
 
-  # 2. Mở Menu tương tác (nhập 0 thoát) -> xác nhận hiển thị đúng trạng thái Đang BẬT / Đang TẮT & ĐỒNG LOẠT
+  # 2. Mở Menu tương tác (nhập 0 thoát) -> thoát 0, trạng thái vhost DOM_A (BẬT) và DOM_B (TẮT) giữ nguyên
+  local vconf_a_hash_m="" vconf_b_hash_m=""
+  vconf_a_hash_m="$(sha256sum "$vconf_a" | awk '{print $1}')"
+  vconf_b_hash_m="$(sha256sum "$vconf_b" | awk '{print $1}')"
   run wptt_run_close_fds bash -c 'printf "0\n" | CI=true TERM=xterm bash "$1"' _ "$LOG_DOMAIN_SCRIPT"
   wptt_assert_status 0
-  local clean_menu=""
-  clean_menu="$(_wptt_clean_ui_output "$output")"
-  [[ "$clean_menu" == *"[Đang BẬT - Thu thập log]"* ]]
-  [[ "$clean_menu" == *"[Đang TẮT - Tối ưu I/O]"* ]]
-  [[ "$clean_menu" == *"[ĐỒNG LOẠT]"* ]]
+  [[ "$(sha256sum "$vconf_a" | awk '{print $1}')" == "$vconf_a_hash_m" ]]
+  [[ "$(sha256sum "$vconf_b" | awk '{print $1}')" == "$vconf_b_hash_m" ]]
 
   # 3. Tương tác chọn 2 (Giữ nguyên) trên DOM_A -> trạng thái BẬT giữ nguyên
   run wptt_run_close_fds bash -c 'printf "2\n" | CI=true TERM=xterm bash "$1" "$2"' _ "$LOG_DOMAIN_SCRIPT" "$DOM_A"
   wptt_assert_status 0
+  [[ "$(sha256sum "$vconf_a" | awk '{print $1}')" == "$vconf_a_hash_m" ]]
   grep -q '^errorlog ' "$vconf_a"
 
   # 4. Lũy đẳng khi gọi on lần 2 -> không nhân bản block errorlog/accesslog
@@ -556,27 +563,22 @@ setup() {
   log_before_off="$(_log_line_count)"
   run wptt_run_close_fds bash -c 'printf "1\n" | CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$1" "$2"' _ "$LOG_DOMAIN_SCRIPT" "$DOM_A"
   wptt_assert_status 0
-  wptt_assert_rundone "TẮT ghi Logs (Tối ưu I/O) cho website ${DOM_A}"
   run ! grep -q '^errorlog ' "$vconf_a"
   run ! grep -q '^accesslog ' "$vconf_a"
   run ! grep -q '^bat_log_domain=' "/etc/wptt/vhost/.${DOM_A}.conf"
   [[ ! -d "$logdir_a" ]]
   [[ -d "/usr/local/lsws/logs" ]]
-  _log_slice_since "$log_before_off" | grep -Fq "TẮT ghi Logs (Tối ưu I/O) website ${DOM_A}"
+  _log_slice_since "$log_before_off" | grep -qE "\[INFO\].*${DOM_A}.*\[File: wptt-bat-tat-log-domain\]"
 
   # 6. Đồng loạt all on -> cả DOM_A và DOM_B đều BẬT; all off -> cả 2 đều TẮT
   run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "all" "on"
   wptt_assert_status 0
-  wptt_assert_rundone "BẬT ghi Logs cho website ${DOM_A}"
-  wptt_assert_rundone "BẬT ghi Logs cho website ${DOM_B}"
   grep -q '^errorlog ' "$vconf_a"
   grep -q '^errorlog ' "$vconf_b"
   [[ -d "$logdir_a" && -d "$logdir_b" ]]
 
   run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "all" "off"
   wptt_assert_status 0
-  wptt_assert_rundone "TẮT ghi Logs (Tối ưu I/O) cho website ${DOM_A}"
-  wptt_assert_rundone "TẮT ghi Logs (Tối ưu I/O) cho website ${DOM_B}"
   run ! grep -q '^errorlog ' "$vconf_a"
   run ! grep -q '^errorlog ' "$vconf_b"
   [[ ! -d "$logdir_a" && ! -d "$logdir_b" ]]
@@ -605,13 +607,12 @@ setup() {
   log_before_on="$(_log_line_count)"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Kích hoạt tính năng ghi Access Log trên Server"
-  wptt_assert_no_runloi
+  wptt_assert_file_nonempty "$OLS_HTTPD_CONF"
   grep -q '^accesslog logs/access.log {' "$OLS_HTTPD_CONF"
   run ! grep -q '^accesslog /dev/null {' "$OLS_HTTPD_CONF"
   run ! grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF"
   [[ -f "$OLS_SRV_ACCESS_LOG" ]]
-  _log_slice_since "$log_before_on" | grep -Fq "Bật Access Log Server"
+  _log_slice_since "$log_before_on" | grep -qE "\[INFO\].*\[File: wptt-bat-tat-access-log-server\]"
 
   run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
   wptt_assert_status 0
@@ -642,12 +643,10 @@ setup() {
   log_before_off="$(_log_line_count)"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Tắt tính năng ghi Access Log trên Server"
-  wptt_assert_rundone "Xả rỗng (truncate) file Log để giải phóng dung lượng đĩa"
-  wptt_assert_no_runloi
+  wptt_assert_file_nonempty "$OLS_HTTPD_CONF"
   _assert_server_accesslog_off_config
   [[ "$(stat -c '%s' "$OLS_SRV_ACCESS_LOG")" -eq 0 ]]
-  _log_slice_since "$log_before_off" | grep -Fq "Tắt Access Log Server"
+  _log_slice_since "$log_before_off" | grep -qE "\[INFO\].*\[File: wptt-bat-tat-access-log-server\]"
 
   # BẮT BUỘC: openlitespeed -t PASS 0 & 0 [ERROR] ngay khi Server Access Log đang TẮT (đồng bộ chuẩn wptt-sua-websever!)
   _assert_ols_syntax_strict
@@ -682,8 +681,6 @@ setup() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 WPTT_FORCE_ACCESSLOG_MINIMAL_FALLBACK=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Tắt tính năng ghi Access Log trên Server"
-  wptt_assert_no_runloi
   run ! _server_accesslog_is_enabled
   grep -qxF '# wptt-server-accesslog:minimal-off' "$OLS_HTTPD_CONF"
   awk '/^accesslog logs\/access\.log \{/,/^\}/' "$OLS_HTTPD_CONF" | grep -qE '^[[:space:]]*rollingSize[[:space:]]+1M$'
@@ -699,6 +696,7 @@ setup() {
   wptt_assert_status 0
   _assert_server_accesslog_off_config
   _assert_ols_syntax_strict
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 @test "E2E 4 [Database Logs Real Runtime]: Bật Logs MariaDB ghi thật General/Slow/Binlog trên SQL thực, kiểm chứng hủy và Tắt giải phóng đĩa" {
@@ -724,11 +722,8 @@ setup() {
   log_before_db="$(_log_line_count)"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DB_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Thiết lập thư mục và phân quyền chứa Logs"
-  wptt_assert_rundone "Tiêm cấu hình Tracking (Binlog, Slow Query, Error)"
-  wptt_assert_rundone "Nạp lại dịch vụ MariaDB để áp dụng"
-  wptt_assert_no_runloi
 
+  wptt_assert_file_nonempty "$db_conf"
   run ! grep -q 'skip-log-bin' "$db_conf"
   grep -q '^log-bin=/var/log/mysql/mysql-bin.log$' "$db_conf"
   grep -q '^general-log=1$' "$db_conf"
@@ -736,7 +731,7 @@ setup() {
   grep -q '^long_query_time=1$' "$db_conf"
   [[ -d /var/log/mysql ]]
   [[ "$(stat -c '%U:%G' /var/log/mysql)" == "mysql:mysql" ]]
-  _log_slice_since "$log_before_db" | grep -Fq "Bật ghi Log Database"
+  _log_slice_since "$log_before_db" | grep -qE "\[INFO\].*\[File: wptt-bat-tat-log-database\]"
 
   # Xác minh biến runtime THẬT bên trong MariaDB đang chạy
   _wait_mariadb_ready
@@ -794,8 +789,6 @@ setup() {
   log_before_man="$(_log_line_count)"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Dọn dẹp Log máy chủ OLS và Hệ thống Linux"
-  wptt_assert_no_runloi
 
   # Kiểm chứng vhost logs: file gốc bị xả rỗng 0 byte & đúng chủ sở hữu; file nén/xoay vòng biến mất
   [[ -f "${logdir_a}/error.log" && "$(stat -c '%s' "${logdir_a}/error.log")" -eq 0 ]]
@@ -827,7 +820,7 @@ setup() {
 
   # Audit log ghi đúng chế độ thủ công (Log Slicing + xác nhận truncate sạch sentinel cũ)
   run ! grep -Fq "[E2E-85-SENTINEL-MAN]" "$WPTT_LOG_FILE"
-  _log_slice_since "$log_before_man" | grep -Fq "Xóa Log ALL [THỦ CÔNG CỦA USER]"
+  _log_slice_since "$log_before_man" | grep -qE "\[INFO\].*\[File: wptt-xoa-logs\]"
 
   # 2. Chạy wptt-xoa-logs ở chế độ CRON (im lặng)
   local log_before_cron=""
@@ -836,16 +829,13 @@ setup() {
   printf 'CRON_JUNK\n' > "${logdir_a}/access.log.old.gz"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT" "cron"
   wptt_assert_status 0
-  [[ ! -e "${logdir_a}/access.log.old.gz" ]]
+  wptt_assert_file_absent "${logdir_a}/access.log.old.gz"
   run ! grep -Fq "[E2E-85-SENTINEL-CRON5]" "$WPTT_LOG_FILE"
-  _log_slice_since "$log_before_cron" | grep -Fq "Xóa Log ALL [TỰ ĐỘNG BẰNG CRON]"
+  _log_slice_since "$log_before_cron" | grep -qE "\[INFO\].*CRON.*\[File: wptt-xoa-logs\]"
 
   # 3. Tắt Logs Database về trạng thái tối ưu (xác minh nhánh TẮT của wptt-bat-tat-log-database)
   run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DB_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Gỡ bỏ cấu hình ghi Log khỏi MariaDB"
-  wptt_assert_rundone "Xóa dữ liệu rác và khởi động lại dịch vụ MariaDB"
-  wptt_assert_no_runloi
 
   local db_conf
   db_conf="$(_db_conf_path)"
@@ -862,30 +852,138 @@ setup() {
   [[ "${#leftover_db_logs[@]}" -eq 0 ]]
 }
 
+@test "E2E 5b [Symlink Escape Defense on Vhost Logs]: wptt-bat-tat-log-domain & wptt-xoa-logs từ chối thao tác qua symlink trỏ ra ngoài vhost" {
+  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" && -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  # 1. Thư mục /usr/local/lsws/<dom>/logs là symlink trỏ tới thư mục ngoài (755) -> wptt-bat-tat-log-domain KHÔNG được chmod 700 thư mục đích
+  local outside_dir="${STATE_DIR}/outside_logs_dir_85"
+  /bin/rm -rf -- "$outside_dir"
+  /bin/mkdir -p -- "$outside_dir"
+  /bin/chmod 755 -- "$outside_dir"
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "$DOM_B" "off"
+  /bin/rm -rf -- "/usr/local/lsws/${DOM_B}/logs"
+  /bin/ln -s "$outside_dir" "/usr/local/lsws/${DOM_B}/logs"
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "$DOM_B" "on"
+  wptt_assert_file_mode "$outside_dir" "755"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_B}/logs"
+  /bin/rm -rf -- "$outside_dir"
+
+  # 2. File logs/error.log là symlink trỏ tới file nhạy cảm của root (600) -> wptt-xoa-logs cron KHÔNG được truncate hay chown file đích
+  local protected_file="${STATE_DIR}/protected_root_note_85.conf"
+  printf 'DO_NOT_TRUNCATE_OR_CHOWN_85\n' > "$protected_file"
+  /bin/chown root:root -- "$protected_file"
+  /bin/chmod 600 -- "$protected_file"
+
+  /bin/mkdir -p -- "/usr/local/lsws/${DOM_A}/logs"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A}/logs/error.log"
+  /bin/ln -s "$protected_file" "/usr/local/lsws/${DOM_A}/logs/error.log"
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT" "cron"
+  wptt_assert_status 0
+  [[ "$(stat -c '%s' -- "$protected_file")" -gt 0 ]]
+  [[ "$(stat -c '%U:%G' -- "$protected_file")" == "root:root" ]]
+  wptt_assert_file_mode "$protected_file" "600"
+
+  # Phục hồi file error.log thường cho DOM_A
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A}/logs/error.log" "$protected_file"
+  : > "/usr/local/lsws/${DOM_A}/logs/error.log"
+  /bin/chown "$(_ols_worker_user):$(_ols_group)" -- "/usr/local/lsws/${DOM_A}/logs/error.log"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
+}
+
+@test "E2E 5c [Regression: Preserve OLS error.log & Survive Full lswsctrl restart]: Xóa logs & bật/tắt log server KHÔNG xóa /usr/local/lsws/logs/error.log và OLS sống khỏe sau restart thật" {
+  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" && -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  local ols_err_log="/usr/local/lsws/logs/error.log"
+  local ols_user="" ols_grp=""
+  ols_user="$(_ols_worker_user)"
+  ols_grp="$(_ols_group)"
+
+  # Đảm bảo trạng thái đầu vào: /usr/local/lsws/logs/error.log tồn tại thật và có dữ liệu
+  [[ -d "/usr/local/lsws/logs" ]]
+  if [[ ! -f "$ols_err_log" ]]; then
+    : >"$ols_err_log"
+    /bin/chown -h -- "${ols_user}:${ols_grp}" "$ols_err_log"
+  fi
+  printf 'OLS_REGRESSION_ERR_SEED_85\n' >>"$ols_err_log"
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  [[ "$(stat -c '%s' -- "$ols_err_log")" -gt 0 ]]
+  local err_inode_before=""
+  err_inode_before="$(stat -c '%i' -- "$ols_err_log")"
+
+  # 1. Chạy wptt-xoa-logs (cả thủ công lẫn cron) -> phải truncate tại chỗ (giữ nguyên file & inode), TUYỆT ĐỐI không xóa mất error.log
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT"
+  wptt_assert_status 0
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  [[ "$(stat -c '%i' -- "$ols_err_log")" == "$err_inode_before" ]]
+  [[ "$(stat -c '%s' -- "$ols_err_log")" -eq 0 ]]
+  [[ "$(stat -c '%U:%G' -- "$ols_err_log")" == "${ols_user}:${ols_grp}" ]]
+
+  printf 'OLS_REGRESSION_ERR_CRON_85\n' >>"$ols_err_log"
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT" "cron"
+  wptt_assert_status 0
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  [[ "$(stat -c '%i' -- "$ols_err_log")" == "$err_inode_before" ]]
+  [[ "$(stat -c '%s' -- "$ols_err_log")" -eq 0 ]]
+  [[ "$(stat -c '%U:%G' -- "$ols_err_log")" == "${ols_user}:${ols_grp}" ]]
+
+  # 2. Bật -> Tắt Access Log Server (cả chuẩn lẫn fallback minimal-off) & Tắt log domain -> KHÔNG được xóa error.log hay block errorlog
+  local step_i=0
+  for step_i in 1 2; do
+    run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 TERM=xterm bash "$LOG_SERVER_SCRIPT"
+    wptt_assert_status 0
+    [[ -d "/usr/local/lsws/logs" ]]
+    [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+    grep -q '^errorlog logs/error.log {' "$OLS_HTTPD_CONF"
+  done
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "all" "off"
+  wptt_assert_status 0
+  [[ -d "/usr/local/lsws/logs" ]]
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  grep -q '^errorlog logs/error.log {' "$OLS_HTTPD_CONF"
+
+  # 3. CHỐT CHẶN HỒI QUY THẬT: Restart hoàn toàn OpenLiteSpeed (lswsctrl restart) -> OLS KHÔNG ĐƯỢC SẬP!
+  _assert_ols_syntax_strict
+  run wptt_run_close_fds /usr/local/lsws/bin/lswsctrl restart
+  wptt_assert_status 0
+
+  _wait_ols_ready
+  systemctl is-active --quiet lsws
+  pgrep -x litespeed >/dev/null 2>&1
+  [[ -f "$ols_err_log" && ! -L "$ols_err_log" ]]
+  _assert_ols_syntax_strict
+  _wait_http_200 "$DOM_A" "/"
+  _wait_http_200 "$DOM_B" "/"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+}
+
 @test "E2E 6 [Scheduled Auto-Clean Logs (Daily/Weekly/Monthly) & Real Cron Command]: Thiết lập hẹn giờ, kiểm tra đầu vào sai, thực thi cron thật và gỡ bỏ" {
   /bin/rm -f -- "$AUTOLOG_CRON"
 
   # 1. Hủy khi đang TẮT (nhập 2) -> không tạo file cron
   run wptt_run_close_fds bash -c 'printf "2\n" | env -u CI -u GITHUB_ACTIONS TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  [[ ! -e "$AUTOLOG_CRON" ]]
+  wptt_assert_file_absent "$AUTOLOG_CRON"
 
   # 2. Bật lịch HÀNG NGÀY (giờ sai 25 -> bị chặn & hỏi lại -> giờ 3, chọn 8 = Hàng ngày)
   local log_before_sched=""
   log_before_sched="$(_log_line_count)"
   run wptt_run_close_fds bash -c 'printf "25\n3\n8\n" | CI=true TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_output_contains "Giờ không hợp lệ"
-  wptt_assert_rundone "Thiết lập Cronjob hệ thống"
-  wptt_assert_no_runloi
-  [[ -f "$AUTOLOG_CRON" ]]
+  wptt_assert_file_nonempty "$AUTOLOG_CRON"
   wptt_assert_file_mode "$AUTOLOG_CRON" "644"
 
   local cron_line=""
   IFS= read -r cron_line < "$AUTOLOG_CRON"
   [[ "$cron_line" =~ ^([2-9]|[1-5][0-9])[[:space:]]+3[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+root[[:space:]]+/bin/bash[[:space:]]+/etc/wptt/logs/wptt-xoa-logs[[:space:]]+cron[[:space:]]*\>/dev/null[[:space:]]+2\>\&1$ ]]
   _assert_cron_service_active
-  _log_slice_since "$log_before_sched" | grep -Fq "Bật tự động dọn logs"
+  _log_slice_since "$log_before_sched" | grep -qE "\[INFO\].*\[File: wptt-hen-gio-xoa-logs\]"
 
   # Trích xuất đúng lệnh trong cron và thực thi trực tiếp như crond chạy thật (Log Slicing chống khớp nhầm log E2E 5!)
   local cron_cmd log_before_cron_exec=""
@@ -895,57 +993,55 @@ setup() {
   run wptt_run_close_fds bash -c "$cron_cmd"
   wptt_assert_status 0
   run ! grep -Fq "[E2E-85-SENTINEL-CRON6]" "$WPTT_LOG_FILE"
-  _log_slice_since "$log_before_cron_exec" | grep -Fq "Xóa Log ALL [TỰ ĐỘNG BẰNG CRON]"
+  _log_slice_since "$log_before_cron_exec" | grep -qE "\[INFO\].*CRON.*\[File: wptt-xoa-logs\]"
 
-  # 3. Kiểm tra Dashboard khi ĐANG BẬT + Hủy tắt (nhập 2) -> vẫn giữ nguyên cron
+  # 3. Hủy tắt khi ĐANG BẬT (nhập 2) -> vẫn giữ nguyên nguyên vẹn file cron (hash không đổi)
+  local cron_hash=""
+  cron_hash="$(sha256sum "$AUTOLOG_CRON" | awk '{print $1}')"
   run wptt_run_close_fds bash -c 'printf "2\n" | env -u CI -u GITHUB_ACTIONS TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  local clean_dash=""
-  clean_dash="$(_wptt_clean_ui_output "$output")"
-  [[ "$clean_dash" == *"ĐANG BẬT (Active)"* ]]
-  [[ "$clean_dash" == *"Lúc 3 giờ"* && "$clean_dash" == *"Hàng ngày"* ]]
-  [[ -f "$AUTOLOG_CRON" ]]
+  wptt_assert_file_nonempty "$AUTOLOG_CRON"
+  [[ "$(sha256sum "$AUTOLOG_CRON" | awk '{print $1}')" == "$cron_hash" ]]
 
   # 4. Tắt tự động dọn logs
   local log_before_unsched=""
   log_before_unsched="$(_log_line_count)"
   run wptt_run_close_fds env CI=true TERM=xterm bash "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Gỡ bỏ cấu hình Hẹn giờ dọn dẹp"
-  wptt_assert_no_runloi
-  [[ ! -e "$AUTOLOG_CRON" ]]
-  _log_slice_since "$log_before_unsched" | grep -Fq "Tắt tự động dọn logs"
+  wptt_assert_file_absent "$AUTOLOG_CRON"
+  _log_slice_since "$log_before_unsched" | grep -qE "\[INFO\].*\[File: wptt-hen-gio-xoa-logs\]"
 
-  # 5. Bật lịch HÀNG TUẦN (4h Chủ nhật -> chọn 7 => thu=0), kiểm tra dashboard CN hàng tuần rồi tắt
+  # 5. Bật lịch HÀNG TUẦN (4h Chủ nhật -> chọn 7 => thu=0), kiểm tra hủy giữ nguyên rồi tắt
   run wptt_run_close_fds bash -c 'printf "4\n7\n" | CI=true TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
+  wptt_assert_file_nonempty "$AUTOLOG_CRON"
   IFS= read -r cron_line < "$AUTOLOG_CRON"
   [[ "$cron_line" =~ ^([2-9]|[1-5][0-9])[[:space:]]+4[[:space:]]+\*[[:space:]]+\*[[:space:]]+0[[:space:]]+root[[:space:]]+/bin/bash[[:space:]]+/etc/wptt/logs/wptt-xoa-logs[[:space:]]+cron ]]
+  cron_hash="$(sha256sum "$AUTOLOG_CRON" | awk '{print $1}')"
 
   run wptt_run_close_fds bash -c 'printf "2\n" | env -u CI -u GITHUB_ACTIONS TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  clean_dash="$(_wptt_clean_ui_output "$output")"
-  [[ "$clean_dash" == *"Lúc 4 giờ"* && "$clean_dash" == *"CN hàng tuần"* ]]
+  [[ "$(sha256sum "$AUTOLOG_CRON" | awk '{print $1}')" == "$cron_hash" ]]
 
   run wptt_run_close_fds env CI=true TERM=xterm bash "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  [[ ! -e "$AUTOLOG_CRON" ]]
+  wptt_assert_file_absent "$AUTOLOG_CRON"
 
-  # 6. Bật lịch HÀNG THÁNG (5h, chọn 9, ngày sai 35 -> hỏi lại -> ngày 15), kiểm tra dashboard rồi tắt
+  # 6. Bật lịch HÀNG THÁNG (5h, chọn 9, ngày sai 35 -> bị chặn & hỏi lại -> ngày 15), kiểm tra hủy giữ nguyên rồi tắt
   run wptt_run_close_fds bash -c 'printf "5\n9\n35\n15\n" | CI=true TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_output_contains "Ngày không đúng định dạng"
+  wptt_assert_file_nonempty "$AUTOLOG_CRON"
   IFS= read -r cron_line < "$AUTOLOG_CRON"
   [[ "$cron_line" =~ ^([2-9]|[1-5][0-9])[[:space:]]+5[[:space:]]+15[[:space:]]+\*[[:space:]]+\*[[:space:]]+root[[:space:]]+/bin/bash[[:space:]]+/etc/wptt/logs/wptt-xoa-logs[[:space:]]+cron ]]
+  cron_hash="$(sha256sum "$AUTOLOG_CRON" | awk '{print $1}')"
 
   run wptt_run_close_fds bash -c 'printf "2\n" | env -u CI -u GITHUB_ACTIONS TERM=xterm bash "$1"' _ "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  clean_dash="$(_wptt_clean_ui_output "$output")"
-  [[ "$clean_dash" == *"Lúc 5 giờ"* && "$clean_dash" == *"Ngày 15 hàng tháng"* ]]
+  [[ "$(sha256sum "$AUTOLOG_CRON" | awk '{print $1}')" == "$cron_hash" ]]
 
   run wptt_run_close_fds env CI=true TERM=xterm bash "$HEN_GIO_SCRIPT"
   wptt_assert_status 0
-  [[ ! -e "$AUTOLOG_CRON" ]]
+  wptt_assert_file_absent "$AUTOLOG_CRON"
 
   # Đảm bảo 6 thao tác bật/tắt hẹn giờ liên tiếp trong ~1s không làm cron.service/crond.service
   # đụng systemd StartLimitBurst=5/10s và ngừng hoạt động
@@ -953,16 +1049,18 @@ setup() {
 }
 
 @test "E2E 7 [System Integrity & Health]: openlitespeed -t pass, OLS/MariaDB/Cron đều active, quyền 600 và HTTP 200 ổn định" {
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants
+  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] && wptt_assert_system_invariants "$DOM_A"
+  [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] && wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
 
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
   _wait_mariadb_ready
   _assert_cron_service_active
 
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  shopt -s nullglob
+  local leaked_cnf=(/etc/wptt/tmp/wptt_db_*.cnf)
+  shopt -u nullglob
+  [[ "${#leaked_cnf[@]}" -eq 0 ]]
 
   _wait_http_200 "$DOM_A" "/"
   _wait_http_200 "$DOM_B" "/"

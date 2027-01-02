@@ -110,7 +110,7 @@ EOF
 
   run bash -c 'source "$1"; export PATH="$2:$PATH"; wptt_check_mariadb --quiet' _ "$SANDBOX_CORE" "$MOCK_BIN_DIR"
   wptt_assert_status 0
-  ! grep -q "^start " "$TEST_TMP/systemctl.log"
+  if grep -q "^start " "$TEST_TMP/systemctl.log"; then return 1; fi
 
   # Kịch bản B: Auto-Healing (lần đầu chết -> gọi systemctl start -> lần sau ping OK)
   rm -f "$TEST_TMP/systemctl.log" "$TEST_TMP/db_healed"

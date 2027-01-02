@@ -56,9 +56,15 @@ while true; do
     continue # Yêu cầu nhập lại
   fi
 
-  # 3. Kiểm tra hostname có bắt đầu hoặc kết thúc bằng dấu gạch ngang không
+  # 3. Kiểm tra hostname có bắt đầu/kết thúc bằng dấu gạch ngang hoặc vượt 63 ký tự (RFC 1123) không
   if [[ "$hostname" == -* || "$hostname" == *- ]]; then
     echo -e "\033[1;31m Lỗi: Hostname không được bắt đầu hoặc kết thúc bằng dấu gạch ngang (-).\033[0m"
+    echo ""
+    continue # Yêu cầu nhập lại
+  fi
+
+  if (( ${#hostname} > 63 )); then
+    echo -e "\033[1;31m Lỗi: Hostname không được vượt quá 63 ký tự theo chuẩn RFC 1123 (hiện tại: ${#hostname} ký tự).\033[0m"
     echo ""
     continue # Yêu cầu nhập lại
   fi
@@ -76,24 +82,47 @@ if [[ "$hostname_hientai" == "$hostname" ]]; then
 fi
 
 # ==============================================================================
-# THỰC THI ĐỔI HOSTNAME
+# THỰC THI ĐỔI HOSTNAME (NGUYÊN TỬ, BẢO TOÀN /etc/hosts & /etc/resolv.conf)
 # ==============================================================================
 UI_STRING="Cập nhật hostname thành $hostname"
 _runing "$UI_STRING"
 
-# 1. Đổi Hostname bằng lệnh hệ thống
-hostnamectl set-hostname "$hostname"
-echo "$hostname" >/etc/hostname
-
-# 2. Fix lỗi "sudo: unable to resolve host" bằng cách cập nhật /etc/hosts
-if grep -q "127.0.1.1" /etc/hosts; then
-  sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t$hostname/g" /etc/hosts
-else
-  sed -i "s/^127\.0\.0\.1.*/127.0.0.1\tlocalhost $hostname/g" /etc/hosts
+# 1. Đổi Hostname bằng lệnh hệ thống và kiểm tra mã thoát
+if ! hostnamectl set-hostname "$hostname" 2>/dev/null; then
+  if ! hostname "$hostname" 2>/dev/null; then
+    _runloi "$UI_STRING"
+    echo -e "\n\033[1;31m❌ Lỗi: Không thể áp dụng hostname '$hostname' lên hệ thống.\033[0m" >&2
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
 fi
 
-# 3. Thiết lập DNS Server
-echo -e "nameserver 1.1.1.1\nnameserver 8.8.8.8" >/etc/resolv.conf
+tmp_hn="$(wptt_atomic_begin /etc/hostname 2>/dev/null || true)"
+if [[ -n "$tmp_hn" && -f "$tmp_hn" ]]; then
+  printf '%s\n' "$hostname" >"$tmp_hn"
+  wptt_atomic_commit "$tmp_hn" /etc/hostname >/dev/null 2>&1 || /bin/rm -f -- "$tmp_hn" 2>/dev/null || true
+else
+  printf '%s\n' "$hostname" >/etc/hostname
+fi
+
+# 2. Cập nhật /etc/hosts nguyên tử: chỉ cập nhật dòng 127.0.1.1 (hoặc thêm mới), TUYỆT ĐỐI giữ nguyên mọi dòng 127.0.0.1 custom
+tmp_hosts="$(wptt_atomic_begin /etc/hosts 2>/dev/null || true)"
+if [[ -n "$tmp_hosts" && -f "$tmp_hosts" ]]; then
+  if grep -qE '^127\.0\.1\.1([[:space:]]|$)' "$tmp_hosts"; then
+    sed -i -E "s|^127\.0\.1\.1([[:space:]].*)?$|127.0.1.1\t${hostname}|" "$tmp_hosts"
+  else
+    printf '127.0.1.1\t%s\n' "$hostname" >>"$tmp_hosts"
+  fi
+  wptt_atomic_commit "$tmp_hosts" /etc/hosts >/dev/null 2>&1 || /bin/rm -f -- "$tmp_hosts" 2>/dev/null || true
+fi
+
+# 3. Bảo toàn DNS nội bộ / NetworkManager / systemd-resolved trong /etc/resolv.conf; chỉ bổ sung nếu không phải symlink và thiếu nameserver
+if [[ -f /etc/resolv.conf && ! -L /etc/resolv.conf ]] && ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
+  tmp_resolv="$(wptt_atomic_begin /etc/resolv.conf 2>/dev/null || true)"
+  if [[ -n "$tmp_resolv" && -f "$tmp_resolv" ]]; then
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' >>"$tmp_resolv"
+    wptt_atomic_commit "$tmp_resolv" /etc/resolv.conf >/dev/null 2>&1 || /bin/rm -f -- "$tmp_resolv" 2>/dev/null || true
+  fi
+fi
 
 _rundone "$UI_STRING"
 wptt_logs "INFO" "Cập nhật Hostname thành $hostname "

@@ -257,8 +257,8 @@ _build_func_lib() {
     . '${lib}'
 
     # Từ chối target là symlink & từ chối staged file rỗng
-    ! wptt_atomic_write_file '${sym_target}' '${staged}' '0644'
-    ! wptt_atomic_write_file '${target}' '${empty_staged}' '0644'
+    if wptt_atomic_write_file '${sym_target}' '${staged}' '0644'; then exit 1; fi
+    if wptt_atomic_write_file '${target}' '${empty_staged}' '0644'; then exit 1; fi
     grep -qxF 'OLD_CONTENT' '${target}'
 
     # Ghi đè nguyên tử và bảo toàn quyền 640
@@ -284,7 +284,7 @@ _build_func_lib() {
     set -euo pipefail
     . '${kv_lib}'
 
-    ! wptt_read_kv_safe '${kv_sym}' 'key_plain'
+    if wptt_read_kv_safe '${kv_sym}' 'key_plain'; then exit 1; fi
     [[ \"\$(wptt_read_kv_safe '${kv_file}' 'key_plain')\" == ' value1' || \"\$(wptt_read_kv_safe '${kv_file}' 'key_plain')\" == 'value1' ]]
     [[ \"\$(wptt_read_kv_safe '${kv_file}' 'key_sq')\" == 'single_val' ]]
     out_dq=\"\$(wptt_read_kv_safe '${kv_file}' 'key_dq')\"
@@ -310,15 +310,15 @@ _build_func_lib() {
 
     # Bẫy chuỗi: '10.11' < '10.9' theo ASCII, nhưng số học phải là 10.11 >= 10.9
     version_ge '10.11' '10.9'
-    ! version_ge '10.9' '10.11'
+    if version_ge '10.9' '10.11'; then exit 1; fi
     version_ge '11.4' '10.11'
     version_ge '11.4' '11.4'
-    ! version_ge '10.6' '11.4'
+    if version_ge '10.6' '11.4'; then exit 1; fi
 
     [[ \"\$(extract_series '1:10.11.9-1.el9')\" == '10.11' ]]
     [[ \"\$(extract_series '11.4.14-MariaDB')\" == '11.4' ]]
     [[ \"\$(extract_series '10.6.18+maria~ubu2204')\" == '10.6' ]]
-    ! extract_series 'invalid-version'
+    if extract_series 'invalid-version'; then exit 1; fi
   "
   wptt_assert_status 0
 }
@@ -350,7 +350,7 @@ _build_func_lib() {
     [[ -f "$TEMP_CNF_ROOT" ]]
     [[ "$(stat -c "%a" "$TEMP_CNF_ROOT")" == "600" ]]
     client_block="$(awk "/^\[client\]/{f=1;next} /^\[/{f=0} f" "$TEMP_CNF_ROOT")"
-    ! grep -q "max_allowed_packet" <<<"$client_block"
+    if grep -q "max_allowed_packet" <<<"$client_block"; then exit 1; fi
     grep -qF "user=\"wordpressadmin\"" <<<"$client_block"
     grep -qF "\$HOME" <<<"$client_block"
     grep -qF "\\\"" <<<"$client_block"
@@ -360,7 +360,7 @@ _build_func_lib() {
     . "'"${lib_rescue}"'"
     create_secure_auth_cnf "root" "" 1
     [[ "$(stat -c "%a" "$TEMP_CNF_ROOT")" == "600" ]]
-    ! grep -q "password=" "$TEMP_CNF_ROOT"
+    if grep -q "password=" "$TEMP_CNF_ROOT"; then exit 1; fi
 
     # 3. Update MariaDB
     . "'"${lib_update}"'"
@@ -458,7 +458,7 @@ EOF
 
     grep -qxF 'skip-networking' '${srv_cnf}'
     grep -qxF 'innodb_buffer_pool_size = 512M' '${srv_cnf}'
-    ! grep -q 'query_cache_size' '${srv_cnf}'
+    if grep -q 'query_cache_size' '${srv_cnf}'; then exit 1; fi
     [[ \"\$(grep -c 'WPTangToc OLS Enterprise Rebuild Auto-Tuning' '${srv_cnf}')\" -eq 1 ]]
     # [client] port = 3306 vẫn còn nguyên
     awk '/^\[client\]/{f=1;next} /^\[/{f=0} f' '${srv_cnf}' | grep -qxF 'port = 3306'
@@ -470,7 +470,7 @@ EOF
     write_tuned_mariadb_config '${srv_cnf}'
     grep -qxF 'port = 3307' '${srv_cnf}'
     grep -qxF 'bind-address = 0.0.0.0' '${srv_cnf}'
-    ! awk '/^\[mysqld\]/{f=1;next} /^\[/{f=0} f' '${srv_cnf}' | grep -qxF 'skip-networking'
+    if awk '/^\[mysqld\]/{f=1;next} /^\[/{f=0} f' '${srv_cnf}' | grep -qxF 'skip-networking'; then exit 1; fi
 
     # 3. Cách ly tc.log hỏng sang LOG_DIR thay vì xóa mù
     REAL_DATADIR='${FAKE_ROOT}/var/lib/mysql'
@@ -522,7 +522,7 @@ EOF
     # Tắt remote -> quay về skip-networking
     build_mariadb_network_cnf '${out2}' '${out3}' 'disable'
     [[ \"\$(read_mariadb_network_state '${out3}')\" == '1||' ]]
-    ! awk '/^\[mysqld\]/{f=1;next} /^\[/{f=0} f' '${out3}' | grep -qE '^(port|bind-address)='
+    if awk '/^\[mysqld\]/{f=1;next} /^\[/{f=0} f' '${out3}' | grep -qE '^(port|bind-address)='; then exit 1; fi
   "
   wptt_assert_status 0
 }
@@ -558,15 +558,15 @@ esac
     . '${lib}'
 
     is_ssh_port_conflict 2222
-    ! is_ssh_port_conflict 3307
+    if is_ssh_port_conflict 3307; then exit 1; fi
 
     [[ \"\$(detect_ols_webadmin_port)\" == '7088' ]]
     : >'${FAKE_LSWS}/conf/disablewebconsole'
     [[ -z \"\$(detect_ols_webadmin_port)\" ]]
 
     is_tcp_port_used_by_other 8080
-    ! is_tcp_port_used_by_other 3306
-    ! is_tcp_port_used_by_other 3399
+    if is_tcp_port_used_by_other 3306; then exit 1; fi
+    if is_tcp_port_used_by_other 3399; then exit 1; fi
   "
   wptt_assert_status 0
 }
@@ -612,7 +612,7 @@ EOF
     # Khi chỉ còn site A -> trả 1 (an toàn để đóng TCP toàn cục)
     printf 'db_user_a\n' >'${sql_mode_file}'
     OTHER_REMOTE_DOMAIN=''
-    ! find_other_remote_website 'site-a.test'
+    if find_other_remote_website 'site-a.test'; then exit 1; fi
     [[ -z \"\$OTHER_REMOTE_DOMAIN\" ]]
   "
   wptt_assert_status 0

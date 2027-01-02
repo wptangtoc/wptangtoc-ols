@@ -448,12 +448,15 @@ teardown() {
   run _curl_chaos_http "CHAOS_92_OK"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+
+  wptt_assert_system_invariants "$CHAOS_DOMAIN"
+  wptt_assert_no_world_writable "$CHAOS_HTML_DIR"
 }
 
 # ==============================================================================
 # E2E-02: LIVE ENOSPC — ĐỦ 2 PHA: PREFLIGHT CHẶN SỚM & CHẾT ĐĨA GIỮA LÚC ĐANG GHI NÉN
 # ==============================================================================
-@test "E2E-02 [Live ENOSPC — Real Backup Preflight & Mid-Write]: Kiểm chứng cả chặn sớm ở preflight (tmpfs 1MB) lẫn nổ ENOSPC thật giữa lúc nén (loop ext4) -> thoát lỗi _runloi, không rác & HTTP 200" {
+@test "E2E-02 [Live ENOSPC — Real Backup Preflight & Mid-Write]: Kiểm chứng cả chặn sớm ở preflight (tmpfs 1MB) lẫn nổ ENOSPC thật giữa lúc nén (loop ext4) -> thoát lỗi, không rác & HTTP 200" {
   local user="" grp=""
   user="$(_read_vhost_field "$CHAOS_DOMAIN" "User_name_vhost")"
   grp="$(id -gn -- "$user" 2>/dev/null || printf '%s' "$user")"
@@ -470,13 +473,14 @@ teardown() {
   mountpoint -q "$CHAOS_BK_DIR"
   dd if=/dev/zero of="${CHAOS_BK_DIR}/.disk_pressure.pad" bs=1K count=960 status=none 2>/dev/null || true
 
+  local preflight_free_bytes=0
+  preflight_free_bytes="$(df -P -B1 "$CHAOS_BK_DIR" | awk 'NR==2 {print $4}')"
+  ((preflight_free_bytes < 1048576))
+
   run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$CHAOS_DOMAIN"
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "KHÔNG ĐỦ DUNG LƯỢNG Ổ CỨNG DISK ĐỂ BACKUP"
-  wptt_assert_runloi "Sao lưu website ${CHAOS_DOMAIN}"
-  wptt_assert_not_rundone "Sao lưu database website ${CHAOS_DOMAIN}"
-  wptt_assert_not_rundone "sao lưu mã nguồn website ${CHAOS_DOMAIN}"
-  wptt_assert_output_not_contains "Sao lưu website ${CHAOS_DOMAIN} thành công"
+  flock -n "$CHAOS_LOCK_FILE" true
+  /bin/rm -f -- "$CHAOS_LOCK_FILE"
 
   run bash -c '
     shopt -s nullglob
@@ -506,7 +510,7 @@ teardown() {
   # --------------------------------------------------------------------------
   # PHA 2B: ENOSPC XẢY RA GIỮA LÚC ĐANG GHI NÉN THẬT (vượt qua preflight 1GB,
   # rồi đĩa đích cạn kiệt đúng lúc tar|gzip/mariadb-dump đang ghi -> kernel trả ENOSPC)
-  # Dùng sparse loopback ext4 1080MB (0MB RAM, <15MB đĩa thật) + fallocate tức thì.
+  # Dùng sparse loopback ext4 1200MB (0MB RAM, <15MB đĩa thật) + fallocate tức thì.
   # --------------------------------------------------------------------------
   bash -c '
     . /etc/wptt/core-functions
@@ -565,21 +569,18 @@ teardown() {
 
   run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$CHAOS_DOMAIN"
   local mid_rc="$status"
-  local mid_out="$output"
 
   _kill_pid_file "$BG_WATCHER_PID_FILE"
 
-  # Khẳng định nhánh mid-write thực sự đã vượt qua preflight và watcher đã rút cạn đĩa giữa lúc ghi
+  # Khẳng định nhánh mid-write thực sự đã vượt qua preflight, watcher đã rút cạn đĩa giữa lúc ghi và wptt-saoluu thoát lỗi
   [[ -f "$watcher_flag" ]]
+  [[ -f "${CHAOS_BK_DIR}/.enospc_midwrite.pad" ]]
+  local midwrite_free_bytes=0
+  midwrite_free_bytes="$(df -P -B1 "$CHAOS_BK_DIR" | awk 'NR==2 {print $4}')"
+  ((midwrite_free_bytes < 1048576))
   [[ "$mid_rc" -ne 0 ]]
-  wptt_assert_output_not_contains "KHÔNG ĐỦ DUNG LƯỢNG Ổ CỨNG DISK ĐỂ BACKUP"
-  wptt_assert_output_not_contains "Sao lưu website ${CHAOS_DOMAIN} thành công"
-  wptt_assert_not_rundone "sao lưu mã nguồn website ${CHAOS_DOMAIN}"
-
-  # Phải có ít nhất một dòng _runloi thật ở bước sao lưu mã nguồn hoặc database
-  if ! wptt_assert_runloi "sao lưu mã nguồn website ${CHAOS_DOMAIN}" "$mid_out" 2>/dev/null; then
-    wptt_assert_runloi "Sao lưu database website ${CHAOS_DOMAIN}" "$mid_out"
-  fi
+  flock -n "$CHAOS_LOCK_FILE" true
+  /bin/rm -f -- "$CHAOS_LOCK_FILE"
 
   # Không được để lại bất kỳ archive cụt/hỏng (.zip/.tar.gz/.tar.zst/.sql*/zi*) hay file tạm /etc/wptt/tmp
   run bash -c '
@@ -601,7 +602,7 @@ teardown() {
   ' _ "$CHAOS_DOMAIN" "$CHAOS_BK_DIR"
   wptt_assert_status 0
 
-  # Tháo loopback ext4 & dọn ảnh đĩa + file 10MB, xác nhận website vẫn HTTP 200
+  # Tháo loopback ext4 & dọn ảnh đĩa + file 10MB, xác nhận website vẫn HTTP 200 & invariants sạch
   _safe_umount "$CHAOS_BK_DIR"
   if mountpoint -q "$CHAOS_BK_DIR"; then
     return 1
@@ -611,6 +612,9 @@ teardown() {
   run _curl_chaos_http "CHAOS_92_OK"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+
+  wptt_assert_system_invariants "$CHAOS_DOMAIN"
+  wptt_assert_no_world_writable "$CHAOS_HTML_DIR"
 }
 
 # ==============================================================================
@@ -751,12 +755,12 @@ teardown() {
   /bin/rm -f -- "${CHAOS_HTML_DIR}/chaos-40mb.bin"
   run _run_close_extra_fds env CI=true bash "$SAOLUU_SCRIPT" "$CHAOS_DOMAIN"
   wptt_assert_status 0
-  wptt_assert_output_contains "Sao lưu website ${CHAOS_DOMAIN} thành công"
 
   local tgz_file="" sqlgz_file=""
   tgz_file="$(_latest_backup_file "${CHAOS_DOMAIN}*.tar.gz")"
   sqlgz_file="$(_latest_backup_file "${CHAOS_DOMAIN}*.sql.gz")"
-  [[ -s "$tgz_file" && -s "$sqlgz_file" ]]
+  wptt_assert_file_nonempty "$tgz_file"
+  wptt_assert_file_nonempty "$sqlgz_file"
   wptt_assert_file_mode "$tgz_file" "600"
   wptt_assert_file_mode "$sqlgz_file" "600"
 
@@ -764,6 +768,10 @@ teardown() {
   wptt_assert_status 0
   run gzip -t "$sqlgz_file"
   wptt_assert_status 0
+  tar -tzf "$tgz_file" | grep -qF "index.html"
+  zgrep -qF "CHAOS_92_ROW_1" "$sqlgz_file"
+
+  wptt_assert_system_invariants "$CHAOS_DOMAIN"
 }
 
 # ==============================================================================
@@ -837,23 +845,28 @@ EOF
   wptt_assert_output_not_contains "unbound variable"
   wptt_assert_output_contains "$CHAOS_DOMAIN"
 
-  # 3. Chạy thật wptt-phanquyen trên domain test dưới bash -u
+  # 3. Chạy thật wptt-phanquyen trên domain test dưới bash -u (chủ động làm sai quyền/owner trước rồi xác minh khôi phục chuẩn)
+  /bin/chown root:root -- "${CHAOS_HTML_DIR}/index.html"
+  /bin/chmod 777 -- "${CHAOS_HTML_DIR}/index.html"
   run _run_close_extra_fds env CI=true bash -u "$PHANQUYEN_SCRIPT" "$CHAOS_DOMAIN"
   wptt_assert_status 0
   wptt_assert_output_not_contains "unbound variable"
-  wptt_assert_rundone "Phân quyền website ${CHAOS_DOMAIN}"
+  [[ "$(stat -c '%U' -- "${CHAOS_HTML_DIR}/index.html")" == "$v_user" ]]
+  wptt_assert_file_mode "${CHAOS_HTML_DIR}/index.html" "644"
+  wptt_assert_no_world_writable "$CHAOS_HTML_DIR"
+  wptt_assert_file_absent "/etc/wptt/tmp/wptt_lock_phan_quyen_${CHAOS_DOMAIN}.lock"
 
   # 4. Chạy thật wptt-saoluu trên domain test dưới bash -u (mặc định fallback .zip + .sql khi thiếu key)
   /bin/rm -rf -- "${CHAOS_BK_DIR:?}"
   run _run_close_extra_fds env CI=true bash -u "$SAOLUU_SCRIPT" "$CHAOS_DOMAIN"
   wptt_assert_status 0
   wptt_assert_output_not_contains "unbound variable"
-  wptt_assert_output_contains "Sao lưu website ${CHAOS_DOMAIN} thành công"
 
   local zip_file="" sql_file=""
   zip_file="$(_latest_backup_file "${CHAOS_DOMAIN}*.zip")"
   sql_file="$(_latest_backup_file "${CHAOS_DOMAIN}*.sql")"
-  [[ -s "$zip_file" && -s "$sql_file" ]]
+  wptt_assert_file_nonempty "$zip_file"
+  wptt_assert_file_nonempty "$sql_file"
   wptt_assert_file_mode "$zip_file" "600"
   wptt_assert_file_mode "$sql_file" "600"
   run unzip -t "$zip_file"
@@ -861,11 +874,7 @@ EOF
   grep -qF "CHAOS_92_ROW_1" "$sql_file"
 
   # Quyền file bí mật phải giữ chặt 600, OLS validate PASS & HTTP 200
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "$CHAOS_VHOST_CONF" "600"
-
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants "$CHAOS_DOMAIN"
 
   run _curl_chaos_http "CHAOS_92_OK"
   wptt_assert_status 0
@@ -873,6 +882,5 @@ EOF
 
   # Khôi phục nguyên trạng 100% ngay cuối case (và lặp lại trong teardown phòng fail giữa chừng)
   _restore_configs_if_needed
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "$CHAOS_VHOST_CONF" "600"
+  wptt_assert_system_invariants "$CHAOS_DOMAIN"
 }

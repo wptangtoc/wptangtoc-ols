@@ -386,7 +386,7 @@ EOF
   wptt_assert_status 0
   wptt_assert_output_not_contains "value too great for base"
   printf '%s\n' "$output" | grep -qxF "11"
-  ! printf '%s\n' "$output" | grep -qxF "10"
+  if printf '%s\n' "$output" | grep -qxF "10"; then return 1; fi
 
   # 01, 08 và 09 không gây lỗi octal
   for n in "01" "08" "09"; do

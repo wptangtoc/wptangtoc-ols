@@ -328,12 +328,15 @@ setup() {
 # TEST 2: CHẶN SITE CHƯA BẬT `uploads_use_yearmonth_folders` (VÀ GIẢI PHÓNG LOCK)
 # ==============================================================================
 @test "E2E 2 [Year/Month Prerequisite Guard]: Từ chối backup lũy tiến khi uploads_use_yearmonth_folders=0 và không để sót lock" {
+  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
   _wp_site "$DOM_B" option update uploads_use_yearmonth_folders 0 >/dev/null
 
   run _run_close_extra_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
   wptt_assert_status 1
-  wptt_assert_output_contains "uploads_use_yearmonth_folders"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
   [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
+  [[ -z "$(_latest_backup_file "$DOM_B" "${DOM_B}*")" ]]
+  wptt_assert_system_invariants "$DOM_B"
 
   _wp_site "$DOM_B" option update uploads_use_yearmonth_folders 1 >/dev/null
 }
@@ -346,7 +349,6 @@ setup() {
 
   run _run_close_extra_fds env CI=true bash "$INC_BACKUP" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
   local yyyy="" mm="" core_zip="" uploads_zip="" db_file=""
   yyyy="$(date '+%Y')"
@@ -360,6 +362,10 @@ setup() {
   wptt_assert_file_mode "$core_zip" "600"
   wptt_assert_file_mode "$uploads_zip" "600"
   wptt_assert_file_mode "$db_file" "600"
+  run unzip -t "$core_zip"
+  wptt_assert_status 0
+  run unzip -t "$uploads_zip"
+  wptt_assert_status 0
 
   # Lưu inode file Monthly Uploads để kiểm chứng lần 2 không nén lại
   stat -c '%i' -- "$uploads_zip" >"$UPLOADS_INODE_FILE"
@@ -409,7 +415,7 @@ setup() {
   core_list="$(unzip -Z1 "$core_zip")"
   grep -qF "wp-content/uploads/${yyyy}/${mm}/m2-new-photo.txt" <<<"$core_list"
   grep -qF "wp-content/v2-marker.txt" <<<"$core_list"
-  ! grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$core_list"
+  if grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$core_list"; then return 1; fi
 }
 
 # ==============================================================================
@@ -427,8 +433,12 @@ setup() {
   printf '<?php echo "hacked"; ?>\n' >"${html_b}/hacked-inc.php"
   _wp_site "$DOM_B" option update blogname "DEFACED INC BETA" >/dev/null
   local post_ids=""
+  local -a _post_id_arr=()
   post_ids="$(_wp_site "$DOM_B" post list --post_type=post --field=ID --format=ids | tr -d '\r\n')"
-  [[ -n "$post_ids" ]] && _wp_site "$DOM_B" post delete $post_ids --force >/dev/null
+  if [[ -n "$post_ids" ]]; then
+    read -ra _post_id_arr <<<"$post_ids"
+    _wp_site "$DOM_B" post delete "${_post_id_arr[@]}" --force >/dev/null
+  fi
 
   run _curl_site_http "$DOM_B" "DEFACED INC BETA"
   wptt_assert_status 0
@@ -436,7 +446,6 @@ setup() {
   # 2. Chạy thật wptt-khoiphuc-luy-tien-tung-phan chọn bản #1 mã nguồn + bản #1 DB
   run _run_close_extra_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT KHÔI PHỤC WEBSITE LŨY TIẾN"
 
   # 3. Kiểm chứng lắp ráp đủ cả 3 mảnh + Atomic Swap xóa sạch file hacker
   [[ "$(cat "${html_b}/wp-content/uploads/2024/01/legacy-photo.txt")" == "legacy-archive-photo-2024" ]]
@@ -584,7 +593,10 @@ setup() {
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
   wptt_assert_status 0
   grep -qF "Inc Live Must Survive" <<<"$output"
+  [[ ! -e "${html_b}/.maintenance" ]]
   [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
@@ -723,6 +735,8 @@ setup() {
   run _curl_site_http "$DOM_B" "WPTT Inc Beta"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
@@ -785,10 +799,16 @@ setup() {
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$INC_RESTORE" "$DOM_B"
   wptt_assert_status 1
   [[ ! -e "$lock_b" ]]
+  [[ ! -e "${html_b}/.maintenance" ]]
+  [[ "$(cat "${html_b}/wp-content/survive-inc.txt")" == "survive-inc-file" ]]
+  run _wp_site "$DOM_B" post list --post_type=post --field=post_title
+  wptt_assert_status 0
+  grep -qF "Inc Live Must Survive" <<<"$output"
 
   run _curl_site_http "$DOM_B" "WPTT Inc Beta"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -810,11 +830,9 @@ setup() {
     wptt_assert_file_mode "$db_f" "600"
   done
 
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 
   run bash -c '
     shopt -s nullglob

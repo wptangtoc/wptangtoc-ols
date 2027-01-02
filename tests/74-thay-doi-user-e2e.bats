@@ -182,47 +182,79 @@ setup() {
   bash -n "$CHANGE_USER_SCRIPT"
 
   local idx_b="" user_a="" orig_user_b=""
+  local wptt_vhost_b="/etc/wptt/vhost/.${DOM_B}.conf"
+  local ols_vhost_b="/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf"
+  local vhost_b_sha="" ols_vhost_b_sha="" ols_sha="" sshd_sha=""
   idx_b="$(_find_tenmien_index "$DOM_B")"
   user_a="$(_vhost_conf_val "$DOM_A" "User_name_vhost")"
   orig_user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
   [[ -n "$idx_b" && -n "$user_a" && -n "$orig_user_b" ]]
+  vhost_b_sha="$(sha256sum -- "$wptt_vhost_b" | awk '{print $1}')"
+  ols_vhost_b_sha="$(sha256sum -- "$ols_vhost_b" | awk '{print $1}')"
+  ols_sha="$(sha256sum -- "$OLS_CONF" | awk '{print $1}')"
+  [[ -f "$SSHD_CONF" ]] && sshd_sha="$(sha256sum -- "$SSHD_CONF" | awk '{print $1}')"
 
   _wait_euid_user "$DOM_A" "$user_a"
   _wait_euid_user "$DOM_B" "$orig_user_b"
 
-  # 1. Hủy 0 ở danh sách domain -> exit 0
+  # 1. Hủy 0 ở danh sách domain -> exit 0, không sửa cấu hình
   run wptt_run_close_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<<$'0\n'
   wptt_assert_status 0
+  [[ "$(sha256sum -- "$wptt_vhost_b" | awk '{print $1}')" == "$vhost_b_sha" ]]
 
-  # 2. Username rỗng -> exit != 0
+  # 2. Username rỗng -> exit != 0, giữ nguyên user & cấu hình
   run wptt_run_close_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<<"${idx_b}"$'\n\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "không được để trống"
+  wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
+  [[ "$(sha256sum -- "$wptt_vhost_b" | awk '{print $1}')" == "$vhost_b_sha" ]]
 
-  # 3. Username chứa ký tự đặc biệt -> exit != 0
+  # 3. Username chứa ký tự đặc biệt -> exit != 0, không tạo user & giữ nguyên cấu hình
   run wptt_run_close_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<<"${idx_b}"$'\n'"bad!usr@99"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "không hợp lệ"
+  wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
+  [[ "$(sha256sum -- "$wptt_vhost_b" | awk '{print $1}')" == "$vhost_b_sha" ]]
+  if id "bad!usr@99" >/dev/null 2>&1; then return 1; fi
 
-  # 4. Username quá 32 ký tự -> exit != 0
+  # 4. Username quá 32 ký tự -> exit != 0, không tạo user & giữ nguyên cấu hình
   run wptt_run_close_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<<"${idx_b}"$'\n'"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "tối đa 32 ký tự"
+  wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
+  [[ "$(sha256sum -- "$wptt_vhost_b" | awk '{print $1}')" == "$vhost_b_sha" ]]
+  if id "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" >/dev/null 2>&1; then return 1; fi
 
-  # 5. Trùng user hệ thống (root) & trùng user siteA -> exit != 0
+  # 5. Trùng user hệ thống (root) & trùng user siteA -> exit != 0, giữ nguyên cả 2 site
   run wptt_run_close_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<<"${idx_b}"$'\n'"root"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "đã tồn tại"
+  wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
 
   run wptt_run_close_fds env CI=true bash "$CHANGE_USER_SCRIPT" <<<"${idx_b}"$'\n'"${user_a}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "đã tồn tại"
+  wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
+  [[ "$(_vhost_conf_val "$DOM_A" "User_name_vhost")" == "$user_a" ]]
 
   # 6. Từ chối xác nhận (CI=false, chọn 2) -> exit 0 và giữ nguyên user cũ
   run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false bash "$CHANGE_USER_SCRIPT" <<<"${idx_b}"$'\n'"cancelusr74"$'\n'"2"$'\n'
   wptt_assert_status 0
   [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
-  run ! id "cancelusr74"
+  id "$orig_user_b" >/dev/null 2>&1
+  if id "cancelusr74" >/dev/null 2>&1; then return 1; fi
+
+  # Bất biến: không một tệp cấu hình nào bị thay đổi sau toàn bộ các ca từ chối/hủy
+  [[ "$(sha256sum -- "$wptt_vhost_b" | awk '{print $1}')" == "$vhost_b_sha" ]]
+  [[ "$(sha256sum -- "$ols_vhost_b" | awk '{print $1}')" == "$ols_vhost_b_sha" ]]
+  [[ "$(sha256sum -- "$OLS_CONF" | awk '{print $1}')" == "$ols_sha" ]]
+  if [[ -f "$SSHD_CONF" && -n "$sshd_sha" ]]; then
+    [[ "$(sha256sum -- "$SSHD_CONF" | awk '{print $1}')" == "$sshd_sha" ]]
+  fi
+  _wait_euid_user "$DOM_B" "$orig_user_b"
+  _wait_euid_user "$DOM_A" "$user_a"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 @test "E2E 2 [Real User Switch, SSH Chroot Jail & Runtime LSPHP EUID]: Đổi user thật kèm lọc ký tự, đồng bộ SSH Chroot & LSPHP chạy đúng EUID mới" {
@@ -238,7 +270,7 @@ setup() {
   wptt_assert_status 0
 
   # 1. OS User & Ownership
-  run ! id "$orig_user_b"
+  if id "$orig_user_b" >/dev/null 2>&1; then return 1; fi
   id "$new_u1" >/dev/null 2>&1
   [[ "$(getent passwd "$new_u1" | cut -d: -f7)" == "/sbin/nologin" ]]
   [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}")" == "root:root" ]]
@@ -257,7 +289,7 @@ setup() {
 
   # 3. SSH Chroot Jail đồng bộ & sshd -t PASS
   if [[ -f "$SSHD_CONF" ]]; then
-    run ! grep -qF -- "#begin-WPTT_JAIL_${orig_user_b}" "$SSHD_CONF"
+    if grep -qF -- "#begin-WPTT_JAIL_${orig_user_b}" "$SSHD_CONF"; then return 1; fi
     grep -qF -- "#begin-WPTT_JAIL_${new_u1}" "$SSHD_CONF"
     grep -qF -- "Match User ${new_u1}" "$SSHD_CONF"
     wptt_assert_file_mode "$SSHD_CONF" "600"
@@ -267,6 +299,8 @@ setup() {
   # 4. Bằng chứng runtime thật: LSPHP worker phục vụ DOM_B chạy đúng EUID của new_u1, DOM_A không bị ảnh hưởng
   _wait_euid_user "$DOM_B" "$new_u1"
   _wait_euid_user "$DOM_A" "$user_a"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 @test "E2E 3 [WP-Cron & wptt_tmp Ownership Sync]: Đổi user tự cập nhật cột 6 trong /etc/cron.d/wp-cron-job-*.cron và chown wptt_tmp 700" {
@@ -286,12 +320,13 @@ setup() {
 
   # Cột 6 trong cron file đổi đúng sang u2, không còn u1; wptt_tmp thuộc u2:u2 mode 700
   grep -qE "^[*/0-9,]+[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+${u2}[[:space:]]+" "$cron_file"
-  run ! grep -qF -- "$u1" "$cron_file"
+  if grep -qF -- "$u1" "$cron_file"; then return 1; fi
   [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}/wptt_tmp")" == "${u2}:${u2}" ]]
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/wptt_tmp" "700"
 
   /bin/rm -f -- "$cron_file"
   _wait_euid_user "$DOM_B" "$u2"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 4 [User Switch Under WordPress Lockdown (chattr +i)]: Đổi user khi bật Lockdown vẫn chown sạch wp-config.php và tự khóa chattr +i lại" {
@@ -315,6 +350,9 @@ setup() {
   wptt_assert_status 0
 
   # wp-config.php đã sang owner u3:u3 VÀ vẫn giữ nguyên khóa bất biến chattr +i
+  if id "$u2" >/dev/null 2>&1; then return 1; fi
+  id "$u3" >/dev/null 2>&1
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$u3" ]]
   [[ "$(stat -c '%U:%G' "${html_dir}/wp-config.php")" == "${u3}:${u3}" ]]
   if command -v lsattr >/dev/null 2>&1; then
     local attr=""
@@ -323,6 +361,7 @@ setup() {
   fi
 
   _wait_euid_user "$DOM_B" "$u3"
+  wptt_assert_system_invariants "$DOM_B"
 
   # Tắt Lockdown sạch trước khi teardown
   run wptt_run_close_fds env CI=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" off
@@ -330,12 +369,10 @@ setup() {
 }
 
 @test "E2E 5 [System Integrity & Zero Leaks]: OLS -t, sshd -t pass, dịch vụ sống, quyền 600 & 0 file tạm sshd_config rò rỉ" {
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
   [[ -f "$SSHD_CONF" ]] && sshd -t
-  systemctl is-active --quiet lsws || systemctl is-active --quiet lshttpd || pgrep -x openlitespeed >/dev/null 2>&1
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
 
   local leaked_sshd=""
   leaked_sshd="$(find /etc/wptt/tmp -maxdepth 1 -name 'sshd_config.*' 2>/dev/null || true)"

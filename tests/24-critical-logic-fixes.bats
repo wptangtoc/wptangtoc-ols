@@ -55,7 +55,7 @@ read_repo_file() {
 
   # Ensure script uses -type f -print0 and integer math (no bc float .00 crash)
   grep -q -- '-type f -print0' "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-check-disk-dieu-kien-backup"
-  ! grep -q 'scale=0;.*compression_ratio.*bc' "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-check-disk-dieu-kien-backup"
+  if grep -q 'scale=0;.*compression_ratio.*bc' "$REPO_ROOT/tool-wptangtoc-ols/backup-restore/wptt-check-disk-dieu-kien-backup"; then return 1; fi
 }
 
 @test "E2E 2. [YARA Scan] wptt-scan-virus lọc đúng file core nhiễm mã độc khỏi EXCLUDE_LIST và không loại trừ uploads/*.l10n.php" {
@@ -74,10 +74,10 @@ read_repo_file() {
 
   grep -qxF "$scan_dir/wp-includes/version.php" "$exclude_list"
   grep -qxF "$scan_dir/wp-admin/index.php" "$exclude_list"
-  ! grep -qxF "$scan_dir/wp-includes/infected.php" "$exclude_list"
+  if grep -qxF "$scan_dir/wp-includes/infected.php" "$exclude_list"; then return 1; fi
 
   # Static checks on wptt-scan-virus
-  ! grep -q 'sed -i "|\^' "$REPO_ROOT/tool-wptangtoc-ols/bao-mat/wptt-scan-virus"
+  if grep -q 'sed -i "|\^' "$REPO_ROOT/tool-wptangtoc-ols/bao-mat/wptt-scan-virus"; then return 1; fi
   grep -q 'wp-content/languages' "$REPO_ROOT/tool-wptangtoc-ols/bao-mat/wptt-scan-virus"
 }
 
@@ -111,22 +111,22 @@ read_repo_file() {
     grep -q 'cmd_ret=\$?' "$REPO_ROOT/tool-wptangtoc-ols/service/$f"
   done
   grep -q '"\${WP_CLI\[@\]}" rewrite flush' "$REPO_ROOT/tool-wptangtoc-ols/cache/huy-lscache"
-  ! grep -qE '^\$WP_CLI rewrite flush' "$REPO_ROOT/tool-wptangtoc-ols/cache/huy-lscache"
+  if grep -qE '^\$WP_CLI rewrite flush' "$REPO_ROOT/tool-wptangtoc-ols/cache/huy-lscache"; then return 1; fi
 }
 
 @test "E2E 5. [Preload & Redirect] wptt-preload-cache2 cô lập mount namespace và wptt-chuyen-huong không còn khoảng trắng trong cờ RewriteRule" {
   grep -q 'mount --make-rprivate /' "$REPO_ROOT/tool-wptangtoc-ols/wptt-preload-cache2"
-  ! grep -q 'trang_thai_bao_loi_preload_preload_cache' "$REPO_ROOT/tool-wptangtoc-ols/wptt-preload-cache2"
-  ! grep -q '\[L, R=301,NC\]' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-chuyen-huong"
+  if grep -q 'trang_thai_bao_loi_preload_preload_cache' "$REPO_ROOT/tool-wptangtoc-ols/wptt-preload-cache2"; then return 1; fi
+  if grep -q '\[L, R=301,NC\]' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-chuyen-huong"; then return 1; fi
   grep -q '\[L,R=301,NC\]' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-chuyen-huong"
 }
 
 @test "E2E 6. [Cloudflare & SSL] Giữ padding Base64, chạy subprocess thay source, và không trộn --webroot với --dns-cloudflare" {
   grep -q "cut -d '=' -f2-" "$REPO_ROOT/tool-wptangtoc-ols/cache/cloudflare-cdn-cache-xoa"
-  ! grep -q '\. /etc/wptt/cache/cloudflare-cdn-cache-xoa' "$REPO_ROOT/tool-wptangtoc-ols/cache/wptt-xoacache"
-  ! grep -q '\${TMP_INI:?}' "$REPO_ROOT/tool-wptangtoc-ols/ssl/wptt-caissl-cloudflare-api-dns"
-  ! grep -q 'usermod -R wptangtoc-ols' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-khoi-tao-user"
-  ! grep -q 'usermod -R wptangtoc-ols' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-thay-doi-user"
+  if grep -q '\. /etc/wptt/cache/cloudflare-cdn-cache-xoa' "$REPO_ROOT/tool-wptangtoc-ols/cache/wptt-xoacache"; then return 1; fi
+  if grep -q '\${TMP_INI:?}' "$REPO_ROOT/tool-wptangtoc-ols/ssl/wptt-caissl-cloudflare-api-dns"; then return 1; fi
+  if grep -q 'usermod -R wptangtoc-ols' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-khoi-tao-user"; then return 1; fi
+  if grep -q 'usermod -R wptangtoc-ols' "$REPO_ROOT/tool-wptangtoc-ols/domain/wptt-thay-doi-user"; then return 1; fi
 }
 
 @test "E2E 7. [User Panel] Không dùng DROP/CREATE DATABASE bằng user thường, sửa wptt-xoa-ma-nguon và wptt-preload-cache2" {
@@ -135,12 +135,12 @@ read_repo_file() {
     tool-wptangtoc-ols-user/db/wptt-nhapdatabase \
     tool-wptangtoc-ols-user/db/wptt-wipe-database \
     tool-wptangtoc-ols-user/wptt-install-wordpress2; do
-    ! grep -q 'DROP DATABASE IF EXISTS' "$REPO_ROOT/$f"
-    ! grep -q 'CREATE DATABASE IF NOT EXISTS' "$REPO_ROOT/$f"
+    if grep -q 'DROP DATABASE IF EXISTS' "$REPO_ROOT/$f"; then return 1; fi
+    if grep -q 'CREATE DATABASE IF NOT EXISTS' "$REPO_ROOT/$f"; then return 1; fi
   done
 
   grep -q 'find "\$WEB_ROOT" -mindepth 1 -delete' "$REPO_ROOT/tool-wptangtoc-ols-user/ma-nguon/wptt-xoa-ma-nguon"
-  ! grep -q 'rm -rf "\${WEB_ROOT:?}"/\.\*' "$REPO_ROOT/tool-wptangtoc-ols-user/ma-nguon/wptt-xoa-ma-nguon"
+  if grep -q 'rm -rf "\${WEB_ROOT:?}"/\.\*' "$REPO_ROOT/tool-wptangtoc-ols-user/ma-nguon/wptt-xoa-ma-nguon"; then return 1; fi
   grep -q 'wptt-preload-cache-all\.sh' "$REPO_ROOT/tool-wptangtoc-ols-user/wptt-preload-cache2"
   grep -q 'wptt-rclone-one-driver' "$REPO_ROOT/tool-wptangtoc-ols-user/wptt-backup-restore-main"
 }
@@ -151,7 +151,7 @@ read_repo_file() {
   alma_installer="$(read_repo_file "wptangtoc-ols-almalinux")"
 
   grep -q 'export WPTT_SECURE_TMP' <<<"$ubuntu_installer"
-  ! grep -q "printf '\\\\%s" <<<"$alma_installer"
+  if grep -q "printf '\\\\%s" <<<"$alma_installer"; then return 1; fi
   grep -q 'CACHE_TRASH_DIR=' "$REPO_ROOT/tool-wptangtoc-ols/wptt-install-wordpress2"
   grep -q 'OLD_PREFIX_LIKE=' "$REPO_ROOT/tool-wptangtoc-ols/wordpress/thay-doi-tien-to"
   grep -q 'else' "$REPO_ROOT/tool-wptangtoc-ols/wptt-wordpress-main"

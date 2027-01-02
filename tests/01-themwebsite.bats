@@ -3,6 +3,7 @@
 # WPTangToc OLS - Integration Tests: Thêm Website & SSL Tự Ký (Tier 2 Live VPS)
 # ==============================================================================
 
+bats_require_minimum_version 1.5.0
 load 'helpers/wptt_test_helper'
 
 setup_file() {
@@ -36,13 +37,12 @@ teardown_file() {
 # ==============================================================================
 # CÁC HÀM TIỆN ÍCH DÙNG CHUNG (HELPERS)
 # ==============================================================================
-in_log_neu_loi() {
-  local ma_ky_vong="$1"
-  if [[ "$status" -ne "$ma_ky_vong" ]]; then
-    printf '\n[LỖI TEST] Kịch bản không trả về mã %s như kỳ vọng!\n' "$ma_ky_vong" >&3
-    printf 'Mã trạng thái thực tế : %s\n' "$status" >&3
-    printf 'Nội dung in ra màn hình:\n%s\n' "$output" >&3
-  fi
+
+# Tính SHA256 của tệp để kiểm chứng bất biến nội dung trong các test từ chối/âm tính
+_file_sha256() {
+  local filepath="$1"
+  [[ -f "$filepath" ]] || { printf ''; return 0; }
+  sha256sum -- "$filepath" 2>/dev/null | awk '{print $1}'
 }
 
 # Đọc an toàn giá trị KEY=VALUE từ file cấu hình vhost (không source trực tiếp)
@@ -178,19 +178,20 @@ assert_vhost_integrity() {
   grep -Fq "$domain" /usr/local/lsws/conf/httpd_config.conf
 }
 
-# Chờ thông minh OLS nạp xong vhost thay vì sleep cứng 20s (nhanh & ổn định hơn trên CI)
+# Chờ thông minh OLS nạp xong vhost và trả đúng HTTP 200 (chống xanh ảo khi OLS trả 500/503/403)
 wait_for_ols_vhost() {
   local domain="$1"
   local scheme="${2:-http}"
   local port="${3:-80}"
   local max_wait="${4:-20}"
+  local path="${5:-/}"
   local code="000" i=0
 
   for ((i = 1; i <= max_wait; i++)); do
     code="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' \
       --resolve "${domain}:${port}:127.0.0.1" \
-      "${scheme}://${domain}/" 2>/dev/null || echo "000")"
-    if [[ "$code" != "000" && "$code" != "404" ]]; then
+      "${scheme}://${domain}${path}" 2>/dev/null || echo "000")"
+    if [[ "$code" == "200" ]]; then
       printf '%s' "$code"
       return 0
     fi
@@ -206,39 +207,62 @@ wait_for_ols_vhost() {
 # ==============================================================================
 
 @test "Integration: Chặn Tên miền thiếu dấu chấm và không sinh rác SSL" {
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  local httpd_sha_before=""
+  httpd_sha_before="$(_file_sha256 "$httpd_conf")"
+
   run bash "$SCRIPT_GOC" "wptangtoc"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
-  [[ "$output" =~ "đúng định dạng" ]]
-  [ ! -d "/etc/wptt-ssl-tu-ky/wptangtoc" ]
+  wptt_assert_status 1
+  wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/wptangtoc"
+  wptt_assert_file_absent "/etc/wptt/vhost/.wptangtoc.conf"
+  wptt_assert_file_absent "/usr/local/lsws/wptangtoc"
+  wptt_assert_file_absent "/usr/local/lsws/conf/vhosts/wptangtoc"
+  [[ "$(_file_sha256 "$httpd_conf")" == "$httpd_sha_before" ]]
+  wptt_assert_system_invariants
 }
 
 @test "Integration: Chặn Tên miền chứa ký tự đặc biệt và path traversal" {
-  run bash "$SCRIPT_GOC" "wptangtoc@.com"
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  local httpd_sha_before=""
+  httpd_sha_before="$(_file_sha256 "$httpd_conf")"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
-  [[ "$output" =~ "sai cấu trúc" ]]
-  [ ! -d "/etc/wptt-ssl-tu-ky/wptangtoc@.com" ]
+  run bash "$SCRIPT_GOC" "wptangtoc@.com"
+  wptt_assert_status 1
+  wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/wptangtoc@.com"
+  wptt_assert_file_absent "/etc/wptt/vhost/.wptangtoc@.com.conf"
+  wptt_assert_file_absent "/usr/local/lsws/wptangtoc@.com"
 
   run bash "$SCRIPT_GOC" "../evil.com"
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
+  wptt_assert_status 1
+  wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/evil.com"
+  wptt_assert_file_absent "/etc/wptt/vhost/.evil.com.conf"
+  wptt_assert_file_absent "/usr/local/lsws/evil.com"
+
+  # Chặn tên miền sai chuẩn RFC 1035 (dấu chấm liên tiếp, nhãn bắt đầu/kết thúc bằng '-') và không sinh rác
+  local bad_dom=""
+  for bad_dom in "bad..domain.com" "-leading-dash.com" "trailing-dash-.com" "sub.-bad.com" "bad.com-"; do
+    run bash "$SCRIPT_GOC" "$bad_dom"
+    wptt_assert_status 1
+    wptt_assert_file_absent "/etc/wptt/vhost/.${bad_dom}.conf"
+    wptt_assert_file_absent "/usr/local/lsws/${bad_dom}"
+    wptt_assert_file_absent "/usr/local/lsws/conf/vhosts/${bad_dom}"
+    wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/${bad_dom}"
+  done
+
+  [[ "$(_file_sha256 "$httpd_conf")" == "$httpd_sha_before" ]]
+  wptt_assert_system_invariants
 }
 
 @test "Integration: Tự động làm sạch khoảng trắng (CRLF, Space) và tạo SSL tự ký hợp lệ" {
   local DOMAIN="test-sach-khoang-trang.com"
-  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "   $DOMAIN  "
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "   ${DOMAIN}  "$'\r'
 
-  in_log_neu_loi 0
-  [ "$status" -eq 0 ]
-  wptt_assert_rundone "thêm domain vào hệ thống"
-  wptt_assert_no_runloi
-  [ -d "/usr/local/lsws/$DOMAIN" ]
-
-  # Kiểm chứng luôn SSL tự ký được khởi tạo thành công cho domain sau khi làm sạch chuỗi
+  wptt_assert_status 0
+  wptt_assert_file_absent "/usr/local/lsws/   ${DOMAIN}  "
+  assert_vhost_integrity "$DOMAIN"
   assert_self_signed_ssl_valid "$DOMAIN"
+  wptt_assert_system_invariants "$DOMAIN"
 }
 
 # ==============================================================================
@@ -262,35 +286,45 @@ wait_for_ols_vhost() {
     shopt -u nullglob
   fi
 
+  local wptt_conf="/etc/wptt/vhost/.${existing_domain}.conf"
+  local vhost_conf="/usr/local/lsws/conf/vhosts/${existing_domain}/${existing_domain}.conf"
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  wptt_assert_file_nonempty "$wptt_conf"
+
+  local wptt_sha_before="" vhost_sha_before="" httpd_sha_before=""
+  wptt_sha_before="$(_file_sha256 "$wptt_conf")"
+  vhost_sha_before="$(_file_sha256 "$vhost_conf")"
+  httpd_sha_before="$(_file_sha256 "$httpd_conf")"
+
   run bash "$SCRIPT_GOC" "$existing_domain"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
-  [[ "$output" =~ "tồn tại trên hệ thống" ]]
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$wptt_conf")" == "$wptt_sha_before" ]]
+  [[ "$(_file_sha256 "$vhost_conf")" == "$vhost_sha_before" ]]
+  [[ "$(_file_sha256 "$httpd_conf")" == "$httpd_sha_before" ]]
+  wptt_assert_file_mode "$wptt_conf" "600"
+  if [[ -n "$vhost_sha_before" ]]; then
+    wptt_assert_system_invariants "$existing_domain"
+  else
+    wptt_assert_system_invariants
+  fi
 }
 
 @test "Integration: THÊM MỚI THÀNH CÔNG Website thật (Vhost, User, SSL tự ký ECDSA P-384, HTTP & HTTPS)" {
   local DOMAIN="khachhang-demo.com"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "$DOMAIN"
 
-  in_log_neu_loi 0
-  [ "$status" -eq 0 ]
-  wptt_assert_rundone "thêm domain vào hệ thống"
-  wptt_assert_no_runloi
+  wptt_assert_status 0
 
   # 1. KIỂM CHỨNG TOÀN VẸN VHOST, PHÂN QUYỀN, USER CÔ LẬP & BACKUP
   assert_vhost_integrity "$DOMAIN"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOMAIN}/html"
 
   # 2. KIỂM CHỨNG SSL TỰ KÝ ECDSA P-384 (TỒN TẠI, MODE 600/644, KHỚP KEY/CERT, SAN, HẠN DÙNG, VHSSL)
   assert_self_signed_ssl_valid "$DOMAIN"
 
-  # 3. CHỐT CHẶN ENTERPRISE: KIỂM TRA CÚ PHÁP OPENLITESPEED
-  run /usr/local/lsws/bin/openlitespeed -t
-  if [[ "$status" -ne 0 ]]; then
-    printf '\n=== [LỖI CRITICAL] SCRIPT SINH RÁC VÀO CẤU HÌNH OLS ===\n%s\n' "$output" >&3
-  fi
-  [ "$status" -eq 0 ]
-  [[ "$output" =~ "Syntax OK" || "$output" =~ "ok" || -z "$output" ]]
+  # 3. CHỐT CHẶN ENTERPRISE: KIỂM TRA CÚ PHÁP OPENLITESPEED & BẤT BIẾN HỆ THỐNG
+  wptt_assert_system_invariants "$DOMAIN"
 
   # 4. CHỜ THÔNG MINH PHẢN HỒI HTTP (PORT 80) + HTTPS (PORT 443) SAU RELOAD ĐỒNG BỘ (WPTT_RELOAD_SYNC=1)
   local HTTP_CODE=""
@@ -306,16 +340,61 @@ wait_for_ols_vhost() {
   }
 
   # 5. XÁC THỰC TLS HANDSHAKE SNI TRỰC TIẾP TỪ OPENLITESPEED TRẢ ĐÚNG CERT CỦA DOMAIN
-  if command -v openssl >/dev/null 2>&1; then
-    local tls_subj=""
-    tls_subj="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null \
-      | openssl x509 -noout -subject 2>/dev/null || true)"
-    if [[ -z "$tls_subj" ]] || ! grep -Fq "$DOMAIN" <<<"$tls_subj"; then
-      printf '\n[LỖI TLS SNI] OLS trên cổng 443 trả sai hoặc không trả chứng chỉ (subject=%s, kỳ vọng chứa %s)\n' "$tls_subj" "$DOMAIN" >&3
-      false
-    fi
+  command -v openssl >/dev/null 2>&1
+  local tls_subj=""
+  tls_subj="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null \
+    | openssl x509 -noout -subject 2>/dev/null || true)"
+  if [[ -z "$tls_subj" ]] || ! grep -Fq "$DOMAIN" <<<"$tls_subj"; then
+    printf '\n[LỖI TLS SNI] OLS trên cổng 443 trả sai hoặc không trả chứng chỉ (subject=%s, kỳ vọng chứa %s)\n' "$tls_subj" "$DOMAIN" >&3
+    false
   fi
 
-  printf '[PASSED] Domain %s: HTTP=%s | HTTPS=%s | SSL tự ký ECDSA P-384 hợp lệ\n' \
-    "$DOMAIN" "$HTTP_CODE" "$HTTPS_CODE" >&3
+  # 6. KIỂM CHỨNG THỰC THI LSPHP ĐÚNG USER CÔ LẬP (CHỐNG LỖI 503 / SAI QUYỀN VHOST)
+  local v_user="" v_grp="" v_db="" v_db_user="" v_db_enc="" v_db_plain=""
+  local wptt_conf="/etc/wptt/vhost/.${DOMAIN}.conf"
+  v_user="$(read_vhost_kv "$wptt_conf" "User_name_vhost")"
+  v_grp="$(id -gn -- "$v_user" 2>/dev/null || printf '%s' "$v_user")"
+  v_db="$(read_vhost_kv "$wptt_conf" "DB_Name_web")"
+  v_db_user="$(read_vhost_kv "$wptt_conf" "DB_User_web")"
+  v_db_enc="$(read_vhost_kv "$wptt_conf" "DB_Password_web")"
+  v_db_plain="$(bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_giai_ma "$1"' _ "$v_db_enc")"
+  [[ -n "$v_db_plain" ]]
+
+  cat >"/usr/local/lsws/${DOMAIN}/html/euid-probe.php" <<'PHP'
+<?php
+header('Content-Type: text/plain');
+$u = function_exists('posix_geteuid') && function_exists('posix_getpwuid') ? (posix_getpwuid(posix_geteuid())['name'] ?? '') : '';
+echo "PHP_EUID=" . $u . "\n";
+PHP
+  /bin/chown -- "${v_user}:${v_grp}" "/usr/local/lsws/${DOMAIN}/html/euid-probe.php"
+  /bin/chmod 644 -- "/usr/local/lsws/${DOMAIN}/html/euid-probe.php"
+
+  local php_body="" tries=0
+  while (( tries < 15 )); do
+    php_body="$(curl -sS --max-time 6 --resolve "${DOMAIN}:80:127.0.0.1" "http://${DOMAIN}/euid-probe.php" 2>/dev/null || true)"
+    [[ "$php_body" == *"PHP_EUID=${v_user}"* ]] && break
+    sleep 1
+    ((++tries))
+  done
+  [[ "$php_body" == *"PHP_EUID=${v_user}"* ]]
+  /bin/rm -f -- "/usr/local/lsws/${DOMAIN}/html/euid-probe.php"
+
+  # 7. KIỂM CHỨNG ĐĂNG NHẬP MARIADB BẰNG CREDENTIALS VỪA TẠO & CÔ LẬP CROSS-TENANT (KHÔNG ĐỌC ĐƯỢC mysql.user)
+  local db_cnf=""
+  db_cnf="$(umask 077 && mktemp -p /etc/wptt/tmp wptt_t01_db_XXXXXX.cnf)"
+  local p_esc="${v_db_plain//\\/\\\\}"
+  p_esc="${p_esc//\"/\\\"}"
+  printf '[client]\nuser="%s"\npassword="%s"\nhost=localhost\n' "$v_db_user" "$p_esc" >"$db_cnf"
+  local db_check=""
+  db_check="$(mariadb --defaults-extra-file="$db_cnf" -N -B "$v_db" -e "SELECT 1;" 2>/dev/null || true)"
+  [[ "$db_check" == "1" ]]
+  if mariadb --defaults-extra-file="$db_cnf" -N -B -e "SELECT User FROM mysql.user LIMIT 1;" >/dev/null 2>&1; then
+    /bin/rm -f -- "$db_cnf"
+    printf '\n[LỖI CÔ LẬP DB] User %s đọc được bảng hệ thống mysql.user!\n' "$v_db_user" >&3
+    return 1
+  fi
+  /bin/rm -f -- "$db_cnf"
+
+  printf '[PASSED] Domain %s: HTTP=%s | HTTPS=%s | LSPHP EUID=%s | DB=%s isolated | SSL tự ký ECDSA P-384 hợp lệ\n' \
+    "$DOMAIN" "$HTTP_CODE" "$HTTPS_CODE" "$v_user" "$v_db" >&3
 }

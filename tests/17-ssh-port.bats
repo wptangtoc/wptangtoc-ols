@@ -13,11 +13,24 @@ SSHD_DROPIN="/etc/ssh/sshd_config.d"
 WPTT_CONF="/etc/wptt/.wptt.conf"
 WPTT_SSH_SCRIPT="/etc/wptt/ssh/wptt-ssh-port"
 NFT_CONF="/etc/nftables.conf"
-TEST_PORTS="22222 33333"
+TEST_PORTS=(22222 33333)
 
 # ------------------------------------------------------------------------------
 # HÀM TIỆN ÍCH
 # ------------------------------------------------------------------------------
+
+_file_sha256() {
+  local filepath="$1"
+  [[ -f "$filepath" ]] || { printf ''; return 0; }
+  sha256sum -- "$filepath" 2>/dev/null | awk '{print $1}'
+}
+
+_assert_no_ssh_tmp_leaks() {
+  shopt -s nullglob
+  local -a leaks=(/etc/wptt/tmp/ssh_port.* /etc/wptt/tmp/ssh_timeout.*)
+  shopt -u nullglob
+  [[ "${#leaks[@]}" -eq 0 ]]
+}
 
 # Danh sách port mà tiến trình sshd ĐANG THỰC SỰ lắng nghe
 _sshd_listen_ports() {
@@ -232,26 +245,31 @@ _restore_state() {
   # 6. Khôi phục Firewalld / Iptables
   if [ -f "$dir/firewalld.active" ] && command -v firewall-cmd >/dev/null 2>&1 &&
     firewall-cmd --state >/dev/null 2>&1; then
+    local -a cur_ports=() base_ports=() cur_svcs=() base_svcs=()
     changed=0
-    for q in $(firewall-cmd --permanent --list-ports 2>/dev/null); do
+    read -ra cur_ports <<<"$(firewall-cmd --permanent --list-ports 2>/dev/null || true)"
+    for q in "${cur_ports[@]}"; do
       if ! grep -qw -- "$q" "$dir/firewalld.ports"; then
         firewall-cmd --permanent --remove-port="$q" >/dev/null 2>&1 || true
         changed=1
       fi
     done
-    for q in $(cat "$dir/firewalld.ports" 2>/dev/null); do
+    read -ra base_ports <<<"$(tr '\n' ' ' <"$dir/firewalld.ports" 2>/dev/null || true)"
+    for q in "${base_ports[@]}"; do
       if ! firewall-cmd --permanent --query-port="$q" >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="$q" >/dev/null 2>&1 || true
         changed=1
       fi
     done
-    for q in $(firewall-cmd --permanent --list-services 2>/dev/null); do
+    read -ra cur_svcs <<<"$(firewall-cmd --permanent --list-services 2>/dev/null || true)"
+    for q in "${cur_svcs[@]}"; do
       if ! grep -qw -- "$q" "$dir/firewalld.services"; then
         firewall-cmd --permanent --remove-service="$q" >/dev/null 2>&1 || true
         changed=1
       fi
     done
-    for q in $(cat "$dir/firewalld.services" 2>/dev/null); do
+    read -ra base_svcs <<<"$(tr '\n' ' ' <"$dir/firewalld.services" 2>/dev/null || true)"
+    for q in "${base_svcs[@]}"; do
       if ! firewall-cmd --permanent --query-service="$q" >/dev/null 2>&1; then
         firewall-cmd --permanent --add-service="$q" >/dev/null 2>&1 || true
         changed=1
@@ -266,7 +284,7 @@ _restore_state() {
   fi
 
   # 7. UFW / SELinux: gỡ port TEST mà baseline không có
-  for p in $TEST_PORTS; do
+  for p in "${TEST_PORTS[@]}"; do
     if [ -f "$dir/ufw.status" ] && ! grep -qw "${p}/tcp" "$dir/ufw.status"; then
       ufw --force delete allow "${p}/tcp" >/dev/null 2>&1 || true
     fi
@@ -305,7 +323,7 @@ _assert_clean() {
   fi
   # Kiểm tra không còn TEST_PORTS rò rỉ trong Nftables Set @tcp_ports
   if [ -f "$dir/nftables.active" ] && nft list set inet filter tcp_ports >/dev/null 2>&1; then
-    for p in $TEST_PORTS; do
+    for p in "${TEST_PORTS[@]}"; do
       if nft list set inet filter tcp_ports 2>/dev/null | grep -qw "$p"; then
         echo "RÒ RỈ: Port test $p vẫn còn nằm trong Nftables Set @tcp_ports" >&2
         rc=1
@@ -321,7 +339,7 @@ _assert_clean() {
     fi
   else
     now="$(_sshd_listen_ports | tr '\n' ' ')"
-    for p in $TEST_PORTS; do
+    for p in "${TEST_PORTS[@]}"; do
       if printf '%s\n' "$now" | grep -qw "$p"; then
         echo "RÒ RỈ: sshd vẫn đang lắng nghe trên port test $p (baseline không có)" >&2
         rc=1
@@ -395,7 +413,7 @@ setup() {
 
   if [ -f "$TEST_BASELINE/nftables.active" ] && nft list set inet filter tcp_ports >/dev/null 2>&1; then
     nft add element inet filter tcp_ports "{ 22 }" >/dev/null 2>&1 || true
-    for p in $TEST_PORTS; do
+    for p in "${TEST_PORTS[@]}"; do
       nft delete element inet filter tcp_ports "{ $p }" >/dev/null 2>&1 || true
     done
   fi
@@ -426,39 +444,77 @@ teardown() {
 # ==============================================================================
 
 @test "[Validation] Từ chối Port chứa chữ cái hoặc ký tự đặc biệt" {
+  local sshd_sha_before="" wptt_sha_before=""
+  sshd_sha_before="$(_file_sha256 "$SSHD_CONFIG")"
+  wptt_sha_before="$(_file_sha256 "$WPTT_CONF")"
+
   run bash "$WPTT_SSH_SCRIPT" "22abc"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"không hợp lệ"* ]]
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$SSHD_CONFIG")" == "$sshd_sha_before" ]]
+  [[ "$(_file_sha256 "$WPTT_CONF")" == "$wptt_sha_before" ]]
+  grep -qE "^Port 22$" "$SSHD_CONFIG"
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }
 
-@test "[Validation] Từ chối Port nằm ngoài không gian cho phép (1-65535)" {
+@test "[Validation] Từ chối Port nằm ngoài không gian cho phép (1-65535) và không làm thay đổi sshd_config" {
+  local sshd_sha_before="" wptt_sha_before=""
+  sshd_sha_before="$(_file_sha256 "$SSHD_CONFIG")"
+  wptt_sha_before="$(_file_sha256 "$WPTT_CONF")"
+
   run bash "$WPTT_SSH_SCRIPT" "99999"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"không hợp lệ"* ]]
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$SSHD_CONFIG")" == "$sshd_sha_before" ]]
+  [[ "$(_file_sha256 "$WPTT_CONF")" == "$wptt_sha_before" ]]
+  grep -qE "^Port 22$" "$SSHD_CONFIG"
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "[Validation] Từ chối Port bằng 0" {
+  local sshd_sha_before="" wptt_sha_before=""
+  sshd_sha_before="$(_file_sha256 "$SSHD_CONFIG")"
+  wptt_sha_before="$(_file_sha256 "$WPTT_CONF")"
+
   run bash "$WPTT_SSH_SCRIPT" "0"
-  [ "$status" -eq 1 ]
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$SSHD_CONFIG")" == "$sshd_sha_before" ]]
+  [[ "$(_file_sha256 "$WPTT_CONF")" == "$wptt_sha_before" ]]
+  grep -qE "^Port 22$" "$SSHD_CONFIG"
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "[Validation] Khóa cứng bảo vệ các Port mặc định của Webserver (80, 443)" {
-  run bash "$WPTT_SSH_SCRIPT" "443"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"dành riêng cho máy chủ web"* ]]
+  local sshd_sha_before="" wptt_sha_before=""
+  sshd_sha_before="$(_file_sha256 "$SSHD_CONFIG")"
+  wptt_sha_before="$(_file_sha256 "$WPTT_CONF")"
+
+  local web_port=""
+  for web_port in 80 443; do
+    run bash "$WPTT_SSH_SCRIPT" "$web_port"
+    wptt_assert_status 1
+  done
+
+  [[ "$(_file_sha256 "$SSHD_CONFIG")" == "$sshd_sha_before" ]]
+  [[ "$(_file_sha256 "$WPTT_CONF")" == "$wptt_sha_before" ]]
+  grep -qE "^Port 22$" "$SSHD_CONFIG"
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "[Validation] Hủy tiến trình nếu Port mới trùng Port hiện tại" {
-  run bash "$WPTT_SSH_SCRIPT" "22"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Không cần thay đổi"* || "$output" == *"trùng"* ]]
-}
+  local sshd_sha_before="" wptt_sha_before=""
+  sshd_sha_before="$(_file_sha256 "$SSHD_CONFIG")"
+  wptt_sha_before="$(_file_sha256 "$WPTT_CONF")"
 
-@test "[Validation] Đầu vào lỗi không được làm thay đổi sshd_config" {
-  run bash "$WPTT_SSH_SCRIPT" "99999"
-  [ "$status" -eq 1 ]
-  run grep -E "^Port 22$" "$SSHD_CONFIG"
-  [ "$status" -eq 0 ]
+  run bash "$WPTT_SSH_SCRIPT" "22"
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$SSHD_CONFIG")" == "$sshd_sha_before" ]]
+  [[ "$(_file_sha256 "$WPTT_CONF")" == "$wptt_sha_before" ]]
+  grep -qE "^Port 22$" "$SSHD_CONFIG"
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -466,39 +522,39 @@ teardown() {
 # ==============================================================================
 
 @test "[Enterprise] Thực thi đổi Port nguyên tử, cập nhật Nftables Set và dọn dẹp Workspace" {
-  run bash "$WPTT_SSH_SCRIPT" 22222 <<<"1"
+  run wptt_run_close_fds bash "$WPTT_SSH_SCRIPT" 22222 <<<"1"
+  wptt_assert_status 0
 
-  if [ "$status" -ne 0 ]; then
-    echo -e "\n=== 🚨 DỮ LIỆU DEBUG (OUTPUT CỦA SCRIPT) ===" >&3
-    echo "$output" >&3
-    echo -e "=============================================\n" >&3
+  # 1. Kiểm tra sshd_config đã chuyển sang 22222, cú pháp hợp lệ & metadata .wptt.conf đồng bộ
+  grep -qE "^Port 22222$" "$SSHD_CONFIG"
+  [[ "$(grep -cE '^Port[[:space:]]' "$SSHD_CONFIG")" -eq 1 ]]
+  /usr/sbin/sshd -t
+  _sshd_listen_ports | grep -qx "22222"
+  if [[ -f "$WPTT_CONF" ]]; then
+    grep -qE '^port_ssh=["'\'']?22222["'\'']?$' "$WPTT_CONF"
   fi
-
-  [ "$status" -eq 0 ]
-
-  # 1. Kiểm tra sshd_config đã chuyển sang 22222
-  run grep -E "^Port 22222$" "$SSHD_CONFIG"
-  [ "$status" -eq 0 ]
-  [ "$(grep -cE '^Port[[:space:]]' "$SSHD_CONFIG")" -eq 1 ]
 
   # 2. Nếu máy chủ đang chạy Nftables Thuần: Bắt buộc tồn tại Set @tcp_ports, Port 22222 đã mở và Port 22 cũ đã thu hồi
   if [ -f "$TEST_BASELINE/nftables.active" ]; then
-    run nft list set inet filter tcp_ports
-    [ "$status" -eq 0 ]
-    run bash -c "nft list set inet filter tcp_ports | grep -qw 22222"
-    [ "$status" -eq 0 ]
-    run bash -c "nft list set inet filter tcp_ports | grep -qw 22"
-    [ "$status" -ne 0 ]
+    nft list set inet filter tcp_ports >/dev/null 2>&1
+    nft list set inet filter tcp_ports | grep -qw 22222
+    if nft list set inet filter tcp_ports | grep -qw 22; then
+      return 1
+    fi
   fi
 
-  # 3. Kiểm tra không còn thư mục tạm
-  run ls -d /etc/wptt/tmp/ssh_port.*
-  [ "$status" -ne 0 ]
+  # 3. Kiểm tra không còn thư mục tạm và bất biến hệ thống nguyên vẹn
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 
   echo "# sshd lắng nghe sau khi đổi port: $(_sshd_listen_ports | tr '\n' ' ')" >&3
 }
 
 @test "[Fail-Safe] Bắt buộc Rollback khi file cấu hình nháp không vượt qua Syntax Check" {
+  local sshd_sha_before="" wptt_sha_before=""
+  sshd_sha_before="$(_file_sha256 "$SSHD_CONFIG")"
+  wptt_sha_before="$(_file_sha256 "$WPTT_CONF")"
+
   mkdir -p "$MOCK_DIR/sshd"
   cat <<'EOF' >"$MOCK_DIR/sshd/sshd_fake"
 #!/bin/bash
@@ -510,35 +566,34 @@ EOF
   chmod +x "$MOCK_DIR/sshd/sshd_fake"
   mount --bind "$MOCK_DIR/sshd/sshd_fake" /usr/sbin/sshd
 
-  run bash "$WPTT_SSH_SCRIPT" 33333 <<<"1"
+  run wptt_run_close_fds bash "$WPTT_SSH_SCRIPT" 33333 <<<"1"
 
   umount -l /usr/sbin/sshd 2>/dev/null || true
 
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Lỗi cú pháp SSHD phát hiện trên bản tạm"* ]]
-
-  run grep -E "^Port 22$" "$SSHD_CONFIG"
-  [ "$status" -eq 0 ]
-
-  run grep -q "33333" "$SSHD_CONFIG"
-  [ "$status" -ne 0 ]
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$SSHD_CONFIG")" == "$sshd_sha_before" ]]
+  [[ "$(_file_sha256 "$WPTT_CONF")" == "$wptt_sha_before" ]]
+  grep -qE "^Port 22$" "$SSHD_CONFIG"
+  if grep -q "33333" "$SSHD_CONFIG"; then
+    return 1
+  fi
+  /usr/sbin/sshd -t
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "[Isolation] Sau test đổi Port, file + firewall (Nftables/Firewalld) + tiến trình sshd phải về trạng thái ban đầu" {
-  run bash "$WPTT_SSH_SCRIPT" 22222 <<<"1"
-  if [ "$status" -ne 0 ]; then
-    echo -e "\n=== 🚨 DỮ LIỆU DEBUG (OUTPUT CỦA SCRIPT - TEST 9) ===" >&3
-    echo "$output" >&3
-    echo -e "=====================================================\n" >&3
-  fi
-  [ "$status" -eq 0 ]
+  run wptt_run_close_fds bash "$WPTT_SSH_SCRIPT" 22222 <<<"1"
+  wptt_assert_status 0
 
   _restore_state "$TEST_BASELINE"
   _restore_sshd_service "$TEST_BASELINE"
   _assert_clean "$TEST_BASELINE"
 
-  run grep -E "^Port 22222" "$SSHD_CONFIG"
-  [ "$status" -ne 0 ]
+  if grep -qE "^Port 22222" "$SSHD_CONFIG"; then
+    return 1
+  fi
+  wptt_assert_system_invariants
 }
 
 @test "[Regression] wptt-set-timeout-ssh đặt ClientAliveInterval 28800 ở global ngay cả khi cuối sshd_config có khối Match User" {
@@ -570,4 +625,7 @@ EOF
   fi
   [[ "$global_cai" == "28800" ]]
   [[ "$global_cac" == "3" ]]
+  /usr/sbin/sshd -t
+  _assert_no_ssh_tmp_leaks
+  wptt_assert_system_invariants
 }

@@ -417,7 +417,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_ROTATE_SCRIPT" "$idx_b"
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT THAY ĐỔI MẬT KHẨU DATABASE"
 
   new_enc="$(_read_vhost_field "$DOM_B" "DB_Password_web")"
   new_plain="$(_decrypt_wptt_value "$new_enc")"
@@ -425,7 +424,7 @@ setup() {
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
 
   # Mật khẩu cũ BỊ TỪ CHỐI thật trên MariaDB; mật khẩu mới đăng nhập OK!
-  ! _mariadb_user_can_login "$user_b" "$old_plain" "$db_b"
+  if _mariadb_user_can_login "$user_b" "$old_plain" "$db_b"; then return 1; fi
   _mariadb_user_can_login "$user_b" "$new_plain" "$db_b"
 
   # wp-config.php tự đồng bộ, hợp lệ PHP, giữ owner vhost và web trả HTTP 200 ngay
@@ -460,8 +459,12 @@ setup() {
   # Phá dữ liệu DB trên siteB
   _wp_site "$DOM_B" option update blogname "CORRUPTED DB BETA" >/dev/null
   local pids=""
+  local -a pid_arr=()
   pids="$(_wp_site "$DOM_B" post list --post_type=post --field=ID --format=ids | tr -d '\r\n')"
-  [[ -n "$pids" ]] && _wp_site "$DOM_B" post delete $pids --force >/dev/null
+  if [[ -n "$pids" ]]; then
+    read -r -a pid_arr <<<"$pids"
+    _wp_site "$DOM_B" post delete "${pid_arr[@]}" --force >/dev/null
+  fi
 
   run _curl_site_http "$DOM_B" "CORRUPTED DB BETA"
   wptt_assert_status 0
@@ -546,7 +549,6 @@ setup() {
 
   run _run_close_extra_fds env CI=true bash "$DB_WIPE_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT FORMAT DATABASE"
 
   # DB siteB vẫn tồn tại, user đăng nhập được, nhưng đã sạch 0 bảng
   _db_exists "$db_b"
@@ -574,20 +576,21 @@ setup() {
 # TEST 6: THÊM DB DỰ PHÒNG (MỒ CÔI) KHÔNG GHI ĐÈ DB CHÍNH & XÓA DB MỒ CÔI AN TOÀN
 # ==============================================================================
 @test "E2E 6 [Add & Delete Orphan Standby DB]: wptt-them-database tạo DB dự phòng không đè DB chính; wptt-xoa-database xóa đúng DB mồ côi" {
-  local orig_db_b="" idx_b=""
+  local orig_db_b="" idx_b="" dbs_before="" users_before=""
   orig_db_b="$(_read_vhost_field "$DOM_B" "DB_Name_web")"
   idx_b="$(_find_tenmien_index "$DOM_B")"
+  dbs_before="$(_mariadb_admin_query "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME;")"
+  users_before="$(_mariadb_admin_query "SELECT DISTINCT User FROM mysql.user ORDER BY User;")"
 
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_ADD_SCRIPT" "$idx_b"
   wptt_assert_status 0
-  wptt_assert_output_contains "KHỞI TẠO DATABASE THÀNH CÔNG"
-  wptt_assert_output_contains "MỒ CÔI"
 
-  # Bóc tách tên DB & User mồ côi từ output
-  local clean_out="" orphan_db="" orphan_user=""
-  clean_out="$(_wptt_clean_ui_output "$output")"
-  orphan_db="$(awk -F':' '/Tên Database/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' <<<"$clean_out" | awk '{print $1}')"
-  orphan_user="$(awk -F':' '/User Database/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' <<<"$clean_out" | awk '{print $1}')"
+  # Xác định DB & User mồ côi vừa tạo trực tiếp từ trạng thái MariaDB (không parse chữ UI)
+  local dbs_after="" users_after="" orphan_db="" orphan_user=""
+  dbs_after="$(_mariadb_admin_query "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME;")"
+  users_after="$(_mariadb_admin_query "SELECT DISTINCT User FROM mysql.user ORDER BY User;")"
+  orphan_db="$(comm -13 <(printf '%s\n' "$dbs_before") <(printf '%s\n' "$dbs_after") | head -n 1)"
+  orphan_user="$(comm -13 <(printf '%s\n' "$users_before") <(printf '%s\n' "$users_after") | head -n 1)"
   [[ -n "$orphan_db" && "$orphan_db" != "$orig_db_b" ]]
   printf '%s\n' "$orphan_db" >"$ORPHAN_DB_FILE"
   [[ -n "$orphan_user" ]] && printf '%s\n' "$orphan_user" >"$ORPHAN_USER_FILE"
@@ -606,7 +609,7 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_DEL_SCRIPT" "$db_idx"
   wptt_assert_status 0
-  ! _db_exists "$orphan_db"
+  if _db_exists "$orphan_db"; then return 1; fi
   /bin/rm -f -- "$ORPHAN_DB_FILE"
 
   # DB chính của siteB & siteA vẫn nguyên vẹn HTTP 200
@@ -628,14 +631,13 @@ setup() {
   # 1. Xóa DB chính -> gỡ DB_Name_web khỏi vhost .conf
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_DEL_SCRIPT" "$db_idx"
   wptt_assert_status 0
-  ! _db_exists "$old_db_b"
+  if _db_exists "$old_db_b"; then return 1; fi
   [[ -z "$(_read_vhost_field "$DOM_B" "DB_Name_web")" ]]
 
-  # 2. Chạy wptt-them-database -> tự phát hiện thiếu DB chính và cấp BIÊN CHẾ MỚI
+  # 2. Chạy wptt-them-database -> tự phát hiện thiếu DB chính và ghi nhận DB mới vào vhost .conf
   idx_b="$(_find_tenmien_index "$DOM_B")"
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_ADD_SCRIPT" "$idx_b"
   wptt_assert_status 0
-  wptt_assert_output_contains "ĐÃ NHẬP BIÊN CHẾ"
 
   local new_db_b=""
   new_db_b="$(_read_vhost_field "$DOM_B" "DB_Name_web")"

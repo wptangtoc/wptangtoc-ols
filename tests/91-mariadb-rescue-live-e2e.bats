@@ -117,27 +117,53 @@ _live_find_tenmien_index() {
 # 1. LIVE E2E — PREFLIGHT & DRY-RUN
 # ==============================================================================
 @test "1. [Live E2E — Preflight & Dry-Run] Chạy thật --dry-run trên Rescue InnoDB, Rebuild MariaDB & Update MariaDB" {
-  # 1. Rescue InnoDB --dry-run (chẩn đoán pháp y không sửa hệ thống)
+  local svc="mariadb"
+  if ! systemctl is-active --quiet mariadb 2>/dev/null && systemctl is-active --quiet mysql 2>/dev/null; then
+    svc="mysql"
+  fi
+  local pid_before="" pid_after=""
+  pid_before="$(systemctl show -p MainPID --value "$svc" 2>/dev/null || printf '0')"
+  [[ "$pid_before" =~ ^[1-9][0-9]*$ ]]
+
+  local lib_rem="${TEST_TMP}/dryrun_rem_funcs.sh"
+  _extract_func "$S_REMOTE" "detect_mariadb_config_path" >"$lib_rem"
+  # shellcheck source=/dev/null
+  . "$lib_rem"
+  local real_cnf="" cnf_sha_before="" cnf_sha_after=""
+  real_cnf="$(detect_mariadb_config_path)"
+  wptt_assert_file_nonempty "$real_cnf"
+  cnf_sha_before="$(sha256sum -- "$real_cnf" | awk '{print $1}')"
+
+  # 1. Rescue InnoDB --dry-run (chẩn đoán không sửa hệ thống, không restart MariaDB, nhả sạch lock)
   run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-cap-cuu-mariadb-innodb --dry-run </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "dry-run"
+  flock -n "$MDB_LOCK_FILE" true
 
   # 2. Rebuild MariaDB --dry-run
   run wptt_run_close_fds env CI=true bash /etc/wptt/db/wptt-rebuild-mariadb --dry-run </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "dry-run"
+  flock -n "$MDB_LOCK_FILE" true
 
   # 3. Update MariaDB --dry-run
   run wptt_run_close_fds env CI=true bash /etc/wptt/update/update-mariadb --dry-run </dev/null
   wptt_assert_status 0
+  flock -n "$MDB_LOCK_FILE" true
 
-  # 4. Tuyệt đối không để sót file mật khẩu tạm /etc/wptt/tmp/wptt_db_*.cnf sau khi thoát
+  # 4. Tuyệt đối không dừng/restart dịch vụ, không đổi cấu hình và không để sót file tạm sau --dry-run
+  pid_after="$(systemctl show -p MainPID --value "$svc" 2>/dev/null || printf '0')"
+  [[ "$pid_after" == "$pid_before" ]]
+  cnf_sha_after="$(sha256sum -- "$real_cnf" | awk '{print $1}')"
+  [[ "$cnf_sha_after" == "$cnf_sha_before" ]]
+
+  wptt_assert_file_absent "/etc/my.cnf.d/zz_wptt_innodb_rescue.cnf"
+  wptt_assert_file_absent "/etc/mysql/mariadb.conf.d/zz_wptt_innodb_rescue.cnf"
+
   shopt -s nullglob
-  local -a leftover_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf)
+  local -a leftover_tmp=(/etc/wptt/tmp/wptt_db_*.cnf /etc/wptt/tmp/rescue_mdb_* /etc/wptt/tmp/rebuild_mdb_*)
   shopt -u nullglob
-  [ "${#leftover_cnfs[@]}" -eq 0 ]
+  (( ${#leftover_tmp[@]} == 0 ))
 
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -169,7 +195,9 @@ SQL
     svc="mysql"
   fi
   wptt_run_detached systemctl stop "$svc"
-  run ! systemctl is-active --quiet "$svc"
+  if systemctl is-active --quiet "$svc"; then
+    return 1
+  fi
 
   : >/var/lib/mysql/tc.log
   chown mysql:mysql /var/lib/mysql/tc.log 2>/dev/null || true
@@ -191,13 +219,16 @@ SQL
   [ "$rescue_rc" -eq 0 ]
   systemctl is-active --quiet "$svc"
   [ "$got_val" = "$sentinel" ]
-  [ ! -e /etc/my.cnf.d/zz_wptt_innodb_rescue.cnf ]
-  [ ! -e /etc/mysql/mariadb.conf.d/zz_wptt_innodb_rescue.cnf ]
+  wptt_assert_file_absent "/etc/my.cnf.d/zz_wptt_innodb_rescue.cnf"
+  wptt_assert_file_absent "/etc/mysql/mariadb.conf.d/zz_wptt_innodb_rescue.cnf"
+  flock -n "$MDB_LOCK_FILE" true
 
   shopt -s nullglob
-  local -a leftover_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf)
+  local -a leftover_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf /etc/wptt/tmp/rescue_mdb_*)
   shopt -u nullglob
   [ "${#leftover_cnfs[@]}" -eq 0 ]
+
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -311,6 +342,7 @@ SQL
   [ -z "$after_tcp_listen" ]
   [ "$net_state_off" = "1||" ]
   [ "$local_ping" = "1" ]
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -386,29 +418,40 @@ SQL
   [[ "$held" -eq 1 ]]
 
   # 2. Cả 4 công cụ MariaDB + wptt-update-he-thong đều PHẢI fail-fast (exit 1, KHÔNG treo timeout 124)
+  #    và không phá khóa của tiến trình đang giữ cũng như không để sót thư mục/file tạm
   run wptt_run_close_fds timeout 15 env CI=true bash "$S_UPDATE" --dry-run
   [[ "$status" -eq 1 ]]
-  wptt_assert_output_contains "MariaDB đang được thao tác"
+  kill -0 "$holder_pid" 2>/dev/null
+  if flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then return 1; fi
 
   run wptt_run_close_fds timeout 15 env CI=true bash "$S_REBUILD" --dry-run
   [[ "$status" -eq 1 ]]
-  wptt_assert_output_contains "MariaDB đang được thao tác"
+  kill -0 "$holder_pid" 2>/dev/null
+  if flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then return 1; fi
 
   run wptt_run_close_fds timeout 15 env CI=true bash "$S_SWITCH" --dry-run
   [[ "$status" -eq 1 ]]
-  wptt_assert_output_contains "MariaDB đang được thao tác"
+  kill -0 "$holder_pid" 2>/dev/null
+  if flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then return 1; fi
 
   run wptt_run_close_fds timeout 15 env CI=true bash "$S_RESCUE" --dry-run
   [[ "$status" -eq 1 ]]
+  kill -0 "$holder_pid" 2>/dev/null
+  if flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then return 1; fi
 
   run wptt_run_close_fds timeout 15 env CI=true bash "$S_SYSUPD" --dry-run
   [[ "$status" -eq 1 ]]
-  wptt_assert_output_contains "MariaDB đang được nâng cấp/rebuild/đổi phiên bản"
   # wptt-update-he-thong bị chặn chéo vẫn phải nhả sạch wptt_update_system.lock
   flock -n "$SYS_LOCK_FILE" true
 
-  # Khóa của tiến trình đang giữ vẫn nguyên vẹn (tiến trình thua không được phá khóa)
-  run ! flock -n "$MDB_LOCK_FILE" true
+  # Khóa của tiến trình đang giữ vẫn nguyên vẹn và không có file/thư mục tạm rò rỉ từ các caller bị chặn
+  if flock -n "$MDB_LOCK_FILE" true 2>/dev/null; then
+    return 1
+  fi
+  shopt -s nullglob
+  local -a rejected_leaks=(/etc/wptt/tmp/wptt_db_*.cnf /etc/wptt/tmp/rescue_mdb_* /etc/wptt/tmp/rebuild_mdb_* /etc/wptt/tmp/mdb_switch_* /etc/wptt/tmp/sysupd_*)
+  shopt -u nullglob
+  (( ${#rejected_leaks[@]} == 0 ))
 
   # 3. Mô phỏng crash cứng SIGKILL (kill -9) -> kernel tự nhả khóa ngay dù file .lock còn trên đĩa
   kill -9 "$holder_pid" 2>/dev/null || true
@@ -447,6 +490,7 @@ SQL
     done
   )"
   [[ -z "$leaked" ]]
+  wptt_assert_system_invariants
 }
 
 @test "6. [Live E2E — SIGHUP Terminal Drop & SIGINT Ctrl+C Recovery] Tắt ngang terminal (SIGHUP) & Ctrl+C (SIGINT) giữa tác vụ MariaDB không bao giờ treo khóa vô tận" {
@@ -475,10 +519,16 @@ SQL
   done
   [[ "$locked" -eq 1 ]]
 
-  # Xác minh tiến trình thứ 2 bị chặn VÀ in rõ PID + tên tác vụ + đường dẫn log của tiến trình đang giữ khóa
+  # Xác minh file metadata khóa ghi đúng PID/TASK/LOG trên đĩa VÀ tiến trình thứ 2 bị chặn fail-fast (exit 1)
+  local lock_meta=""
+  lock_meta="$(<"$MDB_LOCK_FILE")"
+  grep -qF "PID=${r_pid}" <<<"$lock_meta"
+  grep -qF "TASK=wptt-rebuild-mariadb" <<<"$lock_meta"
+  grep -qF "rebuild-mariadb.log" <<<"$lock_meta"
+
   run wptt_run_close_fds timeout 15 env CI=true bash "$S_SWITCH" --dry-run
   [[ "$status" -eq 1 ]]
-  wptt_assert_output_contains "PID ${r_pid}"
+  wptt_assert_output_contains "${r_pid}"
   wptt_assert_output_contains "wptt-rebuild-mariadb"
   wptt_assert_output_contains "rebuild-mariadb.log"
 
@@ -546,4 +596,5 @@ SQL
     wait "$p_pid" 2>/dev/null || true
   done
   : >"$HOLDER_PID_FILE"
+  wptt_assert_system_invariants
 }

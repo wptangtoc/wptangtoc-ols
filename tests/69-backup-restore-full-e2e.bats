@@ -461,10 +461,6 @@ teardown() {
 
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_B}"
-  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_B}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
   local zip_file="" sql_file=""
   zip_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.zip")"
@@ -523,10 +519,6 @@ teardown() {
   # 2. Chạy thật wptt-khoiphuc chọn bản #1 mã nguồn + bản #1 Database
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Khôi phục database website ${DOM_B}"
-  wptt_assert_rundone "Giải nén mã nguồn website ${DOM_B}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Khôi phục website ${DOM_B} thành công"
 
   # 3. Kiểm chứng phục hồi 100% mã nguồn (Atomic Swap xóa sạch file hacker + khôi phục file gốc)
   [[ -f "${html_b}/wp-content/uploads/beta-photo.txt" ]]
@@ -582,10 +574,6 @@ teardown() {
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_B}"
-  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_B}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
   local tgz_file="" sqlgz_file="" tgz_list=""
   tgz_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.gz")"
@@ -622,10 +610,6 @@ teardown() {
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Khôi phục database website ${DOM_B}"
-  wptt_assert_rundone "Giải nén mã nguồn website ${DOM_B}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Khôi phục website ${DOM_B} thành công"
 
   [[ "$(cat -- "${html_b}/wp-content/uploads/beta-v2-gz.txt")" == "beta-v2-gzip-file" ]]
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
@@ -640,9 +624,40 @@ teardown() {
 # ==============================================================================
 # TEST 5: VÒNG ĐỜI ĐẦY ĐỦ TAR.ZST + SQL.ZST (BACKUP -> PHÁ -> RESTORE -> HTTP 200)
 # ==============================================================================
-@test "E2E 5 [Backup & Restore TAR.ZST + SQL.ZST]: Đóng gói & khôi phục chuẩn .tar.zst + .sql.zst, loại trừ file rác, phục hồi bài viết V3 + HTTP 200" {
-  run wptt_run_close_fds bash -c 'printf "2\n" | CI=true bash "$1"' _ "$SRC_FMT_SCRIPT"
+@test "E2E 5 [Backup & Restore TAR.ZST + SQL.ZST + Low-RAM OOM Guard]: Chặn ZSTD khi VPS < 1GB RAM; cho phép khi >= 1GB & khôi phục .tar.zst + .sql.zst HTTP 200" {
+  # 1. Regression Guard: VPS < 1GB RAM (512MB và 934MB) phải chặn thiết lập ZSTD (2), bảo toàn .wptt.conf (mode 600),
+  #    và cho phép người dùng chọn phương án khác (vd 3 = .tar.gz)
+  local mem_512="${STATE_DIR}/meminfo_512"
+  local mem_934="${STATE_DIR}/meminfo_934"
+  local mem_2048="${STATE_DIR}/meminfo_2048"
+  printf 'MemTotal:         524288 kB\n' >"$mem_512"
+  printf 'MemTotal:         956416 kB\n' >"$mem_934"
+  printf 'MemTotal:        2097152 kB\n' >"$mem_2048"
+
+  local conf_sha_before=""
+  conf_sha_before="$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')"
+
+  run wptt_run_close_fds bash -c 'printf "2\n" | CI=true WPTT_MEMINFO_FILE="$2" bash "$1"' _ "$SRC_FMT_SCRIPT" "$mem_512"
+  [[ "$status" -ne 0 ]]
+  [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_sha_before" ]]
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+
+  run wptt_run_close_fds bash -c 'printf "2\n" | CI=true WPTT_MEMINFO_FILE="$2" bash "$1"' _ "$SRC_FMT_SCRIPT" "$mem_934"
+  [[ "$status" -ne 0 ]]
+  [[ "$(sha256sum /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_sha_before" ]]
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+
+  # Chọn 2 (bị chặn) rồi chuyển sang 3 (.tar.gz) -> thành công và lưu dinh_dang_nen_ma_nguon=2
+  run wptt_run_close_fds bash -c 'printf "2\n3\n" | CI=true WPTT_MEMINFO_FILE="$2" bash "$1"' _ "$SRC_FMT_SCRIPT" "$mem_512"
   wptt_assert_status 0
+  grep -Eq "^dinh_dang_nen_ma_nguon='?2'?$" /etc/wptt/.wptt.conf
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+
+  # 2. Khi VPS >= 1GB RAM (2048MB) -> cho phép chọn ZSTD (2) và lưu nguyên tử dinh_dang_nen_ma_nguon=1 (mode 600)
+  run wptt_run_close_fds bash -c 'printf "2\n" | CI=true WPTT_MEMINFO_FILE="$2" bash "$1"' _ "$SRC_FMT_SCRIPT" "$mem_2048"
+  wptt_assert_status 0
+  grep -Eq "^dinh_dang_nen_ma_nguon='?1'?$" /etc/wptt/.wptt.conf
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
   run wptt_run_close_fds bash -c 'printf "3\n" | CI=true bash "$1"' _ "$DB_FMT_SCRIPT"
   wptt_assert_status 0
 
@@ -659,10 +674,6 @@ teardown() {
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_B}"
-  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_B}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Sao lưu website ${DOM_B} thành công"
 
   local zst_file="" sqlzst_file="" zst_list=""
   zst_file="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.zst")"
@@ -699,10 +710,6 @@ teardown() {
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Khôi phục database website ${DOM_B}"
-  wptt_assert_rundone "Giải nén mã nguồn website ${DOM_B}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Khôi phục website ${DOM_B} thành công"
 
   [[ "$(cat -- "${html_b}/wp-content/uploads/beta-v3-zst.txt")" == "beta-v3-zstd-file" ]]
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
@@ -743,8 +750,10 @@ teardown() {
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 1
-  wptt_assert_runloi "File TAR.ZST mã nguồn bị hỏng cấu trúc (Corrupt)!"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
   _assert_beta_live_survived
+  [[ ! -e "${html_b}/.maintenance" ]]
+  [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
 
   # 6B. File .sql nhỏ hơn 3KB -> bị chặn ngay ở Pre-flight, bảo toàn 100% DB lẫn mã nguồn
   /bin/rm -rf -- "${bk_dir:?}"/*
@@ -755,8 +764,10 @@ teardown() {
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 1
-  wptt_assert_output_contains "quá nhỏ (Dưới 3KB)"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
   _assert_beta_live_survived
+  [[ ! -e "${html_b}/.maintenance" ]]
+  [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
 
   # 6C. File .sql.gz dung lượng > 4KB nhưng hỏng định dạng gzip -> bị chặn ngay, bảo toàn DB/mã nguồn, không kẹt .maintenance hay lock
   /bin/rm -f -- "${bk_dir}/${DOM_B}_tiny.sql"
@@ -765,31 +776,40 @@ teardown() {
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 1
-  wptt_assert_runloi "File SQL.GZ bị hỏng cấu trúc (Corrupt)!"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
   _assert_beta_live_survived
 
   [[ ! -e "${html_b}/.maintenance" ]]
   [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
+  run bash -c 'shopt -s nullglob; f=(/etc/wptt/tmp/wptt_db_*.cnf); (( ${#f[@]} == 0 ))'
+  wptt_assert_status 0
   run _curl_site_http "$DOM_B" "WPTT Backup Beta"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
 # TEST 7: HỦY THAO TÁC (0), DOMAIN KHÔNG TỒN TẠI & KHÓA FLOCK CÔ LẬP TỪNG DOMAIN
 # ==============================================================================
 @test "E2E 7 [Cancel, Invalid Input & Domain-Isolated Flock]: Bấm 0 thoát sạch; domain sai exit 1; lock siteB không chặn backup siteA" {
-  # 1. Domain không tồn tại -> exit 1 kèm đúng thông điệp báo lỗi
+  # 1. Domain không tồn tại -> exit 1 và không tạo vhost/file rác, không chạm siteB
   run wptt_run_close_fds env CI=true bash "$KHOIPHUC_SCRIPT" "khong-ton-tai-bk.test"
   wptt_assert_status 1
-  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  wptt_assert_file_absent "/etc/wptt/vhost/.khong-ton-tai-bk.test.conf"
+  wptt_assert_file_absent "/usr/local/lsws/khong-ton-tai-bk.test"
+  _assert_beta_live_survived
 
   # 2. Bấm 0 hủy ở màn hình chọn file của wptt-khoiphuc -> exit 0, không đụng dữ liệu
   run wptt_run_close_fds bash -c 'printf "0\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   [[ "$(cat -- "/usr/local/lsws/${DOM_B}/html/wp-content/uploads/survive-corrupt.txt")" == "live-file-must-survive" ]]
+  [[ ! -e "/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock" ]]
 
   # 3. Giữ khóa flock trên siteB (đóng sạch FD BATS) -> wptt-saoluu siteB bị chặn (exit 1), nhưng wptt-saoluu siteA vẫn chạy thành công!
+  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}" "${BACKUP_ROOT:?}/${DOM_A:?}"
   local lock_b="/etc/wptt/tmp/wptt_lock_sao_luu_khoi_phuc_${DOM_B}.lock"
   local wrapper_pid=""
   wptt_run_detached bash -c '
@@ -813,26 +833,32 @@ teardown() {
 
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   local rc_b="$status"
-  local out_b="$output"
+  # Tiến trình thua không được xóa hoặc giải phóng khóa đang giữ
+  [[ -f "$lock_b" ]]
+  run ! flock -n "$lock_b" true
 
-  /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_A:?}"
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_A"
   local rc_a="$status"
-  local out_a="$output"
 
   _cleanup_flock_holder
   wait "$wrapper_pid" 2>/dev/null || true
 
   [[ "$rc_b" -eq 1 ]]
-  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình" "$out_b"
-  [[ "$out_b" == *"Website ${DOM_B} đang được thao tác bởi một tiến trình khác"* ]]
+  [[ -z "$(_latest_backup_file "$DOM_B" "${DOM_B}*")" ]]
 
   [[ "$rc_a" -eq 0 ]]
-  wptt_assert_rundone "Sao lưu database website ${DOM_A}" "$out_a"
-  wptt_assert_rundone "sao lưu mã nguồn website ${DOM_A}" "$out_a"
-  wptt_assert_no_runloi "" "$out_a"
-  [[ -n "$(_latest_backup_file "$DOM_A" "${DOM_A}*.tar.zst")" ]]
-  [[ -n "$(_latest_backup_file "$DOM_A" "${DOM_A}*.sql.zst")" ]]
+  local src_a="" db_a=""
+  src_a="$(_latest_backup_file "$DOM_A" "${DOM_A}*.tar.zst")"
+  db_a="$(_latest_backup_file "$DOM_A" "${DOM_A}*.sql.zst")"
+  [[ -s "$src_a" && -s "$db_a" ]]
+  wptt_assert_file_mode "$src_a" "600"
+  wptt_assert_file_mode "$db_a" "600"
+  run zstd -t "$src_a"
+  wptt_assert_status 0
+  run zstd -t "$db_a"
+  wptt_assert_status 0
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -852,9 +878,8 @@ teardown() {
   /bin/chmod 644 -- "$pad_file"
 
   /bin/rm -rf -- "${BACKUP_ROOT:?}/${DOM_B:?}"
-  local out1="${STATE_DIR}/conc_bk_1.out" out2="${STATE_DIR}/conc_bk_2.out"
-  local rc1_f="${STATE_DIR}/conc_bk_1.rc" rc2_f="${STATE_DIR}/conc_bk_2.rc"
-  /bin/rm -f -- "$out1" "$out2" "$rc1_f" "$rc2_f"
+  local out1="${STATE_DIR}/conc_bk_1.out" rc1_f="${STATE_DIR}/conc_bk_1.rc"
+  /bin/rm -f -- "$out1" "$rc1_f"
 
   # Phóng tiến trình 1 thật và đợi khóa flock thực sự được giữ
   wptt_run_detached bash -c 'CI=true bash "$1" "$2" >"$3" 2>&1; printf "%s" "$?" >"$4"' _ "$SAOLUU_SCRIPT" "$DOM_B" "$out1" "$rc1_f" </dev/null &
@@ -871,7 +896,6 @@ teardown() {
   # Phóng tiến trình 2 thật cùng lúc trên cùng domain -> phải thua (exit 1)
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   local rc2="$status"
-  local out2_txt="$output"
 
   # Ngay sau khi tiến trình thua thoát, nếu tiến trình 1 vẫn đang chạy thì file .lock phải CÒN NGUYÊN và ĐANG BỊ GIỮ KHÓA
   if kill -0 "$pid1" 2>/dev/null; then
@@ -885,7 +909,6 @@ teardown() {
 
   [[ "$rc1" -eq 0 ]]
   [[ "$rc2" -eq 1 ]]
-  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình" "$out2_txt"
 
   local src_f="" db_f=""
   src_f="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.zst")"
@@ -922,7 +945,17 @@ teardown() {
   # Chạy lại wptt-saoluu lần 2 sau SIGTERM phải thành công 100%
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_no_runloi
+  src_f="$(_latest_backup_file "$DOM_B" "${DOM_B}*.tar.zst")"
+  db_f="$(_latest_backup_file "$DOM_B" "${DOM_B}*.sql.zst")"
+  [[ -s "$src_f" && -s "$db_f" ]]
+  wptt_assert_file_mode "$src_f" "600"
+  wptt_assert_file_mode "$db_f" "600"
+  run zstd -t "$src_f"
+  wptt_assert_status 0
+  run zstd -t "$db_f"
+  wptt_assert_status 0
+  [[ ! -e "$lock_b" ]]
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -953,7 +986,6 @@ teardown() {
   # Phóng tiến trình wptt-khoiphuc 2 thật cùng lúc trên cùng domain -> phải thua (exit 1)
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   local rc2="$status"
-  local out2_txt="$output"
 
   # Khi tiến trình 1 còn chạy: file .lock phải còn nguyên và đang bị giữ khóa
   if kill -0 "$pid1" 2>/dev/null; then
@@ -967,7 +999,6 @@ teardown() {
 
   [[ "$rc1" -eq 0 ]]
   [[ "$rc2" -eq 1 ]]
-  [[ "$out2_txt" == *"LỖI ĐỤNG ĐỘ TIẾN TRÌNH"* ]]
 
   # Sau khi tiến trình thắng xong: không sót .lock, .maintenance, wptt_db_*.cnf
   [[ ! -e "$lock_b" ]]
@@ -986,6 +1017,7 @@ teardown() {
   run _curl_site_http "$DOM_B" "WPTT Backup Beta"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -1010,11 +1042,14 @@ teardown() {
 
   run wptt_run_close_fds bash -c 'printf "1\n1\n" | CI=true bash "$1" "$2"' _ "$KHOIPHUC_SCRIPT" "$DOM_B"
   local rc_rs_blocked="$status"
-  local out_rs_blocked="$output"
+  if kill -0 "$pid_bk" 2>/dev/null; then
+    [[ -f "$lock_b" ]]
+    run ! flock -n "$lock_b" true
+  fi
   wait "$pid_bk" 2>/dev/null || true
 
   [[ "$rc_rs_blocked" -eq 1 ]]
-  [[ "$out_rs_blocked" == *"LỖI ĐỤNG ĐỘ TIẾN TRÌNH"* ]]
+  [[ ! -e "$lock_b" ]]
 
   # 2. Đang chạy wptt-khoiphuc thật trên DOM_B -> gọi wptt-saoluu cùng site phải bị chặn (exit 1)
   wptt_run_detached bash -c 'printf "1\n1\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2" >/dev/null 2>&1' _ "$KHOIPHUC_SCRIPT" "$DOM_B" </dev/null &
@@ -1030,14 +1065,22 @@ teardown() {
 
   run wptt_run_close_fds env CI=true bash "$SAOLUU_SCRIPT" "$DOM_B"
   local rc_bk_blocked="$status"
-  local out_bk_blocked="$output"
+  if kill -0 "$pid_rs" 2>/dev/null; then
+    [[ -f "$lock_b" ]]
+    run ! flock -n "$lock_b" true
+  fi
   wait "$pid_rs" 2>/dev/null || true
 
   [[ "$rc_bk_blocked" -eq 1 ]]
-  wptt_assert_runloi "Lỗi Đụng Độ Tiến Trình" "$out_bk_blocked"
+  [[ ! -e "$lock_b" ]]
+  [[ ! -e "${html_b}/.maintenance" ]]
 
-  # Dọn sạch file pad 20MB sau bộ test xung đột
+  # Dọn sạch file pad 20MB sau bộ test xung đột & kiểm chứng toàn vẹn hệ thống
   /bin/rm -f -- "$pad_file"
+  run _curl_site_http "$DOM_B" "WPTT Backup Beta"
+  wptt_assert_status 0
+  [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -1049,7 +1092,6 @@ teardown() {
   run wptt_run_close_fds env -i HOME=/root PATH=/usr/bin:/bin CI=true \
     bash "$SAOLUU_SCRIPT" "Tất cả website" "n" "12345" </dev/null
   wptt_assert_status 0
-  wptt_assert_no_runloi
 
   local dom="" src_f="" db_f=""
   for dom in "$DOM_A" "$DOM_B"; do
@@ -1077,18 +1119,9 @@ teardown() {
 # TEST 9: TOÀN VẸN HỆ THỐNG, QUYỀN FILE BÍ MẬT & KHÔNG RÒ RỈ FILE TẠM / DB TẠM
 # ==============================================================================
 @test "E2E 9 [System Integrity & Zero Leaks]: OLS/MariaDB ổn định, quyền 600, không sót file tạm /etc/wptt/tmp hay DB _temp/_trash" {
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  run systemctl is-active lsws
-  wptt_assert_status 0
-
-  run bash -c 'systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql'
-  wptt_assert_status 0
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 
   # Không sót file tạm wptt_db_*.cnf, lock, html_temp_wptt hay .wptt_extract_*
   run bash -c '

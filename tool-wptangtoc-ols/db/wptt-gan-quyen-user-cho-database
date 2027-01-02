@@ -86,15 +86,48 @@ rm -f -- "${TEMP_CNF_ROOT:?}"
 
 wptt_atomic_edit_config "/etc/wptt/vhost/.$NAME.conf" "DB_Name_web=$database"
 
-if [[ -f "/usr/local/lsws/$NAME/html/wp-config.php" && ! -L "/usr/local/lsws/$NAME/html/wp-config.php" ]]; then
-	wp config set DB_HOST 'localhost' --type=constant --allow-root --path="/usr/local/lsws/$NAME/html" --quiet
-	wp config set DB_NAME "$database" --type=constant --allow-root --path="/usr/local/lsws/$NAME/html" --quiet
-	wp config set DB_USER "$DB_User_web" --type=constant --allow-root --path="/usr/local/lsws/$NAME/html" --quiet
-	printf "%s" "$password_database_website_giai_ma" | wp config set DB_PASSWORD --prompt --type=constant --allow-root --path="/usr/local/lsws/$NAME/html" --quiet
-	if [[ -n "${User_name_vhost:-}" ]]; then
-		/bin/chown -- "${User_name_vhost}:${User_name_vhost}" "/usr/local/lsws/$NAME/html/wp-config.php" 2>/dev/null || true
-	fi
-	/bin/chmod 600 -- "/usr/local/lsws/$NAME/html/wp-config.php" 2>/dev/null || true
+wp_html_dir="/usr/local/lsws/$NAME/html"
+wp_cfg_file="${wp_html_dir}/wp-config.php"
+if [[ -d "$wp_html_dir" && ! -L "$wp_html_dir" && -f "$wp_cfg_file" && ! -L "$wp_cfg_file" ]]; then
+  if [[ -n "${User_name_vhost:-}" ]] && id -u "$User_name_vhost" >/dev/null 2>&1; then
+    php_bin=""
+    if . /etc/wptt/php/php-cli-domain-config "$NAME" 2>/dev/null && [[ -n "${phien_ban_php_domain_thuc_thi:-}" && -x "/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php" ]]; then
+      php_bin="/usr/local/lsws/lsphp${phien_ban_php_domain_thuc_thi}/bin/php"
+    else
+      for cand_php in /usr/local/lsws/lsphp*/bin/php; do
+        [[ -x "$cand_php" ]] && { php_bin="$cand_php"; break; }
+      done
+    fi
+    [[ -z "$php_bin" ]] && php_bin="$(command -v php 2>/dev/null || printf '/usr/bin/php')"
+    runuser_bin="$(command -v runuser 2>/dev/null || printf '/sbin/runuser')"
+
+    cfg_was_immut=0
+    if command -v lsattr >/dev/null 2>&1 && lsattr -d -- "$wp_cfg_file" 2>/dev/null | awk '$1 ~ /i/ {f=1; exit} END {exit !f}'; then
+      cfg_was_immut=1
+      chattr -i -- "$wp_cfg_file" 2>/dev/null || true
+    fi
+    orig_cfg_mode="$(stat -c '%a' -- "$wp_cfg_file" 2>/dev/null || printf '600')"
+    [[ "$orig_cfg_mode" == "400" || "$orig_cfg_mode" == "444" ]] && /bin/chmod 600 -- "$wp_cfg_file" 2>/dev/null || true
+
+    # Hạ quyền về User_name_vhost và nhảy ra khỏi html/ (cd /) để tuyệt đối không nạp wp-cli.yml bằng quyền root
+    WP_SAFE_CMD=("$runuser_bin" -u "$User_name_vhost" -- "$php_bin" -d disable_functions="" /usr/local/bin/wp --skip-plugins --skip-themes --path="$wp_html_dir")
+    (
+      cd / || exit 1
+      "${WP_SAFE_CMD[@]}" config set DB_HOST 'localhost' --type=constant --quiet
+      "${WP_SAFE_CMD[@]}" config set DB_NAME "$database" --type=constant --quiet
+      "${WP_SAFE_CMD[@]}" config set DB_USER "$DB_User_web" --type=constant --quiet
+      printf "%s" "$password_database_website_giai_ma" | "${WP_SAFE_CMD[@]}" config set DB_PASSWORD --prompt --type=constant --quiet
+    )
+
+    /bin/chown -h -- "${User_name_vhost}:${User_name_vhost}" "$wp_cfg_file" 2>/dev/null || true
+    if [[ -n "${lock_down:-}" || "$orig_cfg_mode" == "400" ]]; then
+      /bin/chmod 400 -- "$wp_cfg_file" 2>/dev/null || true
+    else
+      /bin/chmod 600 -- "$wp_cfg_file" 2>/dev/null || true
+    fi
+    ((cfg_was_immut == 1)) && chattr +i -- "$wp_cfg_file" 2>/dev/null || true
+  fi
 fi
+unset password_database_website_giai_ma
 
 echo "Hoàn tất gắn lại quyền $database cho user $DB_User_web cho website $NAME"

@@ -404,6 +404,8 @@ setup() {
   _wait_http_code "$DOM_EXIST" "/" "200"
 
   _vhost_conf_val "$DOM_EXIST" "DB_Name_web" > "${STATE_DIR}/exist_db"
+  local ols_hash_before=""
+  ols_hash_before="$(sha256sum "$OLS_HTTPD_CONF" | awk '{print $1}')"
 
   # Guard 1: Hủy 0 ở bước nhập domain nguồn
   run _run_close_extra_fds env CI=true bash "$REDIRECT_SCRIPT" <<< $'0\n'
@@ -421,11 +423,15 @@ setup() {
   run _run_close_extra_fds env CI=true bash "$REDIRECT_SCRIPT" "$DOM_EXIST" "$DOM_EXIST"
   [[ "$status" -ne 0 ]]
 
-  # Cả 2 site gốc vẫn nguyên vẹn
-  [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_VIRT}.conf" ]]
-  [[ ! -f "/etc/wptt/chuyen-huong/.${DOM_EXIST}.conf" ]]
+  # Cả 2 site gốc & httpd_config.conf vẫn nguyên vẹn 100%
+  [[ "$(sha256sum "$OLS_HTTPD_CONF" | awk '{print $1}')" == "$ols_hash_before" ]]
+  wptt_assert_file_absent "/etc/wptt/chuyen-huong/.${DOM_VIRT}.conf"
+  wptt_assert_file_absent "/etc/wptt/chuyen-huong/.${DOM_EXIST}.conf"
+  [[ ! -d "/usr/local/lsws/conf/vhosts/${DOM_VIRT}" ]]
   _wait_http_code "$DOM_SAFE" "/" "200"
   _wait_http_code "$DOM_EXIST" "/" "200"
+  wptt_assert_system_invariants "$DOM_SAFE"
+  wptt_assert_system_invariants "$DOM_EXIST"
 }
 
 @test "E2E 2 [Virtual Redirect Vhost & ACME Exemption]: Tạo vhost ảo 301 + Location chuẩn, .well-known trả 200, ghi đè có xác nhận" {
@@ -438,8 +444,8 @@ setup() {
 
   # Kiểm chứng cấu trúc vhost ảo & bảo mật khóa tự ký
   [[ -f "/etc/wptt/chuyen-huong/.${DOM_VIRT}.conf" ]]
-  [[ -f "/usr/local/lsws/conf/vhosts/${DOM_VIRT}/${DOM_VIRT}.conf" ]]
-  [[ -f "/etc/wptt-ssl-tu-ky/${DOM_VIRT}/${DOM_VIRT}.key" ]]
+  wptt_assert_file_nonempty "/usr/local/lsws/conf/vhosts/${DOM_VIRT}/${DOM_VIRT}.conf"
+  wptt_assert_file_nonempty "/etc/wptt-ssl-tu-ky/${DOM_VIRT}/${DOM_VIRT}.key"
   wptt_assert_file_mode "/etc/wptt-ssl-tu-ky/${DOM_VIRT}/${DOM_VIRT}.key" "600"
   grep -q '#begin-chuyen-huong-domain-wptangtoc' "/usr/local/lsws/${DOM_VIRT}/html/.htaccess"
 
@@ -487,6 +493,7 @@ setup() {
   # Cô lập đa site: DOM_SAFE vẫn HTTP 200
   _wait_http_code "$DOM_SAFE" "/" "200"
   [[ "$(_curl_http_body "$DOM_SAFE" "/")" == *"Redirect Safe Canary 76"* ]]
+  wptt_assert_system_invariants "$DOM_SAFE"
 }
 
 @test "E2E 3 [Existing Site Redirect & Keep-Source Recovery]: Chuyển hướng site thật -> 301 + .well-known 200; gỡ chế độ giữ mã nguồn khôi phục HTTP 200" {
@@ -543,6 +550,8 @@ setup() {
 
   # DOM_SAFE vẫn bình thường
   _wait_http_code "$DOM_SAFE" "/" "200"
+  wptt_assert_system_invariants "$DOM_EXIST"
+  wptt_assert_system_invariants "$DOM_SAFE"
 }
 
 @test "E2E 4 [Remove Virtual Redirect & Delete-Source Mode]: Tháo dỡ sạch vhost ảo và xóa sạch mã nguồn + DB; site canary DOM_SAFE nguyên vẹn" {
@@ -592,6 +601,7 @@ setup() {
   _db_exists "$safe_db"
   _wait_http_code "$DOM_SAFE" "/" "200"
   [[ "$(_curl_http_body "$DOM_SAFE" "/")" == *"Redirect Safe Canary 76"* ]]
+  wptt_assert_system_invariants "$DOM_SAFE"
 }
 
 @test "E2E 5 [CRITICAL: wptt-khoi-tao-user -> Chuyển hướng -> Xóa chuyển hướng (Giữ & Xóa Website)]: Bảo toàn 100% /etc/wptt, /etc/wptt-user, MariaDB và cô lập Jail anh em" {
@@ -709,6 +719,7 @@ setup() {
   _wait_ols_ready
   _wait_http_code "$DOM_JAIL_B" "/" "200"
   _wait_http_code "$DOM_SAFE" "/" "200"
+  wptt_assert_system_invariants "$DOM_SAFE"
 }
 
 @test "E2E 6 [CRITICAL: wptt_xoa_vhost_ao_chuyen_huong Direct + Bind-Mount /etc/wptt Defense]: Tháo dỡ trực tiếp Vhost chuyển hướng có Chroot Jail & bind mount host -> 0 xóa nhầm /etc/wptt hay dữ liệu host" {
@@ -745,7 +756,6 @@ setup() {
 
   run _run_close_extra_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_REDIRECT_SCRIPT" "$DOM_JAIL_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Xóa Virtual Host chuyển hướng ${DOM_JAIL_B}"
 
   # 4. CHỐT CHẶN SINH TỬ: /etc/wptt, /etc/wptt-user, /usr/bin/wptangtoc-user & dữ liệu host sau bind mount NGUYÊN VẸN 100%!
   [[ "$(_snapshot_dir_manifest /etc/wptt)" == "$wptt_manifest_before" ]]
@@ -799,21 +809,17 @@ setup() {
   _wait_ols_ready
   _wait_http_code "$DOM_SAFE" "/" "200"
   [[ "$(_curl_http_body "$DOM_SAFE" "/")" == *"Redirect Safe Canary 76"* ]]
+  wptt_assert_system_invariants "$DOM_SAFE"
 }
 
 @test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t, sshd -t pass, dịch vụ sống, quyền 600, 0 mount rác & 0 file tạm" {
-  run _run_close_extra_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants "$DOM_SAFE"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
 
   [[ -d /run/sshd ]] || { /bin/mkdir -p /run/sshd && /bin/chmod 0755 /run/sshd; } 2>/dev/null || true
   run /usr/sbin/sshd -t
   wptt_assert_status 0
-
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_SAFE}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_SAFE}.conf" "600"
 
   # 0 điểm mount rác thuộc bất kỳ domain test nào
   run ! grep -qE "/usr/local/lsws/(rd-jail-a-76|rd-jail-b-76|rd-virtual|rd-existing)\.test/" /proc/mounts

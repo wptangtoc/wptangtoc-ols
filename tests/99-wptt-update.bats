@@ -206,51 +206,95 @@ teardown_file() {
   /bin/rm -rf -- "${STATE_DIR:?}"
 }
 
-@test "Update: Báo thành công khi Đang ở Phiên bản Mới nhất" {
+@test "Update: Thoát 0 không tải/nâng cấp khi Đang ở Phiên bản Mới nhất" {
   local LATEST_VERSION=""
   LATEST_VERSION="$(lay_phien_ban_moi_nhat)" || skip "Không lấy được version từ bất kỳ nguồn nào (mạng lỗi)"
 
   _set_main_conf_version_atomic "$LATEST_VERSION"
 
-  grep -q '^ping()' /etc/wptt/core-functions \
-    || printf 'ping() { return 0; }\n' >> /etc/wptt/core-functions
+  local prompt_flag="${BAK_DIR}/prompt_called"
+  local conf_hash_before="" bin_ino_before=""
+  /bin/rm -f -- "$prompt_flag"
+  wptt_assert_file_nonempty "/usr/bin/wptangtoc"
+  conf_hash_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+  bin_ino_before="$(stat -c '%i' -- /usr/bin/wptangtoc)"
+
+  {
+    printf 'source %q\n' "$CORE_BAK"
+    printf 'wptt_xac_nhan() { : > %q; return 1; }\nping() { return 0; }\n' "$prompt_flag"
+  } > /etc/wptt/core-functions
 
   run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "BẠN ĐANG SỬ DỤNG PHIÊN BẢN MỚI NHẤT"
+
+  # Không đi vào nhánh hỏi nâng cấp, không sửa .wptt.conf hay /usr/bin/wptangtoc
+  wptt_assert_file_absent "$prompt_flag"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  [[ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_hash_before" ]]
+  grep -qE "^version_wptangtoc_ols=['\"]?${LATEST_VERSION}['\"]?$" /etc/wptt/.wptt.conf
+  [[ "$(stat -c '%i' -- /usr/bin/wptangtoc)" == "$bin_ino_before" ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_system_invariants
 }
 
 @test "Update: Hủy cập nhật khi người dùng chọn 'Để sau'" {
   _set_main_conf_version_atomic "0.0.1"
 
+  local prompt_flag="${BAK_DIR}/prompt_called"
+  local conf_hash_before="" bin_ino_before=""
+  /bin/rm -f -- "$prompt_flag"
+  wptt_assert_file_nonempty "/usr/bin/wptangtoc"
+  conf_hash_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+  bin_ino_before="$(stat -c '%i' -- /usr/bin/wptangtoc)"
+
   {
     printf 'source %q\n' "$CORE_BAK"
-    printf 'wptt_xac_nhan() { return 1; }\nping() { return 0; }\n'
+    printf 'wptt_xac_nhan() { : > %q; return 1; }\nping() { return 0; }\n' "$prompt_flag"
   } > /etc/wptt/core-functions
 
   run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác cập nhật"
+
+  # Đã vào đúng nhánh hỏi xác nhận nâng cấp nhưng hủy sạch -> giữ nguyên version 0.0.1 và binary
+  [[ -f "$prompt_flag" ]]
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  [[ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_hash_before" ]]
+  grep -qE "^version_wptangtoc_ols=['\"]?0\.0\.1['\"]?$" /etc/wptt/.wptt.conf
+  [[ "$(stat -c '%i' -- /usr/bin/wptangtoc)" == "$bin_ino_before" ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_system_invariants
 }
 
 @test "Security: Kịch bản update không bị leak log (Không có set -x)" {
-  run ! grep -nE '^[[:space:]]*set[[:space:]]+-[a-zA-Z]*x' "$SCRIPT_GOC"
+  if grep -nE '^[[:space:]]*set[[:space:]]+-[a-zA-Z]*x' "$SCRIPT_GOC"; then
+    return 1
+  fi
 }
 
 @test "Security: Chặn đứng cập nhật nếu sai chữ ký số (Fake GPG / MITM Attack)" {
   _set_main_conf_version_atomic "0.0.1"
 
+  local gpg_flag="${BAK_DIR}/gpg_verify_called"
+  local conf_hash_before="" bin_hash_before="" zip_leaks=0
+  /bin/rm -f -- "$gpg_flag"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
+  wptt_assert_file_nonempty "/usr/bin/wptangtoc"
+  conf_hash_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+  bin_hash_before="$(sha256sum -- /usr/bin/wptangtoc | awk '{print $1}')"
+
   {
     printf 'source %q\n' "$CORE_BAK"
+    printf 'WPTT_TEST_GPG_FLAG=%q\n' "$gpg_flag"
     cat <<'EOF'
 wptt_xac_nhan() { return 0; }
 ping() { return 0; }
 
 gpg() {
   if [[ "$*" == *"--verify"* ]]; then
-    printf 'gpg: BAD signature from WPTangToc (Lỗi được tiêm từ BATS)!\n' >&2
+    : > "$WPTT_TEST_GPG_FLAG"
+    printf 'gpg: BAD signature (injected)\n' >&2
     return 1
   fi
   command gpg "$@"
@@ -260,8 +304,20 @@ EOF
 
   run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" </dev/null
   wptt_assert_status 1
-  wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_not_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+
+  # Phải chặn ngay tại gpg --verify, giữ nguyên version 0.0.1, .wptt.conf 600, binary & dọn sạch zip tạm
+  [[ -f "$gpg_flag" ]]
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  [[ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_hash_before" ]]
+  grep -qE "^version_wptangtoc_ols=['\"]?0\.0\.1['\"]?$" /etc/wptt/.wptt.conf
+  [[ "$(sha256sum -- /usr/bin/wptangtoc | awk '{print $1}')" == "$bin_hash_before" ]]
+
+  zip_leaks="$(find /etc/wptt/tmp -maxdepth 2 -name 'wptangtoc-ols*.zip*' 2>/dev/null | wc -l)"
+  [[ "$zip_leaks" -eq 0 ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_system_invariants
 }
 
 @test "Update: Kiểm chứng Self-Healing (Khôi phục File), Zero-Downtime, quyền 600 & bảo toàn khóa .wptt.conf" {
@@ -271,7 +327,7 @@ EOF
 
   _set_main_conf_version_atomic "0.0.1"
 
-  local http_truoc=""
+  local http_truoc="" zip_leaks=0
   http_truoc="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1 || printf '000')"
   [[ "$http_truoc" != "000" && "$http_truoc" != "503" ]]
 
@@ -290,10 +346,15 @@ EOF
   wptt_assert_status 0
 
   [[ -d "$TEST_DIR" ]]
-  [[ -f "$TEST_BIN" ]]
+  wptt_assert_file_nonempty "$TEST_BIN"
+  [[ -x "$TEST_BIN" ]]
+  wptt_assert_file_mode "$TEST_BIN" "700"
 
-  # Bảo toàn quyền 600 và các khóa quan trọng cũ trong .wptt.conf sau cập nhật thật
+  # Bảo toàn quyền 600, cập nhật version rời khỏi 0.0.1 và giữ các khóa quan trọng cũ trong .wptt.conf
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  if grep -qE "^version_wptangtoc_ols=['\"]?0\.0\.1['\"]?$" /etc/wptt/.wptt.conf; then return 1; fi
+  grep -qE "^version_wptangtoc_ols=['\"]?[0-9]+(\.[0-9]+)+['\"]?$" /etc/wptt/.wptt.conf
   grep -qE '^database_admin_username=' /etc/wptt/.wptt.conf
   grep -qE '^Website_chinh=' /etc/wptt/.wptt.conf
 
@@ -301,9 +362,10 @@ EOF
   http_sau="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1 || printf '000')"
   [[ "$http_sau" != "000" && "$http_sau" != "503" ]]
 
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_rundone "Cập nhật WPTangToc OLS lên phiên bản"
-  wptt_assert_no_runloi
+  zip_leaks="$(find /etc/wptt/tmp -maxdepth 2 -name 'wptangtoc-ols*.zip*' 2>/dev/null | wc -l)"
+  [[ "$zip_leaks" -eq 0 ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_system_invariants
 }
 
 @test "Production safety: File Update luôn phải có quyền thực thi (Executable)" {

@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck source=/dev/null
 . /etc/wptt/core-functions 2>/dev/null
 # @author: Gia Tuấn
 # @website: https://wptangtoc.com
@@ -11,14 +12,76 @@ function huong_dan() {
 
   So sánh 3 định dạng nén được hỗ trợ:
   * ZIP [.zip - Mặc định]: Tương thích tối đa trên mọi hệ điều hành [Windows, macOS, Linux] mà không cần cài thêm phần mềm giải nén. Phù hợp nhất khi bạn thường xuyên tải bản backup về máy tính cá nhân hoặc gửi cho khách hàng.
-  * ZSTD [.tar.zst]: Hiệu suất vượt trội với tốc độ nén và giải nén cực nhanh, ít ngốn CPU và thường cho dung lượng tệp nhỏ nhất. Rất khuyên dùng cho hệ thống sao lưu tự động trên VPS có mã nguồn lớn để giảm tải máy chủ và tiết kiệm ổ cứng.
-  * TAR.GZ [.tar.gz]: Tiêu chuẩn kinh điển trên máy chủ Linux, cân bằng tốt giữa tỷ lệ nén, độ ổn định và bảo toàn trọn vẹn thuộc tính phân quyền file khi di chuyển giữa các VPS.
+  * ZSTD [.tar.zst]: Hiệu suất vượt trội với tốc độ nén và giải nén cực nhanh, ít ngốn CPU và thường cho dung lượng tệp nhỏ nhất. Yêu cầu VPS có tối thiểu 1GB RAM khả dụng (1024MB) để tránh OOM Kill dịch vụ hệ thống khi nén.
+  * TAR.GZ [.tar.gz]: Tiêu chuẩn kinh điển trên máy chủ Linux, cân bằng tốt giữa tỷ lệ nén, độ ổn định, tiêu thụ ít RAM và bảo toàn trọn vẹn thuộc tính phân quyền file khi di chuyển giữa các VPS.
 EOF
 }
 
+_wptt_get_effective_ram_mb() {
+  local meminfo_path="${WPTT_MEMINFO_FILE:-/proc/meminfo}"
+  local key="" val="" _unit="" mem_kb=0 ram_mb=0
+
+  if [[ -r "$meminfo_path" ]]; then
+    while IFS=$': \t\r' read -r key val _unit; do
+      if [[ "$key" == "MemTotal" ]]; then
+        mem_kb="$val"
+        break
+      fi
+    done <"$meminfo_path"
+  fi
+
+  if [[ "$mem_kb" =~ ^[0-9]+$ ]] && ((mem_kb > 0)); then
+    ram_mb=$((mem_kb / 1024))
+  elif declare -F wptt_get_ram_mb >/dev/null 2>&1; then
+    ram_mb="$(wptt_get_ram_mb)"
+  fi
+
+  # Kẹp trần theo giới hạn Cgroup v1/v2 khi chạy trong container LXC/Docker (bỏ qua nếu test dùng WPTT_MEMINFO_FILE giả lập)
+  if [[ "$meminfo_path" == "/proc/meminfo" ]]; then
+    local cg_mem=""
+    if [[ -r /sys/fs/cgroup/memory.max ]]; then
+      IFS=$' \t\r\n' read -r cg_mem </sys/fs/cgroup/memory.max || true
+    elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
+      IFS=$' \t\r\n' read -r cg_mem </sys/fs/cgroup/memory/memory.limit_in_bytes || true
+    fi
+    if [[ "$cg_mem" =~ ^[0-9]+$ ]] && ((${#cg_mem} <= 15)); then
+      local cg_ram_mb=$((cg_mem / 1048576))
+      if ((cg_ram_mb >= 128 && (ram_mb == 0 || cg_ram_mb < ram_mb))); then
+        ram_mb="$cg_ram_mb"
+      fi
+    fi
+  fi
+
+  if [[ ! "$ram_mb" =~ ^[0-9]+$ ]] || ((ram_mb <= 0)); then
+    ram_mb=512
+  fi
+  printf '%s' "$ram_mb"
+}
+
+_wptt_install_pkg_silent() {
+  local pkg="$1"
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y "$pkg" >/dev/null 2>&1
+  elif command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" >/dev/null 2>&1
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y "$pkg" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
 wptt_load_main_conf 2>/dev/null
-if [[ -z "$ngon_ngu" ]]; then ngon_ngu='vi'; fi
+if [[ -z "${ngon_ngu:-}" ]]; then ngon_ngu='vi'; fi
+# shellcheck source=/dev/null
 . /etc/wptt/echo-color 2>/dev/null
+
+readonly ZSTD_MIN_RAM_MB=1024
+total_ram_mb="$(_wptt_get_effective_ram_mb)"
+zstd_allowed=1
+if ((total_ram_mb < ZSTD_MIN_RAM_MB)); then
+  zstd_allowed=0
+fi
 
 clear
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
@@ -29,20 +92,20 @@ echo -e "${C_CYAN}╰───────────────────�
 # ĐỌC TRẠNG THÁI HIỆN TẠI
 # ==============================================================================
 current_format=".zip"
-if [[ "$dinh_dang_nen_ma_nguon" == "1" ]]; then
+if [[ "${dinh_dang_nen_ma_nguon:-}" == "1" ]]; then
   current_format=".tar.zst"
-elif [[ "$dinh_dang_nen_ma_nguon" == "2" ]]; then
+elif [[ "${dinh_dang_nen_ma_nguon:-}" == "2" ]]; then
   current_format=".tar.gz"
 fi
 
 # ==============================================================================
 # RENDER BOX CHỌN ĐỊNH DẠNG (UX TAB GẠCH CHÂN)
 # ==============================================================================
-box_inner_width=${box_inner_width:-71}
+box_inner_width=${box_inner_width:-78}
 echo -e "${C_CYAN}╭──────────────────────────────────────────────────────────────────────────────╮${C_RESET}"
 
 # Tiêu đề
-title_text="Chọn định dạng nén mã nguồn (Hiện tại: $current_format):"
+title_text="Chọn định dạng nén mã nguồn (Hiện tại: $current_format | RAM: ${total_ram_mb}MB):"
 clean_title=$(echo -e "$title_text" | sed "s/\x1B\[[0-9;]*[a-zA-Z]//g")
 len=${#clean_title}
 pad_r=$((box_inner_width - len - 2))
@@ -58,9 +121,15 @@ short_line=$(printf "%${line_len}s" "" | sed 's/ /─/g')
 echo -e "${C_CYAN}├${short_line}$(printf '%*s' "$pad_line_r" "")│${C_RESET}"
 
 # Danh sách các lựa chọn có mô tả chi tiết
+if ((zstd_allowed == 1)); then
+  zstd_opt_desc=".tar.zst  (Siêu tốc độ, nén cực nhỏ, tiết kiệm CPU - Khuyên dùng)"
+else
+  zstd_opt_desc=".tar.zst  (Khóa: Yêu cầu VPS >= 1GB RAM để tránh OOM Kill)"
+fi
+
 options=(
   ".zip      (Tương thích tối đa với Windows/macOS - Mặc định)"
-  ".tar.zst  (Siêu tốc độ, nén cực nhỏ, tiết kiệm CPU - Khuyên dùng)"
+  "$zstd_opt_desc"
   ".tar.gz   (Tiêu chuẩn vàng, nén tốt, an toàn trên Linux)"
 )
 
@@ -68,10 +137,13 @@ for i in "${!options[@]}"; do
   num=$((i + 1))
   text="${options[$i]}"
 
-  # Highlight lựa chọn đang Active
-  if [[ ($num == 1 && -z "$dinh_dang_nen_ma_nguon") || ($num == 2 && "$dinh_dang_nen_ma_nguon" == "1") || ($num == 3 && "$dinh_dang_nen_ma_nguon" == "2") ]]; then
+  # Highlight lựa chọn đang Active hoặc bị khóa do RAM thấp
+  if [[ ($num == 1 && -z "${dinh_dang_nen_ma_nguon:-}") || ($num == 2 && "${dinh_dang_nen_ma_nguon:-}" == "1") || ($num == 3 && "${dinh_dang_nen_ma_nguon:-}" == "2") ]]; then
     item_text=$(printf "  ${C_CYAN}%d)${C_RESET} ${C_GREEN}%s [ĐANG CHỌN]${C_RESET}" "$num" "$text")
     clean_text=$(printf "  %d) %s [ĐANG CHỌN]" "$num" "$text")
+  elif ((num == 2 && zstd_allowed == 0)); then
+    item_text=$(printf "  ${C_RED}%d)${C_RESET} ${C_RED}%s${C_RESET}" "$num" "$text")
+    clean_text=$(printf "  %d) %s" "$num" "$text")
   else
     item_text=$(printf "  ${C_CYAN}%d)${C_RESET} ${C_BOLD_WHITE}%s${C_RESET}" "$num" "$text")
     clean_text=$(printf "  %d) %s" "$num" "$text")
@@ -85,23 +157,42 @@ for i in "${!options[@]}"; do
 done
 echo -e "${C_CYAN}╰──────────────────────────────────────────────────────────────────────────────╯${C_RESET}"
 
+if ((zstd_allowed == 0)); then
+  echo -e "\n${C_YELLOW}⚠️  Khuyến cáo: VPS hiện tại có ${total_ram_mb}MB RAM khả dụng (< 1GB / ${ZSTD_MIN_RAM_MB}MB).${C_RESET}"
+  echo -e "${C_YELLOW}   Hệ thống không cho phép chọn ZSTD (.tar.zst) để tránh OOM Kill MariaDB/OpenLiteSpeed khi backup.${C_RESET}"
+  echo -e "${C_YELLOW}   Vui lòng sử dụng .zip (1) hoặc .tar.gz (3), hoặc nâng cấp RAM VPS lên >= 1GB khả dụng.${C_RESET}\n"
+fi
+
 # ==============================================================================
 # NHẬN PHÍM AN TOÀN
 # ==============================================================================
 prompt_msg="Nhập lựa chọn của bạn (1-3) [0=Thoát]: "
 while true; do
   echo -en "${C_CYAN}${prompt_msg}${C_RESET}"
-  if ! read -r REPLY; then exit 1; fi
+  if ! read -r REPLY; then
+    wptt_quay_ve_menu "${1:-}" 1
+  fi
   REPLY="${REPLY// /}"
   REPLY="${REPLY,,}"
 
   case "$REPLY" in
-  0) exec /etc/wptt/wptt-backup-restore-main 1 ;;
+  0)
+    if [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" ]]; then
+      exit 0
+    fi
+    exec /etc/wptt/wptt-backup-restore-main 1
+    ;;
   1)
     dinh_dang_nen_ma_nguon="no"
     break
     ;;
   2)
+    if ((zstd_allowed == 0)); then
+      echo -e "\n${C_RED}❌ Từ chối thiết lập ZSTD (.tar.zst): VPS hiện chỉ có ${total_ram_mb}MB RAM (< 1GB / ${ZSTD_MIN_RAM_MB}MB).${C_RESET}"
+      echo -e "${C_YELLOW}👉 Để tránh OOM Kill làm sập website/database khi sao lưu, vui lòng chọn 1 (.zip) hoặc 3 (.tar.gz).${C_RESET}\n"
+      wptt_logs "WARN" "Từ chối chọn ZSTD (.tar.zst) do RAM khả dụng thấp (${total_ram_mb}MB < ${ZSTD_MIN_RAM_MB}MB)"
+      continue
+    fi
     dinh_dang_nen_ma_nguon="1"
     break
     ;;
@@ -118,44 +209,79 @@ done
 # ==============================================================================
 echo ""
 
-if [[ $dinh_dang_nen_ma_nguon == '1' ]]; then
+if [[ "$dinh_dang_nen_ma_nguon" == '1' ]]; then
   print_dinh_dang_db='.tar.zst'
   if ! command -v zstd &>/dev/null || ! command -v tar &>/dev/null; then
-    _runing "Cài đặt thư viện nén ZSTD và TAR"
-    ! command -v zstd &>/dev/null && (dnf install zstd -y >/dev/null 2>&1 || apt-get install zstd -y >/dev/null 2>&1)
-    ! command -v tar &>/dev/null && (dnf install tar -y >/dev/null 2>&1 || apt-get install tar -y >/dev/null 2>&1)
-    _rundone "Cài đặt thư viện nén ZSTD và TAR"
+    task_pkg="Cài đặt thư viện nén ZSTD và TAR"
+    _runing "$task_pkg"
+    pkg_ok=1
+    if ! command -v zstd &>/dev/null; then
+      _wptt_install_pkg_silent zstd || pkg_ok=0
+    fi
+    if ! command -v tar &>/dev/null; then
+      _wptt_install_pkg_silent tar || pkg_ok=0
+    fi
+    if ((pkg_ok == 0)) || ! command -v zstd &>/dev/null || ! command -v tar &>/dev/null; then
+      _runloi "$task_pkg"
+      wptt_quay_ve_menu "${1:-}" 1
+    fi
+    _rundone "$task_pkg"
   fi
 
-elif [[ $dinh_dang_nen_ma_nguon == '2' ]]; then
+elif [[ "$dinh_dang_nen_ma_nguon" == '2' ]]; then
   print_dinh_dang_db='.tar.gz'
   if ! command -v pigz &>/dev/null || ! command -v tar &>/dev/null || ! command -v gzip &>/dev/null; then
-    _runing "Cài đặt thư viện nén đa luồng PIGZ, TAR và GZIP"
-    ! command -v pigz &>/dev/null && (dnf install pigz -y >/dev/null 2>&1 || apt-get install pigz -y >/dev/null 2>&1)
-    ! command -v tar &>/dev/null && (dnf install tar -y >/dev/null 2>&1 || apt-get install tar -y >/dev/null 2>&1)
-    ! command -v gzip &>/dev/null && (dnf install gzip -y >/dev/null 2>&1 || apt-get install gzip -y >/dev/null 2>&1)
-    _rundone "Cài đặt thư viện nén đa luồng PIGZ, TAR và GZIP"
+    task_pkg="Cài đặt thư viện nén đa luồng PIGZ, TAR và GZIP"
+    _runing "$task_pkg"
+    pkg_ok=1
+    if ! command -v pigz &>/dev/null; then
+      _wptt_install_pkg_silent pigz || true
+    fi
+    if ! command -v tar &>/dev/null; then
+      _wptt_install_pkg_silent tar || pkg_ok=0
+    fi
+    if ! command -v gzip &>/dev/null; then
+      _wptt_install_pkg_silent gzip || pkg_ok=0
+    fi
+    if ((pkg_ok == 0)) || ! command -v tar &>/dev/null || ! command -v gzip &>/dev/null; then
+      _runloi "$task_pkg"
+      wptt_quay_ve_menu "${1:-}" 1
+    fi
+    _rundone "$task_pkg"
   fi
 
 else
   print_dinh_dang_db='.zip'
   if ! command -v zip &>/dev/null; then
-    _runing "Cài đặt thư viện nén ZIP"
-    dnf install zip -y >/dev/null 2>&1 || apt-get install zip -y >/dev/null 2>&1
-    _rundone "Cài đặt thư viện nén ZIP"
+    task_pkg="Cài đặt thư viện nén ZIP"
+    _runing "$task_pkg"
+    if ! _wptt_install_pkg_silent zip || ! command -v zip &>/dev/null; then
+      _runloi "$task_pkg"
+      wptt_quay_ve_menu "${1:-}" 1
+    fi
+    _rundone "$task_pkg"
   fi
 fi
 
-_runing "Thiết lập định dạng sao lưu mã nguồn sang $print_dinh_dang_db"
+task_save="Thiết lập định dạng sao lưu mã nguồn sang $print_dinh_dang_db"
+_runing "$task_save"
 
-# Lưu vào file cấu hình
-wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "dinh_dang_nen_ma_nguon" "delete"
-if [[ $dinh_dang_nen_ma_nguon != 'no' ]]; then
-  echo "dinh_dang_nen_ma_nguon=$dinh_dang_nen_ma_nguon" >>/etc/wptt/.wptt.conf
+# Lưu nguyên tử vào file cấu hình (giữ nguyên quyền 600 & owner)
+if [[ "$dinh_dang_nen_ma_nguon" == 'no' ]]; then
+  save_ok=0
+  wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "dinh_dang_nen_ma_nguon" "delete" && save_ok=1
+else
+  save_ok=0
+  wptt_atomic_edit_config "/etc/wptt/.wptt.conf" "dinh_dang_nen_ma_nguon=${dinh_dang_nen_ma_nguon}" "secure" && save_ok=1
+fi
+
+if ((save_ok == 0)); then
+  _runloi "$task_save"
+  wptt_quay_ve_menu "${1:-}" 1
 fi
 
 wptt_logs "INFO" "Config chuyển định dạng sao lưu mã nguồn $print_dinh_dang_db"
 
-_rundone "Thiết lập định dạng sao lưu mã nguồn sang $print_dinh_dang_db"
+_rundone "$task_save"
 
 wptt_quay_ve_menu "${1:-}" 0

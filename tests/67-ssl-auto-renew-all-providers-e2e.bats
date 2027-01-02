@@ -1096,6 +1096,7 @@ EOF
   [[ ! -e "/dev/shm/wptt-cf-cred-${DOM_CF}.ini" ]]
   # Cert V3 cũ vẫn nguyên vẹn không bị hỏng sau lỗi renew
   [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_CF}/cert.pem" -noout -fingerprint -sha256)" == "$fp_cf_v3" ]]
+  wptt_assert_system_invariants "$DOM_CF"
 }
 
 @test "Auto-Renew E2E 5. [ZeroSSL ACME EAB (-paid)] HTTP-01 thật + Deploy Hook đồng bộ nguyên tử (600/644) -> OLS sống chuyển sang V2" {
@@ -1212,26 +1213,46 @@ EOF
 
   [[ "$(sha256sum "/usr/local/lsws/${DOM_GTS}/ssl/cert.crt" | awk '{print $1}')" == "$orig_cert_sha" ]]
   [[ ! -e "$reload_flag" ]]
+  wptt_assert_system_invariants "$DOM_GTS"
 }
 
 @test "Auto-Renew E2E 8. [Manual Renew wptt-gia-han-ssl] Port 80 Guard (IPv4 & IPv6) + Phân tách 4 hãng CA + Cô lập lỗi 1 site" {
+  # Chụp fingerprint TRƯỚC khi kiểm thử Port 80 Guard & chạy wptt-gia-han-ssl để loại bỏ nguy cơ false-pass
+  local fp_cf_before fp_zs_before fp_le_before fp_gts_before
+  fp_cf_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_CF}/cert.pem" -noout -fingerprint -sha256)"
+  fp_zs_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_ZEROSSL}-paid/cert.pem" -noout -fingerprint -sha256)"
+  fp_le_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_LE}/cert.pem" -noout -fingerprint -sha256)"
+  fp_gts_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" -noout -fingerprint -sha256)"
+
   # A1. Port 80 Conflict Guard IPv4 wildcard (nginx trên *:80) -> phải chặn an toàn trước khi gọi certbot
   printf 'wildcard_nginx' >"$PORT80_FAULT"
   run wptt_run_close_fds env CI=true bash "$MANUAL_RENEW_SCRIPT" </dev/null
   /bin/rm -f -- "$PORT80_FAULT"
   wptt_assert_status 1
-  wptt_assert_output_contains "XUNG ĐỘT PORT 80"
-  wptt_assert_output_contains "nginx"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
   [[ ! -s "$RENEW_TRACE_LOG" ]]
+  wptt_assert_file_absent "/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini"
+  wptt_assert_file_absent "/dev/shm/wptt-cf-cred-${DOM_CF}.ini"
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_CF}/cert.pem" -noout -fingerprint -sha256)" == "$fp_cf_before" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_ZEROSSL}-paid/cert.pem" -noout -fingerprint -sha256)" == "$fp_zs_before" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_LE}/cert.pem" -noout -fingerprint -sha256)" == "$fp_le_before" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" -noout -fingerprint -sha256)" == "$fp_gts_before" ]]
 
   # A2. Port 80 Conflict Guard IPv6 wildcard (apache2 trên [::]:80) -> phải chặn an toàn trước khi gọi certbot
   printf 'ipv6_apache' >"$PORT80_FAULT"
   run wptt_run_close_fds env CI=true bash "$MANUAL_RENEW_SCRIPT" </dev/null
   /bin/rm -f -- "$PORT80_FAULT"
   wptt_assert_status 1
-  wptt_assert_output_contains "XUNG ĐỘT PORT 80"
-  wptt_assert_output_contains "apache2"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
   [[ ! -s "$RENEW_TRACE_LOG" ]]
+  wptt_assert_file_absent "/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini"
+  wptt_assert_file_absent "/dev/shm/wptt-cf-cred-${DOM_CF}.ini"
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_CF}/cert.pem" -noout -fingerprint -sha256)" == "$fp_cf_before" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_ZEROSSL}-paid/cert.pem" -noout -fingerprint -sha256)" == "$fp_zs_before" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_LE}/cert.pem" -noout -fingerprint -sha256)" == "$fp_le_before" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" -noout -fingerprint -sha256)" == "$fp_gts_before" ]]
+  wptt_assert_system_invariants "$DOM_LE"
+  wptt_assert_system_invariants "$DOM_CF"
 
   # B. Kịch bản hỗn hợp thực tế trên cả 4 website cùng lúc:
   #    - renew-le.test        : bị OLS chặn 403 -> THẤT BẠI (nhưng giữ nguyên V2 đang chạy, 0 downtime!)
@@ -1259,13 +1280,6 @@ EOF
   done
   [[ "$pre_403" == "403" ]]
 
-  # Chụp fingerprint TRƯỚC khi chạy wptt-gia-han-ssl để loại bỏ hoàn toàn nguy cơ false-pass
-  local fp_cf_before fp_zs_before fp_le_before fp_gts_before
-  fp_cf_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_CF}/cert.pem" -noout -fingerprint -sha256)"
-  fp_zs_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_ZEROSSL}-paid/cert.pem" -noout -fingerprint -sha256)"
-  fp_le_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_LE}/cert.pem" -noout -fingerprint -sha256)"
-  fp_gts_before="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_GTS}-paid/cert.pem" -noout -fingerprint -sha256)"
-
   printf '%s\n%s\n%s-paid\n' "$DOM_LE" "$DOM_CF" "$DOM_ZEROSSL" >"$DUE_LIST_FILE"
   : >"$RENEW_TRACE_LOG"
 
@@ -1277,21 +1291,26 @@ EOF
   wptt_run_detached bash -c '. /etc/wptt/core-functions 2>/dev/null; WPTT_RELOAD_SYNC=1 wptt_smart_reload_lsws'
 
   wptt_assert_status 0
-  wptt_assert_rundone "Gia hạn chứng chỉ SSL trên toàn hệ thống"
 
-  # Xác nhận báo cáo UX phân loại chính xác từng hãng CA & trạng thái Renew / Skip / Fail
-  wptt_assert_output_contains "GIA HẠN THÀNH CÔNG:"
-  wptt_assert_output_contains "${DOM_CF} [Let's Encrypt Free]"
-  wptt_assert_output_contains "${DOM_ZEROSSL} [ZeroSSL]"
-  wptt_assert_output_contains "ĐANG CÒN HẠN DÀI (TỰ ĐỘNG BỎ QUA):"
-  wptt_assert_output_contains "${DOM_GTS} [Google Trust Services (GTS)]"
-  wptt_assert_output_contains "GIA HẠN THẤT BẠI"
-  wptt_assert_output_contains "${DOM_LE} [Let's Encrypt Free]"
-  wptt_assert_output_contains "unauthorized"
+  # Xác nhận trạng thái thực thi của cả 4 hệ chứng chỉ qua trace và letsencrypt.log (Renew / Skip / Fail)
+  grep -qF -- "HTTP01 lineage=${DOM_LE} server=https://acme-v02.api.letsencrypt.org/directory code=403" "$RENEW_TRACE_LOG"
+  grep -qF -- "CF_VERIFY lineage=${DOM_CF} cred=/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini mode=400 email_match=1 key_match=1" "$RENEW_TRACE_LOG"
+  grep -qF -- "HTTP01 lineage=${DOM_ZEROSSL}-paid server=https://acme.zerossl.com/v2/DV90 code=200" "$RENEW_TRACE_LOG"
+  grep -qF -- "DEPLOY_HOOK ${DOM_ZEROSSL}-paid -> ${PAID_DEPLOY_HOOK} | DEPLOY_HOOK_RC=0" "$RENEW_TRACE_LOG"
+  if grep -qF -- "PROCESS lineage=${DOM_GTS}-paid" "$RENEW_TRACE_LOG"; then
+    return 1
+  fi
+  grep -qF -- "urn:ietf:params:acme:error:unauthorized" "$LE_LOG_FILE"
 
   # Không rò rỉ file credential Cloudflare tạm trong /etc/wptt/tmp hay /dev/shm
-  [[ ! -e "/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini" ]]
-  [[ ! -e "/dev/shm/wptt-cf-cred-${DOM_CF}.ini" ]]
+  wptt_assert_file_absent "/etc/wptt/tmp/wptt-cf-cred-${DOM_CF}.ini"
+  wptt_assert_file_absent "/dev/shm/wptt-cf-cred-${DOM_CF}.ini"
+
+  # ZeroSSL paid cert được đồng bộ bit-for-bit và giữ đúng quyền 600/644
+  cmp -s "/etc/letsencrypt/live/${DOM_ZEROSSL}-paid/cert.pem" "/usr/local/lsws/${DOM_ZEROSSL}/ssl/cert.crt"
+  cmp -s "/etc/letsencrypt/live/${DOM_ZEROSSL}-paid/privkey.pem" "/usr/local/lsws/${DOM_ZEROSSL}/ssl/${DOM_ZEROSSL}.key"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_ZEROSSL}/ssl/${DOM_ZEROSSL}.key" "600"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_ZEROSSL}/ssl/cert.crt" "644"
 
   # Xác nhận live TLS: CF & ZeroSSL đổi sang fingerprint mới (after != before); LE lỗi & GTS skip giữ nguyên bản cũ!
   local fp_cf_after fp_zs_after
@@ -1306,6 +1325,12 @@ EOF
   _wait_ols_serves_fingerprint "$DOM_ZEROSSL" "$fp_zs_after"
   _wait_ols_serves_fingerprint "$DOM_LE" "$fp_le_before"
   _wait_ols_serves_fingerprint "$DOM_GTS" "$fp_gts_before"
+
+  local dom=""
+  for dom in "${ALL_DOMS[@]}"; do
+    _assert_real_https_ok "$dom" "PROBE_${dom}_OK"
+    wptt_assert_system_invariants "$dom"
+  done
 }
 
 @test "Auto-Renew E2E 9. [Systemd Timer Fallback] Khi Cron không chạy -> sinh wptt-certbot.service (có prepare/cleanup Cloudflare) & timer hợp lệ, lũy đẳng 2 lần" {
@@ -1360,6 +1385,10 @@ EOF
   wptt_assert_status 0
   [[ "$output" == *"certbot"* ]]
 
-  /usr/local/lsws/bin/openlitespeed -t
-  systemctl is-active --quiet lsws
+  local dom=""
+  for dom in "${ALL_DOMS[@]}"; do
+    wptt_assert_system_invariants "$dom"
+  done
+  wptt_assert_file_mode "/etc/wptt/.cloudflare" "700"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 }

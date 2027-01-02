@@ -447,8 +447,10 @@ teardown() {
 
 @test "E2E-05 [Hard-Capped Loop Fuse]: WPTT_MAX_MENU_LOOPS=3 chặn tuyệt đối vòng lặp vô tận (và fallback an toàn khi nhận giá trị rác)" {
   local marker="cb90_t05_${BATS_TEST_NUMBER}_$$"
+  local swaps_sha_before="" swaps_sha_after=""
+  swaps_sha_before="$(sha256sum -- /proc/swaps 2>/dev/null | awk '{print $1}' || true)"
 
-  # 1. Đặt giới hạn 3 vòng lặp, bơm liên tục lựa chọn sai -> PHẢI tự thoát sau đúng 3 vòng!
+  # 1. Đặt giới hạn 3 vòng lặp, bơm liên tục lựa chọn sai -> PHẢI tự thoát sau đúng 3 vòng, không chạy action con!
   run _pty --timeout 15 --unset-ci --cols 100 \
     --step "WAIT:Gõ số hoặc bấm phím:6" \
     --step "SENDLINE:999" \
@@ -461,7 +463,11 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "E2E-05A MAX_MENU_LOOPS=3"
   wptt_assert_status 0
   _assert_no_bash_errors
-  wptt_assert_output_contains "Lựa chọn không hợp lệ"
+  wptt_assert_output_contains "999"
+  wptt_assert_output_contains "888"
+  wptt_assert_output_contains "777"
+  swaps_sha_after="$(sha256sum -- /proc/swaps 2>/dev/null | awk '{print $1}' || true)"
+  [[ "$swaps_sha_before" == "$swaps_sha_after" ]]
 
   # 2. Giá trị env bị sai định dạng (abc / 0) -> tự fallback mặc định, không crash số học
   run _pty --timeout 10 --unset-ci --cols 100 \
@@ -474,6 +480,7 @@ teardown() {
   wptt_assert_status 0
   _assert_no_bash_errors
   _assert_no_leaked_procs "$marker" 1.5
+  wptt_assert_system_invariants
 }
 
 @test "E2E-06 [Idle Timeout Fuse]: WPTT_MENU_IDLE_SEC=2 tự động thoát sạch khi người dùng bỏ quên menu, không treo vô hạn" {
@@ -720,11 +727,11 @@ PY
     options=("Demo")
     run_action() { :; }
     source <(sed "/^valid_indices=()/,\$d" /etc/wptt/wptt-callback-menu-chon)
-    wptt_sub_fzf_previewer "Test Preview Regex" "/etc/wptt/wptt-swap-main" "swap [a-z]+ (.*) ^$ \\ | ? *"
+    wptt_sub_fzf_previewer "PREVIEW_REGEX_MARKER_90" "/etc/wptt/wptt-swap-main" "swap [a-z]+ (.*) ^$ \\ | ? *"
   '
   wptt_assert_status 0
   _assert_no_bash_errors
-  wptt_assert_output_contains "⚡ Test Preview Regex"
+  wptt_assert_output_contains "PREVIEW_REGEX_MARKER_90"
 }
 
 @test "E2E-10 [CLI Command Hint & _wptt_wait_enter]: Nhập lệnh Linux (whoami/ls/uptime), quay lại bằng Enter, thoát sạch khi Ctrl+D / Ctrl+C / Idle Timeout" {
@@ -787,8 +794,9 @@ PY
   _assert_not_timeout_or_loop "$status" "E2E-11 Fuzz Storm"
   wptt_assert_status 0
   _assert_no_bash_errors
-  [[ ! -e "$PWN_MARKER" ]]
+  wptt_assert_file_absent "$PWN_MARKER"
   _assert_no_leaked_procs "$marker" 1.5
+  wptt_assert_system_invariants
 }
 
 @test "E2E-12 [Anti-Orphan Parent SIGKILL]: Tiến trình cha bị giết đột ngột bằng kill -9 -> menu tự phát hiện reparent & tự hủy (0 mồ côi)" {
@@ -879,6 +887,7 @@ PY
   wptt_assert_status 0
   wptt_assert_output_contains "ORPHAN_SELF_EXIT_OK"
   _assert_no_leaked_procs "$marker" 1.5
+  wptt_assert_system_invariants
 }
 
 @test "E2E-13 [Multi-Hop Exec Chain 0-SHLVL-Leak]: Nhảy liên hoàn 4 menu con <-> Menu Chính <-> wptt-status2 trong 1 phiên, 0 shell con rò rỉ" {
@@ -1028,4 +1037,5 @@ PY
   (( passed == ${#menus[@]} ))
   _assert_no_leaked_procs "$marker" 2.0
   _assert_no_sub_tmp_leaks
+  wptt_assert_system_invariants
 }

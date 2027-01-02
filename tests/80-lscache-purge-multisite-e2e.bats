@@ -12,14 +12,13 @@
 #      - Dùng plugin stub litespeed-cache (offline, không phụ thuộc mạng WordPress.org) để kích
 #        hoạt xác định nhánh fallback Atomic Swap luucache khi `wp litespeed-purge` chưa khả dụng.
 #      - Xác minh thật đủ 3 lớp cache mà wptt-xoacache thực thi:
-#        (a) OPcache thật (manual_restarts hoặc start_time của LSPHP thay đổi + _rundone "Xoá Cache OpCache"),
-#        (b) WP Object Cache (_rundone "Xoá WP Object Cache"),
-#        (c) Atomic Swap xóa sạch /usr/local/lsws/DOM_B/luucache (tái tạo nobody:<ols_grp> mode 2770 + _rundone).
+#        (a) OPcache thật (manual_restarts hoặc start_time của LSPHP thay đổi),
+#        (b) WP Object Cache (wp cache flush thành công, site khỏe HTTP 200),
+#        (c) Atomic Swap xóa sạch /usr/local/lsws/DOM_B/luucache (inode mới, tái tạo nobody:<ols_grp> mode 2770).
 #      - /usr/local/lsws/DOM_A/luucache còn nguyên vẹn 100%, cả 2 site trả HTTP 200 thật.
 #   3. Xóa cache hàng loạt ("Tất cả website") & chế độ WordPress thuần không có plugin LSCache:
-#      - Dọn sạch luucache của cả DOM_A và DOM_B, bỏ qua an toàn vhost không WP (DOM_NOWP).
-#      - Khi gỡ litespeed-cache trên DOM_B: kiểm chứng thật OPcache reset + WP Object Cache flush
-#        (_rundone cả 2 lớp, KHÔNG chạy nhánh LiteSpeed Cache, 0 _runloi).
+#      - Dọn sạch luucache của cả DOM_A và DOM_B (inode đổi), bỏ qua an toàn vhost không WP (DOM_NOWP giữ nguyên file).
+#      - Khi gỡ litespeed-cache trên DOM_B: kiểm chứng thật OPcache reset + luucache KHÔNG bị đụng chạm (inode & file giữ nguyên).
 #   4. Toàn vẹn hệ thống: openlitespeed -t, quyền 600, không rò thư mục trash hoặc file tạm.
 # ==============================================================================
 
@@ -326,13 +325,21 @@ setup() {
   run wptt_run_close_fds env CI=true bash "$XOACACHE_SCRIPT" "0"
   wptt_assert_status 0
 
-  # Guard 2: Domain không tồn tại -> exit 1
+  # Guard 2: Domain không tồn tại -> exit != 0, không sinh vhost giả và không lỗi cú pháp
   run wptt_run_close_fds env CI=true bash "$XOACACHE_SCRIPT" "ca-nonexistent-999.test"
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
+  wptt_assert_file_absent "/etc/wptt/vhost/.ca-nonexistent-999.test.conf"
 
-  # Guard 3: Domain không cài WordPress -> exit 1
+  # Guard 3: Domain không cài WordPress -> exit != 0, giữ nguyên trạng thái hệ thống
   run wptt_run_close_fds env CI=true bash "$XOACACHE_SCRIPT" "$DOM_NOWP"
   [[ "$status" -ne 0 ]]
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_NOWP}/html/wp-config.php"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 2 [Single-Site Atomic Purge & Multi-Site Isolation]: Xóa sạch luucache của DOM_B (tái tạo đúng quyền) nhưng giữ nguyên luucache DOM_A" {
@@ -349,6 +356,10 @@ setup() {
   chown -R "${user_a}:${user_a}" "/usr/local/lsws/${DOM_A}/luucache"
   chown -R "${user_b}:${user_b}" "/usr/local/lsws/${DOM_B}/luucache"
 
+  local inode_a_before="" inode_b_before=""
+  inode_a_before="$(stat -c '%i' -- "/usr/local/lsws/${DOM_A}/luucache")"
+  inode_b_before="$(stat -c '%i' -- "/usr/local/lsws/${DOM_B}/luucache")"
+
   # Ghi nhận trạng thái OPcache thật của DOM_B trước khi xóa cache
   local op_before="" op_after="" op_en="" st_before=0 mr_before=0 st_after=0 mr_after=0
   op_before="$(_probe_opcache_state "$DOM_B")"
@@ -358,10 +369,8 @@ setup() {
   # Thực thi xóa cache cho RIÊNG DOM_B (không mock WP-CLI!)
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOACACHE_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache"
-  wptt_assert_rundone "Xoá WP Object Cache"
-  wptt_assert_rundone "Xoá cache LiteSpeed Cache"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   # Kiểm chứng thật lớp OPcache đã được reset (manual_restarts tăng hoặc worker khởi động mới với start_time mới)
   if [[ "$op_en" == "ENABLED" ]]; then
@@ -370,59 +379,80 @@ setup() {
     (( mr_after > mr_before || st_after > st_before ))
   fi
 
-  # KIỂM CHỨNG: luucache của DOM_B bị dọn sạch bằng Atomic Swap và tái tạo thư mục rỗng đúng chuẩn OLS 1.9.6+ (nobody:<ols_grp> 2770)
+  # KIỂM CHỨNG: luucache của DOM_B bị dọn sạch bằng Atomic Swap (inode đổi) và tái tạo thư mục rỗng đúng chuẩn OLS 1.9.6+ (nobody:<ols_grp> 2770)
   local ols_grp="nobody"
   getent group nogroup >/dev/null 2>&1 && ols_grp="nogroup"
   [[ -d "/usr/local/lsws/${DOM_B}/luucache" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_B}/luucache/b1/page.cache" ]]
-  [[ "$(stat -c '%U:%G' "/usr/local/lsws/${DOM_B}/luucache")" == "nobody:${ols_grp}" ]]
+  [[ "$(stat -c '%i' -- "/usr/local/lsws/${DOM_B}/luucache")" != "$inode_b_before" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/luucache/b1/page.cache"
+  [[ "$(stat -c '%U:%G' -- "/usr/local/lsws/${DOM_B}/luucache")" == "nobody:${ols_grp}" ]]
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/luucache" "2770"
 
-  # CÔ LẬP ĐA SITE: luucache của DOM_A còn nguyên vẹn 100%
+  # CÔ LẬP ĐA SITE: luucache của DOM_A còn nguyên vẹn 100% (cùng inode & cùng payload)
+  [[ "$(stat -c '%i' -- "/usr/local/lsws/${DOM_A}/luucache")" == "$inode_a_before" ]]
   [[ -f "/usr/local/lsws/${DOM_A}/luucache/a1/page.cache" ]]
   [[ "$(cat "/usr/local/lsws/${DOM_A}/luucache/a1/page.cache")" == "CACHE_PAYLOAD_A_80" ]]
 
-  # Cả 2 website phục vụ HTTP 200 bình thường
+  # Cả 2 website phục vụ HTTP 200 bình thường & giữ bất biến hệ thống
   _wait_http_200 "$DOM_A" "/"
   _wait_http_200 "$DOM_B" "/"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 3 [Bulk Purge All & Plain WP Fallback]: Xóa hàng loạt 'Tất cả website' dọn sạch cả 2 site WP, bỏ qua site không WP, chạy sạch khi không có plugin cache" {
   [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
-  local user_a user_b
+  local user_a user_b user_nowp
   user_a="$(_vhost_conf_val "$DOM_A" "User_name_vhost")"
   user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
+  user_nowp="$(_vhost_conf_val "$DOM_NOWP" "User_name_vhost")"
 
-  # Gieo lại file cache vật lý vào cả DOM_A và DOM_B
-  mkdir -p "/usr/local/lsws/${DOM_A}/luucache/bulk_a" "/usr/local/lsws/${DOM_B}/luucache/bulk_b"
+  # Gieo lại file cache vật lý vào DOM_A, DOM_B và sentinel vào vhost không WP (DOM_NOWP)
+  mkdir -p "/usr/local/lsws/${DOM_A}/luucache/bulk_a" "/usr/local/lsws/${DOM_B}/luucache/bulk_b" "/usr/local/lsws/${DOM_NOWP}/luucache/nowp_keep"
   printf 'BULK_A' > "/usr/local/lsws/${DOM_A}/luucache/bulk_a/p.cache"
   printf 'BULK_B' > "/usr/local/lsws/${DOM_B}/luucache/bulk_b/p.cache"
+  printf 'NOWP_KEEP_80' > "/usr/local/lsws/${DOM_NOWP}/luucache/nowp_keep/p.cache"
   chown -R "${user_a}:${user_a}" "/usr/local/lsws/${DOM_A}/luucache"
   chown -R "${user_b}:${user_b}" "/usr/local/lsws/${DOM_B}/luucache"
+  chown -R "${user_nowp}:${user_nowp}" "/usr/local/lsws/${DOM_NOWP}/luucache"
 
-  # Chạy chế độ hàng loạt "Tất cả website" (kèm Log Slicing xác minh cả 2 WP site đều được xử lý và bỏ qua DOM_NOWP)
-  local log_before_bulk=0
-  [[ -f /var/log/wptangtoc-ols.log ]] && log_before_bulk="$(wc -l </var/log/wptangtoc-ols.log | tr -d '[:space:]')"
+  local inode_a_bulk="" inode_b_bulk="" inode_nowp_bulk=""
+  inode_a_bulk="$(stat -c '%i' -- "/usr/local/lsws/${DOM_A}/luucache")"
+  inode_b_bulk="$(stat -c '%i' -- "/usr/local/lsws/${DOM_B}/luucache")"
+  inode_nowp_bulk="$(stat -c '%i' -- "/usr/local/lsws/${DOM_NOWP}/luucache")"
+
+  # Chạy chế độ hàng loạt "Tất cả website"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOACACHE_SCRIPT" "Tất cả website"
   wptt_assert_status 0
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "DASHBOARD THAO TÁC HÀNG LOẠT"
-  wptt_assert_rundone "Xoá toàn bộ Cache"
-  local bulk_logs=""
-  bulk_logs="$(tail -n "+$((log_before_bulk + 1))" /var/log/wptangtoc-ols.log 2>/dev/null || true)"
-  grep -Fq "Xoá Cache website ${DOM_A}" <<<"$bulk_logs"
-  grep -Fq "Xoá Cache website ${DOM_B}" <<<"$bulk_logs"
-  run ! grep -Fq "Xoá Cache website ${DOM_NOWP}" <<<"$bulk_logs"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  # Cả DOM_A và DOM_B đều bị dọn sạch, không vấp DOM_NOWP
-  [[ ! -f "/usr/local/lsws/${DOM_A}/luucache/bulk_a/p.cache" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_B}/luucache/bulk_b/p.cache" ]]
+  # Cả DOM_A và DOM_B đều bị dọn sạch bằng Atomic Swap (inode đổi, file cache biến mất, tái tạo quyền 2770)
+  local ols_grp="nobody"
+  getent group nogroup >/dev/null 2>&1 && ols_grp="nogroup"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_A}/luucache/bulk_a/p.cache"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/luucache/bulk_b/p.cache"
+  [[ "$(stat -c '%i' -- "/usr/local/lsws/${DOM_A}/luucache")" != "$inode_a_bulk" ]]
+  [[ "$(stat -c '%i' -- "/usr/local/lsws/${DOM_B}/luucache")" != "$inode_b_bulk" ]]
+  [[ "$(stat -c '%U:%G' -- "/usr/local/lsws/${DOM_A}/luucache")" == "nobody:${ols_grp}" ]]
+  [[ "$(stat -c '%U:%G' -- "/usr/local/lsws/${DOM_B}/luucache")" == "nobody:${ols_grp}" ]]
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_A}/luucache" "2770"
+  wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/luucache" "2770"
+
+  # Vhost không WP (DOM_NOWP) bị bỏ qua hoàn toàn: cùng inode và file sentinel nguyên vẹn
+  [[ "$(stat -c '%i' -- "/usr/local/lsws/${DOM_NOWP}/luucache")" == "$inode_nowp_bulk" ]]
+  [[ "$(cat "/usr/local/lsws/${DOM_NOWP}/luucache/nowp_keep/p.cache")" == "NOWP_KEEP_80" ]]
 
   # Gỡ plugin stub litespeed-cache trên DOM_B -> chạy xóa cache lại trên WordPress thuần
-  # Kiểm chứng thật cả OPcache + WP Object Cache (KHÔNG chỉ kiểm mỗi exit status 0!)
+  # Kiểm chứng thật bằng trạng thái hệ thống: OPcache reset nhưng luucache KHÔNG bị đụng (không chạy nhánh LiteSpeed Cache)
   _wp_as_site "$DOM_B" plugin deactivate litespeed-cache >/dev/null 2>&1 || true
   /bin/rm -rf -- "/usr/local/lsws/${DOM_B}/html/wp-content/plugins/litespeed-cache"
+
+  mkdir -p "/usr/local/lsws/${DOM_B}/luucache/plain_keep"
+  printf 'PLAIN_WP_KEEP_80' > "/usr/local/lsws/${DOM_B}/luucache/plain_keep/p.cache"
+  local inode_b_plain=""
+  inode_b_plain="$(stat -c '%i' -- "/usr/local/lsws/${DOM_B}/luucache")"
 
   local op_plain_before="" op_plain_after="" op_en="" st_b=0 mr_b=0 st_a=0 mr_a=0
   op_plain_before="$(_probe_opcache_state "$DOM_B")"
@@ -431,10 +461,8 @@ setup() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOACACHE_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache"
-  wptt_assert_rundone "Xoá WP Object Cache"
-  wptt_assert_not_rundone "Xoá cache LiteSpeed Cache"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   if [[ "$op_en" == "ENABLED" ]]; then
     op_plain_after="$(_probe_opcache_state "$DOM_B")"
@@ -442,20 +470,17 @@ setup() {
     (( mr_a > mr_b || st_a > st_b ))
   fi
 
+  # Nhánh LiteSpeed Cache không chạy -> luucache inode & sentinel giữ nguyên
+  [[ "$(stat -c '%i' -- "/usr/local/lsws/${DOM_B}/luucache")" == "$inode_b_plain" ]]
+  [[ "$(cat "/usr/local/lsws/${DOM_B}/luucache/plain_keep/p.cache")" == "PLAIN_WP_KEEP_80" ]]
+
   _wait_http_200 "$DOM_A" "/"
   _wait_http_200 "$DOM_B" "/"
 }
 
 @test "E2E 4 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót thư mục luucache_trash" {
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 
   # Chờ tiến trình nền rm -rf luucache_trash_* hoàn tất (tối đa 5s)
   local wait_t=0

@@ -129,10 +129,10 @@ _collect_repo_scripts() {
 
   # Thư viện helper dùng chung phải sạch cú pháp và không đặt trap toàn cục
   bash -n "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
-  ! grep -qE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
+  if grep -qE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"; then return 1; fi
 }
 
-@test "Enterprise 7. [Helper Self-Test] Kiểm chứng wptt_mock_bin, wptt_read_repo_file, wptt_assert_file_mode và assert _rundone/_runloi hoạt động chuẩn" {
+@test "Enterprise 7. [Helper Self-Test] Kiểm chứng wptt_mock_bin, wptt_read_repo_file, wptt_assert_file_mode và bộ helper State/Invariants hoạt động chuẩn" {
   wptt_mock_bin "fake-wptt-cli" 'echo "MOCK_OK:$1"; exit 0'
   run fake-wptt-cli "enterprise"
   wptt_assert_status 0
@@ -141,27 +141,27 @@ _collect_repo_scripts() {
   local secret_file="$TEST_TMP/secret.cnf"
   (umask 077 && printf '[client]\npassword="demo"\n' >"$secret_file")
   wptt_assert_file_mode "$secret_file" "600"
+  wptt_assert_file_nonempty "$secret_file"
+
+  local empty_file="$TEST_TMP/empty.cnf"
+  : >"$empty_file"
+  if wptt_assert_file_nonempty "$empty_file" 3>/dev/null; then return 1; fi
+  wptt_assert_file_absent "$TEST_TMP/does-not-exist"
+  if wptt_assert_file_absent "$secret_file" 3>/dev/null; then return 1; fi
+
+  local perm_dir="$TEST_TMP/perm-check"
+  mkdir -p -- "$perm_dir"
+  chmod 755 -- "$perm_dir"
+  wptt_assert_no_world_writable "$perm_dir"
+  : >"$perm_dir/leak.txt"
+  chmod 666 -- "$perm_dir/leak.txt"
+  if wptt_assert_no_world_writable "$perm_dir" 3>/dev/null; then return 1; fi
+  chmod 600 -- "$perm_dir/leak.txt"
+  wptt_assert_no_world_writable "$perm_dir"
 
   local ubuntu_content
   ubuntu_content="$(wptt_read_repo_file "wptangtoc-ols-ubuntu")"
   [[ "$ubuntu_content" == *"WPTT_SECURE_TMP"* ]]
-
-  # Kiểm chứng các hàm assert chuẩn UI (_rundone / _runloi) trực tiếp trên echo-color thật
-  run bash -c '
-    . "$1/tool-wptangtoc-ols/echo-color"
-    _runing "Xác thực Chữ ký điện tử (GPG Signature)"
-    WPTT_RUN_START_TS=$((WPTT_RUN_START_TS - 3))
-    _rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-    _runing "Kiểm tra kết nối"
-    _runloi "Kiểm tra kết nối"
-  ' _ "$REPO_ROOT"
-  wptt_assert_status 0
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_no_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_runloi "Kiểm tra kết nối"
-  wptt_assert_not_rundone "Kiểm tra kết nối"
-  ! wptt_assert_rundone "Kiểm tra kết nối" 3>/dev/null
-  ! wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)" 3>/dev/null
 
   # Chống xanh ảo: $status rỗng/chưa set hoặc chuỗi tìm kiếm rỗng bắt buộc trả về 1
   run bash -c '
@@ -181,9 +181,8 @@ _collect_repo_scripts() {
   run bash -c '
     source "$1/tests/helpers/wptt_test_helper.bash"
     output="any output"
-    ! wptt_assert_output_contains "" 3>/dev/null \
-      && ! wptt_assert_rundone "" 3>/dev/null \
-      && ! wptt_assert_runloi "" 3>/dev/null
+    if wptt_assert_output_contains "" 3>/dev/null; then exit 1; fi
+    exit 0
   ' _ "$REPO_ROOT"
   wptt_assert_status 0
 }
@@ -438,18 +437,18 @@ PY
   run bash -c '
     . "$1/tool-wptangtoc-ols/core-functions"
     _runloi() { printf "AUTO_RUNLOI:%s|%s\n" "$1" "${2:-}"; WPTT_LAST_RUN_MSG=""; }
-    WPTT_LAST_RUN_MSG="Tác vụ kiểm thử UI"
+    WPTT_LAST_RUN_MSG="TASK_16_PROBE"
     WPTT_LAST_RUN_SUB="example.com"
     wptt_quay_ve_menu "" 1
   ' _ "$REPO_ROOT"
   [[ "$status" -eq 1 ]]
-  [[ "$output" == *"AUTO_RUNLOI:Tác vụ kiểm thử UI|example.com"* ]]
+  [[ "$output" == *"AUTO_RUNLOI:TASK_16_PROBE|example.com"* ]]
 
   run bash -c '
     . "$1/tool-wptangtoc-ols/core-functions"
     _runloi() { printf "SHOULD_NOT_CALL\n"; }
     _wptt_stop_spinner() { printf "STOPPED_SPINNER\n"; }
-    WPTT_LAST_RUN_MSG="Tác vụ thành công"
+    WPTT_LAST_RUN_MSG="TASK_16_OK"
     wptt_quay_ve_menu "" 0
   ' _ "$REPO_ROOT"
   [[ "$status" -eq 0 ]]
@@ -466,6 +465,30 @@ PY
 
   if [[ -n "$hits" ]]; then
     printf '\n[VI PHẠM SYMLINK-ATOMIC] Phát hiện sed -i trực tiếp lên .htaccess / wp-config.php (phải chặn -L và dùng wptt_atomic_begin/commit):\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 18. [BATS Anti-False-Green Guard] Cấm dùng '! cmd' đơn lẻ trong tests/*.bats làm tắt bẫy ERR/set -e (xanh ảo SC2314)" {
+  local bad_negations=""
+  bad_negations="$(grep -rnE '^[[:space:]]*![[:space:]]+' "$REPO_ROOT"/tests/*.bats 2>/dev/null \
+    | grep -vE ':[0-9]+:[[:space:]]*![[:space:]]+-' \
+    | grep -vE '(\|\||&&|;[[:space:]]*then([[:space:]]|$)|\\[[:space:]]*$)' || true)"
+
+  if [[ -n "$bad_negations" ]]; then
+    printf '\n[PHÁT HIỆN XANH ẢO BATS (! cmd không kích hoạt ERR/set -e — hãy dùng "if cmd; then return 1; fi" hoặc "run ! cmd")]:\n%s\n' "$bad_negations" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 19. [BATS State-Only Policy] Cấm assertion câu chữ UI (wptt_assert_rundone/runloi, assert_output) trong tests/*.bats" {
+  local ui_asserts=""
+  ui_asserts="$(grep -rnE '\b(wptt_assert_rundone|wptt_assert_runloi|wptt_assert_not_rundone|wptt_assert_no_runloi|assert_output)\b' "$REPO_ROOT"/tests/*.bats 2>/dev/null \
+    | grep -v '25-enterprise-standards-audit\.bats' \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+
+  if [[ -n "$ui_asserts" ]]; then
+    printf '\n[VI PHẠM STATE-ONLY BATS] Phát hiện assertion phụ thuộc câu chữ UI:\n%s\n' "$ui_asserts" >&3
     return 1
   fi
 }

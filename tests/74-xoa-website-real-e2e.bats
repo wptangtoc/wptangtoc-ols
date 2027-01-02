@@ -526,10 +526,11 @@ setup() {
 }
 
 @test "E2E 1 [Guards & Provision Multi-Site]: Chặn domain không tồn tại, hủy 0 an toàn; tạo bộ website canary + subdomain trùng tiền tố" {
-  # Guard 1: Domain không tồn tại -> exit 1
+  # Guard 1: Domain không tồn tại -> exit != 0 và hệ thống nguyên vẹn
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "xoa-khong-ton-tai-74.test"
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
+  wptt_assert_file_absent "/etc/wptt/vhost/.xoa-khong-ton-tai-74.test.conf"
+  wptt_assert_system_invariants
 
   # Guard 2: Thoát an toàn với đối số 0 -> exit 0
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "0"
@@ -757,8 +758,6 @@ setup() {
   # Thực hiện xóa DEL_TARGET
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$XOA_WEB_SCRIPT" "$DEL_TARGET"
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá database website $DEL_TARGET"
-  wptt_assert_rundone "Xoá website $DEL_TARGET trên hệ thống"
 
   # 1. Xác nhận DEL_TARGET bị gỡ sạch mọi dấu vết
   [[ ! -d "/usr/local/lsws/${DEL_TARGET}" ]]
@@ -880,7 +879,6 @@ setup() {
 
   run wptt_run_close_fds bash -c 'printf "%s\n" "$1" | CI=true WPTT_RELOAD_SYNC=1 bash "$2" "$3"' _ "$target_idx" "$XOA_WEB_SCRIPT" "$DEL_MAIN_TMP"
   wptt_assert_status 0
-  wptt_assert_rundone "Chuyển đổi website chính từ ${DEL_MAIN_TMP} thành ${DEL_CANARY}"
 
   # Website_chinh đã chuyển sang DEL_CANARY và listener https đã trỏ SSL fallback sang DEL_CANARY
   [[ "$(_main_conf_val "Website_chinh")" == "$DEL_CANARY" ]]

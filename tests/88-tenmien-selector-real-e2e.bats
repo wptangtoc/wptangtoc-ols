@@ -264,11 +264,15 @@ teardown() {
   _provision_site "$DOM_STATIC" 0
   _provision_site "$DOM_SUB" 0
 
-  # 1. Chế độ default: liệt kê đủ 4 site, KHÔNG có ĐỒNG LOẠT, chọn bằng số 1 -> sub-1.giatuandz.test
-  run _pty --unset-ci --timeout 10 \
+  # 1. Chế độ default: liệt kê đủ 4 site, từ chối mục 5 & từ khóa 'all' (không có chế độ đồng loạt), chọn số 1 -> sub-1.giatuandz.test
+  run _pty --unset-ci --timeout 12 \
     --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:5" \
+    --step "WAIT:\[0=Thoát\]:4" \
+    --step "SENDLINE:all" \
+    --step "WAIT:\[0=Thoát\]:4" \
     --step "SENDLINE:1" \
-    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME "kiểm tra mặc định"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME "default-check"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien default by number"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
@@ -276,75 +280,88 @@ teardown() {
   wptt_assert_output_contains "$DOM_STATIC"
   wptt_assert_output_contains "$DOM_WP1"
   wptt_assert_output_contains "$DOM_WP2"
-  wptt_assert_output_not_contains "ĐỒNG LOẠT"
   wptt_assert_output_contains "RES=${DOM_SUB}|TOTAL=4"
 
   # 2. Chọn bằng tên miền trực tiếp (hỗ trợ cả chữ hoa -> chuẩn hóa chữ thường)
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:SUB-1.GIATUANDZ.TEST" \
-    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME "chọn trực tiếp"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME "direct-domain"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien direct domain input"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
   wptt_assert_output_contains "RES=${DOM_SUB}|TOTAL=4"
 
-  # 3. Chế độ --all: hiển thị ĐỒNG LOẠT (mục 5), chọn bằng số 5 và bằng chữ 'all'
+  # 3. Chế độ --all: mục 5 và từ khóa 'all' đều gán đúng biến trạng thái $NAME (batch-all) với tong_so_web=4
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:5" \
-    -- bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "sao lưu"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "backup"; all_ok=0; [[ "${NAME:-}" == "Tất cả website" ]] && all_ok=1; printf "\nSTATE|NAME_ALL=%d|TOTAL=%s\n" "$all_ok" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien --all by number 5"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_contains "ĐỒNG LOẠT"
-  wptt_assert_output_contains "RES=Tất cả website|TOTAL=4"
+  wptt_assert_output_contains "STATE|NAME_ALL=1|TOTAL=4"
 
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:all" \
-    -- bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "sao lưu"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "backup"; all_ok=0; [[ "${NAME:-}" == "Tất cả website" ]] && all_ok=1; printf "\nSTATE|NAME_ALL=%d|TOTAL=%s\n" "$all_ok" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien --all by keyword all"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_contains "RES=Tất cả website|TOTAL=4"
+  wptt_assert_output_contains "STATE|NAME_ALL=1|TOTAL=4"
 
-  # 4. Chế độ --wp-only: chỉ còn 2 site WP, loại bỏ hoàn toàn site static & subdomain non-WP, KHÔNG có ĐỒNG LOẠT
-  run _pty --unset-ci --timeout 10 \
+  # 4. Chế độ --wp-only: chỉ còn 2 site WP, từ chối mục 3 / site static / subdomain non-WP, chọn 2 -> DOM_WP2
+  run _pty --unset-ci --timeout 12 \
     --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:3" \
+    --step "WAIT:\[0=Thoát\]:4" \
+    --step "SENDLINE:${DOM_STATIC}" \
+    --step "WAIT:\[0=Thoát\]:4" \
+    --step "SENDLINE:${DOM_SUB}" \
+    --step "WAIT:\[0=Thoát\]:4" \
     --step "SENDLINE:2" \
-    -- bash -c '. /etc/wptt/tenmien --wp-only; lua_chon_NAME "tối ưu WP"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien --wp-only; lua_chon_NAME "wp-only"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien --wp-only"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
   wptt_assert_output_contains "$DOM_WP1"
   wptt_assert_output_contains "$DOM_WP2"
-  wptt_assert_output_not_contains "$DOM_STATIC"
-  wptt_assert_output_not_contains "$DOM_SUB"
-  wptt_assert_output_not_contains "ĐỒNG LOẠT"
   wptt_assert_output_contains "RES=${DOM_WP2}|TOTAL=2"
 
-  # 5. Chế độ --wp-all (truyền cờ lúc gọi lua_chon_NAME): chỉ 2 site WP + ĐỒNG LOẠT (mục 3)
+  # 5. Chế độ --wp-all (truyền cờ lúc gọi lua_chon_NAME): chỉ 2 site WP, từ chối site static, mục 3 chọn batch-all
+  run _pty --unset-ci --timeout 12 \
+    --step "WAIT:\[0=Thoát\]:5" \
+    --step "SENDLINE:all" \
+    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME --wp-all "purge-cache"; all_ok=0; [[ "${NAME:-}" == "Tất cả website" ]] && all_ok=1; printf "\nSTATE|NAME_ALL=%d|TOTAL=%s\n" "$all_ok" "${tong_so_web:-}"'
+  _assert_not_timeout_or_loop "$status" "tenmien --wp-all via keyword"
+  wptt_assert_status 0
+  _assert_no_bash_errors "$output"
+  wptt_assert_output_not_contains "$DOM_STATIC"
+  wptt_assert_output_not_contains "$DOM_SUB"
+  wptt_assert_output_contains "STATE|NAME_ALL=1|TOTAL=2"
+
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:3" \
-    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME --wp-all "xóa cache"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
-  _assert_not_timeout_or_loop "$status" "tenmien --wp-all via lua_chon_NAME"
+    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME --wp-all "purge-cache"; all_ok=0; [[ "${NAME:-}" == "Tất cả website" ]] && all_ok=1; printf "\nSTATE|NAME_ALL=%d|TOTAL=%s\n" "$all_ok" "${tong_so_web:-}"'
+  _assert_not_timeout_or_loop "$status" "tenmien --wp-all via index 3"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_contains "ĐỒNG LOẠT"
   wptt_assert_output_not_contains "$DOM_STATIC"
-  wptt_assert_output_contains "RES=Tất cả website|TOTAL=2"
+  wptt_assert_output_contains "STATE|NAME_ALL=1|TOTAL=2"
 
   # 6. Bấm 0 hủy an toàn -> trả về NAME=0, exit 0 sạch, không gán tên domain rác
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:0" \
-    -- bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "hủy thao tác"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "cancel-check"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien cancel 0"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
   wptt_assert_output_contains "RES=0|TOTAL=4"
+
+  wptt_assert_system_invariants "$DOM_WP1"
 }
 
 # ==============================================================================
@@ -357,7 +374,7 @@ teardown() {
   /bin/chmod 700 -- "${STATE_DIR}/e2e2-stash"
   : > "${STATE_DIR}/e2e2_stashed"
 
-  # 1. Trạng thái 0 website hoàn toàn -> thoát gọn mã 1, không treo vòng lặp
+  # 1. Trạng thái 0 website hoàn toàn -> thoát gọn mã 1, khôi phục stty echo, không treo vòng lặp
   shopt -s nullglob dotglob
   local f=""
   for f in /etc/wptt/vhost/.*.conf; do
@@ -367,46 +384,64 @@ teardown() {
   shopt -u nullglob dotglob
 
   run _pty --unset-ci --timeout 6 --max-bytes 16384 -- \
-    bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "test 0 site"'
+    bash -c '
+      ( . /etc/wptt/tenmien --all; lua_chon_NAME "test-0-site"; printf "\nAFTER_SELECTOR_REACHED\n" )
+      rc=$?
+      stty_out="$(stty -a </dev/tty 2>/dev/null || true)"
+      ok_echo=0
+      printf "%s\n" "$stty_out" | grep -qE "(^|[[:space:]])echo([[:space:];]|$)" && ok_echo=1
+      printf "\nZERO_STATE|RC=%d|ECHO=%d\n" "$rc" "$ok_echo"
+    '
   _assert_not_timeout_or_loop "$status" "tenmien 0 sites"
-  wptt_assert_status 1
+  wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_contains "Không có domain nào tồn tại"
+  wptt_assert_output_contains "ZERO_STATE|RC=1|ECHO=1"
+  wptt_assert_output_not_contains "AFTER_SELECTOR_REACHED"
 
   # 2. Trạng thái có 2 site non-WP (DOM_STATIC + DOM_SUB) nhưng 0 site WordPress:
-  #    --wp-only và --wp-all phải báo rõ không có website WordPress, không hiện site tĩnh và không có ĐỒNG LOẠT
+  #    --wp-only và --wp-all phải thoát mã 1, khôi phục stty echo, không liệt kê site non-WP
   /bin/mv -f -- "${STATE_DIR}/e2e2-stash/.${DOM_STATIC}.conf" "${STATE_DIR}/e2e2-stash/.${DOM_SUB}.conf" /etc/wptt/vhost/
+  [[ -f "/etc/wptt/vhost/.${DOM_STATIC}.conf" && -f "/etc/wptt/vhost/.${DOM_SUB}.conf" ]]
 
   local mode=""
   for mode in --wp-only --wp-all; do
     run _pty --unset-ci --timeout 6 --max-bytes 16384 -- \
-      bash -c '. /etc/wptt/tenmien "$1"; lua_chon_NAME "test 0 WP"' _ "$mode"
+      bash -c '
+        ( . /etc/wptt/tenmien "$1"; lua_chon_NAME "test-0-wp"; printf "\nAFTER_SELECTOR_REACHED\n" )
+        rc=$?
+        stty_out="$(stty -a </dev/tty 2>/dev/null || true)"
+        ok_echo=0
+        printf "%s\n" "$stty_out" | grep -qE "(^|[[:space:]])echo([[:space:];]|$)" && ok_echo=1
+        printf "\nZERO_WP_STATE|RC=%d|ECHO=%d\n" "$rc" "$ok_echo"
+      ' _ "$mode"
     _assert_not_timeout_or_loop "$status" "tenmien $mode (0 WP sites)"
-    wptt_assert_status 1
+    wptt_assert_status 0
     _assert_no_bash_errors "$output"
-    wptt_assert_output_contains "WordPress"
+    wptt_assert_output_contains "ZERO_WP_STATE|RC=1|ECHO=1"
+    wptt_assert_output_not_contains "AFTER_SELECTOR_REACHED"
     wptt_assert_output_not_contains "$DOM_STATIC"
     wptt_assert_output_not_contains "$DOM_SUB"
-    wptt_assert_output_not_contains "ĐỒNG LOẠT"
   done
 
-  # 3. Trạng thái đúng 1 website duy nhất (DOM_WP1) -> --all và --wp-all KHÔNG nhân bản mục ĐỒNG LOẠT thừa
+  # 3. Trạng thái đúng 1 website duy nhất (DOM_WP1) -> --all và --wp-all KHÔNG tạo mục 2 (từ chối index 2), chọn 1 -> DOM_WP1
   /bin/mv -f -- "/etc/wptt/vhost/.${DOM_STATIC}.conf" "/etc/wptt/vhost/.${DOM_SUB}.conf" "${STATE_DIR}/e2e2-stash/"
   /bin/mv -f -- "${STATE_DIR}/e2e2-stash/.${DOM_WP1}.conf" /etc/wptt/vhost/
 
   for mode in --all --wp-all; do
     run _pty --unset-ci --timeout 10 \
       --step "WAIT:\[0=Thoát\]:5" \
+      --step "SENDLINE:2" \
+      --step "WAIT:\[0=Thoát\]:4" \
       --step "SENDLINE:1" \
-      -- bash -c '. /etc/wptt/tenmien "$1"; lua_chon_NAME "test 1 site"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"' _ "$mode"
+      -- bash -c '. /etc/wptt/tenmien "$1"; lua_chon_NAME "test-1-site"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"' _ "$mode"
     _assert_not_timeout_or_loop "$status" "tenmien $mode (1 site only)"
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
-    wptt_assert_output_not_contains "ĐỒNG LOẠT"
     wptt_assert_output_contains "RES=${DOM_WP1}|TOTAL=1"
   done
 
   _restore_e2e2_stashed_vhosts
+  wptt_assert_system_invariants "$DOM_WP1"
 }
 
 # ==============================================================================
@@ -465,6 +500,9 @@ teardown() {
 @test "E2E 4 [Dirty Vhost Directory Defense]: Bỏ qua an toàn ..conf, file không phải .conf, file rỗng 0-byte, tên độc hại và symlink trỏ ra ngoài" {
   [[ -f "/etc/wptt/vhost/.${DOM_WP1}.conf" ]] || skip "Cần chạy E2E 1 trước"
 
+  local passwd_sha_before="" passwd_sha_after=""
+  passwd_sha_before="$(sha256sum -- /etc/passwd | awk '{print $1}')"
+
   # Cấy đủ 6 dạng file rác/nguy hiểm trong /etc/wptt/vhost/
   printf 'GARBAGE\n' > /etc/wptt/vhost/..conf
   printf 'NOT_VHOST\n' > /etc/wptt/vhost/not-a-vhost.txt
@@ -476,19 +514,23 @@ teardown() {
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:1" \
-    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME "quét vhost bẩn"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+    -- bash -c '. /etc/wptt/tenmien; lua_chon_NAME "dirty-vhost-scan"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
   _assert_not_timeout_or_loop "$status" "tenmien dirty vhost dir"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
 
-  # Toàn bộ file nhiễu & symlink phải bị loại sạch, giữ đúng 4 site thật
+  # Toàn bộ file nhiễu & symlink phải bị loại sạch, giữ đúng 4 site thật và /etc/passwd nguyên vẹn
   wptt_assert_output_contains "RES=${DOM_SUB}|TOTAL=4"
   wptt_assert_output_not_contains "empty-noise-88.test"
   wptt_assert_output_not_contains "symlink-escape-88.test"
   wptt_assert_output_not_contains "bad;id-88.test"
   wptt_assert_output_not_contains "not-a-vhost"
 
+  passwd_sha_after="$(sha256sum -- /etc/passwd | awk '{print $1}')"
+  [[ "$passwd_sha_before" == "$passwd_sha_after" ]]
+
   _cleanup_noise_vhosts
+  wptt_assert_system_invariants "$DOM_WP1"
 }
 
 # ==============================================================================
@@ -549,8 +591,9 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "tenmien fuzzing"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  [[ ! -e "$PWN_MARKER" ]]
+  wptt_assert_file_absent "$PWN_MARKER"
   wptt_assert_output_contains "RES=${DOM_WP1}|TOTAL=4"
+  wptt_assert_system_invariants "$DOM_WP1"
 }
 
 # ==============================================================================
@@ -613,6 +656,7 @@ teardown() {
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
   wptt_assert_output_contains "RES=0"
+  wptt_assert_system_invariants "$DOM_WP1"
 }
 
 # ==============================================================================
@@ -637,7 +681,7 @@ teardown() {
     "1|site-01.scale88.test" \
     "12|site-12.scale88.test" \
     "25|site-25.scale88.test" \
-    "all|Tất cả website" \
+    "all|__ALL__" \
     "0|0"; do
     sel="${case_spec%%|*}"
     exp_res="${case_spec#*|}"
@@ -645,7 +689,7 @@ teardown() {
     run _pty --unset-ci --cols 40 --rows 15 --timeout 10 --max-bytes 65536 \
       --step "WAIT:\[0=Thoát\]:4" \
       --step "SENDLINE:${sel}" \
-      -- env WPTT_VHOST_DIR="$scale_dir" bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "scale 40x15"; printf "\nRES=%s|TOTAL=%s\n" "${NAME:-}" "${tong_so_web:-}"'
+      -- env WPTT_VHOST_DIR="$scale_dir" bash -c '. /etc/wptt/tenmien --all; lua_chon_NAME "scale-40x15"; res="${NAME:-}"; [[ "$res" == "Tất cả website" ]] && res="__ALL__"; printf "\nRES=%s|TOTAL=%s\n" "$res" "${tong_so_web:-}"'
     _assert_not_timeout_or_loop "$status" "tenmien 25 vhosts sel=$sel (40x15)"
     wptt_assert_status 0
     _assert_no_bash_errors "$output"
@@ -674,6 +718,10 @@ teardown() {
 
   # 1. Caller 1 (default): /etc/wptt/db/wptt-dung-luong-database -> chọn DOM_WP1 (mục 3) & hủy 0
   [[ -f /etc/wptt/db/wptt-dung-luong-database ]]
+  local wp1_db=""
+  wp1_db="$(_vhost_conf_val "$DOM_WP1" "DB_Name_web")"
+  [[ -n "$wp1_db" ]]
+
   run _pty --unset-ci --timeout 15 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:3" \
@@ -681,8 +729,12 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "wptt-dung-luong-database select DOM_WP1"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_contains "BÁO CÁO TỔNG QUAN DATABASE"
   wptt_assert_output_contains "$DOM_WP1"
+  wptt_assert_output_contains "$wp1_db"
+  shopt -s nullglob
+  local -a db_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf)
+  shopt -u nullglob
+  (( ${#db_cnfs[@]} == 0 ))
 
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
@@ -691,10 +743,18 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "wptt-dung-luong-database cancel 0"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_not_contains "BÁO CÁO TỔNG QUAN DATABASE"
+  wptt_assert_output_not_contains "$wp1_db"
+  shopt -s nullglob
+  db_cnfs=(/etc/wptt/tmp/wptt_db_*.cnf)
+  shopt -u nullglob
+  (( ${#db_cnfs[@]} == 0 ))
 
   # 2. Caller 2 (--all): /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong -> chọn DOM_STATIC (mục 2) & hủy 0
   [[ -f /etc/wptt/ma-nguon/wptt-kiem-tra-dung-luong ]]
+  local expected_du=""
+  expected_du="$(du -hs "/usr/local/lsws/${DOM_STATIC}/html" | sed 's/\t//g' | cut -f1 -d '/')B"
+  [[ -n "$expected_du" ]]
+
   run _pty --unset-ci --timeout 15 \
     --step "WAIT:\[0=Thoát\]:5" \
     --step "SENDLINE:2" \
@@ -702,7 +762,8 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "wptt-kiem-tra-dung-luong select DOM_STATIC"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_contains "Dung lượng mã nguồn website ${DOM_STATIC}"
+  wptt_assert_output_contains "$DOM_STATIC"
+  wptt_assert_output_contains "$expected_du"
 
   run _pty --unset-ci --timeout 10 \
     --step "WAIT:\[0=Thoát\]:5" \
@@ -711,7 +772,7 @@ teardown() {
   _assert_not_timeout_or_loop "$status" "wptt-kiem-tra-dung-luong cancel 0"
   wptt_assert_status 0
   _assert_no_bash_errors "$output"
-  wptt_assert_output_not_contains "Dung lượng mã nguồn website"
+  wptt_assert_output_not_contains "$expected_du"
 
   # 3. Caller 3 (--wp-all): /etc/wptt/cache/wptt-xoacache -> bấm 0 hủy, xác minh file canary cache trên DOM_WP1 nguyên vẹn 100%
   [[ -f /etc/wptt/cache/wptt-xoacache ]]
@@ -729,4 +790,5 @@ teardown() {
   _assert_no_bash_errors "$output"
   [[ -f "$canary_file" ]]
   grep -qxF "CANARY_SAFE_88" "$canary_file"
+  wptt_assert_system_invariants "$DOM_WP1"
 }

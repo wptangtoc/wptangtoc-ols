@@ -786,22 +786,22 @@ teardown() {
   for bad_input in "../../etc/passwd" "--help" "-d" "bad..domain.test" "localhost"; do
     run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$bad_input" </dev/null
     wptt_assert_status 1
-    wptt_assert_output_contains "không hợp lệ"
   done
+  [[ ! -s "$CERTBOT_TRACE" ]]
 
   # B. Chặn domain hợp lệ cú pháp nhưng không tồn tại trên hệ thống
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "not-exist-le.test" </dev/null
   wptt_assert_status 1
-  wptt_assert_output_contains "không tồn tại"
+  [[ ! -s "$CERTBOT_TRACE" ]]
 
   # C. Chặn website đang bị tạm khóa (.conf.bkwptt)
   touch "/usr/local/lsws/conf/vhosts/${DOM_FAIL}/${DOM_FAIL}.conf.bkwptt"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   /bin/rm -f -- "/usr/local/lsws/conf/vhosts/${DOM_FAIL}/${DOM_FAIL}.conf.bkwptt"
   wptt_assert_status 1
-  wptt_assert_output_contains "TẠM KHÓA"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
+  wptt_assert_system_invariants "$DOM_MAIN"
   _assert_no_caissl_tmp_leaked
 }
 
@@ -810,19 +810,18 @@ teardown() {
   printf 'wildcard_nginx' >"$PORT80_FAULT"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   wptt_assert_status 1
-  wptt_assert_output_contains "XUNG ĐỘT PORT 80"
-  wptt_assert_output_contains "nginx"
   [[ ! -s "$CERTBOT_TRACE" ]]
+  [[ ! -e "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" ]]
 
   # B. IPv6 ([::]:80) bị apache2 chiếm
   printf 'ipv6_apache' >"$PORT80_FAULT"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   /bin/rm -f -- "$PORT80_FAULT"
   wptt_assert_status 1
-  wptt_assert_output_contains "XUNG ĐỘT PORT 80"
-  wptt_assert_output_contains "apache2"
   [[ ! -s "$CERTBOT_TRACE" ]]
+  [[ ! -e "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" ]]
 
+  wptt_assert_system_invariants "$DOM_MAIN"
   _assert_no_caissl_tmp_leaked
 }
 
@@ -831,35 +830,28 @@ teardown() {
   _set_dns_scenario "$VPS_IPV4" "" "203.0.113.99" "" "" "0"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra phân giải DNS cho tên miền ${DOM_FAIL}"
-  wptt_assert_output_contains "CHƯA ĐƯỢC TRỎ BẢN GHI IPV4"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
   # B. Đang bật Proxy Cloudflare (Đám mây cam)
   _set_dns_scenario "$VPS_IPV4" "" "104.21.10.20" "" "" "1"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra phân giải DNS cho tên miền ${DOM_FAIL}"
-  wptt_assert_output_contains "PROXY CLOUDFLARE"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
   # C. Bẫy IPv6 AAAA: IPv4 đúng nhưng VPS không có IPv6 mà DNS có AAAA
   _set_dns_scenario "$VPS_IPV4" "" "$VPS_IPV4" "" "2001:db8::dead" "0"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra phân giải DNS cho tên miền ${DOM_FAIL}"
-  wptt_assert_output_contains "CẢNH BÁO TỬ HUYỆT"
-  wptt_assert_output_contains "2001:db8::dead"
   [[ ! -s "$CERTBOT_TRACE" ]]
 
   # D. Bẫy IPv6 AAAA: VPS có IPv6 (2001:db8::1) nhưng DNS AAAA trỏ lệch (2001:db8::2)
   _set_dns_scenario "$VPS_IPV4" "2001:db8::1" "$VPS_IPV4" "" "2001:db8::2" "0"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra phân giải DNS cho tên miền ${DOM_FAIL}"
-  wptt_assert_output_contains "CẢNH BÁO TỬ HUYỆT"
   [[ ! -s "$CERTBOT_TRACE" ]]
+  [[ ! -e "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" ]]
 
+  wptt_assert_system_invariants "$DOM_MAIN"
   _assert_no_caissl_tmp_leaked
 }
 
@@ -870,16 +862,7 @@ teardown() {
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true WPTT_RELOAD_SYNC=1 bash "$CAISSL_SCRIPT" "$DOM_MAIN" </dev/null
   wptt_assert_status 0
 
-  # 1. Xác nhận luồng UI chuẩn Enterprise (_rundone toàn bộ, 0 _runloi)
-  wptt_assert_rundone "Kiểm tra phân giải DNS cho tên miền ${DOM_MAIN}"
-  wptt_assert_rundone "Liên hệ với Let's Encrypt và cấp phát chứng chỉ"
-  wptt_assert_rundone "Chờ máy chủ nạp cấu hình SSL (có thể mất 3-20s tùy tải)"
-  wptt_assert_rundone "Cấu hình Redirect HTTP ➜ HTTPS"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "CÀI ĐẶT SSL LET'S ENCRYPT THÀNH CÔNG"
-  wptt_assert_output_contains "Đã tích hợp www.${DOM_MAIN}"
-
-  # 2. Xác nhận tham số certbot chuẩn ECDSA P-384 + cả apex lẫn www
+  # 1. Xác nhận tham số certbot chuẩn ECDSA P-384 + cả apex lẫn www
   grep -q -- '--key-type ecdsa' "$CERTBOT_TRACE"
   grep -q -- '--elliptic-curve secp384r1' "$CERTBOT_TRACE"
   grep -q -- '--non-interactive' "$CERTBOT_TRACE"
@@ -1000,52 +983,32 @@ EOF
   done
 
   wptt_assert_status 1
-  wptt_assert_runloi "Liên hệ với Let's Encrypt và cấp phát chứng chỉ"
-  wptt_assert_output_contains "KHÔNG THỂ ĐỌC FILE XÁC THỰC (UNAUTHORIZED)"
 
   [[ "$after_vhost_sha" == "$blocked_vhost_sha" ]]
   [[ ! -e "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" ]]
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants "$DOM_MAIN"
   _assert_no_caissl_tmp_leaked
 }
 
-@test "SSL-LE E2E 6. [Certbot Log Slicing & Diagnostics] Phân loại Rate Limit, Timeout, Invalid Character và KHÔNG treo less trên CI" {
+@test "SSL-LE E2E 6. [Certbot Fault Resilience] Fail-safe trên Rate Limit, Timeout, Invalid Character, Unknown Error và KHÔNG treo less trên CI" {
   _cleanup_domain_le_artifacts "$DOM_FAIL"
   _set_dns_scenario "$VPS_IPV4" "" "$VPS_IPV4" "" "" "0"
 
-  # A. Rate Limit trùng lặp (5 lần/tuần)
-  printf 'rate_limit_dup' >"$FAULT_MODE"
-  run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
-  wptt_assert_status 1
-  wptt_assert_output_contains "TÊN MIỀN BỊ KHÓA SSL TẠM THỜI"
-  wptt_assert_output_contains "Giới hạn 5 lần / tuần"
+  local vhost_fail="/usr/local/lsws/conf/vhosts/${DOM_FAIL}/${DOM_FAIL}.conf"
+  local vhost_fail_sha=""
+  vhost_fail_sha="$(sha256sum "$vhost_fail" | awk '{print $1}')"
 
-  # B. Rate Limit xác thực lỗi (5 lần/giờ)
-  printf 'rate_limit_failed_auth' >"$FAULT_MODE"
-  run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
-  wptt_assert_status 1
-  wptt_assert_output_contains "Giới hạn 5 lần / giờ"
-
-  # C. Timeout / Firewall chặn Port 80
-  printf 'timeout' >"$FAULT_MODE"
-  run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
-  wptt_assert_status 1
-  wptt_assert_output_contains "HỆ THỐNG BỊ CHẶN KẾT NỐI (TIMEOUT/FIREWALL)"
-
-  # D. Invalid Character (rejectedIdentifier)
-  printf 'invalid_char' >"$FAULT_MODE"
-  run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
-  wptt_assert_status 1
-  wptt_assert_output_contains "TÊN MIỀN KHÔNG HỢP LỆ (INVALID CHARACTER)"
-
-  # E. Lỗi lạ trên CI=true -> thoát nhanh mã 1, TUYỆT ĐỐI không gọi `less` gây treo pipeline
-  printf 'unknown_err' >"$FAULT_MODE"
-  run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true timeout 15 bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
+  local fault=""
+  for fault in rate_limit_dup rate_limit_failed_auth timeout invalid_char unknown_err; do
+    printf '%s' "$fault" >"$FAULT_MODE"
+    run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true timeout 15 bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
+    wptt_assert_status 1
+    [[ ! -e "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" ]]
+    [[ "$(sha256sum "$vhost_fail" | awk '{print $1}')" == "$vhost_fail_sha" ]]
+  done
   /bin/rm -f -- "$FAULT_MODE"
-  wptt_assert_status 1
-  wptt_assert_output_contains "letsencrypt.log"
-  wptt_assert_output_not_contains "HƯỚNG DẪN SỬ DỤNG TRÌNH ĐỌC LOG"
 
+  wptt_assert_system_invariants "$DOM_MAIN"
   _assert_no_caissl_tmp_leaked
 }
 
@@ -1061,7 +1024,6 @@ EOF
   # Chạy wptt-caissl -> tự động revoke (--non-interactive --delete-after-revoke), dọn sạch cả 3 nơi, rồi cấp SSL mới thật!
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true WPTT_RELOAD_SYNC=1 bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Thu hồi và xóa chứng chỉ cũ"
   grep -q -- 'revoke --non-interactive --delete-after-revoke' "$CERTBOT_TRACE"
   [[ ! -e "/etc/letsencrypt/live/${DOM_FAIL}-0001" ]]
   [[ ! -e "/etc/letsencrypt/archive/${DOM_FAIL}-0001" ]]
@@ -1081,9 +1043,10 @@ EOF
   fi
   local orig_fp
   orig_fp="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_MAIN}/cert.pem" -noout -fingerprint -sha256)"
+  : >"$CERTBOT_TRACE"
   run _run_close_extra_fds bash -c 'printf "2\n" | PATH="$1:$PATH" CI="" GITHUB_ACTIONS="" bash "$2" "$3"' _ "$SHIM_BIN" "$CAISSL_SCRIPT" "$DOM_MAIN"
   wptt_assert_status 0
-  wptt_assert_output_contains "đã tồn tại"
+  [[ ! -s "$CERTBOT_TRACE" ]]
   [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_MAIN}/cert.pem" -noout -fingerprint -sha256)" == "$orig_fp" ]]
 
   _assert_no_caissl_tmp_leaked
@@ -1102,12 +1065,11 @@ EOF
 
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true WPTT_RELOAD_SYNC=1 bash "$CAISSL_SCRIPT" "$DOM_REDIR" </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "CÀI ĐẶT SSL LET'S ENCRYPT THÀNH CÔNG"
 
   # QUAN TRỌNG: Phải chỉ còn ĐÚNG 1 block vhssl (không bị nhân bản do `  vhssl  {` thụt lề!)
   [[ "$(grep -cE '^[[:space:]]*vhssl[[:space:]]*\{' "$redir_conf")" -eq 1 ]]
   grep -q "/etc/letsencrypt/live/${DOM_REDIR}/cert.pem" "$redir_conf"
-  ! grep -q "/etc/wptt-ssl-tu-ky/${DOM_REDIR}" "$redir_conf"
+  if grep -q "/etc/wptt-ssl-tu-ky/${DOM_REDIR}" "$redir_conf"; then return 1; fi
   /usr/local/lsws/bin/openlitespeed -t
 
   # Kiểm chứng fingerprint TLS sống trên OLS khớp đúng cert.pem của domain chuyển hướng
@@ -1142,11 +1104,12 @@ EOF
 
   # Đặt DNS chuẩn + fault unknown_err để script đi qua lock_down=1 -> DNS pass -> dừng sạch tại certbot
   _set_dns_scenario "$VPS_IPV4" "" "$VPS_IPV4" "" "" "0"
+  : >"$CERTBOT_TRACE"
   printf 'unknown_err' >"$FAULT_MODE"
   run _run_close_extra_fds env PATH="${SHIM_BIN}:${PATH}" CI=true bash "$CAISSL_SCRIPT" "$DOM_FAIL" </dev/null
   /bin/rm -f -- "$FAULT_MODE"
   wptt_assert_status 1
-  wptt_assert_rundone "Kiểm tra phân giải DNS cho tên miền ${DOM_FAIL}"
+  [[ -s "$CERTBOT_TRACE" ]]
 
   # Symlink .well-known không bị đi theo để xóa thư mục ngoài docroot; tệp mồi ngoài docroot còn nguyên vẹn!
   [[ -L "/usr/local/lsws/${DOM_FAIL}/html/.well-known" ]]
@@ -1178,11 +1141,13 @@ EOF
   printf 'dns_cloudflare_email="e2e@test.invalid"\ndns_cloudflare_api_key="dummy"\n' >"/etc/wptt/.cloudflare/wptt-${DOM_FAIL}.conf"
   chmod 600 -- "/etc/wptt/.cloudflare/wptt-${DOM_FAIL}.conf"
 
+  local cf_orig_fp=""
+  cf_orig_fp="$(openssl x509 -in "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" -noout -fingerprint -sha256)"
   run _run_close_extra_fds bash -c 'printf "2\n" | PATH="$1:$PATH" CI="" GITHUB_ACTIONS="" timeout 15 bash "$2" "$3"' _ "$SHIM_BIN" "$CAISSL_SCRIPT" "$DOM_FAIL"
   /bin/rm -f -- "/etc/wptt/.cloudflare/wptt-${DOM_FAIL}.conf"
   wptt_assert_status 0
-  wptt_assert_output_contains "Phát hiện cấu hình Cloudflare API"
   [[ ! -s "$CERTBOT_TRACE" ]]
+  [[ "$(openssl x509 -in "/etc/letsencrypt/live/${DOM_FAIL}/cert.pem" -noout -fingerprint -sha256)" == "$cf_orig_fp" ]]
 
   # C. Gọi ĐÚNG hàm thật `caissl_ensure_csf_port443` trích từ wptt-caissl 2 lần liên tiếp (kiểm chứng exact match 443 & lũy đẳng)
   local csf_tmp_dir="${STATE_DIR}/csf-test"

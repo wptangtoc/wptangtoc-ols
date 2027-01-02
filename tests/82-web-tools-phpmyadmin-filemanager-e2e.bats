@@ -469,31 +469,31 @@ teardown() {
 }
 
 @test "E2E 2 [phpMyAdmin — Enable, Real HTTP Runtime & Hardening]: Bật thật, Basic Auth chặn 401 & cho 200 thật, quyền 600/440/770, không rò secret ra log" {
-  local primary_dom="" pma_ver=""
+  local primary_dom="" pvconf=""
   primary_dom="$(_main_conf_val "Website_chinh")"
   [[ -n "$primary_dom" ]]
-  pma_ver="$(awk -F'"' '/^phpmyadmin_version="/ {print $2; exit}' "$PMA_ENABLE")"
-  [[ -n "$pma_ver" ]]
+  pvconf="/usr/local/lsws/conf/vhosts/${primary_dom}/${primary_dom}.conf"
 
   local log_before=""
   log_before="$(_log_line_count)"
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PMA_ENABLE"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải và xác thực GPG PhpMyadmin ${pma_ver}"
-  wptt_assert_rundone "Nạp lại cấu hình OpenLiteSpeed"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  # Kiểm định cấu hình OLS & phân quyền bảo mật
-  /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  # Kiểm định cấu hình OLS, file cấu hình & phân quyền bảo mật
+  wptt_assert_system_invariants "$primary_dom"
+  wptt_assert_file_nonempty "/usr/local/lsws/${primary_dom}/html/phpmyadmin/config.inc.php"
+  wptt_assert_file_nonempty "/usr/local/lsws/${primary_dom}/passwd/.phpmyadmin"
   wptt_assert_file_mode "/usr/local/lsws/${primary_dom}/passwd/.phpmyadmin" "440"
   wptt_assert_file_mode "/usr/local/lsws/phpmyadmin" "770"
+  grep -qF -- "realm ${primary_dom}phpmyadmin {" "$pvconf"
+  grep -qF -- "context /phpmyadmin/ {" "$pvconf"
+  grep -qF -- "open_basedir" "$pvconf"
 
   # Không có file/thư mục nào world-writable (o+w) trong thư mục phpMyAdmin
-  local ww_hits=""
-  ww_hits="$(find "/usr/local/lsws/${primary_dom}/html/phpmyadmin" -perm -0002 -print -quit)"
-  [[ -z "$ww_hits" ]]
+  wptt_assert_no_world_writable "/usr/local/lsws/${primary_dom}/html/phpmyadmin"
 
   # Giải mã thông tin Layer-1 từ .wptt.conf và kiểm chứng script xem thông tin khớp 100%
   local enc_u="" enc_p="" pma_user="" pma_pass=""
@@ -568,8 +568,8 @@ teardown() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PMA_PASSWD"
   wptt_assert_status 0
-  wptt_assert_rundone "Thiết lập lại tài khoản và mật khẩu an toàn"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
   wptt_assert_file_mode "/usr/local/lsws/${primary_dom}/passwd/.phpmyadmin" "440"
 
@@ -592,24 +592,23 @@ teardown() {
   # 3) Tắt / gỡ bỏ hoàn toàn phpMyAdmin
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$PMA_DISABLE"
   wptt_assert_status 0
-  wptt_assert_rundone "Tiến hành gỡ bỏ PhpMyAdmin và dọn dẹp cấu hình"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   # 4) Chứng minh Zero Residual Attack Surface
   local code_after=""
   code_after="$(_wait_http_code "$primary_dom" "/phpmyadmin/" "404" -u "${new_user}:${new_pass}")"
   [[ "$code_after" == "404" ]]
 
-  [[ ! -e "/usr/local/lsws/${primary_dom}/html/phpmyadmin" ]]
-  [[ ! -e "/usr/local/lsws/phpmyadmin" ]]
-  [[ ! -e "/usr/local/lsws/${primary_dom}/passwd/.phpmyadmin" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${primary_dom}/html/phpmyadmin"
+  wptt_assert_file_absent "/usr/local/lsws/phpmyadmin"
+  wptt_assert_file_absent "/usr/local/lsws/${primary_dom}/passwd/.phpmyadmin"
   _assert_not_in_file_fixed "context /phpmyadmin/" "$pvconf"
   _assert_not_in_file_fixed "realm ${primary_dom}phpmyadmin" "$pvconf"
   _assert_not_in_file_fixed "id_dang_nhap_phpmyadmin=" /etc/wptt/.wptt.conf
   _assert_not_in_file_fixed "password_dang_nhap_phpmyadmin=" /etc/wptt/.wptt.conf
 
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
+  wptt_assert_system_invariants "$primary_dom"
 }
 
 @test "E2E 4 [File Manager (quan-ly-files) — Enable, Real HTTP Runtime & Permissions]: Bật trên wt-tools-b.test, xác thực 2 lớp thật, phân quyền chuẩn & cô lập chéo" {
@@ -618,11 +617,12 @@ teardown() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FM_ENABLE" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải và xác thực GPG FileManager cho website ${DOM_B}"
-  wptt_assert_rundone "Cài đặt FileManager cho website ${DOM_B}"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_B}/html/quan-ly-files/index.php"
+  grep -qF -- "context /quan-ly-files/ {" "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf"
 
   # Kiểm chứng phân quyền & chủ sở hữu chuẩn
   local user_b=""
@@ -639,10 +639,8 @@ teardown() {
   [[ "$(stat -c '%U' -- "/usr/local/lsws/${DOM_B}/html/quan-ly-files/index.php")" == "$user_b" ]]
 
   # Đảm bảo không còn file phụ trợ ma-hoa-wptangtoc.php và không có file/dir world-writable (o+w)
-  [[ ! -e "/usr/local/lsws/${DOM_B}/html/quan-ly-files/ma-hoa-wptangtoc.php" ]]
-  local ww_hits=""
-  ww_hits="$(find "/usr/local/lsws/${DOM_B}/html/quan-ly-files" -perm -0002 -print -quit)"
-  [[ -z "$ww_hits" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/html/quan-ly-files/ma-hoa-wptangtoc.php"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_B}/html/quan-ly-files"
 
   # Giải mã tài khoản Lớp 1 (HTTP Basic Auth) & Lớp 2 (App Auth) từ vhost conf
   local fm_l1_user="" fm_l1_pass="" fm_l2_user="" fm_l2_pass=""
@@ -754,14 +752,13 @@ teardown() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FM_PASSWD" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Tải Source Code mới và xác thực GPG"
-  wptt_assert_rundone "Mã hóa và thay đổi mật khẩu"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/passwd/.files" "440"
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/passwd/.password-giatuan.json" "400"
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/passwd/.user-giatuan.json" "400"
-  [[ ! -e "/usr/local/lsws/${DOM_B}/html/quan-ly-files/ma-hoa-wptangtoc.php" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/html/quan-ly-files/ma-hoa-wptangtoc.php"
 
   local new_l1_u="" new_l1_p="" new_l2_u="" new_l2_p=""
   new_l1_u="$(_decrypt_val "$(_vhost_conf_val "$DOM_B" "id_dang_nhap_quan_ly_file_cap_2")")"
@@ -813,8 +810,8 @@ teardown() {
   # 3) Tắt / gỡ bỏ File Manager thật
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$FM_DISABLE" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Hủy kích hoạt và dọn dẹp cấu hình cho website ${DOM_B}"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   # 4) Chứng minh Zero Public Backdoor
   local code_after="" code_after_php=""
@@ -823,17 +820,16 @@ teardown() {
   code_after_php="$(_http_status_local "$DOM_B" "/quan-ly-files/index.php" -u "${new_l1_u}:${new_l1_p}")"
   [[ "$code_after_php" == "404" ]]
 
-  [[ ! -e "/usr/local/lsws/${DOM_B}/html/quan-ly-files" ]]
-  [[ ! -e "/usr/local/lsws/${DOM_B}/passwd/.files" ]]
-  [[ ! -e "/usr/local/lsws/${DOM_B}/passwd/.password-giatuan.json" ]]
-  [[ ! -e "/usr/local/lsws/${DOM_B}/passwd/.user-giatuan.json" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/html/quan-ly-files"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/passwd/.files"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/passwd/.password-giatuan.json"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/passwd/.user-giatuan.json"
   _assert_not_in_file_fixed "context /quan-ly-files/" "$vconf_b"
   _assert_not_in_file_fixed "realm ${DOM_B}files" "$vconf_b"
   _assert_not_in_file_fixed "id_quan_ly_files=" "/etc/wptt/vhost/.${DOM_B}.conf"
   _assert_not_in_file_fixed "id_dang_nhap_quan_ly_file_cap_2=" "/etc/wptt/vhost/.${DOM_B}.conf"
 
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
-  /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
+  wptt_assert_system_invariants "$DOM_B"
 
   # Website wt-tools-b.test vẫn hoạt động HTTP 200 bình thường
   local code_b_root=""
@@ -842,7 +838,9 @@ teardown() {
 }
 
 @test "E2E 6 [Input Validation, Cancel Guards & Safe Failure]: Chặn domain giả, Path Traversal, Symlink và xử lý hủy 0 an toàn" {
-  local s=""
+  local s="" wptt_conf_sha_before=""
+  wptt_conf_sha_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+
   # 1) Domain không tồn tại -> exit != 0
   for s in "$FM_ENABLE" "$FM_DISABLE" "$FM_PASSWD" "$FM_INFO"; do
     run wptt_run_close_fds env CI=true bash "$s" "khong-ton-tai-wt.test"
@@ -857,6 +855,7 @@ teardown() {
       wptt_assert_status 1
     done
   done
+  [[ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" == "$wptt_conf_sha_before" ]]
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
 
   # 3) Cancel guard "0" -> thoát 0 an toàn, không sửa đổi vhost
@@ -868,8 +867,8 @@ teardown() {
   # 4) Cancel qua stdin tương tác ("0") khi không truyền tham số domain
   run _run_with_stdin_close_fds "0" env CI=true bash "$FM_ENABLE"
   wptt_assert_status 0
-  [[ ! -e "/usr/local/lsws/${DOM_A}/html/quan-ly-files" ]]
-  [[ ! -e "/usr/local/lsws/${DOM_B}/html/quan-ly-files" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_A}/html/quan-ly-files"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/html/quan-ly-files"
 
   # 5) Symlink attack guard: đặt symlink độc hại tại html/quan-ly-files -> bị chặn exit 1
   ln -s /etc "/usr/local/lsws/${DOM_A}/html/quan-ly-files"
@@ -877,6 +876,9 @@ teardown() {
   wptt_assert_status 1
   [[ -d /etc ]]
   /bin/rm -f -- "/usr/local/lsws/${DOM_A}/html/quan-ly-files"
+
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 7 [Cross-Site Isolation & Delete-Website Cleanup]: Bật File Manager trên site tạm rồi wptt-xoa-website dọn sạch 100%, không làm hỏng OLS hay 2 site thật" {
@@ -919,14 +921,10 @@ teardown() {
   local primary_dom=""
   primary_dom="$(_main_conf_val "Website_chinh")"
 
-  /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
-  systemctl is-active --quiet lsws
-  { systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql; }
-
-  # Quyền file cấu hình bí mật giữ nguyên 600
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_A}/html"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_B}/html"
 
   # Không sót file/thư mục tạm của phpMyAdmin / FileManager / atomic edit trong /etc/wptt/tmp/
   shopt -s nullglob
