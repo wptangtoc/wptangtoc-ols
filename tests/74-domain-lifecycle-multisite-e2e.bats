@@ -400,11 +400,14 @@ setup() {
   local orig_user_b
   orig_user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
 
-  # Guard 1: Domain không tồn tại phải trả exit != 0 kèm thông điệp đúng nguyên nhân
+  # Guard 1: Domain không tồn tại phải trả exit != 0 và không làm hỏng cấu hình
+  local httpd_sha_pre=""
+  httpd_sha_pre="$(sha256sum "$OLS_HTTPD_CONF" | awk '{print $1}')"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "dm-nonexistent-999.test" off
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Tên miền không tồn tại trên hệ thống này"
   wptt_assert_output_not_contains "syntax error"
+  [[ "$(sha256sum "$OLS_HTTPD_CONF" | awk '{print $1}')" == "$httpd_sha_pre" ]]
+  wptt_assert_system_invariants "$DOM_B"
 
   # Bước 1: Khóa cứng DOM_B
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$BAT_TAT_SCRIPT" "$DOM_B" off
@@ -462,23 +465,26 @@ setup() {
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
-  # Guard 2: Alias sai định dạng (không được loop vô hạn)
+  local vconf_b_pre_sha=""
+  vconf_b_pre_sha="$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf" | awk '{print $1}')"
+
+  # Guard 2: Alias sai định dạng (không được loop vô hạn, không sửa vhost conf)
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"not_a_domain"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "không hợp lệ"
   wptt_assert_output_not_contains "syntax error"
+  [[ "$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf" | awk '{print $1}')" == "$vconf_b_pre_sha" ]]
 
   # Guard 3: Alias trùng với chính domain gốc
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${DOM_B}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "không được trùng với tên miền gốc"
   wptt_assert_output_not_contains "syntax error"
+  [[ "$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf" | awk '{print $1}')" == "$vconf_b_pre_sha" ]]
 
   # Guard 4: Alias trùng với Website độc lập khác (DOM_A)
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${DOM_A}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "đã tồn tại như một Website độc lập"
   wptt_assert_output_not_contains "syntax error"
+  [[ "$(sha256sum "/usr/local/lsws/conf/vhosts/${DOM_B}/${DOM_B}.conf" | awk '{print $1}')" == "$vconf_b_pre_sha" ]]
 
   # Bước 1: Gắn ALIAS_1 vào DOM_B
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_b}"$'\n'"${ALIAS_1}"$'\n'
@@ -505,12 +511,11 @@ setup() {
   [[ "$probe_a1" == *"SITE=${DOM_B}|HOST=${ALIAS_1}"* ]]
   [[ "$probe_a2" == *"SITE=${DOM_B}|HOST=${ALIAS_2}"* ]]
 
-  # Guard 5 (Cross-Vhost Conflict): Cố gắn ALIAS_1 sang DOM_A phải bị chặn đúng nguyên nhân
+  # Guard 5 (Cross-Vhost Conflict): Cố gắn ALIAS_1 sang DOM_A phải bị chặn và DOM_A không bị gắn alias
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_ADD_SCRIPT" <<< "${idx_a}"$'\n'"${ALIAS_1}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "đang là Alias của website"
-  wptt_assert_output_contains "$DOM_B"
   wptt_assert_output_not_contains "syntax error"
+  grep -qE "^[[:space:]]*vhAliases[[:space:]]+.*${ALIAS_1//./\\.}" "$vconf_b"
 
   # Cô lập đa site: DOM_A không bị dính vhAliases và vẫn trả đúng nội dung của nó
   run ! grep -q "$ALIAS_1" "/usr/local/lsws/conf/vhosts/${DOM_A}/${DOM_A}.conf"
@@ -573,11 +578,11 @@ setup() {
   run ! grep -q "$ALIAS_2" "$OLS_HTTPD_CONF"
   grep -qE "^[[:space:]]*map[[:space:]]+${DOM_B//./\\.}[[:space:]]+${DOM_B//./\\.}[[:space:]]*$" "$OLS_HTTPD_CONF"
 
-  # Edge case: Chạy xóa Alias khi website không còn Alias nào -> exit != 0 kèm thông điệp đúng nguyên nhân
+  # Edge case: Chạy xóa Alias khi website không còn Alias nào -> exit != 0 và vhost/OLS giữ nguyên toàn vẹn
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$ALIAS_DEL_SCRIPT" <<< "${idx_b}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "KHÔNG TÌM THẤY ALIAS DOMAIN"
   wptt_assert_output_not_contains "syntax error"
+  wptt_assert_system_invariants "$DOM_B"
 
   # Cả DOM_B và DOM_A vẫn hoạt động HTTP 200 bình thường
   _wait_http_200 "$DOM_B" "/"
@@ -598,17 +603,18 @@ setup() {
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< $'0\n'
   wptt_assert_status 0
 
-  # Guard 2: Username chứa ký tự đặc biệt bị chặn đúng nguyên nhân
+  # Guard 2: Username chứa ký tự đặc biệt bị chặn, giữ nguyên user gốc
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"bad!user@99"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "không hợp lệ"
   wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
 
-  # Guard 3: Username trùng user đang tồn tại của siteA bị chặn đúng nguyên nhân
+  # Guard 3: Username trùng user đang tồn tại của siteA bị chặn, giữ nguyên user gốc
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${user_a}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "đã tồn tại trên hệ thống này"
   wptt_assert_output_not_contains "syntax error"
+  [[ "$(_vhost_conf_val "$DOM_B" "User_name_vhost")" == "$orig_user_b" ]]
+  wptt_assert_system_invariants "$DOM_B"
 
   # Guard 4: Từ chối xác nhận (CI=false, nhập 2) -> giữ nguyên user cũ
   run wptt_run_close_fds env CI=false GITHUB_ACTIONS=false WPTT_RELOAD_SYNC=1 bash "$CHANGE_USER_SCRIPT" <<< "${idx_b}"$'\n'"${new_user_b}"$'\n'"2"$'\n'

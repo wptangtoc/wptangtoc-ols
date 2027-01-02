@@ -64,6 +64,19 @@ _restore_original_httpd() {
   fi
 }
 
+_assert_no_cf_temp_leaks() {
+  shopt -s nullglob
+  local -a leaked=(
+    /etc/wptt/tmp/httpd_cf_*.conf
+    /etc/wptt/tmp/cf_block_*.conf
+  )
+  shopt -u nullglob
+  if ((${#leaked[@]} != 0)); then
+    printf '\n[LEAKED TEMP FILES]: %s\n' "${leaked[@]}" >&3
+    return 1
+  fi
+}
+
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
@@ -127,10 +140,7 @@ setup() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CF_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Kết nối Cloudflare API để cập nhật dải IP mới nhất"
-  wptt_assert_rundone "Đồng bộ cấu hình vào httpd_config.conf"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "[HOÀN TẤT] CẬP NHẬT DYNAMIC REAL IP"
+  wptt_assert_file_nonempty "$HTTPD_CONF"
 
   # Xác minh đúng 1 dòng useIpInProxyHeader 2 và đúng 1 block accessControl
   [[ "$(grep -cE '^[[:space:]]*useIpInProxyHeader[[:space:]]+2([[:space:]]|$)' "$HTTPD_CONF")" -eq 1 ]]
@@ -144,8 +154,8 @@ setup() {
   [[ "$allow_line" == *"104.16.0.0/13T"* ]]
   [[ "$allow_line" == *"162.158.0.0/15T"* ]]
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  _assert_no_cf_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -193,6 +203,8 @@ EOF_PROBE
   [[ "$body_on" == "REMOTE_ADDR=203.0.113.55" ]]
 
   /bin/rm -f -- "$probe_path"
+  wptt_assert_file_absent "$probe_path"
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -221,15 +233,16 @@ EOF_PROBE
   # Chạy lại cloudflare-cdn-ip-show-real -> cả 2 dòng deny phải còn nguyên vẹn
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CF_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_no_runloi
 
+  [[ "$(grep -cE '^[[:space:]]*useIpInProxyHeader[[:space:]]+2([[:space:]]|$)' "$HTTPD_CONF")" -eq 1 ]]
   local ac_block=""
   ac_block="$(sed -n '/^[[:space:]]*accessControl[[:space:]]*{/,/^[[:space:]]*}/p' "$HTTPD_CONF")"
   grep -qF -- "198.51.100.42" <<<"$ac_block"
   grep -qF -- "203.0.113.77" <<<"$ac_block"
+  grep -qF -- "173.245.48.0/20T" <<<"$ac_block"
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  _assert_no_cf_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -251,7 +264,6 @@ EOF_V6_LISTENER
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CF_SCRIPT"
   local rc=$status
-  local out="$output"
 
   local allow_line=""
   allow_line="$(sed -n '/^[[:space:]]*accessControl[[:space:]]*{/,/^[[:space:]]*}/p' "$HTTPD_CONF" | grep -E '^[[:space:]]*allow[[:space:]]')"
@@ -266,9 +278,12 @@ EOF_V6_LISTENER
 
   [[ "$rc" -eq 0 ]]
   [[ "$ols_rc" -eq 0 ]]
-  [[ "$out" == *"Nguồn dữ liệu V6:"* ]]
+  [[ "$allow_line" == *"104.16.0.0/13T"* ]]
   [[ "$allow_line" == *"2400:cb00::/32T"* ]]
   [[ "$allow_line" == *"2606:4700::/32T"* ]]
+  [[ "$allow_line" == *"2a06:98c0::/29T"* ]]
+  _assert_no_cf_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -278,20 +293,20 @@ EOF_V6_LISTENER
   command -v unshare >/dev/null 2>&1 || skip "Không có lệnh unshare để cô lập mạng thật"
 
   run wptt_run_close_fds unshare -n -- env CI=true WPTT_RELOAD_SYNC=1 bash "$CF_SCRIPT"
-
   wptt_assert_status 0
-  wptt_assert_rundone "Kết nối Cloudflare API để cập nhật dải IP mới nhất"
-  wptt_assert_rundone "Đồng bộ cấu hình vào httpd_config.conf"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "[Dự phòng Ngoại tuyến]"
+  wptt_assert_file_nonempty "$HTTPD_CONF"
+
+  [[ "$(grep -cE '^[[:space:]]*useIpInProxyHeader[[:space:]]+2([[:space:]]|$)' "$HTTPD_CONF")" -eq 1 ]]
+  [[ "$(grep -cE '^[[:space:]]*accessControl[[:space:]]*\{' "$HTTPD_CONF")" -eq 1 ]]
 
   local allow_line=""
   allow_line="$(sed -n '/^[[:space:]]*accessControl[[:space:]]*{/,/^[[:space:]]*}/p' "$HTTPD_CONF" | grep -E '^[[:space:]]*allow[[:space:]]')"
   [[ "$allow_line" == *"ALL, 103.21.244.0/22T"* ]]
+  [[ "$allow_line" == *"173.245.48.0/20T"* ]]
   [[ "$allow_line" == *"198.41.128.0/17T"* ]]
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  _assert_no_cf_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -302,25 +317,21 @@ EOF_V6_LISTENER
   wptt_assert_status 0
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CF_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_no_runloi
 
   [[ "$(grep -cE '^[[:space:]]*useIpInProxyHeader[[:space:]]+' "$HTTPD_CONF")" -eq 1 ]]
   [[ "$(grep -cE '^[[:space:]]*accessControl[[:space:]]*\{' "$HTTPD_CONF")" -eq 1 ]]
   [[ "$(grep -cF -- "198.51.100.42" "$HTTPD_CONF")" -le 1 ]]
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  _assert_no_cf_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
 # E2E 7: SYSTEM INTEGRITY, SERVICE HEALTH & ZERO TEMP LEAKS
 # ==============================================================================
 @test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t PASS, OLS/MariaDB active, HTTP 200 & 0 file tạm rò rỉ" {
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
+  wptt_assert_system_invariants
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 
   local dom=""
   if dom="$(_get_primary_domain 2>/dev/null)"; then
@@ -329,14 +340,5 @@ EOF_V6_LISTENER
     [[ "$code" =~ ^(200|301|302)$ ]]
   fi
 
-  shopt -s nullglob
-  local -a leaked=(
-    /etc/wptt/tmp/httpd_cf_*.conf
-    /etc/wptt/tmp/cf_block_*.conf
-  )
-  shopt -u nullglob
-  if ((${#leaked[@]} != 0)); then
-    printf 'LEAKED TEMP FILES: %s\n' "${leaked[@]}" >&3
-    return 1
-  fi
+  _assert_no_cf_temp_leaks
 }

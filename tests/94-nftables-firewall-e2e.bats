@@ -62,6 +62,37 @@ _nft_set_contains_port() {
   ' <<<"$raw_set"
 }
 
+# Chụp chữ ký trạng thái cấu trúc nftables + /etc/nftables.conf (bỏ qua packet counter động)
+_nft_ruleset_digest() {
+  {
+    nft -n list set inet filter tcp_ports 2>/dev/null || true
+    nft -n list set inet filter udp_ports 2>/dev/null || true
+    nft -n list set inet blackblock blackaction_v4 2>/dev/null || true
+    nft -n list set inet blackblock blackaction_v6 2>/dev/null || true
+    nft -n list set inet blackblock whiteaction_v4 2>/dev/null || true
+    nft -n list set inet blackblock whiteaction_v6 2>/dev/null || true
+    if [[ -f /etc/nftables.conf ]]; then
+      sha256sum /etc/nftables.conf 2>/dev/null || true
+    fi
+  } | sha256sum | awk '{print $1}'
+}
+
+_assert_no_nft_temp_leaks() {
+  shopt -s nullglob
+  local -a leaked=(
+    /etc/wptt/tmp/nftables_init_*.conf
+    /etc/wptt/tmp/nftables_save_*.conf
+    /etc/wptt/tmp/nft_ban_*.conf
+    /etc/wptt/tmp/nft_unban_*.conf
+    /etc/wptt/tmp/wptt_synflood_*
+  )
+  shopt -u nullglob
+  if (( ${#leaked[@]} != 0 )); then
+    printf '\n[LEAKED NFT TEMP FILES]: %s\n' "${leaked[@]}" >&3
+    return 1
+  fi
+}
+
 setup_file() {
   if [[ ! -d /etc/wptt || ! -d /usr/local/lsws ]]; then
     return 0
@@ -130,7 +161,7 @@ teardown() {
 
   run systemctl is-active nftables
   wptt_assert_status 0
-  wptt_assert_output_contains "active"
+  [[ "$output" == "active" ]]
 
   run systemctl is-enabled nftables
   wptt_assert_status 0
@@ -143,10 +174,7 @@ teardown() {
 }
 
 @test "Nftables E2E 2. [Config & Permissions] /etc/nftables.conf khóa quyền 600, hợp lệ cú pháp (nft -c -f) và symlink RHEL chuẩn" {
-  [[ -f /etc/nftables.conf ]] || {
-    printf '\n[LỖI] Không tìm thấy file /etc/nftables.conf!\n' >&3
-    return 1
-  }
+  wptt_assert_file_nonempty /etc/nftables.conf
 
   wptt_assert_file_mode /etc/nftables.conf "600"
 
@@ -234,6 +262,10 @@ teardown() {
     wptt_assert_status 0
     [[ "$output" =~ ^[1-5][0-9][0-9]$ ]]
   fi
+
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -265,6 +297,8 @@ teardown() {
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
 }
 
 @test "Nftables E2E 6. [Port Range & Split] Mở dải 18500-18505, đục lỗ đóng 18502 (tự tách dải) rồi đóng sạch" {
@@ -292,44 +326,65 @@ teardown() {
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
 }
 
 _assert_nft_rejected() {
-  local expected_msg="$1"
+  local before_digest="${1:-}"
   [[ -n "${status:-}" && "$status" -ne 0 && "$status" -ne 126 && "$status" -ne 127 ]]
-  if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found'; then
-    printf '\n[LỖI RUNTIME BASH TRONG NEGATIVE TEST]:\n%s\n' "${output:-}" >&3
+  if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found|uid=0\('; then
+    printf '\n[BASH/INJECTION RUNTIME ERROR IN NEGATIVE TEST]:\n%s\n' "${output:-}" >&3
     return 1
   fi
-  wptt_assert_output_contains "$expected_msg"
+  if [[ -n "$before_digest" ]]; then
+    local after_digest=""
+    after_digest="$(_nft_ruleset_digest)"
+    if [[ "$after_digest" != "$before_digest" ]]; then
+      printf '\n[NFT RULESET MUTATED ON REJECTED INPUT] before=%s after=%s\n' "$before_digest" "$after_digest" >&3
+      return 1
+    fi
+  fi
+  nft -c -f /etc/nftables.conf >/dev/null 2>&1
+  _nft_set_contains_port "tcp_ports" "$SSH_PORT"
 }
 
 @test "Nftables E2E 7. [Anti-Lockout SSH Guard] Cấm tuyệt đối đóng Port SSH hiện tại (cả port đơn lẫn dải trùm qua SSH)" {
-  # 1. Đóng trực tiếp port SSH -> phải bị chặn
-  run /bin/bash "${NFT_DIR}/wptt-dong-port" "$SSH_PORT" tcp
-  _assert_nft_rejected "CẢNH BÁO TỬ HUYỆT"
-  _nft_set_contains_port "tcp_ports" "$SSH_PORT"
+  local before_digest=""
+  before_digest="$(_nft_ruleset_digest)"
 
-  # 2. Đóng dải port bao trùm qua port SSH -> phải bị chặn
+  # 1. Đóng trực tiếp port SSH -> phải bị chặn, ruleset & SSH port giữ nguyên
+  run /bin/bash "${NFT_DIR}/wptt-dong-port" "$SSH_PORT" tcp
+  _assert_nft_rejected "$before_digest"
+
+  # 2. Đóng dải port bao trùm qua port SSH -> phải bị chặn, ruleset & SSH port giữ nguyên
   local r_start=$((SSH_PORT > 1 ? SSH_PORT - 1 : 1))
   local r_end=$((SSH_PORT < 65535 ? SSH_PORT + 1 : 65535))
   run /bin/bash "${NFT_DIR}/wptt-dong-port" "${r_start}-${r_end}" tcp
-  _assert_nft_rejected "CẢNH BÁO TỬ HUYỆT"
-  _nft_set_contains_port "tcp_ports" "$SSH_PORT"
+  _assert_nft_rejected "$before_digest"
+
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "Nftables E2E 8. [Port Input Validation] Từ chối port sai/injection (0, 70000, chuỗi độc) không làm hỏng ruleset" {
+  local before_digest=""
+  before_digest="$(_nft_ruleset_digest)"
+
   local bad_port
   for bad_port in "0" "70000" "abc" "80;id"; do
     run /bin/bash "${NFT_DIR}/wptt-mo-port" "$bad_port" tcp
-    _assert_nft_rejected "không hợp lệ"
+    _assert_nft_rejected "$before_digest"
 
     run /bin/bash "${NFT_DIR}/wptt-dong-port" "$bad_port" tcp
-    _assert_nft_rejected "không hợp lệ"
+    _assert_nft_rejected "$before_digest"
   done
 
-  run nft -c -f /etc/nftables.conf
-  wptt_assert_status 0
+  if _nft_set_contains_port "tcp_ports" 0; then return 1; fi
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -371,23 +426,29 @@ _assert_nft_rejected() {
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
 }
 
 @test "Nftables E2E 10. [IP Input Validation] Chặn đứng IP giả/CIDR quá rộng/Command Injection trên ban.sh, unban.sh, bypass-ip.sh" {
+  local before_digest=""
+  before_digest="$(_nft_ruleset_digest)"
+
   local bad_ip
   for bad_ip in "999.999.1.1" "198.51.100.1/4" "1.2.3.4;id" "not-an-ip" "2001:db8:::1"; do
     run /bin/bash "${NFT_DIR}/ban.sh" "$bad_ip"
-    _assert_nft_rejected "không hợp lệ"
+    _assert_nft_rejected "$before_digest"
 
     run /bin/bash "${NFT_DIR}/unban.sh" "$bad_ip"
-    _assert_nft_rejected "không hợp lệ"
+    _assert_nft_rejected "$before_digest"
 
     run /bin/bash "${NFT_DIR}/bypass-ip.sh" "$bad_ip"
-    _assert_nft_rejected "không hợp lệ"
+    _assert_nft_rejected "$before_digest"
   done
 
-  run nft -c -f /etc/nftables.conf
-  wptt_assert_status 0
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "Nftables E2E 11. [Bypass Whitelist Priority] bypass-ip.sh chèn rule accept TRƯỚC rule drop của blackaction" {
@@ -470,6 +531,8 @@ _assert_nft_rejected() {
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
 }
 
 # ==============================================================================
@@ -490,4 +553,8 @@ _assert_nft_rejected() {
   _nft_set_contains_port "tcp_ports" 80
   _nft_set_contains_port "tcp_ports" 443
   _nft_set_contains_port "udp_ports" 443
+
+  wptt_assert_file_mode /etc/nftables.conf "600"
+  _assert_no_nft_temp_leaks
+  wptt_assert_system_invariants
 }

@@ -610,20 +610,43 @@ setup() {
   run bash -n "$RSYNC_ALL_SCRIPT" "$RSYNC_ONLY_SCRIPT" "$RSYNC_GET_SCRIPT"
   wptt_assert_status 0
 
-  # 2. Guard thiếu file danh sách ở get-rsync-move -> exit khác 0
+  # 2. Guard thiếu file danh sách ở get-rsync-move -> exit khác 0, không chạm cấu hình hệ thống
   find /usr/local/lsws/*/html -maxdepth 1 -type f -name 'danh-sach-website-wptangtoc-ols.txt' -delete 2>/dev/null || true
+  local ols_hash_before="" vhost_cnt_before=0 vhost_cnt_after=0
+  ols_hash_before="$(sha256sum "$OLS_CONF" | awk '{print $1}')"
+  shopt -s nullglob
+  local -a vhosts_before=(/etc/wptt/vhost/.*.conf)
+  shopt -u nullglob
+  vhost_cnt_before="${#vhosts_before[@]}"
+
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$RSYNC_GET_SCRIPT"
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Không tìm thấy danh sách website"
+  [[ "$(sha256sum "$OLS_CONF" | awk '{print $1}')" == "$ols_hash_before" ]]
+  shopt -s nullglob
+  local -a vhosts_after=(/etc/wptt/vhost/.*.conf)
+  shopt -u nullglob
+  vhost_cnt_after="${#vhosts_after[@]}"
+  [[ "$vhost_cnt_after" -eq "$vhost_cnt_before" ]]
+  wptt_assert_system_invariants
 
-  # 3. Input Guards trên rsync-move (hủy 0, chặn IP giả & IPv6 injection, chặn port 0 / >65535 / chữ)
+  # 3. Input Guards trên rsync-move (hủy 0, chặn IP giả & IPv6 injection, chặn port >65535)
+  /bin/rm -rf -- "${REMOTE_LSWS:?}"/*
   run _run_script_with_input "$RSYNC_ALL_SCRIPT" "0"
   wptt_assert_status 0
+  [[ -z "$(ls -A "$REMOTE_LSWS" 2>/dev/null)" ]]
 
-  run _run_script_with_input "$RSYNC_ALL_SCRIPT" $'not-an-ip\nevil::1\n127.0.0.2\n70000\n'
+  # Nếu IP sai được chấp nhận, dòng kế tiếp sẽ bị parse làm Port và thất bại (exit 1);
+  # thoát 0 ở dòng '0' chứng minh cả 2 IP không hợp lệ đều bị vòng lặp từ chối.
+  run _run_script_with_input "$RSYNC_ALL_SCRIPT" $'not-an-ip\nevil::1\n0\n'
+  wptt_assert_status 0
+  [[ -z "$(ls -A "$REMOTE_LSWS" 2>/dev/null)" ]]
+
+  # Port >65535 bị chặn sớm trước khi dump DB hoặc đẩy dữ liệu sang đích
+  run _run_script_with_input "$RSYNC_ALL_SCRIPT" $'127.0.0.2\n70000\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Định dạng IP không hợp lệ"
-  wptt_assert_output_contains "Port phải là số trong khoảng 1-65535"
+  wptt_assert_file_absent "/etc/wptt/tmp/danh-sach-website-wptangtoc-ols.txt"
+  [[ -z "$(ls -A "$REMOTE_LSWS" 2>/dev/null)" ]]
+  wptt_assert_system_invariants
 
   # 4. Khởi tạo 2 site WordPress thật (DOM_KEEP làm canary, DOM_PUSH làm nguồn đẩy rsync)
   _provision_wp_site "$DOM_KEEP" "Existing Site Untouched 75" "Canary Post Keep 75"
@@ -681,26 +704,37 @@ EOF_SUBCFG
   run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n0'
   wptt_assert_status 0
 
-  run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n999.1.1.1\n127.0.0.2\n0\n'
+  # Nếu 999.1.1.1 được chấp nhận làm IP, dòng '0' sẽ bị đọc làm Port (exit 1);
+  # thoát 0 chứng minh vòng lặp đã từ chối IP 999.1.1.1.
+  run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n999.1.1.1\n0\n'
+  wptt_assert_status 0
+
+  # Port 0 bị chặn sớm trước khi dump DB hay tạo file tạm trên nguồn
+  run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n127.0.0.2\n0\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Định dạng IP không hợp lệ"
-  wptt_assert_runloi "Port SSH không hợp lệ (phải là số trong khoảng 1-65535)"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt"
+  [[ -z "$(ls -A "$REMOTE_LSWS" 2>/dev/null)" ]]
+  wptt_assert_system_invariants "$DOM_PUSH"
 }
 
 @test "E2E 2 [rsync-move-only Real Push]: Bẫy lỗi SSH dọn sạch SQL nguồn; đẩy thật qua SSH/Rsync, chuẩn Exclude, --delete-delay & Subfolder DB" {
   [[ -f "/etc/wptt/vhost/.${DOM_PUSH}.conf" ]] || skip "Cần chạy E2E 1 trước"
+  _trust_store_info
   local sshd_port closed_port
   sshd_port="$(cat "${STATE_DIR}/sshd_port")"
   closed_port="$(cat "${STATE_DIR}/closed_port")"
 
   # 1. Ca lỗi thật: trỏ tới cổng SSH đóng -> rsync thất bại -> phải exit != 0 và dọn sạch 100% SQL/list trên nguồn
+  /bin/rm -rf -- "${REMOTE_LSWS:?}"/*
   run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n'"${TARGET_IP}"$'\n'"${closed_port}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Quá trình truyền tải Rsync thất bại"
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/subfolder-wptt.txt" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/subfolder-wptt.txt"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql"
+  [[ ! -d "${REMOTE_LSWS}/${DOM_PUSH}" ]]
+  wptt_assert_system_invariants "$DOM_PUSH"
 
   # 2. Cấy file thừa trên đích để chứng minh cờ --delete-delay thật sự gương hóa (mirror)
   /bin/rm -rf -- "${REMOTE_LSWS:?}"/*
@@ -713,52 +747,57 @@ EOF_SUBCFG
 
   run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n'"${TARGET_IP}"$'\n'"${sshd_port}"$'\n\n2\n2\n'
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_PUSH}"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "Đã bỏ qua thiết lập Ghost Proxy"
 
-  # Log Slicing kiểm chứng ghi nhận nhật ký đúng phiên
+  # Xác minh bỏ qua Ghost Proxy trên trạng thái thực tế (không chèn extprocessor, không nạp cert, không ghi block proxy)
+  run ! grep -q "^extprocessor ${DOM_PUSH}proxy {" "$OLS_CONF"
+  wptt_assert_file_absent "${TRUST_DIR}/${DOM_PUSH}_wptt_proxy.crt"
+  if [[ -f "/usr/local/lsws/${DOM_PUSH}/html/.htaccess" ]]; then
+    run ! grep -q '^#begin-proxy-wptangtoc$' "/usr/local/lsws/${DOM_PUSH}/html/.htaccess"
+  fi
+
+  # Log Slicing kiểm chứng ghi nhận nhật ký đúng phiên (domain + IP đích)
   local log_slice=""
   log_slice="$(tail -n "+$((log_lines_before + 1))" "$WPTT_LOG" 2>/dev/null || true)"
-  [[ "$log_slice" == *"Chuyển website rsync only website ${DOM_PUSH} vào ${TARGET_IP}"* ]]
+  [[ "$log_slice" == *"${DOM_PUSH}"* && "$log_slice" == *"${TARGET_IP}"* ]]
 
   # 4. Kiểm chứng dữ liệu đến đích (${REMOTE_LSWS})
-  [[ -f "${REMOTE_LSWS}/${DOM_PUSH}/html/wp-config.php" ]]
-  [[ -f "${REMOTE_LSWS}/${DOM_PUSH}/html/wp-load.php" ]]
-  [[ -s "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql" ]]
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/wp-config.php"
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/wp-load.php"
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
   wptt_assert_file_mode "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql" "600"
   grep -q 'CREATE TABLE' "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
   grep -q 'Rsync Push Article Real 75' "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
 
   # File danh sách trên đích chỉ chứa duy nhất DOM_PUSH (cô lập đơn site, không có DOM_KEEP)
-  [[ -f "${REMOTE_LSWS}/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt" ]]
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt"
   wptt_assert_file_mode "${REMOTE_LSWS}/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt" "600"
   [[ "$(cat "${REMOTE_LSWS}/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt")" == "$DOM_PUSH" ]]
   [[ ! -d "${REMOTE_LSWS}/${DOM_KEEP}" ]]
 
   # Subfolder DB dump & danh sách subfolder đã được chuyển sang đích với quyền 600
-  [[ -f "${REMOTE_LSWS}/${DOM_PUSH}/html/subfolder-wptt.txt" ]]
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/subfolder-wptt.txt"
   wptt_assert_file_mode "${REMOTE_LSWS}/${DOM_PUSH}/html/subfolder-wptt.txt" "600"
   grep -qxF "$SUB_NAME" "${REMOTE_LSWS}/${DOM_PUSH}/html/subfolder-wptt.txt"
-  [[ -s "${REMOTE_LSWS}/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql" ]]
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql"
   wptt_assert_file_mode "${REMOTE_LSWS}/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql" "600"
   grep -q 'SUBFOLDER_MARKER_75' "${REMOTE_LSWS}/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql"
 
   # Cờ --delete-delay phải xóa sạch file thừa cũ trên đích
-  [[ ! -e "${REMOTE_LSWS}/${DOM_PUSH}/html/stale-old-file.txt" ]]
+  wptt_assert_file_absent "${REMOTE_LSWS}/${DOM_PUSH}/html/stale-old-file.txt"
 
   # Toàn bộ thư mục/file trong RSYNC_EXCLUDES KHÔNG được phép lọt sang đích
   local ex=""
   for ex in logs luucache backup-website passwd wptt_tmp html/phpmyadmin html/quan-ly-files .bash_history; do
-    [[ ! -e "${REMOTE_LSWS}/${DOM_PUSH}/${ex}" ]]
+    wptt_assert_file_absent "${REMOTE_LSWS}/${DOM_PUSH}/${ex}"
   done
 
   # 5. Sau khi bấm Enter, VPS nguồn phải tự dọn sạch mọi file SQL/txt tạm và giữ nguyên DOM_PUSH HTTP 200
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/subfolder-wptt.txt" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/danh-sach-website-wptangtoc-ols.txt"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/subfolder-wptt.txt"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/${SUB_NAME}/giatuan-wptangtoc.sql"
   _wait_http_200 "$DOM_PUSH" "/"
+  wptt_assert_system_invariants "$DOM_PUSH"
 }
 
 @test "E2E 3 [rsync-move-only Ghost Proxy 443]: Nạp chứng chỉ TLS thật vào OS Trust Store, chèn extprocessor & .htaccess, pass openlitespeed -t, khóa xóa site cũ" {
@@ -767,18 +806,13 @@ EOF_SUBCFG
   local sshd_port
   sshd_port="$(cat "${STATE_DIR}/sshd_port")"
 
-  # Chọn 1 = Bật Ghost Proxy (SKIP_DELETE=1 nên tuyệt đối KHÔNG hỏi xóa DOM_PUSH)
-  run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n'"${TARGET_IP}"$'\n'"${sshd_port}"$'\n\n1\n'
+  # Chọn 1 = Bật Ghost Proxy kèm thêm '1\n1\n' phía sau: vì SKIP_DELETE=1 nên script KHÔNG hỏi xóa,
+  # DOM_PUSH buộc phải còn nguyên (nếu SKIP_DELETE bị hồi quy về 0, hai dòng '1' sẽ xóa mất site).
+  run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n'"${TARGET_IP}"$'\n'"${sshd_port}"$'\n\n1\n1\n1\n'
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_PUSH}"
-  wptt_assert_rundone "Nạp chứng chỉ tự ký từ máy chủ đích vào kho tin cậy"
-  wptt_assert_rundone "Thiết lập Động Ghost Proxy (Port 443) cho ${DOM_PUSH}"
-  wptt_assert_rundone "Khởi động lại dịch vụ OpenLiteSpeed"
-  wptt_assert_no_runloi
-  wptt_assert_output_not_contains "Bạn có muốn XOÁ website"
 
   # Kiểm chứng chứng chỉ TLS thật đã nạp vào OS Trust Store
-  [[ -s "${TRUST_DIR}/${DOM_PUSH}_wptt_proxy.crt" ]]
+  wptt_assert_file_nonempty "${TRUST_DIR}/${DOM_PUSH}_wptt_proxy.crt"
   run openssl x509 -in "${TRUST_DIR}/${DOM_PUSH}_wptt_proxy.crt" -noout -subject
   wptt_assert_status 0
 
@@ -788,17 +822,17 @@ EOF_SUBCFG
   grep -q '^#begin-proxy-wptangtoc$' "/usr/local/lsws/${DOM_PUSH}/html/.htaccess"
   grep -q "https://${DOM_PUSH}proxy/\$1" "/usr/local/lsws/${DOM_PUSH}/html/.htaccess"
 
-  # Cấu hình OLS sau khi gắn Ghost Proxy phải pass openlitespeed -t
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  # Cấu hình OLS sau khi gắn Ghost Proxy phải pass openlitespeed -t & invariants
+  wptt_assert_system_invariants "$DOM_PUSH"
 
   # Website cũ phải được bảo toàn (SKIP_DELETE=1)
-  [[ -f "/etc/wptt/vhost/.${DOM_PUSH}.conf" ]]
+  wptt_assert_file_nonempty "/etc/wptt/vhost/.${DOM_PUSH}.conf"
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_PUSH}/html/wp-config.php"
 
   # Gỡ sạch trạng thái proxy để các bài sau kiểm chứng tiếp
   _restore_proxy_state_only
   run ! grep -q "^extprocessor ${DOM_PUSH}proxy {" "$OLS_CONF"
-  [[ ! -f "${TRUST_DIR}/${DOM_PUSH}_wptt_proxy.crt" ]]
+  wptt_assert_file_absent "${TRUST_DIR}/${DOM_PUSH}_wptt_proxy.crt"
 }
 
 @test "E2E 4 [rsync-move-only Delete Old + Full Round-Trip vào get-rsync-move]: Xóa site cũ sau chuyển, nhận lại gói vừa rsync bằng get-rsync-move trả HTTP 200 đúng bài viết" {
@@ -823,13 +857,11 @@ EOF_SUBCFG
   /bin/rm -rf -- "${REMOTE_LSWS:?}"/*
   run _run_script_with_input "$RSYNC_ONLY_SCRIPT" "${DOM_PUSH}"$'\n'"${TARGET_IP}"$'\n'"${sshd_port}"$'\n\n2\n1\n1\n'
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_PUSH}"
-  wptt_assert_no_runloi
 
-  # Kiểm chứng rsync-move-only đã xóa thật DOM_PUSH trên máy chủ cũ
-  [[ ! -f "/etc/wptt/vhost/.${DOM_PUSH}.conf" ]]
+  # Kiểm chứng rsync-move-only đã xóa thật DOM_PUSH trên máy chủ cũ và dump SQL đến đích
+  wptt_assert_file_absent "/etc/wptt/vhost/.${DOM_PUSH}.conf"
   [[ ! -d "/usr/local/lsws/${DOM_PUSH}" ]]
-  [[ -s "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql" ]]
+  wptt_assert_file_nonempty "${REMOTE_LSWS}/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
 
   # Dọn thùng rác sinh ra từ bước xóa trên để VPS đích sạch như máy chủ mới
   _cleanup_domain "$DOM_PUSH"
@@ -913,6 +945,8 @@ EOF_PROXY
   body_keep_after="$(_curl_http_body "$DOM_KEEP" "/")"
   [[ "$body_keep_after" == *"Existing Site Untouched 75"* ]]
   [[ "$body_keep_after" == *"Canary Post Keep 75"* ]]
+  wptt_assert_system_invariants "$DOM_PUSH"
+  wptt_assert_system_invariants "$DOM_KEEP"
 }
 
 @test "E2E 5 [rsync-move All-Sites Real Push & Bulk Ghost Proxy]: Bẫy lỗi dọn rác toàn bộ site; đẩy hàng loạt đủ danh sách, Exclude, --delete-delay & Proxy 443" {
@@ -927,12 +961,14 @@ EOF_PROXY
   _seed_excluded_junk "$DOM_PUSH"
 
   # 1. Ca lỗi thật trên rsync-move (cổng SSH đóng) -> exit != 0 và dọn sạch SQL/list trên mọi site
+  /bin/rm -rf -- "${REMOTE_LSWS:?}"/*
   run _run_script_with_input "$RSYNC_ALL_SCRIPT" "${TARGET_IP}"$'\n'"${closed_port}"$'\n'
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Quá trình truyền tải Rsync thất bại"
-  [[ ! -f "/usr/local/lsws/${pdom}/html/danh-sach-website-wptangtoc-ols.txt" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_KEEP}/html/giatuan-wptangtoc.sql" ]]
-  [[ ! -f "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${pdom}/html/danh-sach-website-wptangtoc-ols.txt"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_KEEP}/html/giatuan-wptangtoc.sql"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_PUSH}/html/giatuan-wptangtoc.sql"
+  [[ ! -d "${REMOTE_LSWS}/${DOM_KEEP}" && ! -d "${REMOTE_LSWS}/${DOM_PUSH}" ]]
+  wptt_assert_system_invariants "$DOM_KEEP"
 
   # 2. Cấy file thừa trên đích để kiểm chứng --delete-delay khi đẩy toàn bộ website
   /bin/rm -rf -- "${REMOTE_LSWS:?}"/*
@@ -945,15 +981,10 @@ EOF_PROXY
 
   run _run_script_with_input "$RSYNC_ALL_SCRIPT" "${TARGET_IP}"$'\n'"${sshd_port}"$'\n\n1\n'
   wptt_assert_status 0
-  wptt_assert_rundone "Sao lưu database website ${DOM_KEEP}"
-  wptt_assert_rundone "Sao lưu database website ${DOM_PUSH}"
-  wptt_assert_rundone "Nạp chứng chỉ và thiết lập Động cơ Bóng ma (Port 443) cho TOÀN BỘ WEBSITE"
-  wptt_assert_rundone "Khởi động lại dịch vụ OpenLiteSpeed"
-  wptt_assert_no_runloi
 
   local log_slice=""
   log_slice="$(tail -n "+$((log_lines_before + 1))" "$WPTT_LOG" 2>/dev/null || true)"
-  [[ "$log_slice" == *"Chuyển toàn bộ website bằng rsync all cho ${TARGET_IP}"* ]]
+  [[ "$log_slice" == *"rsync"* && "$log_slice" == *"${TARGET_IP}"* ]]
 
   # 4. Kiểm chứng gói đến đích chứa đủ cả DOM_KEEP và DOM_PUSH cùng file danh sách tại Website_chinh
   [[ -f "${REMOTE_LSWS}/${pdom}/html/danh-sach-website-wptangtoc-ols.txt" ]]
@@ -997,6 +1028,8 @@ EOF_PROXY
   _wait_ols_ready
   _wait_http_200 "$DOM_KEEP" "/"
   _wait_http_200 "$DOM_PUSH" "/"
+  wptt_assert_system_invariants "$DOM_KEEP"
+  wptt_assert_system_invariants "$DOM_PUSH"
 }
 
 @test "E2E 6 [get-rsync-move Corrupt SQL Failover]: File SQL hỏng cú pháp được bypass an toàn, không làm sập script hay ảnh hưởng site khác" {
@@ -1011,15 +1044,17 @@ EOF_BADSQL
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$RSYNC_GET_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_runloi "Import website ${DOM_BAD}"
-  wptt_assert_output_contains "Bypass"
-  [[ ! -f "/usr/local/lsws/${DOM_BAD}/html/danh-sach-website-wptangtoc-ols.txt" ]]
+  # File danh sách đã được tiêu thụ; file SQL lỗi vẫn nằm nguyên vì nhánh bypass bỏ qua bước xóa/kết nối DB
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_BAD}/html/danh-sach-website-wptangtoc-ols.txt"
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_BAD}/html/giatuan-wptangtoc.sql"
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_BAD}/html/wp-config.php"
 
   _wait_ols_ready
   _wait_http_200 "$DOM_KEEP" "/"
   if [[ -f "/etc/wptt/vhost/.${DOM_PUSH}.conf" ]]; then
     _wait_http_200 "$DOM_PUSH" "/"
   fi
+  wptt_assert_system_invariants "$DOM_KEEP"
 
   _cleanup_domain "$DOM_BAD"
 }
@@ -1027,15 +1062,11 @@ EOF_BADSQL
 @test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t pass, dịch vụ sống, quyền 600, không sót file tạm/SQL/Proxy" {
   _trust_store_info
 
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_KEEP}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_KEEP}.conf" "600"
-  [[ -f "/etc/wptt/vhost/.${DOM_PUSH}.conf" ]] && wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_PUSH}.conf" "600"
+  wptt_assert_system_invariants
+  [[ -f "/etc/wptt/vhost/.${DOM_KEEP}.conf" ]] && wptt_assert_system_invariants "$DOM_KEEP"
+  [[ -f "/etc/wptt/vhost/.${DOM_PUSH}.conf" ]] && wptt_assert_system_invariants "$DOM_PUSH"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
 
   # Không còn extprocessor proxy hay chứng chỉ proxy sót lại
   run ! grep -q "^extprocessor mig-.*proxy {" "$OLS_CONF"

@@ -16,7 +16,7 @@
 #      thu hồi & xóa sạch /var/swap.1 + /etc/fstab + file sysctl cũ, đồng bộ
 #      vm.swappiness=100 & vm.page-cluster=0 trên Kernel runtime.
 #   5. Self-Healing Unmanaged /dev/zram0 (Cloud/AWS Edge Case): phát hiện /dev/zram0
-#      lạ chưa có config WPTT ("CHƯA CHUẨN HÓA"), xả sạch và tái tạo chuẩn WPTT.
+#      lạ chưa có config WPTT (16MB, priority 5), xả sạch và tái tạo chuẩn WPTT.
 #   6. Integration Guard: /etc/wptt/swap/wptt-tao-swap chặn tạo Swap đĩa khi ZRAM ON.
 #   7. System Integrity & Zero Leaks: OLS/MariaDB khỏe mạnh, openlitespeed -t PASS,
 #      mode 644 chuẩn trên fstab/sysctl, 0 file tạm rò rỉ trong /etc/wptt/tmp.
@@ -195,7 +195,8 @@ setup() {
   run bash -n "$ZRAM_SCRIPT"
   wptt_assert_status 0
 
-  local zconf=""
+  local zconf="" zconf_hash_before="" zconf_ino_before="" fstab_hash_before=""
+  local disksize_before="" sw_before="" pc_before=""
   zconf="$(_zram_conf_path)"
 
   # Đảm bảo đang ở trạng thái ZRAM ON chuẩn trước khi test hủy & lũy đẳng
@@ -204,22 +205,37 @@ setup() {
     wptt_assert_status 0
   fi
 
-  [[ -f "$zconf" ]]
+  wptt_assert_file_nonempty "$zconf"
   grep -q '^/dev/zram' /proc/swaps
+  zconf_hash_before="$(sha256sum -- "$zconf" | awk '{print $1}')"
+  zconf_ino_before="$(stat -c '%i' -- "$zconf")"
+  fstab_hash_before="$(sha256sum -- /etc/fstab | awk '{print $1}')"
+  IFS= read -r disksize_before </sys/block/zram0/disksize
+  sw_before="$(sysctl -n vm.swappiness)"
+  pc_before="$(sysctl -n vm.page-cluster)"
 
-  # 1. Tương tác thật (gỡ CI & GITHUB_ACTIONS), bấm "2" (Hủy gỡ bỏ ZRAM) -> exit 0, giữ nguyên ZRAM
+  # 1. Tương tác thật (gỡ CI & GITHUB_ACTIONS), bấm "2" (Hủy gỡ bỏ ZRAM) -> exit 0, giữ nguyên toàn bộ trạng thái ZRAM ON
   run wptt_run_close_fds env -u CI -u GITHUB_ACTIONS TERM=xterm bash "$ZRAM_SCRIPT" <<<$'2\n'
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác."
-  [[ -f "$zconf" ]]
+  wptt_assert_file_nonempty "$zconf"
+  [[ "$(sha256sum -- "$zconf" | awk '{print $1}')" == "$zconf_hash_before" ]]
+  [[ "$(stat -c '%i' -- "$zconf")" == "$zconf_ino_before" ]]
+  [[ "$(sha256sum -- /etc/fstab | awk '{print $1}')" == "$fstab_hash_before" ]]
   grep -q '^/dev/zram' /proc/swaps
+  if grep -q '^/var/swap\.1[[:space:]]' /proc/swaps; then return 1; fi
+  [[ "$(cat /sys/block/zram0/disksize)" == "$disksize_before" ]]
+  [[ "$(sysctl -n vm.swappiness)" == "$sw_before" ]]
+  [[ "$(sysctl -n vm.page-cluster)" == "$pc_before" ]]
 
-  # 2. Lũy đẳng: gọi `zram on` khi đã ON -> thoát 0, không lỗi, không tạo lại thừa
+  # 2. Lũy đẳng: gọi `zram on` khi đã ON -> thoát 0, không ghi lại config, không đổi thiết bị zram0
   run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_output_contains "ZRAM đã được kích hoạt từ trước!"
-  wptt_assert_no_runloi
+  wptt_assert_file_nonempty "$zconf"
+  [[ "$(sha256sum -- "$zconf" | awk '{print $1}')" == "$zconf_hash_before" ]]
+  [[ "$(stat -c '%i' -- "$zconf")" == "$zconf_ino_before" ]]
   grep -q '^/dev/zram' /proc/swaps
+  [[ "$(cat /sys/block/zram0/disksize)" == "$disksize_before" ]]
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -237,17 +253,13 @@ setup() {
 
   run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" off
   wptt_assert_status 0
-  wptt_assert_rundone "Khởi tạo lại Swap đĩa dự phòng (1024MB) trước khi rút ZRAM"
-  wptt_assert_rundone "Dừng dịch vụ ZRAM và đồng bộ lại Kernel (swappiness=10)"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "HOÀN TẤT GỠ BỎ ZRAM"
 
   # 1. ZRAM đã bị rút sạch khỏi Kernel /proc/swaps và file cấu hình đã bị xóa
-  run ! grep -q '^/dev/zram' /proc/swaps
-  [[ ! -e "$zconf" ]]
+  if grep -q '^/dev/zram' /proc/swaps; then return 1; fi
+  wptt_assert_file_absent "$zconf"
 
   # 2. Swap đĩa /var/swap.1 tồn tại, quyền 600, kích thước ~1GB và đang active trong /proc/swaps
-  [[ -f /var/swap.1 ]]
+  wptt_assert_file_nonempty "/var/swap.1"
   wptt_assert_file_mode "/var/swap.1" "600"
   local swap_bytes=0
   swap_bytes="$(stat -c '%s' -- /var/swap.1)"
@@ -255,6 +267,7 @@ setup() {
   grep -qE '^/var/swap\.1[[:space:]]+file[[:space:]]+' /proc/swaps
 
   # 3. /etc/fstab có đúng 1 dòng active /var/swap.1 và giữ mode 644
+  wptt_assert_file_nonempty "/etc/fstab"
   wptt_assert_file_mode "/etc/fstab" "644"
   local fstab_cnt=0
   fstab_cnt="$(grep -cE '^[[:space:]]*/var/swap\.1[[:space:]]+none[[:space:]]+swap[[:space:]]' /etc/fstab)"
@@ -263,7 +276,7 @@ setup() {
   # 4. Runtime Kernel VM và file sysctl đồng bộ đúng (swappiness=10, page-cluster=3), không nhân bản key
   [[ "$(sysctl -n vm.swappiness)" == "10" ]]
   [[ "$(sysctl -n vm.page-cluster)" == "3" ]]
-  [[ -f "$SYSCTL_FILE" ]]
+  wptt_assert_file_nonempty "$SYSCTL_FILE"
   wptt_assert_file_mode "$SYSCTL_FILE" "644"
   [[ "$(grep -cE '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$SYSCTL_FILE")" -eq 1 ]]
   [[ "$(grep -cE '^[[:space:]]*vm\.page-cluster[[:space:]]*=' "$SYSCTL_FILE")" -eq 1 ]]
@@ -275,13 +288,14 @@ setup() {
     grep -qE '^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*10([[:space:]]|$)' "$TUNED_FILE"
     grep -qE '^[[:space:]]*vm\.page-cluster[[:space:]]*=[[:space:]]*3([[:space:]]|$)' "$TUNED_FILE"
   fi
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
 # E2E 3: IDEMPOTENT ALREADY-OFF & INTERACTIVE CANCEL ON
 # ==============================================================================
 @test "E2E 3 [Idempotent OFF & Cancel ON]: Gọi zram off lần 2 thoát 0 không nhân bản fstab; hủy tương tác (0) giữ nguyên OFF" {
-  local zconf=""
+  local zconf="" fstab_hash_before="" swap_ino_before=""
   zconf="$(_zram_conf_path)"
 
   if [[ -f "$zconf" ]] || grep -q '^/dev/zram' /proc/swaps 2>/dev/null; then
@@ -289,20 +303,31 @@ setup() {
     wptt_assert_status 0
   fi
 
-  # 1. Gọi `zram off` khi đã OFF -> thoát 0, không lỗi, không nhân bản /var/swap.1 trong fstab
+  wptt_assert_file_absent "$zconf"
+  fstab_hash_before="$(sha256sum -- /etc/fstab | awk '{print $1}')"
+  [[ -f /var/swap.1 ]] && swap_ino_before="$(stat -c '%i' -- /var/swap.1)"
+
+  # 1. Gọi `zram off` khi đã OFF -> thoát 0, không sửa fstab, không tạo lại /var/swap.1
   run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" off
   wptt_assert_status 0
-  wptt_assert_output_contains "ZRAM chưa được cài đặt, không thể tắt!"
-  wptt_assert_no_runloi
+  wptt_assert_file_absent "$zconf"
+  if grep -q '^/dev/zram' /proc/swaps; then return 1; fi
+  [[ "$(sha256sum -- /etc/fstab | awk '{print $1}')" == "$fstab_hash_before" ]]
   [[ "$(grep -cE '^[[:space:]]*/var/swap\.1[[:space:]]' /etc/fstab)" -eq 1 ]]
+  if [[ -n "$swap_ino_before" ]]; then
+    [[ "$(stat -c '%i' -- /var/swap.1)" == "$swap_ino_before" ]]
+  fi
 
-  # 2. Tương tác thật (gỡ CI & GITHUB_ACTIONS), bấm "0" (Hủy bật ZRAM) -> thoát 0, giữ OFF
+  # 2. Tương tác thật (gỡ CI & GITHUB_ACTIONS), bấm "0" (Hủy bật ZRAM) -> thoát 0, giữ nguyên OFF
   run wptt_run_close_fds env -u CI -u GITHUB_ACTIONS TERM=xterm bash "$ZRAM_SCRIPT" <<<$'0\n'
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác."
-  [[ ! -e "$zconf" ]]
-  run ! grep -q '^/dev/zram' /proc/swaps
+  wptt_assert_file_absent "$zconf"
+  if grep -q '^/dev/zram' /proc/swaps; then return 1; fi
   grep -qE '^/var/swap\.1[[:space:]]+file[[:space:]]+' /proc/swaps
+  [[ "$(sha256sum -- /etc/fstab | awk '{print $1}')" == "$fstab_hash_before" ]]
+  [[ "$(sysctl -n vm.swappiness)" == "10" ]]
+  [[ "$(sysctl -n vm.page-cluster)" == "3" ]]
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -320,14 +345,9 @@ setup() {
 
   run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_rundone "Cài đặt thư viện và cấu hình ZRAM cho ${os_type}"
-  wptt_assert_output_contains "Khởi động dịch vụ ZRAM"
-  wptt_assert_rundone "Đồng bộ Kernel (swappiness=100) và thu hồi Swap đĩa cũ"
-  wptt_assert_no_runloi
-  wptt_assert_output_contains "HOÀN TẤT KÍCH HOẠT ZRAM"
 
   # 1. File cấu hình ZRAM tồn tại, mode 644, chứa đúng dung lượng công thức & thuật toán nén
-  [[ -f "$zconf" ]]
+  wptt_assert_file_nonempty "$zconf"
   wptt_assert_file_mode "$zconf" "644"
   local cfg_algo=""
   if [[ "$os_type" == "UBUNTU" ]]; then
@@ -359,15 +379,17 @@ setup() {
   [[ "$active_algo" == "$cfg_algo" ]]
 
   # 3. Swap đĩa cũ /var/swap.1 đã bị thu hồi hoàn toàn khỏi Kernel, đĩa và /etc/fstab
-  run ! grep -q '^/var/swap\.1[[:space:]]' /proc/swaps
-  [[ ! -e /var/swap.1 ]]
-  run ! grep -qE '^[[:space:]]*/var/swap\.1[[:space:]]' /etc/fstab
+  if grep -q '^/var/swap\.1[[:space:]]' /proc/swaps; then return 1; fi
+  wptt_assert_file_absent "/var/swap.1"
+  if grep -qE '^[[:space:]]*/var/swap\.1[[:space:]]' /etc/fstab; then return 1; fi
 
   # 4. File sysctl di sản đã bị dọn sạch; runtime Kernel & 99-wptangtoc-ols.conf đồng bộ 100/0
-  [[ ! -e /etc/sysctl.d/101-sysctl.conf ]]
-  [[ ! -e /etc/sysctl.d/99-wptt-zram.conf ]]
+  wptt_assert_file_absent "/etc/sysctl.d/101-sysctl.conf"
+  wptt_assert_file_absent "/etc/sysctl.d/99-wptt-zram.conf"
   [[ "$(sysctl -n vm.swappiness)" == "100" ]]
   [[ "$(sysctl -n vm.page-cluster)" == "0" ]]
+  wptt_assert_file_nonempty "$SYSCTL_FILE"
+  wptt_assert_file_mode "$SYSCTL_FILE" "644"
   [[ "$(grep -cE '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$SYSCTL_FILE")" -eq 1 ]]
   [[ "$(grep -cE '^[[:space:]]*vm\.page-cluster[[:space:]]*=' "$SYSCTL_FILE")" -eq 1 ]]
   grep -qE '^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*100([[:space:]]|$)' "$SYSCTL_FILE"
@@ -377,6 +399,7 @@ setup() {
     grep -qE '^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*100([[:space:]]|$)' "$TUNED_FILE"
     grep -qE '^[[:space:]]*vm\.page-cluster[[:space:]]*=[[:space:]]*0([[:space:]]|$)' "$TUNED_FILE"
   fi
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -392,31 +415,33 @@ setup() {
   # Tắt ZRAM chuẩn trước
   run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" off
   wptt_assert_status 0
-  [[ ! -e "$zconf" ]]
-  run ! grep -q '^/dev/zram' /proc/swaps
+  wptt_assert_file_absent "$zconf"
+  if grep -q '^/dev/zram' /proc/swaps; then return 1; fi
 
   # Giả lập /dev/zram0 lạ do hệ thống Cloud dựng sẵn (16MB, priority 5, không có config WPTT)
   modprobe zram >/dev/null 2>&1 || true
-  local rogue_dev=""
+  local rogue_dev="" rogue_prio="" rogue_size=0
   rogue_dev="$(zramctl --find --size 16M)"
   [[ -b "$rogue_dev" ]]
   mkswap "$rogue_dev" >/dev/null 2>&1
   swapon -p 5 "$rogue_dev"
-  grep -q '^/dev/zram' /proc/swaps
+  rogue_prio="$(awk -v dev="$rogue_dev" '$1 == dev {print $5; exit}' /proc/swaps)"
+  [[ "$rogue_prio" == "5" ]]
+  IFS= read -r rogue_size </sys/block/zram0/disksize
+  ((rogue_size == 16777216))
 
-  # Chạy `zram on` -> phải nhận diện "CHƯA CHUẨN HÓA", xả thiết bị 16MB cũ và cài chuẩn WPTT
+  # Chạy `zram on` -> xả thiết bị 16MB/prio 5 unmanaged và tái tạo /dev/zram0 chuẩn WPTT
   run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_output_contains "CHƯA CHUẨN HÓA"
-  wptt_assert_output_contains "HOÀN TẤT KÍCH HOẠT ZRAM"
-  wptt_assert_no_runloi
 
-  [[ -f "$zconf" ]]
+  wptt_assert_file_nonempty "$zconf"
+  wptt_assert_file_mode "$zconf" "644"
   local zram_prio="" actual_disksize=0 expected_bytes=0 diff_bytes=0
   zram_prio="$(awk '$1 == "/dev/zram0" {print $5; exit}' /proc/swaps)"
   [[ "$zram_prio" == "100" ]]
 
   IFS= read -r actual_disksize </sys/block/zram0/disksize
+  ((actual_disksize != rogue_size))
   expected_bytes=$((expected_mb * 1024 * 1024))
   diff_bytes=$((actual_disksize - expected_bytes))
   ((diff_bytes < 0)) && diff_bytes=$((-diff_bytes))
@@ -424,6 +449,7 @@ setup() {
 
   [[ "$(sysctl -n vm.swappiness)" == "100" ]]
   [[ "$(sysctl -n vm.page-cluster)" == "0" ]]
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -432,33 +458,41 @@ setup() {
 @test "E2E 6 [Integration Guard]: Khi ZRAM đang ON, wptt-tao-swap từ chối tạo Swap đĩa chống Thrashing" {
   [[ -f "$TAO_SWAP_SCRIPT" ]] || skip "Không tìm thấy ${TAO_SWAP_SCRIPT}"
 
-  local zconf=""
+  local zconf="" fstab_hash_before=""
   zconf="$(_zram_conf_path)"
   if [[ ! -f "$zconf" ]] || ! grep -q '^/dev/zram' /proc/swaps 2>/dev/null; then
     run wptt_run_close_fds env CI=true bash "$ZRAM_SCRIPT" on
     wptt_assert_status 0
   fi
 
+  fstab_hash_before="$(sha256sum -- /etc/fstab | awk '{print $1}')"
+
   run wptt_run_close_fds env CI=true bash "$TAO_SWAP_SCRIPT" <<<$'1024\n'
   wptt_assert_status 1
-  wptt_assert_output_contains "XUNG ĐỘT HỆ THỐNG: MÁY CHỦ ĐANG BẬT ZRAM"
-  [[ ! -e /var/swap.1 ]]
+  wptt_assert_file_absent "/var/swap.1"
+  if grep -q '^/var/swap\.1[[:space:]]' /proc/swaps; then return 1; fi
+  grep -q '^/dev/zram' /proc/swaps
+  [[ "$(sha256sum -- /etc/fstab | awk '{print $1}')" == "$fstab_hash_before" ]]
+
+  shopt -s nullglob
+  local -a swap_tmp_leaks=(/etc/wptt/tmp/wptt_fstab_swap_*.tmp)
+  shopt -u nullglob
+  [[ "${#swap_tmp_leaks[@]}" -eq 0 ]]
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
 # E2E 7: SYSTEM INTEGRITY, SERVICE HEALTH & ZERO TEMP LEAKS
 # ==============================================================================
 @test "E2E 7 [System Integrity & Zero Leaks]: openlitespeed -t PASS, OLS & MariaDB khỏe mạnh, fstab/sysctl mode 644, 0 file tạm rò rỉ" {
-  run wptt_run_close_fds /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants
 
-  pgrep -x litespeed >/dev/null 2>&1 || systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null
-
+  wptt_assert_file_nonempty "/etc/fstab"
   wptt_assert_file_mode "/etc/fstab" "644"
-  [[ -s /etc/fstab ]]
+  wptt_assert_file_nonempty "$SYSCTL_FILE"
   wptt_assert_file_mode "$SYSCTL_FILE" "644"
-  [[ -s "$SYSCTL_FILE" ]]
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 
   shopt -s nullglob
   local -a leaked=(
@@ -466,6 +500,7 @@ setup() {
     /etc/wptt/tmp/wptt_sysctl_zram_*.tmp
     /etc/wptt/tmp/wptt_tuned_zram_*.tmp
     /etc/wptt/tmp/wptt_fstab_*.tmp
+    /etc/wptt/tmp/wptt_fstab_swap_*.tmp
   )
   shopt -u nullglob
   if ((${#leaked[@]} != 0)); then

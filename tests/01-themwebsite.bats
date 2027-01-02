@@ -37,13 +37,12 @@ teardown_file() {
 # ==============================================================================
 # CÁC HÀM TIỆN ÍCH DÙNG CHUNG (HELPERS)
 # ==============================================================================
-in_log_neu_loi() {
-  local ma_ky_vong="$1"
-  if [[ "$status" -ne "$ma_ky_vong" ]]; then
-    printf '\n[LỖI TEST] Kịch bản không trả về mã %s như kỳ vọng!\n' "$ma_ky_vong" >&3
-    printf 'Mã trạng thái thực tế : %s\n' "$status" >&3
-    printf 'Nội dung in ra màn hình:\n%s\n' "$output" >&3
-  fi
+
+# Tính SHA256 của tệp để kiểm chứng bất biến nội dung trong các test từ chối/âm tính
+_file_sha256() {
+  local filepath="$1"
+  [[ -f "$filepath" ]] || { printf ''; return 0; }
+  sha256sum -- "$filepath" 2>/dev/null | awk '{print $1}'
 }
 
 # Đọc an toàn giá trị KEY=VALUE từ file cấu hình vhost (không source trực tiếp)
@@ -208,49 +207,62 @@ wait_for_ols_vhost() {
 # ==============================================================================
 
 @test "Integration: Chặn Tên miền thiếu dấu chấm và không sinh rác SSL" {
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  local httpd_sha_before=""
+  httpd_sha_before="$(_file_sha256 "$httpd_conf")"
+
   run bash "$SCRIPT_GOC" "wptangtoc"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
-  [[ "$output" =~ "đúng định dạng" ]]
-  [ ! -d "/etc/wptt-ssl-tu-ky/wptangtoc" ]
+  wptt_assert_status 1
+  wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/wptangtoc"
+  wptt_assert_file_absent "/etc/wptt/vhost/.wptangtoc.conf"
+  wptt_assert_file_absent "/usr/local/lsws/wptangtoc"
+  wptt_assert_file_absent "/usr/local/lsws/conf/vhosts/wptangtoc"
+  [[ "$(_file_sha256 "$httpd_conf")" == "$httpd_sha_before" ]]
+  wptt_assert_system_invariants
 }
 
 @test "Integration: Chặn Tên miền chứa ký tự đặc biệt và path traversal" {
-  run bash "$SCRIPT_GOC" "wptangtoc@.com"
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  local httpd_sha_before=""
+  httpd_sha_before="$(_file_sha256 "$httpd_conf")"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
-  [[ "$output" =~ "sai cấu trúc" ]]
-  [ ! -d "/etc/wptt-ssl-tu-ky/wptangtoc@.com" ]
+  run bash "$SCRIPT_GOC" "wptangtoc@.com"
+  wptt_assert_status 1
+  wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/wptangtoc@.com"
+  wptt_assert_file_absent "/etc/wptt/vhost/.wptangtoc@.com.conf"
+  wptt_assert_file_absent "/usr/local/lsws/wptangtoc@.com"
 
   run bash "$SCRIPT_GOC" "../evil.com"
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
+  wptt_assert_status 1
+  wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/evil.com"
+  wptt_assert_file_absent "/etc/wptt/vhost/.evil.com.conf"
+  wptt_assert_file_absent "/usr/local/lsws/evil.com"
 
   # Chặn tên miền sai chuẩn RFC 1035 (dấu chấm liên tiếp, nhãn bắt đầu/kết thúc bằng '-') và không sinh rác
   local bad_dom=""
   for bad_dom in "bad..domain.com" "-leading-dash.com" "trailing-dash-.com" "sub.-bad.com" "bad.com-"; do
     run bash "$SCRIPT_GOC" "$bad_dom"
-    [[ "$status" -ne 0 ]]
-    [[ ! -f "/etc/wptt/vhost/.${bad_dom}.conf" ]]
-    [[ ! -d "/usr/local/lsws/${bad_dom}" ]]
-    [[ ! -d "/etc/wptt-ssl-tu-ky/${bad_dom}" ]]
+    wptt_assert_status 1
+    wptt_assert_file_absent "/etc/wptt/vhost/.${bad_dom}.conf"
+    wptt_assert_file_absent "/usr/local/lsws/${bad_dom}"
+    wptt_assert_file_absent "/usr/local/lsws/conf/vhosts/${bad_dom}"
+    wptt_assert_file_absent "/etc/wptt-ssl-tu-ky/${bad_dom}"
   done
+
+  [[ "$(_file_sha256 "$httpd_conf")" == "$httpd_sha_before" ]]
+  wptt_assert_system_invariants
 }
 
 @test "Integration: Tự động làm sạch khoảng trắng (CRLF, Space) và tạo SSL tự ký hợp lệ" {
   local DOMAIN="test-sach-khoang-trang.com"
-  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "   $DOMAIN  "
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "   ${DOMAIN}  "$'\r'
 
-  in_log_neu_loi 0
-  [ "$status" -eq 0 ]
-  wptt_assert_rundone "thêm domain vào hệ thống"
-  wptt_assert_no_runloi
-  [ -d "/usr/local/lsws/$DOMAIN" ]
-
-  # Kiểm chứng luôn SSL tự ký được khởi tạo thành công cho domain sau khi làm sạch chuỗi
+  wptt_assert_status 0
+  wptt_assert_file_absent "/usr/local/lsws/   ${DOMAIN}  "
+  assert_vhost_integrity "$DOMAIN"
   assert_self_signed_ssl_valid "$DOMAIN"
+  wptt_assert_system_invariants "$DOMAIN"
 }
 
 # ==============================================================================
@@ -274,35 +286,45 @@ wait_for_ols_vhost() {
     shopt -u nullglob
   fi
 
+  local wptt_conf="/etc/wptt/vhost/.${existing_domain}.conf"
+  local vhost_conf="/usr/local/lsws/conf/vhosts/${existing_domain}/${existing_domain}.conf"
+  local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
+  wptt_assert_file_nonempty "$wptt_conf"
+
+  local wptt_sha_before="" vhost_sha_before="" httpd_sha_before=""
+  wptt_sha_before="$(_file_sha256 "$wptt_conf")"
+  vhost_sha_before="$(_file_sha256 "$vhost_conf")"
+  httpd_sha_before="$(_file_sha256 "$httpd_conf")"
+
   run bash "$SCRIPT_GOC" "$existing_domain"
 
-  in_log_neu_loi 1
-  [ "$status" -eq 1 ]
-  [[ "$output" =~ "tồn tại trên hệ thống" ]]
+  wptt_assert_status 1
+  [[ "$(_file_sha256 "$wptt_conf")" == "$wptt_sha_before" ]]
+  [[ "$(_file_sha256 "$vhost_conf")" == "$vhost_sha_before" ]]
+  [[ "$(_file_sha256 "$httpd_conf")" == "$httpd_sha_before" ]]
+  wptt_assert_file_mode "$wptt_conf" "600"
+  if [[ -n "$vhost_sha_before" ]]; then
+    wptt_assert_system_invariants "$existing_domain"
+  else
+    wptt_assert_system_invariants
+  fi
 }
 
 @test "Integration: THÊM MỚI THÀNH CÔNG Website thật (Vhost, User, SSL tự ký ECDSA P-384, HTTP & HTTPS)" {
   local DOMAIN="khachhang-demo.com"
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$SCRIPT_GOC" "$DOMAIN"
 
-  in_log_neu_loi 0
-  [ "$status" -eq 0 ]
-  wptt_assert_rundone "thêm domain vào hệ thống"
-  wptt_assert_no_runloi
+  wptt_assert_status 0
 
   # 1. KIỂM CHỨNG TOÀN VẸN VHOST, PHÂN QUYỀN, USER CÔ LẬP & BACKUP
   assert_vhost_integrity "$DOMAIN"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOMAIN}/html"
 
   # 2. KIỂM CHỨNG SSL TỰ KÝ ECDSA P-384 (TỒN TẠI, MODE 600/644, KHỚP KEY/CERT, SAN, HẠN DÙNG, VHSSL)
   assert_self_signed_ssl_valid "$DOMAIN"
 
-  # 3. CHỐT CHẶN ENTERPRISE: KIỂM TRA CÚ PHÁP OPENLITESPEED
-  run /usr/local/lsws/bin/openlitespeed -t
-  if [[ "$status" -ne 0 ]]; then
-    printf '\n=== [LỖI CRITICAL] SCRIPT SINH RÁC VÀO CẤU HÌNH OLS ===\n%s\n' "$output" >&3
-  fi
-  [ "$status" -eq 0 ]
-  [[ "$output" =~ "Syntax OK" || "$output" =~ "ok" || -z "$output" ]]
+  # 3. CHỐT CHẶN ENTERPRISE: KIỂM TRA CÚ PHÁP OPENLITESPEED & BẤT BIẾN HỆ THỐNG
+  wptt_assert_system_invariants "$DOMAIN"
 
   # 4. CHỜ THÔNG MINH PHẢN HỒI HTTP (PORT 80) + HTTPS (PORT 443) SAU RELOAD ĐỒNG BỘ (WPTT_RELOAD_SYNC=1)
   local HTTP_CODE=""

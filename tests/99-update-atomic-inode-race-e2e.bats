@@ -22,8 +22,9 @@
 #      update; assert kill -0 "$bk_pid" & ! flock -n sau TỪNG lượt; verify đổi inode + đúng
 #      kích thước từng lượt cho cả wptt-saoluu, core-functions, /usr/bin/wptangtoc; backup
 #      về đích EXIT 0, 0 lỗi stderr, nén chuẩn & DB dump chứa đúng WPTT_DB_INTEGRITY_OK_99
-#   4. Update vs Update Mutual Exclusion (global flock FD 205 + assert thông báo khóa)
-#      & nhả khóa tức thì + 0 FD leak sang openlitespeed / mariadbd / mysqld
+#   4. Update vs Update Mutual Exclusion (global flock FD 205: fail-fast exit 1,
+#      không tráo inode/kích thước khi bị khóa) & nhả khóa tức thì + 0 FD leak
+#      sang openlitespeed / mariadbd / mysqld
 #   5. Toàn vẹn hệ thống đa OS: openlitespeed -t, lsws/lshttpd & mariadb/mysql active,
 #      HTTP 200, quyền 600/700, 0 staging leak
 # ==============================================================================
@@ -609,10 +610,16 @@ teardown_file() {
 # ==============================================================================
 # E2E 4: Chống 2 phiên Update chạy chồng lên nhau & Không rò FD sang daemon
 # ==============================================================================
-@test "E2E 4 [Update vs Update Mutual Exclusion & Zero FD Leak]: Khóa global FD 205 chặn phiên update thứ 2 kèm thông báo rõ, nhả lock tức thì & 0 FD leak" {
+@test "E2E 4 [Update vs Update Mutual Exclusion & Zero FD Leak]: Khóa global FD 205 chặn phiên update thứ 2 (exit 1, giữ nguyên inode/size), nhả lock tức thì & 0 FD leak" {
   local upd_lock="/etc/wptt/tmp/wptt_update_core.lock"
   mkdir -p /etc/wptt/tmp
-  [[ -d "${LOCAL_PKG_DIR}/tool-wptangtoc-ols" ]] || _ensure_local_pkg 137 "MARKER_NEW_VERSION"
+  _ensure_local_pkg 151 "MARKER_LOCK_TEST_151"
+
+  local ino_core_locked="" sz_core_locked="" ino_bin_locked="" sz_bin_locked=""
+  ino_core_locked="$(stat -c '%i' -- "$CORE_FUNC_SCRIPT")"
+  sz_core_locked="$(stat -c '%s' -- "$CORE_FUNC_SCRIPT")"
+  ino_bin_locked="$(stat -c '%i' -- "$WPTT_BIN")"
+  sz_bin_locked="$(stat -c '%s' -- "$WPTT_BIN")"
 
   # 1. Giữ khóa global update trong subshell nền (đóng FD 3, exec sleep để kill nhả FD 205 tức thì)
   (
@@ -634,21 +641,28 @@ teardown_file() {
   done
   [[ "$held" -eq 1 ]]
 
-  # 2. Gọi cả 3 script update -> đều phải fail-fast (<15s, exit != 0) VÀ báo rõ bị khóa do phiên update khác
+  # 2. Gọi cả 3 script update -> đều phải fail-fast (<15s, exit 1) và không chạm vào file lõi khi đang bị khóa
   local upd=""
   for upd in /etc/wptt/wptt-update /etc/wptt/wptt-update2 /etc/wptt/wptt-update-wptangtoc-ols; do
     run wptt_run_close_fds timeout 15 env CI=true WPTT_UPDATE_LOCAL_DIR="$LOCAL_PKG_DIR" bash "$upd" </dev/null
-    [[ "$status" -ne 0 && "$status" -ne 124 ]]
-    grep -qiE 'phiên cập nhật.*đang chạy|tiến trình cập nhật khác' <<<"$output"
+    wptt_assert_status 1
+    kill -0 "$holder_pid" 2>/dev/null
+    if flock -n "$upd_lock" true 2>/dev/null; then return 1; fi
+    [[ "$(stat -c '%i' -- "$CORE_FUNC_SCRIPT")" == "$ino_core_locked" ]]
+    [[ "$(stat -c '%s' -- "$CORE_FUNC_SCRIPT")" == "$sz_core_locked" ]]
+    [[ "$(stat -c '%i' -- "$WPTT_BIN")" == "$ino_bin_locked" ]]
+    [[ "$(stat -c '%s' -- "$WPTT_BIN")" == "$sz_bin_locked" ]]
   done
 
-  # 3. Nhả holder và chạy update thật thành công
+  # 3. Nhả holder và chạy update thật thành công (áp dụng gói +151B vừa bị chặn)
   kill -TERM "$holder_pid" 2>/dev/null || true
   wait "$holder_pid" 2>/dev/null || true
   rm -f -- "${STATE_DIR}/bg_upd_holder.pid"
 
   run wptt_run_close_fds timeout 30 env CI=true WPTT_UPDATE_LOCAL_DIR="$LOCAL_PKG_DIR" bash /etc/wptt/wptt-update </dev/null
   wptt_assert_status 0
+  [[ "$(stat -c '%s' -- "$CORE_FUNC_SCRIPT")" != "$sz_core_locked" ]]
+  [[ "$(stat -c '%s' -- "$WPTT_BIN")" != "$sz_bin_locked" ]]
 
   # 4. Xác minh nhả khóa tức thì sau khi wptt-update thoát (0 stale/leaked lock)
   run flock -n "$upd_lock" true
@@ -667,6 +681,10 @@ teardown_file() {
   done
   shopt -u nullglob
   [[ "$leaked" -eq 0 ]]
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/tmp" "700"
 }
 
 # ==============================================================================
@@ -684,8 +702,13 @@ teardown_file() {
 
   _wait_http_200 "$DOM" "/"
 
+  wptt_assert_file_nonempty "/usr/local/lsws/conf/httpd_config.conf"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_file_nonempty "/etc/wptt/vhost/.${DOM}.conf"
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM}.conf" "600"
+  wptt_assert_file_mode "/etc/wptt/tmp" "700"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
   wptt_assert_file_mode "$WPTT_BIN" "700"
   [[ "$(stat -c '%U:%G' -- "$WPTT_BIN")" == "root:root" ]]
 

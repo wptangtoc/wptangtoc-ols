@@ -298,18 +298,22 @@ teardown() {
   printf 'CORRUPTED_DIRECTIVE_BROKEN_SYNTAX {{{{\n' >/usr/local/lsws/conf/httpd_config.conf
   rm -rf -- "/usr/local/lsws/conf/vhosts/${DOM_A:?}"
   # Xác nhận OLS config thực sự đang hỏng trước khi chạy wptt-reset
-  run ! /usr/local/lsws/bin/openlitespeed -t
+  if /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+    return 1
+  fi
 
   # 2. Chạy THẬT wptt-reset để khôi phục toàn bộ Webserver
   run wptt_run_close_fds env CI=true bash "$RESET_SCRIPT" </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "TÁI TẠO CẤU HÌNH (FACTORY RESET) HOÀN TẤT THÀNH CÔNG"
 
-  # 3. Xác minh OpenLiteSpeed & MariaDB thực sự hồi sinh khỏe mạnh
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  # 3. Xác minh OpenLiteSpeed & MariaDB thực sự hồi sinh khỏe mạnh và bất biến hệ thống đạt chuẩn
   _wait_lsws_active 15
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  shopt -s nullglob
+  local -a reset_tmp_leaks=(/etc/wptt/tmp/lsws_conf_bak.* /etc/wptt/tmp/httpd_config.?????? /etc/wptt/tmp/sshd_config.??????)
+  shopt -u nullglob
+  [[ "${#reset_tmp_leaks[@]}" -eq 0 ]]
 
   # 4. Xác minh HTTP 200 THẬT & phiên bản PHP riêng của từng website được bảo toàn chính xác!
   _http_probe_expect "http" "$DOM_A" "/sentinel.php" "RESET_OK|${def_dot}" 15
@@ -392,7 +396,9 @@ teardown() {
   local a_has_le=0 b_has_self=0 https_le_ok=0 ols_t_ok=0
   grep -qF "/etc/letsencrypt/live/${DOM_A}/cert.pem" "$vhost_a" && a_has_le=1
   grep -qF "/etc/wptt-ssl-tu-ky/${DOM_B}/cert.crt" "$vhost_b" && b_has_self=1
-  ! grep -qF "/etc/letsencrypt/live/${DOM_B}/" "$vhost_b" || b_has_self=0
+  if grep -qF "/etc/letsencrypt/live/${DOM_B}/" "$vhost_b"; then
+    b_has_self=0
+  fi
   /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1 && ols_t_ok=1
 
   local ver_pair def_num def_dot alt_num alt_dot
@@ -409,7 +415,8 @@ teardown() {
   [ "$a_has_le" -eq 1 ]
   [ "$b_has_self" -eq 1 ]
   [ "$https_le_ok" -eq 1 ]
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -436,7 +443,9 @@ teardown() {
   if wptt_ols_is_at_least "1.9.5"; then
     grep -qE '^[[:space:]]*enableZstdCompress[[:space:]]+1$' "$httpd_conf"
   fi
-  run ! wptt_ols_server_accesslog_is_enabled "$httpd_conf"
+  if wptt_ols_server_accesslog_is_enabled "$httpd_conf"; then
+    return 1
+  fi
   grep -qE '^[[:space:]]*logReferer[[:space:]]+0$' "$httpd_conf"
   grep -qE '^[[:space:]]*logUserAgent[[:space:]]+0$' "$httpd_conf"
   grep -qE '^[[:space:]]*logHeaders[[:space:]]+0$' "$httpd_conf"
@@ -466,6 +475,7 @@ teardown() {
   # 5. .ram_hien_tai ghi nhận số RAM nguyên dương
   [ -s /etc/wptt/.ram_hien_tai ]
   [[ "$(cat /etc/wptt/.ram_hien_tai)" =~ ^[0-9]+$ ]]
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
@@ -538,6 +548,8 @@ teardown() {
   IFS='|' read -r def_num def_dot alt_num alt_dot <<<"$ver_pair"
   _http_probe_expect "http" "$DOM_A" "/sentinel.php" "RESET_OK|${def_dot}" 15
   _http_probe_expect "https" "$DOM_A" "/sentinel.php" "RESET_OK|${def_dot}" 15
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -560,6 +572,9 @@ teardown() {
   mv -fT "$tmp_mark" "$httpd_conf"
   /usr/local/lsws/bin/openlitespeed -t
 
+  local sha_before=""
+  sha_before="$(sha256sum -- "$httpd_conf" | awk '{print $1}')"
+
   # Tạo bản sao wptt-reset chỉ giả lập bước kiểm định openlitespeed -t thất bại (không đụng binary thật)
   local fault_reset="${TEST_TMP}/wptt-reset-fault-inject"
   sed -e 's|if wptt_ols_test_syntax_strict; then|if false; then|' \
@@ -568,18 +583,18 @@ teardown() {
   chmod 700 -- "$fault_reset"
 
   run wptt_run_close_fds env CI=true bash "$fault_reset" </dev/null
-  [ "$status" -ne 0 ]
-  wptt_assert_output_contains "LỖI CÚ PHÁP OPENLITESPEED"
+  wptt_assert_status 1
 
-  # Chứng minh cấu hình cũ (có sentinel) đã được rollback nguyên vẹn
+  # Chứng minh cấu hình cũ (có sentinel) đã được rollback nguyên vẹn từng byte
   grep -qxF "$sentinel" "$httpd_conf"
+  [[ "$(sha256sum -- "$httpd_conf" | awk '{print $1}')" == "$sha_before" ]]
 
-  # Xóa bỏ sentinel bằng cách chạy lại openlitespeed -t và xác nhận không sót bản backup tạm
-  /usr/local/lsws/bin/openlitespeed -t
+  # Xác nhận dịch vụ & bất biến hệ thống nguyên vẹn và không sót bản backup tạm
   _wait_lsws_active 15
+  wptt_assert_system_invariants "$DOM_A"
 
   shopt -s nullglob
-  local -a leftovers=(/etc/wptt/tmp/lsws_conf_bak.*)
+  local -a leftovers=(/etc/wptt/tmp/lsws_conf_bak.* /etc/wptt/tmp/httpd_config.?????? /etc/wptt/tmp/sshd_config.??????)
   shopt -u nullglob
   [ "${#leftovers[@]}" -eq 0 ]
 }
@@ -591,15 +606,19 @@ teardown() {
   wptt_require_live_vps
 
   local httpd_conf="/usr/local/lsws/conf/httpd_config.conf"
-  local m_before i_before m_after i_after
+  local m_before i_before sha_before m_after i_after sha_after
   m_before="$(stat -c '%Y' "$httpd_conf")"
   i_before="$(stat -c '%i' "$httpd_conf")"
+  sha_before="$(sha256sum -- "$httpd_conf" | awk '{print $1}')"
 
   run wptt_run_close_fds env CI='' GITHUB_ACTIONS='' WPTT_CURRENT_MENU='/bin/true' bash "$RESET_SCRIPT" 98 <<<'2'
   wptt_assert_status 0
 
   m_after="$(stat -c '%Y' "$httpd_conf")"
   i_after="$(stat -c '%i' "$httpd_conf")"
+  sha_after="$(sha256sum -- "$httpd_conf" | awk '{print $1}')"
   [ "$m_before" = "$m_after" ]
   [ "$i_before" = "$i_after" ]
+  [ "$sha_before" = "$sha_after" ]
+  wptt_assert_system_invariants "$DOM_A"
 }

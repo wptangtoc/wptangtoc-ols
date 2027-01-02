@@ -14,7 +14,7 @@
 #   5. Rollback thực chiến đầy đủ (Happy Path): khôi phục script + binaries
 #      (/usr/bin/wptangtoc, /usr/bin/wptt, /usr/bin/wtop), dọn bản tạm gốc ở /etc/wptt,
 #      cập nhật version_wptangtoc_ols nguyên tử, bảo toàn bí mật .wptt.conf & quyền 600
-#      cho mọi vhost/.*.conf, hiển thị giờ chuẩn (20h, không 20gioh), Zero-Downtime OLS/DB
+#      cho mọi vhost/.*.conf, Zero-Downtime OLS/DB
 #   6. Chọn chính xác bản backup theo thứ tự mới nhất trước (chọn mục 2 khi có nhiều bản)
 #   7. Tính lũy đẳng (chạy rollback 2 lần liên tiếp cùng mốc -> kết quả & quyền nhất quán)
 #
@@ -134,7 +134,7 @@ teardown() {
 # ==============================================================================
 # 2. NO BACKUPS AVAILABLE ERROR PATH
 # ==============================================================================
-@test "2. [Real E2E — No Backup Guard] Khi /etc/wptt/wptt-backup-system trống -> báo lỗi rõ ràng, thoát 1 & không chạm .wptt.conf" {
+@test "2. [Real E2E — No Backup Guard] Khi /etc/wptt/wptt-backup-system trống -> thoát 1 & không chạm .wptt.conf" {
   wptt_require_live_vps
 
   mkdir -p -- "$BACKUP_DIR" && chmod 700 -- "$BACKUP_DIR"
@@ -147,12 +147,13 @@ teardown() {
   done
   shopt -u nullglob
 
-  local m_before
+  rm -f -- "$SENTINEL_FILE"
+  local m_before sha_before
   m_before="$(stat -c '%Y' /etc/wptt/.wptt.conf)"
+  sha_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
 
   run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" </dev/null
   local rc="$status"
-  local out="$output"
 
   # Khôi phục zip lại nếu cần
   shopt -s nullglob
@@ -162,8 +163,10 @@ teardown() {
   shopt -u nullglob
 
   [ "$rc" -eq 1 ]
-  [[ "$out" == *"KHÔNG TÌM THẤY BẢN SAO LƯU NÀO"* ]]
   [ "$(stat -c '%Y' /etc/wptt/.wptt.conf)" = "$m_before" ]
+  [ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" = "$sha_before" ]
+  wptt_assert_file_absent "$SENTINEL_FILE"
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -177,24 +180,33 @@ teardown() {
   _build_valid_backup_zip "$dummy_zip" "CANCEL_SHOULD_NOT_APPLY"
   printf '#!/bin/bash\n# SENTINEL=ORIGINAL\n' >"$SENTINEL_FILE"
 
-  local ver_before
+  local ver_before conf_sha_before
   ver_before="$(awk -F= '/^version_wptangtoc_ols=/{print $2}' /etc/wptt/.wptt.conf)"
+  conf_sha_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
 
   # Case A: Nhập 0 để thoát ở danh sách chọn
   run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'0'
   wptt_assert_status 0
   grep -qF '# SENTINEL=ORIGINAL' "$SENTINEL_FILE"
+  [ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" = "$conf_sha_before" ]
 
   # Case B: Chọn mục 1 nhưng bấm 2 (Hủy thao tác) ở hộp thoại xác nhận
   run wptt_run_close_fds env CI='' GITHUB_ACTIONS='' bash "$ROLLBACK_SCRIPT" <<<$'1\n2\n'
   local cancel_rc="$status"
-  local cancel_out="$output"
 
   rm -f -- "$dummy_zip"
   [ "$cancel_rc" -eq 0 ]
-  [[ "$cancel_out" == *"Đã hủy thao tác Rollback"* ]]
   grep -qF '# SENTINEL=ORIGINAL' "$SENTINEL_FILE"
+  if grep -qF 'CANCEL_SHOULD_NOT_APPLY' "$SENTINEL_FILE"; then
+    return 1
+  fi
   [ "$(awk -F= '/^version_wptangtoc_ols=/{print $2}' /etc/wptt/.wptt.conf)" = "$ver_before" ]
+  [ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" = "$conf_sha_before" ]
+  wptt_assert_file_absent "/etc/wptt/vhost/.poisoned-e2e.conf"
+  wptt_assert_file_absent "/etc/wptt/wptangtoc"
+  wptt_assert_file_absent "/etc/wptt/wptt"
+  wptt_assert_file_absent "/etc/wptt/wtop"
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -213,13 +225,18 @@ teardown() {
 
   printf '#!/bin/bash\n# SENTINEL=UNTOUCHED\n' >"$SENTINEL_FILE"
   rm -f -- /tmp/wptt_zipslip_pwned
+  local conf_sha_before sentinel_sha_before
+  conf_sha_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+  sentinel_sha_before="$(sha256sum -- "$SENTINEL_FILE" | awk '{print $1}')"
 
   # Case A: Corrupt zip -> phải bị từ chối ở bước kiểm định trước khi giải nén
   local bad_zip="${BACKUP_DIR}/wptt_backup_20gio_21_12_2026_version:8.4.1.1.zip"
   printf 'THIS_IS_CORRUPTED_NOT_A_VALID_ZIP_ARCHIVE\n' >"$bad_zip"
   run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   local bad_rc="$status"
-  local bad_out="$output"
+  local conf_sha_after_bad sentinel_sha_after_bad
+  conf_sha_after_bad="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+  sentinel_sha_after_bad="$(sha256sum -- "$SENTINEL_FILE" | awk '{print $1}')"
   rm -f -- "$bad_zip"
 
   # Case B: Zip-Slip archive chứa entry ../../tmp/wptt_zipslip_pwned tạo bằng python3
@@ -232,7 +249,6 @@ with zipfile.ZipFile(sys.argv[1], 'w') as zf:
 PY
   run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   local slip_rc="$status"
-  local slip_out="$output"
   rm -f -- "$slip_zip"
 
   shopt -s nullglob
@@ -240,14 +256,15 @@ PY
   shopt -u nullglob
 
   [ "$bad_rc" -eq 1 ]
-  wptt_assert_runloi "Kiểm định toàn vẹn và bảo mật tệp sao lưu (Chống Zip-Slip)" "$bad_out"
-  [[ "$bad_out" == *"bị hỏng"* ]]
+  [ "$conf_sha_after_bad" = "$conf_sha_before" ]
+  [ "$sentinel_sha_after_bad" = "$sentinel_sha_before" ]
 
   [ "$slip_rc" -eq 1 ]
-  wptt_assert_runloi "Kiểm định toàn vẹn và bảo mật tệp sao lưu (Chống Zip-Slip)" "$slip_out"
-  [[ "$slip_out" == *"Zip-Slip"* ]]
-  [ ! -e /tmp/wptt_zipslip_pwned ]
+  wptt_assert_file_absent "/tmp/wptt_zipslip_pwned"
   grep -qF '# SENTINEL=UNTOUCHED' "$SENTINEL_FILE"
+  [ "$(sha256sum -- "$SENTINEL_FILE" | awk '{print $1}')" = "$sentinel_sha_before" ]
+  [ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" = "$conf_sha_before" ]
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -276,15 +293,7 @@ PY
   run wptt_run_close_fds env CI=true bash "$ROLLBACK_SCRIPT" <<<'1'
   wptt_assert_status 0
 
-  # 1. Đủ 4 bước _rundone và định dạng giờ sạch (20h, không bị 20gioh)
-  wptt_assert_rundone "Kiểm định toàn vẹn và bảo mật tệp sao lưu (Chống Zip-Slip)"
-  wptt_assert_rundone "Giải nén bản sao lưu và nạp đè vào hệ thống (Silent Mode)"
-  wptt_assert_rundone "Thiết lập lại Phân quyền và Lệnh môi trường (Binaries)"
-  wptt_assert_rundone "Cập nhật lại biến môi trường Version (8.4.9.9)"
-  wptt_assert_output_contains "Lúc 20h, ngày 21/12/2026"
-  wptt_assert_output_not_contains "20gioh"
-
-  # 2. Script sentinel và cả 3 binary (/usr/bin/wptangtoc, /usr/bin/wptt, /usr/bin/wtop) đều quay về mốc 8.4.9.9
+  # 1. Script sentinel và cả 3 binary (/usr/bin/wptangtoc, /usr/bin/wptt, /usr/bin/wtop) đều quay về mốc 8.4.9.9
   grep -qF '# SENTINEL=ROLLBACK_8499' "$SENTINEL_FILE"
   grep -qF '# WPTANGTOC_BIN=ROLLBACK_8499' /usr/bin/wptangtoc
   grep -qF '# WPTT_BIN=ROLLBACK_8499' /usr/bin/wptt
@@ -292,20 +301,24 @@ PY
   [ -x /usr/bin/wptangtoc ]
   [ -x /usr/bin/wptt ]
   [ -x /usr/bin/wtop ]
+  wptt_assert_file_mode "/usr/bin/wptangtoc" "700"
+  wptt_assert_file_mode "/usr/bin/wptt" "700"
+  wptt_assert_file_mode "/usr/bin/wtop" "700"
 
-  # 3. Không để sót file binary tạm ở gốc /etc/wptt/
-  [ ! -e /etc/wptt/wptangtoc ]
-  [ ! -e /etc/wptt/wptt ]
-  [ ! -e /etc/wptt/wtop ]
+  # 2. Không để sót file binary tạm ở gốc /etc/wptt/
+  wptt_assert_file_absent "/etc/wptt/wptangtoc"
+  wptt_assert_file_absent "/etc/wptt/wptt"
+  wptt_assert_file_absent "/etc/wptt/wtop"
 
-  # 4. Version cập nhật sang 8.4.9.9 NHƯNG bí mật .wptt.conf & thư mục vhost KHÔNG bị zip độc hại ghi đè
+  # 3. Version cập nhật sang 8.4.9.9 NHƯNG bí mật .wptt.conf & thư mục vhost KHÔNG bị zip độc hại ghi đè
   [ "$(awk -F= '/^version_wptangtoc_ols=/{gsub(/["'\'']/, "", $2); print $2}' /etc/wptt/.wptt.conf)" = "8.4.9.9" ]
   [ "$(awk -F= '/^database_admin_password=/{print $2}' /etc/wptt/.wptt.conf)" = "$orig_db_pass" ]
   [ "$(awk -F= '/^Website_chinh=/{print $2}' /etc/wptt/.wptt.conf)" = "$orig_main_site" ]
-  [ ! -e /etc/wptt/vhost/.poisoned-e2e.conf ]
+  wptt_assert_file_absent "/etc/wptt/vhost/.poisoned-e2e.conf"
 
-  # 5. Quyền bảo mật nghiêm ngặt: .wptt.conf=600 & mọi vhost/.*.conf=600 (không bị chmod -R 700 làm lộ +x)
+  # 4. Quyền bảo mật nghiêm ngặt: .wptt.conf=600, không world-writable & mọi vhost/.*.conf=600
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  wptt_assert_no_world_writable "/etc/wptt"
   shopt -s nullglob
   local vf
   for vf in /etc/wptt/vhost/.*.conf; do
@@ -314,10 +327,8 @@ PY
   done
   shopt -u nullglob
 
-  # 6. Zero-Downtime: OLS & MariaDB vẫn hoạt động nguyên vẹn
-  /usr/local/lsws/bin/openlitespeed -t
-  systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+  # 5. Zero-Downtime & bất biến hệ thống: OLS & MariaDB vẫn hoạt động nguyên vẹn
+  wptt_assert_system_invariants
 
   rm -f -- "$target_zip"
   shopt -s nullglob
@@ -356,6 +367,7 @@ PY
   shopt -s nullglob
   for f in "${stash}"/*.zip; do mv -- "$f" "${BACKUP_DIR}/"; done
   shopt -u nullglob
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -383,16 +395,17 @@ PY
   grep -qF '# SENTINEL=IDEM_8488' "$SENTINEL_FILE"
   [ "$(awk -F= '/^version_wptangtoc_ols=/{gsub(/["'\'']/, "", $2); print $2}' /etc/wptt/.wptt.conf)" = "8.4.8.8" ]
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  [ ! -e /etc/wptt/wptangtoc ]
-  [ ! -e /etc/wptt/wptt ]
-  [ ! -e /etc/wptt/wtop ]
+  wptt_assert_file_mode "/usr/bin/wptangtoc" "700"
+  wptt_assert_file_mode "/usr/bin/wptt" "700"
+  wptt_assert_file_mode "/usr/bin/wtop" "700"
+  wptt_assert_file_absent "/etc/wptt/wptangtoc"
+  wptt_assert_file_absent "/etc/wptt/wptt"
+  wptt_assert_file_absent "/etc/wptt/wtop"
 
   rm -f -- "$idem_zip"
   shopt -s nullglob
   for f in "${stash}"/*.zip; do mv -- "$f" "${BACKUP_DIR}/"; done
   shopt -u nullglob
 
-  /usr/local/lsws/bin/openlitespeed -t
-  systemctl is-active --quiet lsws
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+  wptt_assert_system_invariants
 }

@@ -313,7 +313,7 @@ _live_assert_lsws_active() {
   [ "$cli_b" = "${def_num}|/usr/local/lsws/lsphp${def_num}/bin/php" ]
   [ "$back_rc" -eq 0 ]
   [ "$ok_back_a" -eq 1 ]
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -382,7 +382,7 @@ _live_assert_lsws_active() {
   [ "$conf_back" = "$def_dot" ]
   [ "$ok_back_a" -eq 1 ]
   [ "$ok_back_b" -eq 1 ]
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -491,23 +491,40 @@ _live_assert_lsws_active() {
 
   if (( opcache_idx > 0 )); then
     run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-xoa <<<"$(printf '%s\n%s\n' "$php_idx" "$opcache_idx")"
-    [ "$status" -ne 0 ]
-    wptt_assert_output_contains "không thể xóa opcache"
+    [[ "$status" -ne 0 && "$status" -ne 126 && "$status" -ne 127 ]]
+    if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found'; then
+      printf '\n[BASH RUNTIME ERROR ON OPCACHE GUARD]:\n%s\n' "${output:-}" >&3
+      return 1
+    fi
     _live_pkg_is_installed "${target_lsphp}-opcache"
+    "$target_php" -m | grep -iq "^zend opcache$"
+    shopt -s nullglob
+    local -a leaked_opcache_tmp=(/etc/wptt/tmp/wptt-ext-xoa.*)
+    shopt -u nullglob
+    [[ "${#leaked_opcache_tmp[@]}" -eq 0 ]]
+    wptt_assert_system_invariants
   fi
 
   # 3. Gỡ bỏ THẬT extension vừa cài qua /etc/wptt/php/php-extension-xoa
   run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 CI=true bash /etc/wptt/php/php-extension-xoa <<<"$(printf '%s\n%s\n' "$php_idx" "$ext_del_idx")"
   wptt_assert_status 0
-  run ! _live_pkg_is_installed "${target_lsphp}-${ext_name}"
-  run ! bash -c '"$1" -m | grep -iq "^${2}$"' _ "$target_php" "$ext_name"
+  if _live_pkg_is_installed "${target_lsphp}-${ext_name}"; then
+    return 1
+  fi
+  if "$target_php" -m | grep -iq "^${ext_name}$"; then
+    return 1
+  fi
 
-  # 4. Xác minh PHP sạch 0 Warning và OpenLiteSpeed vẫn active
+  # 4. Xác minh PHP sạch 0 Warning, không rò rỉ file tạm và OpenLiteSpeed + MariaDB vẫn active
   run "$target_php" -i
   wptt_assert_status 0
   wptt_assert_output_not_contains "PHP Warning"
   wptt_assert_output_not_contains "Unable to load dynamic library"
-  /usr/local/lsws/bin/openlitespeed -t
+  shopt -s nullglob
+  local -a leaked_ext_tmp=(/etc/wptt/tmp/wptt-ext-xoa.* /etc/wptt/tmp/wptt-ext-them.*)
+  shopt -u nullglob
+  [[ "${#leaked_ext_tmp[@]}" -eq 0 ]]
+  wptt_assert_system_invariants
   _live_assert_lsws_active
 }
 
@@ -573,6 +590,6 @@ _live_assert_lsws_active() {
   [ -n "$expected_mem" ]
   [ "$http_op_ok" -eq 1 ]
   [ "$all_php_clean" -eq 1 ]
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants
   _live_assert_lsws_active
 }

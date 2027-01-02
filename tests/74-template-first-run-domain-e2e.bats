@@ -274,6 +274,8 @@ setup() {
   aes_after="$(sha256sum -- "$AES_KEY" | awk '{print $1}')"
   [[ "$aes_after" == "$aes_before" ]]
   [[ "$(_read_main_conf_val "Website_chinh")" == "$cur_main" ]]
+  wptt_assert_file_absent "/etc/wptt/vhost/.${NEW_DOM}.conf"
+  wptt_assert_system_invariants
 
   # 2. Chống vòng lặp vô hạn khi Website_chinh=wptangtoc-ols.com nhưng stdin đóng (EOF) & không truyền tham số
   _pin_version_main_to_prevent_remote_overwrite
@@ -281,10 +283,12 @@ setup() {
 
   run wptt_run_close_fds timeout 15 bash "$FIRST_RUN_SCRIPT" </dev/null
   [[ "$status" -eq 1 ]]
+  [[ "$(sha256sum -- "$AES_KEY" | awk '{print $1}')" == "$aes_before" ]]
 
   # Trả lại Website_chinh gốc tạm trước khi vào E2E 2
   /bin/cp -a -- "${STATE_DIR}/orig.wptt.conf" "$WPTT_CONF"
   /bin/chmod 600 -- "$WPTT_CONF"
+  wptt_assert_system_invariants
 }
 
 @test "E2E 2 [Interactive PTY — Ctrl+C Block, Validation & Full First-Run Provisioning]: Chặn Ctrl+C, từ chối domain bẩn, chuẩn hóa URL & khởi tạo thành công" {
@@ -328,15 +332,21 @@ setup() {
     -- bash "$FIRST_RUN_SCRIPT"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "BẮT BUỘC"
-  wptt_assert_output_contains "first-run-e2e.test"
-  wptt_assert_output_contains "KHỞI TẠO HỆ THỐNG THÀNH CÔNG!"
   wptt_assert_output_contains "EXEC_BASH_OK"
+
+  # Xác minh trạng thái hệ thống thật: domain bẩn không được tạo, URL đã chuẩn hóa về NEW_DOM
+  [[ "$(_read_main_conf_val "Website_chinh")" == "$NEW_DOM" ]]
+  wptt_assert_file_nonempty "/etc/wptt/vhost/.${NEW_DOM}.conf"
+  wptt_assert_file_mode "/etc/wptt/vhost/.${NEW_DOM}.conf" "600"
+  wptt_assert_file_absent "/etc/wptt/vhost/.khongcodaucham.conf"
+  wptt_assert_file_absent "/etc/wptt/vhost/.bad_domain!.com.conf"
+  wptt_assert_system_invariants "$NEW_DOM"
 }
 
 @test "E2E 3 [Security & Crypto]: Xoay khóa AES 600, xoay mật khẩu MariaDB wordpressadmin (pass mới OK / pass cũ bị chặn) & khóa cứng WebAdmin 7080" {
   # 1. Khóa AES phải được xoay mới hoàn toàn & giữ quyền 600
   [[ -f "$AES_KEY" && ! -L "$AES_KEY" ]]
+  wptt_assert_file_nonempty "$AES_KEY"
   wptt_assert_file_mode "$AES_KEY" "600"
   local orig_aes_sha="" new_aes_sha=""
   orig_aes_sha="$(cat "${STATE_DIR}/orig.aes_sha256")"
@@ -344,6 +354,7 @@ setup() {
   [[ -n "$new_aes_sha" && "$new_aes_sha" != "$orig_aes_sha" ]]
 
   # 2. .wptt.conf giữ quyền 600, cập nhật Website_chinh=first-run-e2e.test và mật khẩu mới giải mã khớp MariaDB thật
+  wptt_assert_file_nonempty "$WPTT_CONF"
   wptt_assert_file_mode "$WPTT_CONF" "600"
   [[ "$(_read_main_conf_val "Website_chinh")" == "$NEW_DOM" ]]
   [[ "$(_read_main_conf_val "database_admin_username")" == "wordpressadmin" ]]
@@ -357,7 +368,7 @@ setup() {
   # Đăng nhập MariaDB thật bằng mật khẩu MỚI -> PHẢI thành công
   _mariadb_exec_with_pass "wordpressadmin" "$new_pass" "SELECT 1;"
   # Đăng nhập MariaDB thật bằng mật khẩu CŨ -> PHẢI bị từ chối
-  run ! _mariadb_exec_with_pass "wordpressadmin" "$orig_pass" "SELECT 1;"
+  if _mariadb_exec_with_pass "wordpressadmin" "$orig_pass" "SELECT 1;"; then return 1; fi
 
   # 3. Đồng bộ /etc/mysql/debian.cnf trên Debian/Ubuntu (nếu có)
   if [[ -f "$DEBIAN_CNF" ]]; then
@@ -384,22 +395,20 @@ setup() {
   [[ ! -d /etc/wptt-ssl-tu-ky/wptangtoc-ols.com ]]
 
   # 2. httpd_config.conf sạch template cũ, listener https trỏ đúng SSL tự ký của NEW_DOM
-  run ! grep -qE '^[[:space:]]*virtualhost[[:space:]]+wptangtoc-ols\.com[[:space:]]*\{' "$OLS_CONF"
-  run ! grep -qE '^[[:space:]]*map[[:space:]]+wptangtoc-ols\.com([[:space:]]+|$)' "$OLS_CONF"
+  if grep -qE '^[[:space:]]*virtualhost[[:space:]]+wptangtoc-ols\.com[[:space:]]*\{' "$OLS_CONF"; then return 1; fi
+  if grep -qE '^[[:space:]]*map[[:space:]]+wptangtoc-ols\.com([[:space:]]+|$)' "$OLS_CONF"; then return 1; fi
   grep -qF -- "/etc/wptt-ssl-tu-ky/${NEW_DOM}/${NEW_DOM}.key" "$OLS_CONF"
   grep -qF -- "/etc/wptt-ssl-tu-ky/${NEW_DOM}/cert.crt" "$OLS_CONF"
 
   # 3. /root/.bashrc đã gỡ lệnh gọi first-run; sshd_config đã gỡ jail template cũ & pass sshd -t
-  run ! grep -qF -- 'wptt-thay-domain-chinh-wptangtoc-ols-com' "$ROOT_BASHRC"
+  if grep -qF -- 'wptt-thay-domain-chinh-wptangtoc-ols-com' "$ROOT_BASHRC"; then return 1; fi
   if [[ -f "$SSHD_CONF" ]]; then
-    run ! grep -qF -- 'WPTT_JAIL_wptangtocwpolswpcom' "$SSHD_CONF"
+    if grep -qF -- 'WPTT_JAIL_wptangtocwpolswpcom' "$SSHD_CONF"; then return 1; fi
     sshd -t
   fi
 
   # 4. VHost mới hợp lệ, quyền 600, openlitespeed -t PASS & phục vụ thật HTTP + HTTPS 200
-  [[ -f "/etc/wptt/vhost/.${NEW_DOM}.conf" ]]
-  wptt_assert_file_mode "/etc/wptt/vhost/.${NEW_DOM}.conf" "600"
-  /usr/local/lsws/bin/openlitespeed -t
+  wptt_assert_system_invariants "$NEW_DOM"
 
   local http_code="" https_code="" i=0
   for ((i = 0; i < 15; i++)); do
@@ -425,6 +434,8 @@ setup() {
   aes_after="$(sha256sum -- "$AES_KEY" | awk '{print $1}')"
   [[ "$aes_after" == "$aes_before" ]]
   [[ "$(_read_main_conf_val "Website_chinh")" == "$NEW_DOM" ]]
+  wptt_assert_file_absent "/etc/wptt/vhost/.should-not-run.test.conf"
+  wptt_assert_system_invariants "$NEW_DOM"
 
   local http_code=""
   http_code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' --resolve "${NEW_DOM}:80:127.0.0.1" "http://${NEW_DOM}/" 2>/dev/null || true)"
@@ -432,9 +443,8 @@ setup() {
 }
 
 @test "E2E 6 [System Integrity, Access Log Off & Zero Temp Leaks]: OLS & MariaDB khỏe mạnh, access.log 0 byte và không rò file tạm firstrun" {
-  /usr/local/lsws/bin/openlitespeed -t
-  systemctl is-active --quiet lsws || systemctl is-active --quiet lshttpd || pgrep -x openlitespeed >/dev/null 2>&1
-  systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql
+  wptt_assert_system_invariants "$NEW_DOM"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
 
   if [[ -f /usr/local/lsws/logs/access.log ]]; then
     local acc_size=0

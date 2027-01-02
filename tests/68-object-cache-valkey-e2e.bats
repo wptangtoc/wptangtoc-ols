@@ -461,7 +461,6 @@ teardown() {
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CACHE_ENGINE_SCRIPT" <<<$'1\n'
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT CÀI ĐẶT OBJECT CACHE"
 
   # 1. Service & Socket & tmpfiles persistence
   local unit=""
@@ -525,6 +524,7 @@ teardown() {
     ((++checked_php))
   done
   ((checked_php >= 1))
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -591,8 +591,10 @@ teardown() {
   cli_bin="$(_detect_valkey_cli)"
 
   local key_pat="" restricted_prefix=0
-  for key_pat in $(grep -oE '(^|[[:space:]])~[^[:space:]]+' <<<"$acl_line_a"); do
-    if [[ "$key_pat" != "~*" ]]; then
+  local -a key_pats=()
+  mapfile -t key_pats < <(grep -oE '(^|[[:space:]])~[^[:space:]]+' <<<"$acl_line_a" | tr -d '[:space:]')
+  for key_pat in "${key_pats[@]+"${key_pats[@]}"}"; do
+    if [[ -n "$key_pat" && "$key_pat" != "~*" ]]; then
       restricted_prefix=1
       break
     fi
@@ -616,11 +618,14 @@ teardown() {
   [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "OK" ]]
 
   local denied_cmd=""
+  local -a denied_args=()
   for denied_cmd in "FLUSHALL" "CONFIG GET maxmemory" "ACL LIST" "SHUTDOWN NOSAVE" "SWAPDB 1 2" "MODULE LIST"; do
-    # shellcheck disable=SC2086
-    run env REDISCLI_AUTH="$cred_a" "$cli_bin" -s "$CACHE_ENGINE_SOCK" --user "$user_a" $denied_cmd
+    read -ra denied_args <<<"$denied_cmd"
+    run env REDISCLI_AUTH="$cred_a" "$cli_bin" -s "$CACHE_ENGINE_SOCK" --user "$user_a" "${denied_args[@]}"
     [[ "$output" == *"NOPERM"* ]]
   done
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -683,14 +688,21 @@ teardown() {
   wptt_assert_status 0
   [[ "$output" == "200" ]]
 
-  # 6. Chốt chặn idempotency: bật lại lần 2 trên site đã kích hoạt phải từ chối gọn đúng thông điệp, không nhân bản block và giữ quyền 600
+  # 6. Chốt chặn idempotency: bật lại lần 2 trên site đã kích hoạt phải từ chối gọn (exit 1), giữ nguyên wp-config.php & object-cache.php (không nhân bản block, giữ quyền 600)
+  local cfg_a_sha_before="" oc_a_sha_before=""
+  cfg_a_sha_before="$(sha256sum "/usr/local/lsws/${DOM_A}/html/wp-config.php" | awk '{print $1}')"
+  oc_a_sha_before="$(sha256sum "/usr/local/lsws/${DOM_A}/html/wp-content/object-cache.php" | awk '{print $1}')"
+
   run wptt_run_close_fds bash "$WPTT_CLI" wp-redis2 -d "$DOM_A"
   wptt_assert_status 1
-  wptt_assert_output_contains "đã kích hoạt Redis Object Cache (redis-cache) trước đó rồi"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  [[ "$(sha256sum "/usr/local/lsws/${DOM_A}/html/wp-config.php" | awk '{print $1}')" == "$cfg_a_sha_before" ]]
+  [[ "$(sha256sum "/usr/local/lsws/${DOM_A}/html/wp-content/object-cache.php" | awk '{print $1}')" == "$oc_a_sha_before" ]]
   local begin_count=""
   begin_count="$(grep -cF "// BEGIN WPTangToc Redis Object Cache" "/usr/local/lsws/${DOM_A}/html/wp-config.php")"
   [[ "$begin_count" == "1" ]]
   wptt_assert_file_mode "/usr/local/lsws/${DOM_A}/html/wp-config.php" "600"
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
@@ -855,7 +867,6 @@ EOF
   #    - Chạy thật /etc/wptt/cache/wptt-xoa-cache-redis-valkey-keydb cho riêng siteB
   run wptt_run_close_fds env CI=true bash "$FLUSH_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_output_contains "Xoá Object Cache cho ${DOM_B}"
 
   #    - Kiểm chứng trực tiếp Valkey DB ngay sau khi flush (TRƯỚC khi nạp lại): DBSIZE của dbB phải về đúng 0, dbA vẫn còn nguyên
   local size_b_after=""
@@ -915,9 +926,11 @@ EOF
   # 2. Chặn path traversal & domain không tồn tại -> exit 1 và KHÔNG xóa nhầm cache
   run wptt_run_close_fds env CI=true bash "$FLUSH_SCRIPT" "../etc/passwd"
   wptt_assert_status 1
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
 
   run wptt_run_close_fds env CI=true bash "$FLUSH_SCRIPT" "khong-ton-tai-e2e.test"
   wptt_assert_status 1
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
 
   run _wp_site "$DOM_A" eval "echo wp_cache_get('wptt_all_probe', 'wptt_e2e_grp');"
   wptt_assert_status 0
@@ -926,12 +939,12 @@ EOF
   run _wp_site "$DOM_B" eval "echo wp_cache_get('wptt_all_probe', 'wptt_e2e_grp');"
   wptt_assert_status 0
   [[ "$(printf '%s' "$output" | tr -d '\r\n')" == "guard-alive-b" ]]
+  [[ "$(REDISCLI_AUTH="$master_auth" "$cli_bin" -s "$CACHE_ENGINE_SOCK" -n 99 GET "wptt:e2e:db99" 2>/dev/null | tr -d '\r\n')" == "alive-db99" ]]
+  wptt_assert_system_invariants "$DOM_A"
 
   # 3. Chạy "Tất cả website" (Master FLUSHALL) -> dọn sạch 100% mọi DB trên Valkey (dbA, dbB, DB 99 về 0)
   run wptt_run_close_fds env CI=true bash "$FLUSH_SCRIPT" "Tất cả website"
   wptt_assert_status 0
-  wptt_assert_output_contains "DASHBOARD THAO TÁC HÀNG LOẠT"
-  wptt_assert_output_contains "Xoá toàn bộ bộ nhớ Cache Valkey"
 
   size_a="$(_valkey_dbsize "$db_a")"
   size_b="$(_valkey_dbsize "$db_b")"
@@ -1048,6 +1061,8 @@ EOF
   run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -1076,7 +1091,7 @@ EOF
 
   run monit summary
   wptt_assert_status 0
-  wptt_assert_output_contains "valkey"
+  grep -qF -- "valkey" <<<"$output"
 
   # 2. Chaos Test: Bật giám sát -> Dừng hẳn Valkey -> Bắt buộc xác nhận tiến trình & service đã tắt thật
   wptt_run_detached monit monitor valkey || true
@@ -1139,6 +1154,8 @@ EOF
   run _curl_site_http "$DOM_B" "WPTT Site Beta E2E"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
@@ -1177,10 +1194,14 @@ EOF
   wptt_assert_status 0
   [[ "$output" == "200" ]]
 
-  # 5. Chốt chặn Idempotency: chạy lặp `wptt rm-wp-redis2` lần 2 phải báo gọn đúng thông điệp (exit 1), không phá hỏng wp-config.php
+  # 5. Chốt chặn Idempotency: chạy lặp `wptt rm-wp-redis2` lần 2 phải thoát lỗi gọn (exit 1), giữ nguyên wp-config.php & không tạo drop-in
+  local cfg_a_sha_before=""
+  cfg_a_sha_before="$(sha256sum "$wp_cfg_a" | awk '{print $1}')"
   run wptt_run_close_fds bash "$WPTT_CLI" rm-wp-redis2 -d "$DOM_A"
   wptt_assert_status 1
-  wptt_assert_output_contains "hiện không sử dụng Redis Object Cache (redis-cache)"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  [[ "$(sha256sum "$wp_cfg_a" | awk '{print $1}')" == "$cfg_a_sha_before" ]]
+  wptt_assert_file_absent "$obj_cache_a"
   run "$php_a" -l "$wp_cfg_a"
   wptt_assert_status 0
   [[ "$(stat -c '%U' "$wp_cfg_a")" == "$user_a" ]]
@@ -1188,6 +1209,7 @@ EOF
   run _curl_site_http "$DOM_A" "WPTT Site Alpha E2E"
   wptt_assert_status 0
   [[ "$output" == "200" ]]
+  wptt_assert_system_invariants "$DOM_A"
 
   # 6. siteB vẫn hoàn toàn bình thường (Connected + HIT + HTTP 200)
   [[ -f "/usr/local/lsws/${DOM_B}/html/wp-content/object-cache.php" ]]
@@ -1231,7 +1253,6 @@ EOF
   # 2. Gỡ bỏ hoàn toàn thư viện/Engine Valkey qua wptt-redis-valkey-keydb
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$CACHE_ENGINE_SCRIPT" <<<$'1\n'
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT GỠ BỎ OBJECT CACHE"
   /bin/rm -f -- "$SELF_INSTALLED_ENGINE"
 
   # 3. Engine, socket, thư mục/file cấu hình, rule Monit & runtime persistence bị dọn sạch;
@@ -1279,34 +1300,30 @@ EOF
   wptt_assert_status 0
   [[ "$output" == "200" ]]
 
-  # 6. Khi chưa có engine: cả wptt wp-redis2 lẫn wptt-xoa-cache-redis-valkey-keydb đều báo lỗi gọn đúng thông điệp (exit 1)
+  # 6. Khi chưa có engine: cả wptt wp-redis2 lẫn wptt-xoa-cache-redis-valkey-keydb đều từ chối gọn (exit 1), không sửa wp-config.php hay cài drop-in
+  local cfg_a_noeng_sha=""
+  cfg_a_noeng_sha="$(sha256sum "/usr/local/lsws/${DOM_A}/html/wp-config.php" | awk '{print $1}')"
   run wptt_run_close_fds bash "$WPTT_CLI" wp-redis2 -d "$DOM_A"
   wptt_assert_status 1
-  wptt_assert_output_contains "Chưa cài đặt Redis/Valkey/KeyDB trên hệ thống"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  [[ "$(sha256sum "/usr/local/lsws/${DOM_A}/html/wp-config.php" | awk '{print $1}')" == "$cfg_a_noeng_sha" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_A}/html/wp-content/object-cache.php"
   run ! grep -q 'WP_REDIS_' "/usr/local/lsws/${DOM_A}/html/wp-config.php"
 
   run wptt_run_close_fds env CI=true bash "$FLUSH_SCRIPT" "$DOM_A"
   wptt_assert_status 1
-  wptt_assert_output_contains "Hệ thống chưa kích hoạt Object Cache"
+  [[ "$output" != *"syntax error"* && "$output" != *"unbound variable"* && "$output" != *"command not found"* ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 # ==============================================================================
 # TEST 9: KIỂM CHỨNG TOÀN VẸN HỆ THỐNG & KHÔNG RÒ RỈ FILE TẠM
 # ==============================================================================
 @test "E2E 9 [System Integrity]: OpenLiteSpeed config hợp lệ, lsws + mariadb ổn định, quyền file bí mật 600, không rò rỉ file tạm" {
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  run systemctl is-active lsws
-  wptt_assert_status 0
-
-  run bash -c 'systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql'
-  wptt_assert_status 0
-
-  # Quyền file bí mật .wptt.conf và vhost .conf phải giữ nguyên 600 sau toàn bộ vòng đời cài/gỡ
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_A}.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 
   # Không còn file tạm .wp-config-wptt.* hay wptt_vhost_kv_* / wptt_conf_del_*
   run bash -c '

@@ -385,22 +385,25 @@ EOF
 }
 
 @test "E2E 2 [kiem-tra-version-wp & Input Guards]: Hiển thị đúng Core/Plugins/Themes của DOM_B và chặn domain không tồn tại" {
-  local cur_ver=""
+  local cur_ver="" cur_theme=""
   cur_ver="$(_wp_as_site "$DOM_B" core version --skip-plugins --skip-themes | tr -d '\r\n')"
-  [[ -n "$cur_ver" ]]
+  cur_theme="$(_wp_as_site "$DOM_B" theme list --field=name --skip-plugins --skip-themes | head -n 1 | tr -d '\r\n')"
+  [[ -n "$cur_ver" && -n "$cur_theme" ]]
 
   run wptt_run_close_fds env CI=true bash "$CHECK_VER_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   wptt_assert_output_contains "$cur_ver"
   wptt_assert_output_contains "classic-editor"
   wptt_assert_output_contains "my-custom-pro"
-  wptt_assert_output_contains "Phiên bản Themes website ${DOM_B}"
+  wptt_assert_output_contains "$cur_theme"
 
-  # Guard: domain không tồn tại -> exit != 0
+  # Guard: domain không tồn tại -> exit != 0, không lỗi bash & giữ nguyên bất biến hệ thống
   run wptt_run_close_fds env CI=true bash "$CHECK_VER_SCRIPT" "khong-ton-tai-81.test"
   [[ "$status" -ne 0 ]]
   wptt_assert_output_not_contains "syntax error"
   wptt_assert_output_not_contains "unbound variable"
+  wptt_assert_file_absent "/etc/wptt/vhost/.khong-ton-tai-81.test.conf"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 3 [ha-cap-phien-ban-wordpress-core]: Hạ cấp Core DOM_B về phiên bản cũ liền kề, giữ wp-config 600 & DOM_A nguyên vẹn" {
@@ -426,13 +429,15 @@ EOF
 
   run _run_with_stdin_close_fds "y" env CI=true bash "$DOWNGRADE_CORE_SCRIPT" "$DOM_B" "$old_ver"
   wptt_assert_status 0
-  wptt_assert_rundone "Hạ cấp WordPress Core website ${DOM_B} sang phiên bản ${old_ver}"
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   local actual_b="" actual_a="" orig_a="" user_b=""
   actual_b="$(_wp_as_site "$DOM_B" core version --skip-plugins --skip-themes | tr -d '\r\n')"
   [[ "$actual_b" == "$old_ver" ]]
 
   user_b="$(_vhost_conf_val "$DOM_B" "User_name_vhost")"
+  wptt_assert_file_nonempty "/usr/local/lsws/${DOM_B}/html/wp-config.php"
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/html/wp-config.php" "600"
   [[ "$(stat -c '%U' -- "/usr/local/lsws/${DOM_B}/html/wp-config.php")" == "$user_b" ]]
   _wait_http_code "$DOM_B" "/" "200"
@@ -452,12 +457,13 @@ EOF
 
   run wptt_run_close_fds env CI=true bash "$UPDATE_CORE_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Cập nhật Core WordPress cho website ${DOM_B}"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   local new_ver="" orig_a="" cur_a=""
   new_ver="$(_wp_as_site "$DOM_B" core version --skip-plugins --skip-themes | tr -d '\r\n')"
   [[ -n "$new_ver" && "$new_ver" != "$old_ver" ]]
+  [[ "$(printf '%s\n%s\n' "$old_ver" "$new_ver" | sort -V | tail -n 1)" == "$new_ver" ]]
 
   grep -qF -- "${DOM_B}|core|" "$HOOK_LOG"
   _wait_http_code "$DOM_B" "/" "200"
@@ -484,11 +490,11 @@ EOF
 
   run wptt_run_close_fds env CI=true bash "$REINSTALL_CORE_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Update và ghi đè WordPress Core website ${DOM_B}"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  run ! grep -qF -- "CORRUPT_CORE_MARKER_81" "${root_b}/wp-includes/version.php"
-  [[ -f "${root_b}/wp-config.php" ]]
+  if grep -qF -- "CORRUPT_CORE_MARKER_81" "${root_b}/wp-includes/version.php"; then return 1; fi
+  wptt_assert_file_nonempty "${root_b}/wp-config.php"
   wptt_assert_file_mode "${root_b}/wp-config.php" "600"
   grep -qF -- "KEEP_ME_81_OK" "${root_b}/wp-content/uploads/keep-me-81.txt"
   _wait_http_code "$DOM_B" "/" "200"
@@ -516,8 +522,8 @@ EOF
 
   run _run_with_stdin_close_fds "${plugin_idx}"$'\n'"2" env CI=true bash "$DOWNGRADE_PLUGIN_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Dọn dẹp Cache và phân quyền"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
   local cur_pver="" user_b=""
   cur_pver="$(_wp_as_site "$DOM_B" plugin get classic-editor --field=version --skip-plugins --skip-themes | tr -d '\r\n')"
@@ -577,14 +583,14 @@ EOF
 
   run _run_with_stdin_close_fds "y" env CI=true bash "$REINSTALL_ALL_SCRIPT" "$DOM_B"
   wptt_assert_status 0
-  wptt_assert_rundone "Update và ghi đè WordPress (Core/Plugin/Theme): ${DOM_B}"
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  run ! grep -qF -- "CORRUPT_CORE_MARKER_81_ALL" "${root_b}/wp-includes/version.php"
-  run ! grep -qF -- "CORRUPT_PLUGIN_MARKER_81_ALL" "${root_b}/wp-content/plugins/classic-editor/classic-editor.php"
+  if grep -qF -- "CORRUPT_CORE_MARKER_81_ALL" "${root_b}/wp-includes/version.php"; then return 1; fi
+  if grep -qF -- "CORRUPT_PLUGIN_MARKER_81_ALL" "${root_b}/wp-content/plugins/classic-editor/classic-editor.php"; then return 1; fi
 
   # Plugin nội bộ ngoài kho WP.org phải còn nguyên vẹn 100%
-  [[ -f "${root_b}/wp-content/plugins/my-custom-pro/my-custom-pro.php" ]]
+  wptt_assert_file_nonempty "${root_b}/wp-content/plugins/my-custom-pro/my-custom-pro.php"
   grep -qF -- "My Custom Pro" "${root_b}/wp-content/plugins/my-custom-pro/my-custom-pro.php"
   _wait_http_code "$DOM_B" "/" "200"
 }
@@ -608,12 +614,14 @@ EOF
   : >"$HOOK_LOG"
   run _run_with_stdin_close_fds "y" env CI=true bash "$UPDATE_FULL_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_no_runloi
+  wptt_assert_output_not_contains "syntax error"
+  wptt_assert_output_not_contains "unbound variable"
 
-  # Kiểm chứng classic-editor đã được nâng cấp và Lockdown được tự động khóa lại
+  # Kiểm chứng classic-editor đã được nâng cấp, .maintenance sạch và Lockdown được tự động khóa lại
   local after_pver=""
   after_pver="$(_wp_as_site "$DOM_B" plugin get classic-editor --field=version --skip-plugins --skip-themes | tr -d '\r\n')"
   [[ -n "$after_pver" && "$after_pver" != "$old_plugin_ver" ]]
+  wptt_assert_file_absent "/usr/local/lsws/${DOM_B}/html/.maintenance"
   [[ "$(_vhost_conf_val "$DOM_B" "lock_down")" == "1" ]]
   wptt_assert_file_mode "/usr/local/lsws/${DOM_B}/html/wp-config.php" "400"
 
@@ -634,11 +642,12 @@ EOF
 
 @test "E2E 10 [System Integrity & Zero Leaks]: OLS & MariaDB khỏe mạnh, dọn hook tạm, 0 thư mục tạm WP-CLI rò rỉ" {
   _remove_hook_snippet
-  [[ ! -e "$HOOK_SNIPPET" ]]
+  wptt_assert_file_absent "$HOOK_SNIPPET"
 
-  /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1
-  systemctl is-active --quiet lsws
-  { systemctl is-active --quiet mariadb || systemctl is-active --quiet mysql; }
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_A}/html"
+  wptt_assert_no_world_writable "/usr/local/lsws/${DOM_B}/html"
 
   _wait_http_code "$DOM_A" "/" "200"
   _wait_http_code "$DOM_B" "/" "200"

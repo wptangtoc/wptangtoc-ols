@@ -296,11 +296,13 @@ EOF
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
   wptt_assert_status 0
   wptt_assert_output_contains "SELF_ENTER:1"
-  wptt_assert_output_contains "Chặn đệ quy vòng lặp"
+  wptt_assert_output_not_contains "SELF_ENTER:2"
+  local self_cnt=""
+  self_cnt="$(grep -c '^SELF_ENTER:' <<<"$output")"
+  [[ "$self_cnt" == "1" ]]
   wptt_assert_output_contains "D1"
   wptt_assert_output_contains "D2"
   wptt_assert_output_contains "D3"
-  wptt_assert_output_contains "vượt độ sâu tối đa"
   wptt_assert_output_not_contains "D4_MUST_NOT_RUN"
 }
 
@@ -373,10 +375,12 @@ EOF
   local elapsed=$((SECONDS - t0))
 
   wptt_assert_status 0
-  wptt_assert_output_contains "quá thời gian chờ"
+  wptt_assert_output_contains "HANG_START"
   wptt_assert_output_contains "FAST_AFTER_TIMEOUT"
   wptt_assert_output_not_contains "HANG_FINISHED_BAD"
   ((elapsed < 6))
+  wptt_assert_file_nonempty "$HOOK_DIR/functions.sh"
+  wptt_assert_file_mode "$HOOK_DIR/functions.sh" "600"
 
   # Xác minh tiến trình cháu sleep 15 thực sự đã bị tiêu diệt (không còn sống ở trạng thái R/S/D/T;
   # trong container/sandbox mà PID 1 không reap zombie reparent, tiến trình đã chết sẽ ở trạng thái Z/X)
@@ -446,6 +450,8 @@ EOF
   wptt_assert_status 0
 
   # stdout phải sạch 100% (giữ nguyên từng byte: blank lines, $VH_ROOT, nháy đơn/kép, %s, \)
+  wptt_assert_file_nonempty "$out_file"
+  wptt_assert_file_mode "$HOOK_DIR/functions.sh" "600"
   local in_raw="" expected="" actual=""
   in_raw="$(cat -- "$in_file"; printf 'X')"
   expected="${in_raw%X}"$'X-Custom-Domain demo.vn\n\nEND_MARKER\n'
@@ -453,13 +459,13 @@ EOF
   [[ "${actual%X}" == "$expected" ]]
   [[ "${actual%X}" == *'accesslog $VH_ROOT/logs/access.log '\''single'\'' "double" %s \'* ]]
 
-  # stderr có ghi cảnh báo lỗi/rỗng/timeout và dòng debug riêng
-  local err_txt=""
-  err_txt="$(cat -- "$err_file")"
-  [[ "$err_txt" == *"DEBUG_STDERR_NOISE"* ]]
-  [[ "$err_txt" == *"lỗi (mã 1)"* ]]
-  [[ "$err_txt" == *"trả về 0 byte"* ]]
-  [[ "$err_txt" == *"quá thời gian chờ"* ]]
+  # stderr tách riêng debug noise và ghi nhận structured WARN cho cả 3 callback lỗi/rỗng/timeout
+  wptt_assert_file_nonempty "$err_file"
+  grep -qF "DEBUG_STDERR_NOISE" "$err_file"
+  grep -qF "[wptt-hooks WARN]" "$err_file"
+  grep -qF "flt_fail_crash" "$err_file"
+  grep -qF "flt_empty" "$err_file"
+  grep -qF "flt_timeout" "$err_file"
 }
 
 @test "Hooks 10. [Security Gate, Recovery Mode & Syntax Cache] Chặn symlink/777 dir, chặn 660/602/666, vô hiệu cache lỗi cú pháp, chặn non-root" {
@@ -508,15 +514,15 @@ EOF
   wptt_assert_output_not_contains "BAD_MODE_602_RAN"
   wptt_assert_output_not_contains "BAD_MODE_666_RAN"
   wptt_assert_output_not_contains "SYMLINK_RAN"
-  wptt_assert_output_contains "Recovery Mode"
-  wptt_assert_output_contains "symlink"
 
-  # Xác minh cache cú pháp bash -n được tạo quyền 600 và chứa hậu tố :ok
-  local cache_f=""
+  # Xác minh chỉ tạo cache cú pháp 600 cho file hợp lệ, không tạo cho file lỗi/sai quyền/symlink
+  local cache_f="" bad_cache=""
   cache_f="$(find "$CACHE_DIR" -maxdepth 1 -name 'wptt_hook_syntax_*10-valid.sh.cache' | head -n 1)"
   [[ -f "$cache_f" ]]
   wptt_assert_file_mode "$cache_f" "600"
   grep -qE '^[0-9]+:[0-9]+:ok$' "$cache_f"
+  bad_cache="$(find "$CACHE_DIR" -maxdepth 1 \( -name '*20-broken*' -o -name '*30-mode-*' -o -name '*40-symlink*' \))"
+  [[ -z "$bad_cache" ]]
 
   # Cache invalidation: ghi đè 10-valid.sh bằng cú pháp lỗi (đổi nội dung & kích thước) -> phải chặn & xóa cache cũ
   cat >"$HOOK_DIR/10-valid.sh" <<'EOF'
@@ -535,8 +541,7 @@ EOF
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
   wptt_assert_status 0
   wptt_assert_output_not_contains "VALID_SURVIVED"
-  wptt_assert_output_contains "Recovery Mode"
-  [[ ! -e "$cache_f" ]]
+  wptt_assert_file_absent "$cache_f"
 
   # Validate thư mục hook: từ chối thư mục quyền 777 và từ chối thư mục là symlink
   local bad_dir="$TEST_TMP/bad-dir-777"
@@ -557,7 +562,6 @@ EOF
   ' _ "$bad_dir" "$CACHE_DIR" "$CORE_LIB"
   wptt_assert_status 0
   wptt_assert_output_not_contains "BAD_DIR_777_RAN"
-  wptt_assert_output_contains "quyền ghi group/other"
 
   local real_dir="$TEST_TMP/real-dir-700"
   local sym_dir="$TEST_TMP/sym-dir-link"
@@ -579,7 +583,6 @@ EOF
   ' _ "$sym_dir" "$CACHE_DIR" "$CORE_LIB"
   wptt_assert_status 0
   wptt_assert_output_not_contains "SYM_DIR_RAN"
-  wptt_assert_output_contains "symlink"
 
   # Khôi phục 10-valid.sh hợp lệ rồi kiểm chứng cổng chặn non-root (cho cả non-root lẫn CI chạy bằng root)
   cat >"$HOOK_DIR/10-valid.sh" <<'EOF'
@@ -598,7 +601,6 @@ EOF
     ' _ "$HOOK_DIR" "$CACHE_DIR" "$CORE_LIB"
     wptt_assert_status 0
     wptt_assert_output_not_contains "VALID_SURVIVED"
-    wptt_assert_output_contains "không thuộc root:root"
   else
     local root_dir="$TEST_TMP/root-owned-hooks"
     mkdir -p -- "$root_dir"
@@ -620,7 +622,6 @@ EOF
     ' _ "$root_dir" "$CACHE_DIR" "$CORE_LIB"
     wptt_assert_status 0
     wptt_assert_output_not_contains "NONROOT_FILE_RAN"
-    wptt_assert_output_contains "không thuộc root:root"
   fi
 }
 
@@ -636,7 +637,7 @@ EOF
     export WPTT_HOOK_DIR="$1"
     export WPTT_HOOK_CACHE_DIR="$2"
     . "$3"
-    WPTT_LAST_RUN_MSG="Tác vụ mẫu"
+    WPTT_LAST_RUN_MSG="sample_task"
     WPTT_LAST_RUN_SUB="demo.test"
     _wptt_pause_spinner() { echo "SPINNER_PAUSED"; }
     _wptt_resume_spinner() { printf "SPINNER_RESUMED:%s:%s\n" "$1" "$2"; }
@@ -646,7 +647,7 @@ EOF
 
   local seq=""
   seq="$(printf '%s\n' "$output" | paste -sd '|' -)"
-  [[ "$seq" == "SPINNER_PAUSED|HOOK_BODY|SPINNER_RESUMED:Tác vụ mẫu:demo.test" ]]
+  [[ "$seq" == "SPINNER_PAUSED|HOOK_BODY|SPINNER_RESUMED:sample_task:demo.test" ]]
 }
 
 @test "Hooks 12. [Tuning Filters] ols_tuning_params & php_ini_tuning_params áp dụng whitelist, chặn giá trị sai và giữ bất biến WaitQ/OPcache" {
@@ -751,11 +752,13 @@ EOF
   local cli_bin="$WPTT_CODE_DIR/wptt"
   local cli_hook_dir="$TEST_TMP/cli-hooks"
 
-  # --help an toàn qua Auto-Help
+  # --help an toàn qua Auto-Help (kiểm tra danh sách subcommand máy đọc được)
   run bash "$cli_bin" hooks --help
   wptt_assert_status 0
-  wptt_assert_output_contains "HƯỚNG DẪN LỆNH: wptt hooks"
+  wptt_assert_output_contains "wptt hooks"
   wptt_assert_output_contains "init"
+  wptt_assert_output_contains "check"
+  wptt_assert_output_contains "catalog"
 
   # init tạo thư mục 700, functions.sh 600 và README.txt 600
   run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks init
@@ -771,22 +774,25 @@ EOF
   wptt_assert_status 0
   grep -qxF '# USER_MARKER_KEEP' "$cli_hook_dir/functions.sh"
 
-  # edit ca hợp lệ: EDITOR=true -> exit 0 & xác nhận bash -n thành công
+  # edit ca hợp lệ: EDITOR=true -> exit 0, giữ nguyên file 600 & bash -n hợp lệ
   run env VISUAL="" EDITOR="true" WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 \
     bash "$cli_bin" hooks edit functions
   wptt_assert_status 0
-  wptt_assert_output_contains "bash -n thành công"
+  wptt_assert_file_nonempty "$cli_hook_dir/functions.sh"
+  wptt_assert_file_mode "$cli_hook_dir/functions.sh" "600"
+  bash -n "$cli_hook_dir/functions.sh"
 
   # Chặn path traversal trên new/disable/enable
   run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks new "../evil"
   [[ "$status" -ne 0 ]]
+  wptt_assert_file_absent "$TEST_TMP/evil.sh"
 
   # new tạo snippet mới 600, bổ sung hook thật -> edit lỗi cú pháp, khôi phục, check, list, test, disable, enable
   run env CI=true WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks new "10-demo"
   wptt_assert_status 0
   wptt_assert_file_mode "$cli_hook_dir/10-demo.sh" "600"
 
-  # edit ca lỗi cú pháp: mock editor ghi cú pháp hỏng -> exit 1 & cảnh báo Recovery Mode
+  # edit ca lỗi cú pháp: mock editor ghi cú pháp hỏng -> exit 1 & bash -n xác nhận file hỏng
   local mock_ed="$TEST_TMP/mock-broken-editor.sh"
   cat >"$mock_ed" <<'EOF'
 #!/bin/bash
@@ -797,7 +803,7 @@ EOF
   run env VISUAL="" EDITOR="$mock_ed" WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 \
     bash "$cli_bin" hooks edit 10-demo
   wptt_assert_status 1
-  wptt_assert_output_contains "Recovery Mode"
+  if bash -n "$cli_hook_dir/10-demo.sh" 2>/dev/null; then return 1; fi
 
   cat >"$cli_hook_dir/10-demo.sh" <<'EOF'
 demo_veto() { echo "BLOCKED:$1"; return 42; }
@@ -819,7 +825,6 @@ EOF
   run env WPTT_HOOK_DIR="$cli_hook_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" WPTT_HOOK_ALLOW_NONROOT=1 bash "$cli_bin" hooks test before_delete_website "vip.vn"
   wptt_assert_status 42
   wptt_assert_output_contains "BLOCKED:vip.vn"
-  wptt_assert_output_contains "VETO"
 
   run bash -c 'printf "base\n" | env WPTT_HOOK_DIR="$1" WPTT_HOOK_CACHE_DIR="$2" WPTT_HOOK_ALLOW_NONROOT=1 bash "$3" hooks test vhost_conf_content "vip.vn"' \
     _ "$cli_hook_dir" "$CACHE_DIR" "$cli_bin"
@@ -853,14 +858,18 @@ EOF
     . "$3"
     DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
     DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
-    _wptt_doc_check_wptt_internal
+    _wptt_doc_check_wptt_internal >/dev/null
+    printf "ACTIVE=%d|DISABLED=%d|INVALID=%d|PASS=%d|WARN=%d\n" \
+      "${WPTT_HOOK_AUDIT_ACTIVE:-0}" "${WPTT_HOOK_AUDIT_DISABLED:-0}" "${WPTT_HOOK_AUDIT_INVALID:-0}" \
+      "$DOC_PASS" "$DOC_WARN"
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$doc_lib"
   wptt_assert_status 0
-  wptt_assert_output_contains "Custom Hooks"
-  wptt_assert_output_contains "1 bật, 1 tắt"
-  wptt_assert_output_contains "WPTT_NO_HOOKS=1"
+  wptt_assert_output_contains "ACTIVE=1|DISABLED=1|INVALID=0|"
+  local pass_clean="" warn_clean=""
+  pass_clean="$(sed -n 's/.*PASS=\([0-9]\+\).*/\1/p' <<<"$output")"
+  warn_clean="$(sed -n 's/.*WARN=\([0-9]\+\).*/\1/p' <<<"$output")"
 
-  # Thêm 1 file lỗi cú pháp -> wptt docter phải phát hiện & báo cảnh báo WARN
+  # Thêm 1 file lỗi cú pháp -> wptt docter phải phát hiện (INVALID=1, DOC_WARN tăng 1, DOC_PASS giảm 1)
   printf 'if [[ broken ; then\n' >"$HOOK_DIR/99-bad.sh"
   chmod 600 -- "$HOOK_DIR/99-bad.sh"
 
@@ -871,11 +880,19 @@ EOF
     . "$3"
     DOC_PASS=0; DOC_WARN=0; DOC_FAIL=0; DOC_EXPORT=0; DOC_ANON=0
     DOC_C_GREEN=""; DOC_C_YELLOW=""; DOC_C_RED=""; DOC_C_CYAN=""; DOC_C_WHITE=""; DOC_C_RESET=""
-    _wptt_doc_check_wptt_internal
+    _wptt_doc_check_wptt_internal >/dev/null
+    printf "ACTIVE=%d|DISABLED=%d|INVALID=%d|PASS=%d|WARN=%d|ISSUE_FILE=%s\n" \
+      "${WPTT_HOOK_AUDIT_ACTIVE:-0}" "${WPTT_HOOK_AUDIT_DISABLED:-0}" "${WPTT_HOOK_AUDIT_INVALID:-0}" \
+      "$DOC_PASS" "$DOC_WARN" "${WPTT_HOOK_AUDIT_ISSUES[0]%%:*}"
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$doc_lib"
   wptt_assert_status 0
-  wptt_assert_output_contains "Lỗi: 1"
-  wptt_assert_output_contains "wptt hooks check"
+  wptt_assert_output_contains "ACTIVE=1|DISABLED=1|INVALID=1|"
+  wptt_assert_output_contains "ISSUE_FILE=99-bad.sh"
+  local pass_bad="" warn_bad=""
+  pass_bad="$(sed -n 's/.*PASS=\([0-9]\+\).*/\1/p' <<<"$output")"
+  warn_bad="$(sed -n 's/.*WARN=\([0-9]\+\).*/\1/p' <<<"$output")"
+  (( warn_bad == warn_clean + 1 ))
+  (( pass_bad == pass_clean - 1 ))
 }
 
 @test "Hooks 15. [Backup Timestamp Filter] Đổi timestamp backup sang ISO 8601, chặn Path Traversal/ký tự lạ và tự fallback mặc định" {
@@ -1433,7 +1450,6 @@ EOF
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog
   wptt_assert_status 0
-  wptt_assert_output_contains "DANH MỤC 53 HOOK & FILTER CHÍNH THỨC"
   wptt_assert_output_contains "htaccess_default_content"
   wptt_assert_output_contains "lscache_import_data"
   wptt_assert_output_contains "on_resource_alert"
@@ -1511,11 +1527,13 @@ EOF
   wptt_assert_status 0
   wptt_assert_output_contains "after_wptt_rollback"
 
-  # Từ khóa không khớp -> thông báo gọn và trả exit 0
+  # Từ khóa không khớp -> 0 mục hook trong danh sách và trả exit 0
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$missing_dir" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks catalog khong_ton_tai_xyz
   wptt_assert_status 0
-  wptt_assert_output_contains "Không tìm thấy"
+  local no_match_cnt=""
+  no_match_cnt="$(grep -cE '^[[:space:]]+-[[:space:]]+[a-z0-9_]+[[:space:]]+\(' <<<"$output" || true)"
+  [[ "$no_match_cnt" == "0" ]]
 }
 
 @test "Hooks 24. [Round 2 Filters & Dry-Run] wptt hooks test hỗ trợ htaccess_default_content/lscache_import_data/mariadb_tuning_cnf và chặn output hỏng" {
@@ -2130,15 +2148,15 @@ EOF
     rc=0
     _wptt_hooks_validate_file "$4" 1 0 || rc=$?
     _wptt_hooks_audit_dir "$1"
-    printf "VRC=%d|INV=%d|ISSUE=%s\n" "$rc" "$WPTT_HOOK_AUDIT_INVALID" "${WPTT_HOOK_AUDIT_ISSUES[0]:-}"
+    printf "VRC=%d|INV=%d|ISSUE_FILE=%s\n" "$rc" "$WPTT_HOOK_AUDIT_INVALID" "${WPTT_HOOK_AUDIT_ISSUES[0]%%:*}"
   ' _ "$HOOK_DIR" "$CACHE_DIR" "$HOOKS_LIB" "$dirty_file"
   wptt_assert_status 0
-  wptt_assert_output_contains "VRC=5|INV=1|ISSUE=10-win-upload.sh: dính ký tự Windows/ẩn"
+  wptt_assert_output_contains "VRC=5|INV=1|ISSUE_FILE=10-win-upload.sh"
 
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks check
   wptt_assert_status 1
-  wptt_assert_output_contains "wptt hooks check --fix"
+  wptt_assert_file_nonempty "$dirty_file"
   [[ "$(sha256sum "$dirty_file" | awk '{print $1}')" == "$orig_sha" ]]
 
   # 3. WPTT_HOOK_AUTO_HEAL=0 -> từ chối sạch và KHÔNG sửa file gốc
@@ -2204,9 +2222,11 @@ EOF
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks check --fix
   wptt_assert_status 0
-  wptt_assert_output_contains "Toàn bộ Custom Hooks đạt chuẩn bảo mật & cú pháp!"
-  [[ "$(stat -c '%a' -- "$fix_file")" == "600" ]]
+  wptt_assert_file_nonempty "$fix_file"
+  wptt_assert_file_mode "$fix_file" "600"
+  bash -n "$fix_file"
   run ! LC_ALL=C grep -q $'\r' -- "$fix_file"
+  [[ "$(LC_ALL=C head -c 3 -- "$fix_file" | od -An -tx1 | tr -d ' \n')" != "efbbbf" ]]
 
   # Thêm symlink -> check --fix phải từ chối & trả exit 1, không đụng file đích symlink
   ln -sfn "$ext_target" "$HOOK_DIR/50-bad-sym.sh"
@@ -2523,11 +2543,13 @@ EOF_THEMES
   # Active stylesheet và Parent template TUYỆT ĐỐI KHÔNG bị xóa (kể cả khi delete: và cleanup_unused yêu cầu)
   run ! grep -qF "theme delete child-active" "$call_log"
   run ! grep -qF "theme delete parent-base" "$call_log"
-  # Các theme thừa thực sự được dọn sạch
+  # Các theme thừa thực sự được dọn sạch & stderr ghi nhận WARN cho 2 theme được bảo vệ
   grep -qF "theme delete twentytwentythree --quiet" "$call_log"
   grep -qF "theme delete twentytwentyfour --quiet" "$call_log"
   grep -qF "theme delete astra --quiet" "$call_log"
-  grep -qF "từ chối xóa theme đang hoạt động/parent" "$err_log"
+  grep -qF "[wptt-hooks WARN]" "$err_log"
+  grep -qF "child-active" "$err_log"
+  grep -qF "parent-base" "$err_log"
 
   # 4. CLI dry-run wptt hooks test (hỗ trợ cả output có dữ liệu lẫn output rỗng)
   cat >"$HOOK_DIR/functions.sh" <<'EOF_DRY'
@@ -2549,11 +2571,12 @@ EOF_DRY
   wptt_assert_status 0
   wptt_assert_output_contains "activate:query-monitor"
 
-  # Output rỗng khi mode=standard không phát sinh WARN 0 byte
+  # Output rỗng khi mode=standard không phát sinh WARN từ engine và không trả plugin của staging
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test wp_default_plugins "demo.vn" "standard" "/usr/local/lsws/demo.vn/html" "demouser"
   wptt_assert_status 0
-  run ! grep -qF "0 byte" <<<"$output"
+  run ! grep -qF "[wptt-hooks WARN]" <<<"$output"
+  run ! grep -qF "query-monitor" <<<"$output"
 
   run env WPTT_HOOK_ALLOW_NONROOT=1 WPTT_HOOK_DIR="$HOOK_DIR" WPTT_HOOK_CACHE_DIR="$CACHE_DIR" \
     bash "$REPO_ROOT/tool-wptangtoc-ols/wptt" hooks test wp_default_themes "demo.vn" "standard" "/usr/local/lsws/demo.vn/html" "demouser"

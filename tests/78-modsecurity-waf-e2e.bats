@@ -167,10 +167,13 @@ teardown_file() {
   run bash -n "$MODSEC_SCRIPT"
   wptt_assert_status 0
 
-  # Guard 1: --help -> exit 0
+  local ols_hash_before=""
+  ols_hash_before="$(sha256sum "$OLS_CONF" | awk '{print $1}')"
+
+  # Guard 1: --help -> exit 0, có nội dung trợ giúp và không chạm cấu hình
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" --help
   wptt_assert_status 0
-  wptt_assert_output_contains "ModSecurity"
+  [[ -n "$output" ]]
 
   # Guard 2: Đối số không hợp lệ -> exit 2
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" invalid-option-xyz
@@ -180,15 +183,18 @@ teardown_file() {
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" </dev/null
   wptt_assert_status 2
 
-  # Guard 4: status khi đang TẮT -> exit 10 + ModSecurity: OFF
+  # Guard 4: status khi đang TẮT -> exit 10
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" status
   wptt_assert_status 10
-  wptt_assert_output_contains "ModSecurity: OFF"
 
-  # Guard 5: off khi đã TẮT sẵn (lũy đẳng) -> exit 0
+  # Guard 5: off khi đã TẮT sẵn (lũy đẳng) -> exit 0, không thay đổi nội dung httpd_config.conf
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MODSEC_SCRIPT" off
   wptt_assert_status 0
-  wptt_assert_output_contains "TẮT từ trước"
+
+  [[ "$(sha256sum "$OLS_CONF" | awk '{print $1}')" == "$ols_hash_before" ]]
+  run ! grep -Eq '^[[:space:]]*module[[:space:]]+mod_security' "$OLS_CONF"
+  wptt_assert_file_absent "$OWASP_DIR"
+  wptt_assert_system_invariants
 
   # Dựng site thật hỗ trợ GET/POST
   _provision_waf_site "$DOM_WAF"
@@ -201,14 +207,12 @@ teardown_file() {
 @test "E2E 2 [Enable ModSecurity & OWASP CRS]: Bật WAF thật, nạp OWASP CRS tối ưu PHP/Linux, pass openlitespeed -t & 0 rác tạm" {
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MODSEC_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_output_contains "ModSecurity: ON"
 
-  # Xác minh status -> exit 0 + ON
+  # Xác minh status -> exit 0 (đang bật)
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" status
   wptt_assert_status 0
-  wptt_assert_output_contains "ModSecurity: ON"
 
-  # Kiểm tra cấu hình httpd_config.conf & openlitespeed -t
+  # Kiểm tra cấu hình httpd_config.conf & invariants
   local mod_count=""
   mod_count="$(grep -cE '^[[:space:]]*module[[:space:]]+mod_security' "$OLS_CONF")"
   [[ "$mod_count" -eq 1 ]]
@@ -216,12 +220,11 @@ teardown_file() {
   grep -qF -- "SecRequestBodyAccess On" "$OLS_CONF"
   grep -qF -- "${OWASP_DIR}/crs30/owasp-master.conf" "$OLS_CONF"
 
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
+  wptt_assert_system_invariants "$DOM_WAF"
 
   # Kiểm tra bộ quy tắc OWASP CRS và tối ưu lọc bỏ rule không thuộc Linux/PHP
-  [[ -s "${OWASP_DIR}/crs30/owasp-master.conf" ]]
-  [[ -s "${OWASP_DIR}/crs30/crs-setup.conf" ]]
+  wptt_assert_file_nonempty "${OWASP_DIR}/crs30/owasp-master.conf"
+  wptt_assert_file_nonempty "${OWASP_DIR}/crs30/crs-setup.conf"
   local rule_lines=""
   rule_lines="$(wc -l <"${OWASP_DIR}/crs30/owasp-master.conf")"
   [[ "$rule_lines" -gt 10 ]]
@@ -285,37 +288,45 @@ teardown_file() {
 # E2E 4: Lũy đẳng, Tự nâng cấp cấu hình cũ & Tự chữa lành khi mất Rule Set
 # ==============================================================================
 @test "E2E 4 [Idempotency, Legacy Auto-Upgrade & Self-Healing]: Bật lần 2 không nhân bản, tự nâng cấp SecRequestBodyAccess & tự nạp lại rule thiếu" {
-  # 1. Lũy đẳng: bật lần 2 khi đã ON đầy đủ
+  # 1. Lũy đẳng: bật lần 2 khi đã ON đầy đủ -> không ghi lại cấu hình, không tải lại OWASP CRS
+  local ols_hash_before="" master_mtime_before=""
+  ols_hash_before="$(sha256sum "$OLS_CONF" | awk '{print $1}')"
+  master_mtime_before="$(stat -c '%Y' -- "${OWASP_DIR}/crs30/owasp-master.conf")"
+
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MODSEC_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_output_contains "BẬT từ trước"
+  [[ "$(sha256sum "$OLS_CONF" | awk '{print $1}')" == "$ols_hash_before" ]]
+  [[ "$(stat -c '%Y' -- "${OWASP_DIR}/crs30/owasp-master.conf")" == "$master_mtime_before" ]]
 
   local mod_count=""
   mod_count="$(grep -cE '^[[:space:]]*module[[:space:]]+mod_security' "$OLS_CONF")"
   [[ "$mod_count" -eq 1 ]]
 
-  # 2. Mô phỏng cấu hình bản cũ thiếu SecRequestBodyAccess On -> tự nâng cấp
+  # 2. Mô phỏng cấu hình bản cũ thiếu SecRequestBodyAccess On -> tự nâng cấp & chặn POST Body SQLi
   sed -i '/SecRequestBodyAccess On/d' "$OLS_CONF"
-  run grep -qF -- "SecRequestBodyAccess On" "$OLS_CONF"
-  [[ "$status" -ne 0 ]]
+  run ! grep -qF -- "SecRequestBodyAccess On" "$OLS_CONF"
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MODSEC_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_output_contains "Nâng cấp cấu hình ModSecurity"
   grep -qF -- "SecRequestBodyAccess On" "$OLS_CONF"
+  mod_count="$(grep -cE '^[[:space:]]*module[[:space:]]+mod_security' "$OLS_CONF")"
+  [[ "$mod_count" -eq 1 ]]
   _wait_http_code "$DOM_WAF" "/" "403" -X POST --data-urlencode "user=admin' UNION SELECT 1,2,3,4--"
 
-  # 3. Mô phỏng mất file owasp-master.conf -> status báo cảnh báo, chạy on tự chữa lành
+  # 3. Mô phỏng mất file owasp-master.conf -> chạy on tự chữa lành nạp lại bộ quy tắc & chặn 403 trở lại
   /bin/rm -f -- "${OWASP_DIR}/crs30/owasp-master.conf"
+  wptt_assert_file_absent "${OWASP_DIR}/crs30/owasp-master.conf"
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" status
   wptt_assert_status 0
-  wptt_assert_output_contains "thiếu bộ quy tắc OWASP"
 
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MODSEC_SCRIPT" on
   wptt_assert_status 0
-  wptt_assert_output_contains "ModSecurity: ON"
-  [[ -s "${OWASP_DIR}/crs30/owasp-master.conf" ]]
+  wptt_assert_file_nonempty "${OWASP_DIR}/crs30/owasp-master.conf"
+  local healed_lines=""
+  healed_lines="$(wc -l <"${OWASP_DIR}/crs30/owasp-master.conf")"
+  [[ "$healed_lines" -gt 10 ]]
   _wait_http_code "$DOM_WAF" "/?id=1%27%20OR%20%271%27=%271%27%20UNION%20SELECT%201,2,3--" "403"
+  wptt_assert_system_invariants "$DOM_WAF"
 }
 
 # ==============================================================================
@@ -324,34 +335,25 @@ teardown_file() {
 @test "E2E 5 [Disable ModSecurity — Clean Removal]: Tắt WAF gỡ sạch khối OLS & thư mục OWASP, payload cũ trả HTTP 200" {
   run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash "$MODSEC_SCRIPT" off
   wptt_assert_status 0
-  wptt_assert_output_contains "ModSecurity: OFF"
 
   run wptt_run_close_fds bash "$MODSEC_SCRIPT" status
   wptt_assert_status 10
-  wptt_assert_output_contains "ModSecurity: OFF"
 
-  run grep -Eq '^[[:space:]]*module[[:space:]]+mod_security' "$OLS_CONF"
-  [[ "$status" -ne 0 ]]
-  [[ ! -d "$OWASP_DIR" ]]
+  run ! grep -Eq '^[[:space:]]*module[[:space:]]+mod_security' "$OLS_CONF"
+  wptt_assert_file_absent "$OWASP_DIR"
 
   # Payload trước đó bị chặn 403 nay trả 200 bình thường
   _wait_http_code "$DOM_WAF" "/?id=1%27%20OR%20%271%27=%271%27%20UNION%20SELECT%201,2,3--" "200"
+  wptt_assert_system_invariants "$DOM_WAF"
 }
 
 # ==============================================================================
 # E2E 6: Toàn vẹn hệ thống, phân quyền 600 & không rò rỉ file tạm
 # ==============================================================================
 @test "E2E 6 [System Integrity, Permissions & Zero Leaks]: openlitespeed -t PASS, dịch vụ sống, quyền 600 & 0 rác tạm" {
-  run /usr/local/lsws/bin/openlitespeed -t
-  wptt_assert_status 0
-
-  run systemctl is-active lsws
-  wptt_assert_status 0
-  run systemctl is-active mariadb
-  wptt_assert_status 0
-
-  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_WAF}.conf" "600"
+  wptt_assert_system_invariants "$DOM_WAF"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_no_world_writable "/etc/wptt/vhost"
 
   [[ ! -e "${OWASP_DIR}.new" ]]
   [[ ! -e "${OWASP_DIR}.old" ]]

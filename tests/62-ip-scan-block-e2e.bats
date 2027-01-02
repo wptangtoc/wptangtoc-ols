@@ -186,12 +186,12 @@ teardown() {
 # ==============================================================================
 # 2. STATUS & DRY-RUN (0-WRITE SAFETY)
 # ==============================================================================
-@test "2. [Real E2E — Status & Dry-Run] --status báo ĐANG TẮT và --dry-run mô phỏng không chạm httpd_config.conf hay state" {
+@test "2. [Real E2E — Status & Dry-Run] --status thoát 0 khi chưa bật và --dry-run mô phỏng không chạm httpd_config.conf hay state" {
   wptt_require_live_vps
 
   run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --status </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "ĐANG TẮT"
+  wptt_assert_file_absent "$STATE_FILE"
 
   local m_before i_before
   m_before="$(stat -c '%Y' "$HTTPD_CONF")"
@@ -199,10 +199,10 @@ teardown() {
 
   run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --dry-run on </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "[DRY-RUN]"
   [ "$(stat -c '%Y' "$HTTPD_CONF")" = "$m_before" ]
   [ "$(stat -c '%i' "$HTTPD_CONF")" = "$i_before" ]
   [ ! -e "$STATE_FILE" ]
+  wptt_assert_system_invariants "$TEST_DOM"
 }
 
 # ==============================================================================
@@ -213,10 +213,8 @@ teardown() {
 
   run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Định vị địa chỉ IP của máy chủ"
-  wptt_assert_output_contains "HOÀN TẤT KÍCH HOẠT ANTI IP-SCAN"
 
-  [ -f "$STATE_FILE" ]
+  wptt_assert_file_nonempty "$STATE_FILE"
   wptt_assert_file_mode "$STATE_FILE" "600"
 
   local blocked_ip blocked_aliases
@@ -224,10 +222,9 @@ teardown() {
   blocked_aliases="$(_read_state_kv "BLOCKED_ALIASES")"
   [ -n "$blocked_ip" ]
 
-  # --status phải chuyển sang ĐANG BẬT
+  # --status phải thoát 0 và phản ánh đúng IP đang chặn (machine-readable IP)
   run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --status </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "ĐANG BẬT"
   wptt_assert_output_contains "$blocked_ip"
 
   # Cấu hình OpenLiteSpeed phải sạch 100% (exit 0, không WARN/ERROR)
@@ -322,9 +319,11 @@ teardown() {
   [ -n "$blocked_ip" ]
   ip_esc="${blocked_ip//./\\.}"
 
+  local httpd_sha_before=""
+  httpd_sha_before="$(sha256sum "$HTTPD_CONF" | awk '{print $1}')"
   run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "đã được bật sẵn"
+  [[ "$(sha256sum "$HTTPD_CONF" | awk '{print $1}')" == "$httpd_sha_before" ]]
 
   local map_cnt vh_cnt
   map_cnt="$(grep -cE "^[[:space:]]*map[[:space:]]+${ip_esc}([[:space:]]|$)" "$HTTPD_CONF")"
@@ -380,7 +379,6 @@ teardown() {
 
   run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "GỠ BỎ ANTI IP-SCAN THÀNH CÔNG"
 
   # Toàn bộ tàn dư phải bị dọn sạch hoàn toàn
   [ ! -e "$STATE_FILE" ]
@@ -391,12 +389,14 @@ teardown() {
 
   run wptt_run_close_fds bash "$IP_BLOCK_SCRIPT" --status </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "ĐANG TẮT"
+  wptt_assert_file_absent "$STATE_FILE"
 
-  # Gọi 'off' lần 2 -> lũy đẳng thoát 0
+  # Gọi 'off' lần 2 -> lũy đẳng thoát 0, không sửa httpd_config.conf
+  local httpd_sha_off=""
+  httpd_sha_off="$(sha256sum "$HTTPD_CONF" | awk '{print $1}')"
   run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" off </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "đã tắt sẵn"
+  [[ "$(sha256sum "$HTTPD_CONF" | awk '{print $1}')" == "$httpd_sha_off" ]]
 
   /usr/local/lsws/bin/openlitespeed -t
   _http_body_expect "http" "$TEST_DOM" "/probe.php" "REAL_DOMAIN_OK" 15
@@ -420,13 +420,13 @@ teardown() {
 
   run wptt_run_close_fds env WPTT_RELOAD_SYNC=1 bash "$IP_BLOCK_SCRIPT" on </dev/null
   local rc="$status"
-  local out="$output"
 
   rm -f -- "$fake_vhost"
 
   [ "$rc" -eq 1 ]
-  [[ "$out" == *"XUNG ĐỘT CẤU HÌNH"* ]]
   [ ! -e "$STATE_FILE" ]
+  [ ! -e "/usr/local/lsws/${cur_ip}" ]
+  wptt_assert_system_invariants "$TEST_DOM"
 }
 
 # ==============================================================================
@@ -435,10 +435,12 @@ teardown() {
 @test "9. [Real E2E — Interactive Cancel] Chạy tương tác và chọn Hủy (2) -> thoát 0, không kích hoạt Anti IP-Scan" {
   wptt_require_live_vps
 
+  local httpd_sha_cancel=""
+  httpd_sha_cancel="$(sha256sum "$HTTPD_CONF" | awk '{print $1}')"
   run wptt_run_close_fds env CI='' GITHUB_ACTIONS='' bash "$IP_BLOCK_SCRIPT" <<<'2'
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác cài đặt"
   [ ! -e "$STATE_FILE" ]
+  [[ "$(sha256sum "$HTTPD_CONF" | awk '{print $1}')" == "$httpd_sha_cancel" ]]
 }
 
 # ==============================================================================

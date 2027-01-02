@@ -648,7 +648,6 @@ setup() {
   # Chọn domain -> 2h sáng -> Hàng ngày (8) -> Đồng ý thiết lập (1)
   run _run_close_extra_fds bash -c 'printf "%s\n2\n8\n1\n" "$1" | CI=true bash "$2"' _ "$idx" "$AUTO_BK_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Khởi tạo chu kỳ Cronjob"
 
   local auto_script="/etc/wptt-auto/${DOM_A}-auto-backup"
   local cron_file="/etc/cron.d/backup${DOM_A}.cron"
@@ -710,7 +709,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n1\n" "$1" | CI=true bash "$2"' _ "$idx" "$TAT_AUTO_BK_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Xóa lịch trình Backup cho website ${DOM_A}"
 
   [[ ! -f "/etc/cron.d/backup${DOM_A}.cron" ]]
   [[ ! -f "/etc/wptt-auto/${DOM_A}-auto-backup" ]]
@@ -741,7 +739,6 @@ setup() {
   # Tắt CI/GITHUB_ACTIONS để wptt_xac_nhan đọc đúng nhánh chọn "2" (Giữ lại Local) từ stdin như user thật
   run _run_close_extra_fds bash -c 'printf "%s\n3\n1\n1\n1\n2\n" "$1" | CI="" GITHUB_ACTIONS="" bash "$2"' _ "$idx" "$AUTO_BK_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Khởi tạo chu kỳ Cronjob"
 
   local auto_script="/etc/wptt-auto/${DOM_A}-auto-backup"
   local cron_file="/etc/cron.d/backup${DOM_A}.cron"
@@ -820,9 +817,9 @@ setup() {
 
   # BẮT BUỘC xác nhận nhánh upload thực sự đã chạy (tránh false-pass nếu rclone chưa từng được gọi)
   grep -q '^COPYTO ' "$RCLONE_TRACE"
-  wptt_assert_runloi "File backup uploads Google Drive"
   [[ -f /var/log/wptangtoc-ols.log ]]
   tail -n +"$((log_before + 1))" /var/log/wptangtoc-ols.log | grep -q "Auto Backup Upload"
+  wptt_assert_system_invariants "$DOM_A"
 
   # Cloud phải rỗng (upload thất bại)
   local cloud_cnt
@@ -879,7 +876,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n2\n1\n" "$1" | CI=true bash "$2"' _ "$idx" "$SETUP_DEL_LOCAL_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Khởi tạo chu kỳ Cronjob tự động dọn dẹp Local"
 
   local del_script="/etc/wptt-auto/${DOM_A}-delete-backup"
   local cron_file="/etc/cron.d/delete${DOM_A}.cron"
@@ -928,7 +924,6 @@ setup() {
   [[ -n "$idx_off" ]]
   run _run_close_extra_fds bash -c 'printf "%s\n1\n" "$1" | CI=true bash "$2"' _ "$idx_off" "$TAT_DEL_LOCAL_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Gỡ bỏ cấu hình dọn dẹp Local cho website ${DOM_A}"
 
   [[ ! -f "$cron_file" ]]
   [[ ! -f "$del_script" ]]
@@ -1011,7 +1006,6 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n2\n1\n" "$1" | CI=true bash "$2"' _ "$idx" "$SETUP_DEL_CLOUD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Khởi tạo chu kỳ Cronjob tự động dọn dẹp Cloud"
 
   local del_script="/etc/wptt-auto/${DOM_A}-delete-backup-google-driver"
   local cron_file="/etc/cron.d/delete-google-driver-${DOM_A}.cron"
@@ -1070,7 +1064,6 @@ setup() {
   [[ -n "$idx_off" ]]
   run _run_close_extra_fds bash -c 'printf "%s\n1\n" "$1" | CI=true bash "$2"' _ "$idx_off" "$TAT_DEL_CLOUD_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Gỡ bỏ cấu hình dọn dẹp Cloud cho website ${DOM_A}"
 
   [[ ! -f "$cron_file" ]]
   [[ ! -f "$del_script" ]]

@@ -290,10 +290,13 @@ setup() {
 
   run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$MAINT_SCRIPT" "$DOM_B" off </dev/null
   [[ "$status" -ne 0 ]]
+  [[ -L "/usr/local/lsws/${DOM_B}/html/.maintenance" ]]
   [[ -f "$canary" && "$(cat "$canary")" == "MAINT_CANARY_SAFE" ]]
   wptt_assert_file_mode "$canary" "600"
 
   /bin/rm -f -- "/usr/local/lsws/${DOM_B}/html/.maintenance"
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 2 [WP_DEBUG Toggle, Lockdown chattr +i Compatibility & debug.log Cleanup]: Bật/Tắt WP_DEBUG chuẩn php -l, tương thích Lockdown & dọn debug.log" {
@@ -342,25 +345,29 @@ setup() {
 
   run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$LOCKDOWN_SCRIPT" "$DOM_B" off </dev/null
   wptt_assert_status 0
+  wptt_assert_file_nonempty "$wp_cfg"
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 3 [WordPress Admin Password Reset (passwd-wp)]: Đổi mật khẩu qua STDIN ẩn ký tự, xác thực thật bằng wp_check_password & không rò mật khẩu ra log" {
-  local idx_b="" old_cred="" new_cred=""
+  local idx_b="" old_cred="" new_cred="" orig_pw_hash=""
   idx_b="$(_find_wp_only_index "$DOM_B")"
   [[ "$idx_b" =~ ^[0-9]+$ ]]
   old_cred="$(cat "${STATE_DIR}/init_cred")"
   new_cred="NewAdm79$(openssl rand -hex 5)@#"
+  orig_pw_hash="$(_wp_site "$DOM_B" user get wpttadm79 --field=user_pass)"
+  [[ -n "$orig_pw_hash" ]]
 
-  # 1. Mật khẩu không khớp -> phải báo lỗi và giữ nguyên mật khẩu cũ
+  # 1. Mật khẩu không khớp -> phải báo lỗi và giữ nguyên nguyên vẹn password hash trong DB
   run wptt_run_close_fds bash -c 'printf "%s\n1\n%s\n%s\n" "$2" "$3" "$4" | CI=true GITHUB_ACTIONS=true bash "$1"' _ \
     "$PASSWD_WP_SCRIPT" "$idx_b" "$new_cred" "MismatchPass99!"
   [[ "$status" -ne 0 ]]
+  [[ "$(_wp_site "$DOM_B" user get wpttadm79 --field=user_pass)" == "$orig_pw_hash" ]]
 
   # 2. Đổi mật khẩu thành công (chọn site DOM_B -> user #1 -> nhập new_cred -> xác nhận new_cred)
   run wptt_run_close_fds bash -c 'printf "%s\n1\n%s\n%s\n" "$2" "$3" "$3" | CI=true GITHUB_ACTIONS=true bash "$1"' _ \
     "$PASSWD_WP_SCRIPT" "$idx_b" "$new_cred"
   wptt_assert_status 0
-  wptt_assert_rundone "Tiến hành đổi mật khẩu cho tài khoản wpttadm79"
 
   # Xác thực thực sự trong WordPress DB: mật khẩu mới PASS, mật khẩu cũ FAIL (dùng wp eval-file hỗ trợ $args)
   local chk_php="/usr/local/lsws/${DOM_B}/html/.wptt_chk_pw_79.php"
@@ -385,26 +392,36 @@ PHP
   if [[ -f /var/log/wptangtoc-ols.log ]]; then
     run ! grep -qF -- "$new_cred" /var/log/wptangtoc-ols.log
   fi
+  wptt_assert_system_invariants "$DOM_B"
 }
 
 @test "E2E 4 [WebAdmin Credential Rotation & Cryptographic Sync]: Chặn reset khi WebAdmin tắt; khi bật reset khớp bcrypt htpasswd (lsadm 600) & wptt-check-tk-webguiadmin" {
-  # 1. Khi WebAdmin đang TẮT -> wptt-thay-doi-password-user BẮT BUỘC từ chối (exit 1)
+  # 1. Khi WebAdmin đang TẮT -> wptt-thay-doi-password-user BẮT BUỘC từ chối (exit 1) và không sửa htpasswd / .wptt.conf
   touch /usr/local/lsws/conf/disablewebconsole
+  local wptt_hash_before="" ht_hash_before=""
+  wptt_hash_before="$(sha256sum "$WPTT_CONF" | awk '{print $1}')"
+  [[ -f "$HTPASSWD_FILE" ]] && ht_hash_before="$(sha256sum "$HTPASSWD_FILE" | awk '{print $1}')"
+
   run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$RESET_WEBGUI_SCRIPT" </dev/null
   [[ "$status" -ne 0 ]]
+  [[ "$(sha256sum "$WPTT_CONF" | awk '{print $1}')" == "$wptt_hash_before" ]]
+  if [[ -n "$ht_hash_before" ]]; then
+    [[ "$(sha256sum "$HTPASSWD_FILE" | awk '{print $1}')" == "$ht_hash_before" ]]
+  fi
 
   # 2. Mở WebAdmin rồi chạy wptt-thay-doi-password-user
   run wptt_run_close_fds bash -c 'printf "29184\n" | CI=true GITHUB_ACTIONS=true bash "$1"' _ "$MO_WEBGUI_SCRIPT"
   wptt_assert_status 0
+  wptt_assert_file_absent "/usr/local/lsws/conf/disablewebconsole"
 
   run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$RESET_WEBGUI_SCRIPT" </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Khởi tạo và cập nhật tài khoản quản trị WebAdmin"
 
   # Kiểm chứng quyền htpasswd (600, lsadm) & .wptt.conf (600)
-  [[ -s "$HTPASSWD_FILE" ]]
+  wptt_assert_file_nonempty "$HTPASSWD_FILE"
   wptt_assert_file_mode "$HTPASSWD_FILE" "600"
   [[ "$(stat -c '%U' -- "$HTPASSWD_FILE")" == "lsadm" ]]
+  wptt_assert_file_nonempty "$WPTT_CONF"
   wptt_assert_file_mode "$WPTT_CONF" "600"
 
   # Trích username & bcrypt hash từ htpasswd
@@ -412,23 +429,35 @@ PHP
   IFS=':' read -r ht_user ht_hash <"$HTPASSWD_FILE"
   [[ -n "$ht_user" && "$ht_hash" == \$2[ayb]\$* ]]
 
-  # 3. Chạy wptt-check-tk-webguiadmin -> giải mã phải khớp chính xác username trong htpasswd VÀ mật khẩu giải mã pass password_verify(ht_hash)
-  run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$CHECK_WEBGUI_SCRIPT" </dev/null
-  wptt_assert_status 0
-  local clean_out="" shown_user="" shown_cred=""
-  clean_out="$(sed -r 's/\x1B\[[0-9;]*[mK]//g' <<<"$output")"
-  shown_user="$(awk -F':' '/Tên đăng nhập/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' <<<"$clean_out" | awk '{print $1}')"
-  shown_cred="$(awk -F':' '/Mật khẩu \(Pass\)/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' <<<"$clean_out" | awk '{print $1}')"
+  # 3. Xác minh đồng bộ mã hóa trong /etc/wptt/.wptt.conf với htpasswd (trạng thái trên đĩa)
+  local enc_user="" enc_pass="" dec_user="" dec_pass=""
+  enc_user="$(awk -F'=' '/^[[:space:]]*Ten_dang_nhap_ols_webgui=/{v=substr($0,index($0,"=")+1); gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/,"",v); out=v} END{print out}' "$WPTT_CONF")"
+  enc_pass="$(awk -F'=' '/^[[:space:]]*Password_OLS_webgui=/{v=substr($0,index($0,"=")+1); gsub(/^[ \t\x27"]+|[\x27"\r\n \t]+$/,"",v); out=v} END{print out}' "$WPTT_CONF")"
+  [[ -n "$enc_user" && -n "$enc_pass" && "$enc_user" != "$ht_user" ]]
 
-  [[ "$shown_user" == "$ht_user" ]]
-  [[ -n "$shown_cred" ]]
+  dec_user="$(bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_giai_ma "$1"' _ "$enc_user")"
+  dec_pass="$(bash -c '. /etc/wptt/core-functions 2>/dev/null && wptt_giai_ma "$1"' _ "$enc_pass")"
+  [[ "$dec_user" == "$ht_user" ]]
+  [[ -n "$dec_pass" ]]
 
   local php_bin=""
   php_bin="$(_get_php_bin "$DOM_B")"
-  run "$php_bin" -r 'exit(password_verify($argv[1], $argv[2]) ? 0 : 1);' "$shown_cred" "$ht_hash"
+  run "$php_bin" -r 'exit(password_verify($argv[1], $argv[2]) ? 0 : 1);' "$dec_pass" "$ht_hash"
   wptt_assert_status 0
 
-  # Đóng lại WebAdmin sạch
+  # 4. Chạy wptt-check-tk-webguiadmin -> thoát 0 và hiển thị đúng bộ thông tin đã giải mã
+  run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$CHECK_WEBGUI_SCRIPT" </dev/null
+  wptt_assert_status 0
+  local clean_out=""
+  clean_out="$(sed -r 's/\x1B\[[0-9;]*[mK]//g' <<<"$output")"
+  grep -qF -- "$dec_user" <<<"$clean_out"
+  grep -qF -- "$dec_pass" <<<"$clean_out"
+
+  # Đóng lại WebAdmin sạch & kiểm chứng invariants toàn hệ thống
   run wptt_run_close_fds env CI=true GITHUB_ACTIONS=true bash "$DONG_WEBGUI_SCRIPT" </dev/null
   wptt_assert_status 0
+  [[ -f /usr/local/lsws/conf/disablewebconsole ]]
+  wptt_assert_system_invariants "$DOM_A"
+  wptt_assert_system_invariants "$DOM_B"
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
 }

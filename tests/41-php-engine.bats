@@ -401,11 +401,15 @@ EOF
   _sandbox_php_script "$S_DOMAIN_PHP" "$sb_dom"
 
   # Chọn mục số 2 (PHP 8.3) cho site-a.test
+  : >"${CALLS_LOG}"
   run bash -c "TEST_TARGET_DOMAIN='site-a.test' bash '${sb_dom}' <<<'2'"
   wptt_assert_status 0
-  wptt_assert_rundone "Đồng bộ Vhost của Website site-a.test với lõi PHP 8.3"
+  grep -qxF "openlitespeed -t" "${CALLS_LOG}"
+  grep -qxF "wptt_smart_reload_lsws" "${CALLS_LOG}"
 
   # site-a.test phải đổi sang lsphp83, WP-Cron đổi sang lsphp83, symlink fcgi-bin tạo đúng
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  wptt_assert_file_nonempty "${FAKE_WPTT}/vhost/.site-a.test.conf"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
   grep -qxF "phien_ban_php_domain=8.3" "${FAKE_WPTT}/vhost/.site-a.test.conf"
   grep -qF "/lsphp83/bin/php" "${FAKE_ETC}/cron.d/wp-cron-job-site-a.test.cron"
@@ -415,30 +419,53 @@ EOF
   grep -qF "/lsphp81/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-b.test/site-b.test.conf"
   grep -qxF "phien_ban_php_domain=8.1" "${FAKE_WPTT}/vhost/.site-b.test.conf"
 
-  # Chạy lại lần 2 chọn đúng PHP 8.3 -> thoát an toàn mã 0 (idempotent)
+  # Chạy lại lần 2 chọn đúng PHP 8.3 -> thoát an toàn mã 0 (idempotent, 0-write, 0-reload)
+  : >"${CALLS_LOG}"
+  touch -d '2025-01-01 00:00:00' "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  local m_before i_before
+  m_before="$(stat -c '%Y' "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf")"
+  i_before="$(stat -c '%i' "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf")"
+
   run bash -c "TEST_TARGET_DOMAIN='site-a.test' bash '${sb_dom}' <<<'2'"
   wptt_assert_status 0
-  wptt_assert_output_contains "đã sử dụng PHP 8.3 rồi"
+  if grep -qE 'openlitespeed|wptt_smart_reload_lsws|wptt_apply_php_ini_tuning' "${CALLS_LOG}"; then return 1; fi
+  [ "$(stat -c '%Y' "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf")" = "$m_before" ]
+  [ "$(stat -c '%i' "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf")" = "$i_before" ]
+  grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  grep -qxF "phien_ban_php_domain=8.3" "${FAKE_WPTT}/vhost/.site-a.test.conf"
 }
 
 @test "5. [PHP Domain Anti-503 & Rollback] Chặn thiếu binary lsphp84 và tự rollback vhost khi openlitespeed -t lỗi" {
   _prepare_php_sandbox
   local sb_dom="${TEST_TMP}/wptt-domain-php"
   _sandbox_php_script "$S_DOMAIN_PHP" "$sb_dom"
+  local leftover=""
 
   # Subcase A: Chọn mục 3 (PHP 8.4) nhưng không có binary lsphp84/bin/lsphp -> chặn sớm, không chạm vhost
+  : >"${CALLS_LOG}"
   run bash -c "TEST_TARGET_DOMAIN='site-a.test' bash '${sb_dom}' <<<'3'"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra tệp thực thi ${FAKE_LSWS}/lsphp84/bin/lsphp"
+  if grep -qF "wptt_smart_reload_lsws" "${CALLS_LOG}"; then return 1; fi
+  wptt_assert_file_absent "${FAKE_LSWS}/fcgi-bin/lsphp84"
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  wptt_assert_file_nonempty "${FAKE_WPTT}/vhost/.site-a.test.conf"
+  wptt_assert_file_mode "${FAKE_WPTT}/.wptt.conf" "600"
   grep -qF "/lsphp81/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
   grep -qxF "phien_ban_php_domain=8.1" "${FAKE_WPTT}/vhost/.site-a.test.conf"
 
   # Subcase B: Có binary lsphp83 nhưng openlitespeed -t báo lỗi -> phải tự rollback vhost về lsphp81
+  : >"${CALLS_LOG}"
   run bash -c "TEST_TARGET_DOMAIN='site-a.test' MOCK_OLS_T_EXIT=1 bash '${sb_dom}' <<<'2'"
   wptt_assert_status 1
-  wptt_assert_runloi "Đồng bộ Vhost của Website site-a.test với lõi PHP 8.3"
+  grep -qxF "openlitespeed -t" "${CALLS_LOG}"
+  if grep -qF "wptt_smart_reload_lsws" "${CALLS_LOG}"; then return 1; fi
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  wptt_assert_file_nonempty "${FAKE_WPTT}/vhost/.site-a.test.conf"
+  wptt_assert_file_mode "${FAKE_WPTT}/.wptt.conf" "600"
   grep -qF "/lsphp81/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
   grep -qxF "phien_ban_php_domain=8.1" "${FAKE_WPTT}/vhost/.site-a.test.conf"
+  leftover="$(find "${FAKE_WPTT}/tmp" -maxdepth 1 \( -name 'atomic_*' -o -name 'cfg_*' \))"
+  [[ -z "$leftover" ]]
 }
 
 @test "6. [PHP Domain WP Guard] Chặn nâng cấp PHP 8.3 khi WordPress Core quá cũ (6.3 < 6.4)" {
@@ -449,11 +476,15 @@ EOF
   : >"${FAKE_LSWS}/site-a.test/html/wp-load.php"
   printf '<?php\n$wp_version = '\''6.3.5'\'';\n' >"${FAKE_LSWS}/site-a.test/html/wp-includes/version.php"
 
+  : >"${CALLS_LOG}"
   run bash -c "TEST_TARGET_DOMAIN='site-a.test' bash '${sb_dom}' <<<'2'"
   wptt_assert_status 1
-  wptt_assert_output_contains "LỖI TƯƠNG THÍCH MÃ NGUỒN WORDPRESS"
-  wptt_assert_output_contains "WordPress 6.4"
+  if grep -qE 'openlitespeed|wptt_smart_reload_lsws|wptt_apply_php_ini_tuning' "${CALLS_LOG}"; then return 1; fi
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  wptt_assert_file_nonempty "${FAKE_WPTT}/vhost/.site-a.test.conf"
   grep -qF "/lsphp81/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  grep -qxF "phien_ban_php_domain=8.1" "${FAKE_WPTT}/vhost/.site-a.test.conf"
+  grep -qF "/lsphp81/bin/php" "${FAKE_ETC}/cron.d/wp-cron-job-site-a.test.cron"
 }
 
 # ==============================================================================
@@ -463,13 +494,19 @@ EOF
   _prepare_php_sandbox
   local sb_all="${TEST_TMP}/wptt-php-version-all-server"
   _sandbox_php_script "$S_ALL_PHP" "$sb_all"
+  local leftover=""
 
   # 1. Happy path: Đổi toàn server sang mục 2 (PHP 8.3)
+  : >"${CALLS_LOG}"
   run bash -c "bash '${sb_all}' <<<'2'"
   wptt_assert_status 0
-  wptt_assert_rundone "Tối ưu hóa php.ini theo RAM và mật độ Website"
-  wptt_assert_rundone "Đồng bộ phiên bản PHP 8.3 cho Server và toàn bộ Vhost"
+  grep -qxF "openlitespeed -t" "${CALLS_LOG}"
+  grep -qxF "wptt_smart_reload_lsws" "${CALLS_LOG}"
+  grep -qxF "wptt_apply_php_ini_tuning" "${CALLS_LOG}"
 
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/httpd_config.conf"
+  wptt_assert_file_nonempty "${FAKE_WPTT}/.wptt.conf"
+  wptt_assert_file_mode "${FAKE_WPTT}/.wptt.conf" "600"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/httpd_config.conf"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-b.test/site-b.test.conf"
@@ -480,17 +517,25 @@ EOF
   grep -qxF "expose_php = Off" "${FAKE_LSWS}/lsphp83/etc/php.ini"
   grep -qxF "upload_max_filesize = 8M" "${FAKE_LSWS}/lsphp83/etc/php.ini"
   grep -qxF "max_execution_time = 120" "${FAKE_LSWS}/lsphp83/etc/php.ini"
-  grep -qxF "wptt_apply_php_ini_tuning" "${CALLS_LOG}"
   [ "$(readlink "${FAKE_USR_BIN}/php")" = "${FAKE_LSWS}/lsphp83/bin/php" ]
   [ "$(readlink "${FAKE_LSWS}/fcgi-bin/lsphp5")" = "${FAKE_LSWS}/lsphp83/bin/lsphp" ]
 
   # 2. Error path: openlitespeed -t lỗi khi đổi về mục 1 (PHP 8.1) -> tự rollback httpd_config & vhosts về lsphp83
+  : >"${CALLS_LOG}"
   run bash -c "MOCK_OLS_T_EXIT=1 bash '${sb_all}' <<<'1'"
   wptt_assert_status 1
-  wptt_assert_runloi "Đồng bộ phiên bản PHP 8.1 cho Server và toàn bộ Vhost"
+  grep -qxF "openlitespeed -t" "${CALLS_LOG}"
+  if grep -qF "wptt_smart_reload_lsws" "${CALLS_LOG}"; then return 1; fi
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/httpd_config.conf"
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
+  wptt_assert_file_nonempty "${FAKE_LSWS}/conf/vhosts/site-b.test/site-b.test.conf"
+  wptt_assert_file_nonempty "${FAKE_WPTT}/.wptt.conf"
+  wptt_assert_file_mode "${FAKE_WPTT}/.wptt.conf" "600"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/httpd_config.conf"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-a.test/site-a.test.conf"
   grep -qF "/lsphp83/bin/lsphp" "${FAKE_LSWS}/conf/vhosts/site-b.test/site-b.test.conf"
+  leftover="$(find "${FAKE_WPTT}/tmp" -maxdepth 1 \( -name 'atomic_*' -o -name 'cfg_*' \))"
+  [[ -z "$leftover" ]]
 }
 
 # ==============================================================================

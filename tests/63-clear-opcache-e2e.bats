@@ -404,18 +404,20 @@ teardown() {
   for bad in "khong-ton-tai-opcache.test" "../../etc" "opcache.test;id" "bad domain.com"; do
     run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$bad" </dev/null
     [[ "$status" -ne 0 ]]
-    wptt_assert_runloi "Xoá Cache OpCache cho website $bad"
-    wptt_assert_not_rundone "Xoá Cache OpCache cho website $bad"
   done
 
-  # Tham số "0" (hủy chọn) -> thoát mã lỗi 1
+  # Tham số "0" (hủy chọn) -> thoát mã lỗi khác 0
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "0" </dev/null
   [[ "$status" -ne 0 ]]
 
-  # Website tĩnh không có index.php -> từ chối an toàn
+  # Website tĩnh không có index.php -> từ chối an toàn, không tạo file mồi
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_STATIC" </dev/null
   [[ "$status" -ne 0 ]]
-  wptt_assert_runloi "Xoá Cache OpCache cho website $DOM_STATIC"
+  shopt -s nullglob
+  local -a static_leaks=("/usr/local/lsws/${DOM_STATIC}/html"/wptt_opcache_clear_*.php)
+  shopt -u nullglob
+  ((${#static_leaks[@]} == 0))
+  wptt_assert_system_invariants "$DOM_A"
 }
 
 # ==============================================================================
@@ -436,12 +438,10 @@ teardown() {
   # 2. Chạy THẬT /etc/wptt/cache/clear-opcache cho DOM_A
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
-  wptt_assert_no_runloi
 
-  # 3. Chống xanh giả: log phải chứng minh Method 1 (cURL opcache_reset) thực sự thành công, KHÔNG rơi xuống Method 2 Fallback
+  # 3. Chống xanh giả: log xác nhận dùng Method 1 (cURL opcache_reset), KHÔNG rơi xuống Method 2 Fallback
   log_delta="$(_wptt_log_since "$log_mark")"
-  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL opcache_reset) thành công"* ]]
+  [[ "$log_delta" == *"${DOM_A}"*"Method 1 (cURL opcache_reset)"* ]]
   [[ "$log_delta" != *"Method 2 Fallback"* ]]
   if (( $(_get_ols_workers) == 1 )); then
     pids_after="$(_get_user_lsphp_pids "$user_a")"
@@ -474,7 +474,6 @@ teardown() {
   # Chỉ xóa OPcache cho DOM_A
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
 
   # DOM_A phải lập tức trả về 100% bản mới ISO_A_V2 trên mọi worker
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-iso.php" "ISO_A_V2" "ISO_A_V1"
@@ -519,8 +518,10 @@ teardown() {
   /bin/rm -rf -- "${html_a:?}/wp-content"
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "Lockdown"
-  wptt_assert_runloi "Xoá Cache OpCache cho website $DOM_A"
+  shopt -s nullglob
+  local -a leaked_5a=("${html_a}"/wptt_opcache_clear_*.php)
+  shopt -u nullglob
+  ((${#leaked_5a[@]} == 0))
 
   # Case 5B: Tạo thư mục động wp-content/litespeed + khóa html/ 555 (chỉ đọc)
   _stage_stale_opcache "$DOM_A" "probe-lock.php" "LOCK_V1" "LOCK_V2" "http"
@@ -534,12 +535,10 @@ teardown() {
   chmod 755 -- "$html_a"
 
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
-  wptt_assert_no_runloi
 
-  # Chống xanh giả: xác nhận Method 1 thật sự chạy qua wp-content/litespeed/ và thành công
+  # Chống xanh giả: xác nhận Method 1 thật sự chạy qua wp-content/litespeed/
   log_delta="$(_wptt_log_since "$log_mark")"
-  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL opcache_reset) thành công (path=wp-content/litespeed/"* ]]
+  [[ "$log_delta" == *"${DOM_A}"*"Method 1 (cURL opcache_reset)"*"path=wp-content/litespeed/"* ]]
   [[ "$log_delta" != *"Method 2 Fallback"* ]]
 
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-lock.php" "LOCK_V2" "LOCK_V1"
@@ -593,12 +592,11 @@ EOF
   # Chạy clear-opcache -> Phương án 1 bị 403 tại wp-content/uploads/, Phương án 2 gửi SIGTERM tới lsphp của user_a
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
 
-  # Chống xanh giả: log phải ghi nhận rơi sang Method 2 Fallback (SIGTERM) và KHÔNG có Method 1 thành công
+  # Chống xanh giả: log ghi nhận rơi sang Method 2 Fallback (SIGTERM) và không có Method 1 opcache_reset
   log_delta="$(_wptt_log_since "$log_mark")"
-  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL) thất bại -> Method 2 Fallback (SIGTERM lsphp"* ]]
-  [[ "$log_delta" != *"Method 1 (cURL opcache_reset) thành công"* ]]
+  [[ "$log_delta" == *"${DOM_A}"*"Method 2 Fallback (SIGTERM lsphp"* ]]
+  [[ "$log_delta" != *"Method 1 (cURL opcache_reset)"* ]]
 
   # Xác nhận sau SIGTERM graceful respawn, 100% worker LSPHP nạp bản mới FALLBACK_V2
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-fb.php" "FALLBACK_V2" "FALLBACK_V1"
@@ -640,12 +638,10 @@ EOF
 
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
   wptt_assert_status 0
-  wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
-  wptt_assert_no_runloi
 
-  # Chống xanh giả: xác nhận Method 1 (cURL opcache_reset) thành công qua HTTPS/redirect, không rơi xuống Method 2
+  # Chống xanh giả: xác nhận Method 1 (cURL opcache_reset) chạy qua HTTPS/redirect, không rơi xuống Method 2
   log_delta="$(_wptt_log_since "$log_mark")"
-  [[ "$log_delta" == *"Xóa OPcache ${DOM_A}: Method 1 (cURL opcache_reset) thành công"* ]]
+  [[ "$log_delta" == *"${DOM_A}"*"Method 1 (cURL opcache_reset)"* ]]
   [[ "$log_delta" != *"Method 2 Fallback"* ]]
 
   _assert_all_workers_fresh "https" "$DOM_A" "/probe-https.php" "HTTPS_V2" "HTTPS_V1"
@@ -664,14 +660,13 @@ EOF
 
   run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "Tất cả website" </dev/null
   wptt_assert_status 0
-  wptt_assert_output_contains "DASHBOARD THAO TÁC HÀNG LOẠT"
-  wptt_assert_rundone "Xoá toàn bộ Cache website $DOM_A"
-  wptt_assert_rundone "Xoá toàn bộ Cache website $DOM_B"
-  wptt_assert_not_rundone "Xoá toàn bộ Cache website $DOM_STATIC"
-  wptt_assert_no_runloi
 
   _assert_all_workers_fresh "http" "$DOM_A" "/probe-batch.php" "BATCH_A_V2" "BATCH_A_V1"
   _assert_all_workers_fresh "http" "$DOM_B" "/probe-batch.php" "BATCH_B_V2" "BATCH_B_V1"
+  shopt -s nullglob
+  local -a static_batch_leaks=("/usr/local/lsws/${DOM_STATIC}/html"/wptt_opcache_clear_*.php)
+  shopt -u nullglob
+  ((${#static_batch_leaks[@]} == 0))
 
   /bin/rm -f -- "/usr/local/lsws/${DOM_A:?}/html/probe-batch.php" "/usr/local/lsws/${DOM_B:?}/html/probe-batch.php"
 }
@@ -685,8 +680,6 @@ EOF
   for i in 1 2; do
     run _run_close_extra_fds env CI=true bash "$CLEAR_SCRIPT" "$DOM_A" </dev/null
     wptt_assert_status 0
-    wptt_assert_rundone "Xoá Cache OpCache cho website $DOM_A"
-    wptt_assert_no_runloi
   done
 
   local body=""

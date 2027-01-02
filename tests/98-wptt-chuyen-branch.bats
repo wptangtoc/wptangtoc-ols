@@ -201,12 +201,24 @@ teardown_file() {
 }
 
 @test "Security: Chặn đứng cài đặt nhánh nếu sai chữ ký số GPG (Spoofing Attack)" {
+  _edit_main_conf_atomic "beta_wptangtoc_ols" "delete"
+
+  local gpg_flag="${BAK_DIR}/gpg_verify_called"
+  local conf_hash_before="" bin_hash_before="" zip_leaks=0
+  /bin/rm -f -- "$gpg_flag"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
+  wptt_assert_file_nonempty "/usr/bin/wptangtoc"
+  conf_hash_before="$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')"
+  bin_hash_before="$(sha256sum -- /usr/bin/wptangtoc | awk '{print $1}')"
+
   {
     printf 'source %q\n' "$CORE_BAK"
+    printf 'WPTT_TEST_GPG_FLAG=%q\n' "$gpg_flag"
     cat <<'EOF'
 gpg() {
   if [[ "$*" == *"--verify"* ]]; then
-    printf '[GNUPG:] BADSIG (Lỗi được tiêm từ BATS)!\n'
+    : > "$WPTT_TEST_GPG_FLAG"
+    printf '[GNUPG:] BADSIG (injected)\n'
     return 0
   fi
   command gpg "$@"
@@ -216,8 +228,20 @@ EOF
 
   run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "beta"
   wptt_assert_status 1
-  wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_not_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
+
+  # Phải đi qua đúng bước gpg --verify, chặn ghi cờ beta và không ghi đè file hệ thống
+  [[ -f "$gpg_flag" ]]
+  if grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf; then return 1; fi
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
+  wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  [[ "$(sha256sum -- /etc/wptt/.wptt.conf | awk '{print $1}')" == "$conf_hash_before" ]]
+  [[ "$(sha256sum -- /usr/bin/wptangtoc | awk '{print $1}')" == "$bin_hash_before" ]]
+
+  zip_leaks="$(find /etc/wptt/tmp -maxdepth 2 -name 'wptangtoc-ols*.zip*' 2>/dev/null | wc -l)"
+  [[ "$zip_leaks" -eq 0 ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_no_world_writable "/etc/wptt/tmp"
+  wptt_assert_system_invariants
 }
 
 @test "Branch Switch: Đổi sang nhánh BETA (Self-Healing, quyền 600 .wptt.conf & giữ khóa gốc)" {
@@ -230,6 +254,7 @@ EOF
   local TEST_CORE_DIR="/etc/wptt/backup-restore"
   local TEST_CORE_BIN="/usr/bin/wptangtoc"
   local TEST_USER_BIN="/usr/bin/wptangtoc-user"
+  local zip_leaks=0
 
   /bin/rm -rf -- "${TEST_CORE_DIR:?}"
   /bin/rm -f -- "${TEST_CORE_BIN:?}" "${TEST_USER_BIN:?}"
@@ -238,18 +263,23 @@ EOF
   wptt_assert_status 0
 
   [[ -d "$TEST_CORE_DIR" ]]
-  [[ -f "$TEST_CORE_BIN" ]]
-  [[ -f "$TEST_USER_BIN" ]]
+  wptt_assert_file_nonempty "$TEST_CORE_BIN"
+  [[ -x "$TEST_CORE_BIN" ]]
+  wptt_assert_file_mode "$TEST_CORE_BIN" "700"
+  wptt_assert_file_nonempty "$TEST_USER_BIN"
+  [[ -x "$TEST_USER_BIN" ]]
 
-  grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf
+  grep -qE '^version_wptangtoc_ols=.+' /etc/wptt/.wptt.conf
   grep -qE '^database_admin_username=' /etc/wptt/.wptt.conf
   grep -qE '^Website_chinh=' /etc/wptt/.wptt.conf
 
-  wptt_assert_output_contains "THỬ NGHIỆM (Beta)"
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
-  wptt_assert_no_runloi
+  zip_leaks="$(find /etc/wptt/tmp -maxdepth 2 -name 'wptangtoc-ols*.zip*' 2>/dev/null | wc -l)"
+  [[ "$zip_leaks" -eq 0 ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_system_invariants
 }
 
 @test "Branch Switch: Đổi sang nhánh CHÍNH THỨC (Self-Healing, gỡ cờ Beta & quyền 600 .wptt.conf)" {
@@ -261,23 +291,29 @@ EOF
 
   local TEST_CORE_DIR="/etc/wptt/backup-restore"
   local TEST_CORE_BIN="/usr/bin/wptangtoc"
+  local zip_leaks=0
 
   /bin/rm -rf -- "${TEST_CORE_DIR:?}"
   /bin/rm -f -- "${TEST_CORE_BIN:?}"
 
   run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "chinhthuc"
   wptt_assert_status 0
-  wptt_assert_output_contains "ỔN ĐỊNH (Stable/Main)"
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
-  wptt_assert_no_runloi
 
   [[ -d "$TEST_CORE_DIR" ]]
-  [[ -f "$TEST_CORE_BIN" ]]
+  wptt_assert_file_nonempty "$TEST_CORE_BIN"
+  [[ -x "$TEST_CORE_BIN" ]]
+  wptt_assert_file_mode "$TEST_CORE_BIN" "700"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
+  grep -qE '^version_wptangtoc_ols=.+' /etc/wptt/.wptt.conf
   grep -qE '^database_admin_username=' /etc/wptt/.wptt.conf
   grep -qE '^Website_chinh=' /etc/wptt/.wptt.conf
-  run ! grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf
+  if grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf; then return 1; fi
+
+  zip_leaks="$(find /etc/wptt/tmp -maxdepth 2 -name 'wptangtoc-ols*.zip*' 2>/dev/null | wc -l)"
+  [[ "$zip_leaks" -eq 0 ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_system_invariants
 }
 
 @test "Reinstall: Cài lại nhánh hiện tại mà không đổi cấu hình và giữ quyền 600 .wptt.conf" {
@@ -287,11 +323,26 @@ EOF
 
   _edit_main_conf_atomic "beta_wptangtoc_ols" "delete"
 
+  local TEST_CORE_DIR="/etc/wptt/backup-restore"
+  local TEST_CORE_BIN="/usr/bin/wptangtoc"
+  local zip_leaks=0
+  /bin/rm -rf -- "${TEST_CORE_DIR:?}"
+
   run _run_close_extra_fds env CI=true bash "$SCRIPT_GOC" "999"
   wptt_assert_status 0
+
+  [[ -d "$TEST_CORE_DIR" ]]
+  wptt_assert_file_nonempty "$TEST_CORE_BIN"
+  wptt_assert_file_mode "$TEST_CORE_BIN" "700"
+  wptt_assert_file_nonempty "/etc/wptt/.wptt.conf"
   wptt_assert_file_mode "/etc/wptt/.wptt.conf" "600"
-  wptt_assert_output_contains "Cài đặt lại"
-  wptt_assert_rundone "Xác thực Chữ ký điện tử (GPG Signature)"
-  wptt_assert_rundone "Cài đặt và đồng bộ cập nhật WPTangToc OLS"
-  wptt_assert_no_runloi
+  grep -qE '^version_wptangtoc_ols=.+' /etc/wptt/.wptt.conf
+  grep -qE '^database_admin_username=' /etc/wptt/.wptt.conf
+  grep -qE '^Website_chinh=' /etc/wptt/.wptt.conf
+  if grep -qE "^beta_wptangtoc_ols=['\"]?1['\"]?$" /etc/wptt/.wptt.conf; then return 1; fi
+
+  zip_leaks="$(find /etc/wptt/tmp -maxdepth 2 -name 'wptangtoc-ols*.zip*' 2>/dev/null | wc -l)"
+  [[ "$zip_leaks" -eq 0 ]]
+  flock -n /etc/wptt/tmp/wptt_update_core.lock true
+  wptt_assert_system_invariants
 }

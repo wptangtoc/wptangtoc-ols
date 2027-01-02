@@ -136,6 +136,16 @@ _cleanup_probe_files() {
   shopt -u nullglob
 }
 
+_assert_no_oom_temp_leaks() {
+  shopt -s nullglob
+  local -a leaked=(/etc/wptt/tmp/wptt_oom_*.conf)
+  shopt -u nullglob
+  if (( ${#leaked[@]} != 0 )); then
+    printf '\n[LEAKED OOM TEMP FILES]: %s\n' "${leaked[@]}" >&3
+    return 1
+  fi
+}
+
 # Tạo PHP probe tạm trên primary domain và giữ tiến trình lsphp sống 2 giây bằng HTTP request thật
 # Trả ra stdout định dạng: "<php_pid>|<php_adj>|<php_score>|<http_code>"
 _measure_live_lsphp_oom() {
@@ -321,10 +331,11 @@ teardown_file() {
   db_unit="$(_detect_db_unit)"
   local db_dropin="/etc/systemd/system/${db_unit}.service.d/oom-protect.conf"
 
-  # Xác định ngưỡng OOMScoreAdjust kỳ vọng theo năng lực kernel thật (KVM=-600, Container=0)
-  local expected_db_adj="-600"
+  # Xác định ngưỡng OOMScoreAdjust kỳ vọng theo năng lực kernel thật (KVM=-600/-300, Container=0/50)
+  local expected_db_adj="-600" expected_ols_adj="-300"
   if ! _can_set_negative_oom; then
     expected_db_adj="0"
+    expected_ols_adj="50"
   fi
 
   # Gỡ tạm drop-in cũ và nạp lại systemd để đảm bảo kiểm chứng tạo mới thật
@@ -333,16 +344,24 @@ teardown_file() {
 
   run _run_close_extra_fds env CI=true bash "$OOM_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_output_contains "Hoàn tất! Đã đồng bộ điểm OOM"
 
-  [[ -f "$db_dropin" ]]
+  wptt_assert_file_nonempty "$db_dropin"
   wptt_assert_file_mode "$db_dropin" "644"
   grep -qxF "OOMScoreAdjust=${expected_db_adj}" "$db_dropin"
   if _can_set_negative_oom; then
     (( expected_db_adj < 0 ))
   fi
 
+  local ols_real_unit=""
+  ols_real_unit="$(systemctl show -p Id --value lsws.service 2>/dev/null || true)"
+  if [[ -n "$ols_real_unit" && -f "/etc/systemd/system/${ols_real_unit}.d/oom-protect.conf" ]]; then
+    wptt_assert_file_mode "/etc/systemd/system/${ols_real_unit}.d/oom-protect.conf" "644"
+    grep -qxF "OOMScoreAdjust=${expected_ols_adj}" "/etc/systemd/system/${ols_real_unit}.d/oom-protect.conf"
+  fi
+
   [[ "$(systemctl show -p NeedDaemonReload --value "$db_unit")" == "no" ]]
+  _assert_no_oom_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "E2E 2 [Kernel Runtime oom_score_adj]: /proc/<db_pid>/oom_score_adj khớp drop-in và luôn nhỏ hơn tiến trình lsphp thật" {
@@ -374,21 +393,30 @@ teardown_file() {
 }
 
 @test "E2E 3 [Zero-Downtime Idempotency & Service Health]: Chạy lặp lần 2 không restart DB (MainPID bất biến), NeedDaemonReload=no, DB & OLS xanh" {
-  local db_unit="" pid_before="" pid_after=""
+  local db_unit="" db_dropin="" pid_before="" pid_after="" mtime_before="" inode_before="" mtime_after="" inode_after=""
   db_unit="$(_detect_db_unit)"
+  db_dropin="/etc/systemd/system/${db_unit}.service.d/oom-protect.conf"
+  wptt_assert_file_nonempty "$db_dropin"
+
   pid_before="$(systemctl show -p MainPID --value "$db_unit")"
   [[ "$pid_before" =~ ^[0-9]+$ ]] && (( pid_before > 1 ))
+  mtime_before="$(stat -c '%Y' -- "$db_dropin")"
+  inode_before="$(stat -c '%i' -- "$db_dropin")"
 
   run _run_close_extra_fds env CI=true bash "$OOM_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_output_contains "Hoàn tất! Đã đồng bộ điểm OOM"
 
   pid_after="$(systemctl show -p MainPID --value "$db_unit")"
+  mtime_after="$(stat -c '%Y' -- "$db_dropin")"
+  inode_after="$(stat -c '%i' -- "$db_dropin")"
   [[ "$pid_before" == "$pid_after" ]]
+  [[ "$mtime_before" == "$mtime_after" && "$inode_before" == "$inode_after" ]]
   [[ "$(systemctl show -p NeedDaemonReload --value "$db_unit")" == "no" ]]
 
   systemctl is-active --quiet "$db_unit"
   systemctl is-active --quiet lsws
+  _assert_no_oom_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "E2E 4 [Real OOM Score & Live Health]: Đo oom_score thật giữa DB và lsphp (0 skip) kèm xác thực SQL & HTTP 200" {
@@ -415,4 +443,6 @@ teardown_file() {
   dom="$(_get_primary_domain)"
   site_code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' --resolve "${dom}:80:127.0.0.1" "http://${dom}/" 2>/dev/null || printf '000')"
   [[ "$site_code" == "200" ]]
+  _assert_no_oom_temp_leaks
+  wptt_assert_system_invariants
 }

@@ -3,11 +3,12 @@
 # WPTangToc OLS - Unit & Integration Tests cho update/wptt-update-he-thong
 # ------------------------------------------------------------------------------
 # Kiểm thử toàn diện các lớp bảo vệ của tính năng nâng cấp toàn bộ hệ thống:
-#   - Lớp khiên 1: Mutex lock (flock) chống chạy trùng lặp
-#   - Lớp khiên 2: Pre-flight (Internet, Disk, RAM, Inodes)
+#   - Lớp khiên 1: Mutex lock (flock) & Cross-lock MariaDB chống chạy trùng lặp
+#   - Lớp khiên 2: Pre-flight (Internet, Disk, RAM+Swap, Inodes)
 #   - Lớp khiên 2.5: Phát hiện xung đột OpenLiteSpeed (Repo rpm/dpkg vs lshttpd -v)
 #   - Lớp khiên 3: Luồng nâng cấp RHEL/AlmaLinux (dnf) & Ubuntu (apt-get),
-#                  tự động --exclude=kernel* khi tách /boot, xử lý lỗi & dọn lock.
+#                  tự động --exclude=kernel* khi tách /boot, xử lý lỗi, khôi phục
+#                  Monit & dọn sạch lock/temp dir.
 # Toàn bộ kiểm thử chạy cô lập 100% trong $TEST_TMP, không chạm hệ thống thật.
 # ==============================================================================
 
@@ -27,6 +28,7 @@ setup() {
   export FAKE_MEMINFO="$TEST_TMP/meminfo"
   export FAKE_BOOT="$TEST_TMP/boot"
   export LOCK_FILE="$FAKE_WPTT/tmp/wptt_update_system.lock"
+  export UPDATE_LOG="$FAKE_WPTT/tmp/wptt_full_update.log"
 
   mkdir -p \
     "$FAKE_WPTT/tmp" \
@@ -82,7 +84,7 @@ wptt_migrate_ols_extapp_sock_configs() {
 }
 EOF
 
-  # Stub echo-color
+  # Stub echo-color tối giản (không phụ thuộc UI prose)
   cat >"$FAKE_WPTT/echo-color" <<'EOF'
 #!/bin/bash
 C_RED=""
@@ -90,10 +92,10 @@ C_GREEN=""
 C_YELLOW=""
 C_CYAN=""
 C_RESET=""
-_runing()  { printf '[RUN ] %s\n' "$1"; }
-_rundone() { printf '[✔] %s ...... [Hoàn tất]\n' "$1"; }
-_runloi()  { printf '[✖] %s ...... [Xảy ra sự cố]\n' "$1"; }
-echoDone() { printf '[DONE] %s\n' "$1"; }
+_runing()  { :; }
+_rundone() { :; }
+_runloi()  { :; }
+echoDone() { :; }
 EOF
 
   # Stub các script hậu kỳ
@@ -130,7 +132,7 @@ teardown() {
   wptt_test_cleanup
 }
 
-# --- Helpers cấu hình kịch bản mock ---
+# --- Helpers cấu hình kịch bản mock & bất biến ---
 
 mock_os_almalinux() {
   rm -f -- "$FAKE_ETC"/*release
@@ -186,6 +188,19 @@ EOF
 
 assert_lock_released() {
   flock -n "$LOCK_FILE" true
+}
+
+assert_runtime_invariants() {
+  wptt_assert_file_mode "$FAKE_WPTT/tmp" "700"
+  wptt_assert_file_nonempty "$UPDATE_LOG"
+  wptt_assert_file_mode "$UPDATE_LOG" "600"
+  [[ -z "$(find "$FAKE_WPTT/tmp" -maxdepth 1 -name 'sysupd_*' 2>/dev/null)" ]]
+}
+
+assert_no_mutation_cmds() {
+  if grep -qE '^(dnf |apt-get |reboot-server$|lswsctrl |wptt-wp-cli$|update-mariadb$)' "$CALLS_LOG"; then
+    return 1
+  fi
 }
 
 mock_preflight_healthy() {
@@ -255,89 +270,99 @@ mock_default_system_cmds() {
 # ==============================================================================
 
 @test "Update-OS 1. [Syntax] wptt-update-he-thong sạch cú pháp bash -n và có hàm kiểm tra xung đột OLS" {
-  run bash -n "$SRC_SCRIPT"
-  wptt_assert_status 0
-
-  run grep -q 'kiem_tra_xung_dot_ols_repo_binary()' "$SRC_SCRIPT"
-  wptt_assert_status 0
+  bash -n "$SRC_SCRIPT"
+  grep -q 'kiem_tra_xung_dot_ols_repo_binary()' "$SRC_SCRIPT"
 }
 
 # ==============================================================================
 # 2. LỚP KHIÊN 1: MUTEX LOCK (FLOCK)
 # ==============================================================================
 
-@test "Update-OS 2. [Lock] Chặn chạy song song khi tiến trình khác đang giữ Mutex Lock" {
+@test "Update-OS 2. [Lock] Chặn chạy song song khi tiến trình khác đang giữ Mutex Lock và không xóa Inode lockfile" {
   exec 9>"$LOCK_FILE"
   flock -n 9
+  local inode_before=""
+  inode_before="$(stat -c '%i' "$LOCK_FILE")"
 
   run bash "$SANDBOX_SCRIPT"
-  local rc=$status
+  local rc="$status"
+
+  local inode_after=""
+  inode_after="$(stat -c '%i' "$LOCK_FILE")"
 
   flock -u 9
   exec 9>&-
 
-  status=$rc
+  status="$rc"
   wptt_assert_status 1
-  wptt_assert_runloi "Hệ thống đang được cập nhật bởi một tiến trình khác! Vui lòng chờ"
-  run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
+  [[ "$inode_before" == "$inode_after" ]]
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 }
 
-@test "Update-OS 2B. [Cross-Lock MariaDB] Chặn wptt-update-he-thong khi MariaDB đang chạy upgrade/rebuild/đổi phiên bản (wptt_mariadb_ops.lock) và nhả sạch lock hệ thống" {
+@test "Update-OS 2B. [Cross-Lock MariaDB] Chặn wptt-update-he-thong khi MariaDB đang giữ wptt_mariadb_ops.lock và nhả sạch lock hệ thống" {
   local mdb_lock="$FAKE_WPTT/tmp/wptt_mariadb_ops.lock"
   exec 9>"$mdb_lock"
   flock -n 9
 
   run bash "$SANDBOX_SCRIPT"
-  local rc=$status
+  local rc="$status"
 
   flock -u 9
   exec 9>&-
 
-  status=$rc
+  status="$rc"
   wptt_assert_status 1
-  wptt_assert_runloi "MariaDB đang được nâng cấp/rebuild/đổi phiên bản bởi tiến trình khác! Vui lòng chờ"
   assert_lock_released
-  run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 }
 
 # ==============================================================================
-# 3. LỚP KHIÊN 2: PRE-FLIGHT CHECKS (INTERNET, DISK, RAM, INODES)
+# 3. LỚP KHIÊN 2: PRE-FLIGHT CHECKS (INTERNET, DISK, RAM+SWAP, INODES)
 # ==============================================================================
 
 @test "Update-OS 3. [Pre-flight] Hủy cập nhật khi mất kết nối Internet và giải phóng lock" {
-  wptt_mock_bin "curl" 'exit 1'
-  wptt_mock_bin "ping" 'exit 1'
+  local net_probe_log="$TEST_TMP/net_probe.log"
+  wptt_mock_bin "curl" "printf 'curl\n' >>'${net_probe_log}'; exit 1"
+  wptt_mock_bin "ping" "printf 'ping\n' >>'${net_probe_log}'; exit 1"
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_output_contains "Mất kết nối Internet"
+  wptt_assert_file_nonempty "$net_probe_log"
   assert_lock_released
-  run grep -q '^dnf \|^apt-get ' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 }
+
 @test "Update-OS 4. [Pre-flight] Hủy cập nhật khi ổ cứng / trống dưới 2048MB" {
   mock_preflight_healthy 1024 2048 100000
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_output_contains "Ổ cứng không đủ dung lượng trống"
-  wptt_assert_output_contains "1024MB"
   assert_lock_released
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 }
 
-@test "Update-OS 5. [Pre-flight] Hủy cập nhật khi RAM khả dụng dưới 150MB" {
+@test "Update-OS 5. [Pre-flight] Hủy cập nhật khi RAM khả dụng dưới 150MB hoặc tổng RAM+Swap dưới 350MB" {
+  # Case A: RAM 128MB < 150MB
   mock_preflight_healthy 10240 128 100000
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_output_contains "Bộ nhớ khả dụng quá thấp"
-  wptt_assert_output_contains "128MB"
   assert_lock_released
+  assert_runtime_invariants
+  assert_no_mutation_cmds
+
+  # Case B: RAM 160MB >= 150MB nhưng Swap chỉ 100MB -> tổng 260MB < 350MB
+  mock_preflight_healthy 10240 160 100000 "/dev/vda1" "/dev/vda1" 100
+
+  run bash "$SANDBOX_SCRIPT"
+  wptt_assert_status 1
+  assert_lock_released
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 }
 
 @test "Update-OS 6. [Pre-flight] Hủy cập nhật khi cạn kiệt Inodes dưới 15000" {
@@ -345,10 +370,9 @@ mock_default_system_cmds() {
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_output_contains "Cạn kiệt Inodes"
-  wptt_assert_output_contains "5000 Inodes"
   assert_lock_released
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 }
 
 # ==============================================================================
@@ -361,21 +385,15 @@ mock_default_system_cmds() {
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  wptt_assert_output_contains "Phát hiện xung đột phiên bản OpenLiteSpeed giữa Repo và Binary"
-  wptt_assert_output_contains "1.9.5"
-  wptt_assert_output_contains "openlitespeed-1.9.5-2.el9.x86_64"
-  wptt_assert_output_contains "1.9.6"
-  wptt_assert_output_contains "https://wptangtoc.com/cap-nhat-bi-loi/"
   assert_lock_released
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 
-  # Tuyệt đối không được chạy dnf hoặc apt-get hay reboot
-  run grep -q '^dnf \|^apt-get \|^reboot-server' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
-
-  # Phải ghi log cảnh báo WARN
-  run grep -q 'WARN|Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (rpm: 1.9.5) != Binary (1.9.6)' "$WPTT_LOG"
-  wptt_assert_status 0
+  # Ghi log cấu trúc WARN kèm đúng cặp phiên bản lệch vào cả WPTT_LOG và UPDATE_LOG
+  grep -q '^WARN|' "$WPTT_LOG"
+  grep -qF '(rpm: 1.9.5) != Binary (1.9.6)' "$WPTT_LOG"
+  grep -qF '[WARN]' "$UPDATE_LOG"
+  grep -qF '(rpm: 1.9.5) != Binary (1.9.6)' "$UPDATE_LOG"
 }
 
 @test "Update-OS 8. [OLS Conflict - Ubuntu] Hủy nâng cấp khi dpkg ghi nhận 1.9.5-3+noble nhưng lshttpd -v chạy 1.9.6" {
@@ -384,20 +402,14 @@ mock_default_system_cmds() {
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  wptt_assert_output_contains "Phát hiện xung đột phiên bản OpenLiteSpeed giữa Repo và Binary"
-  wptt_assert_output_contains "1.9.5"
-  wptt_assert_output_contains "openlitespeed 1.9.5-3+noble"
-  wptt_assert_output_contains "1.9.6"
-  wptt_assert_output_contains "https://wptangtoc.com/cap-nhat-bi-loi/"
   assert_lock_released
+  assert_runtime_invariants
+  assert_no_mutation_cmds
 
-  # Tuyệt đối không được chạy apt-get
-  run grep -q '^apt-get \|^reboot-server' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
-
-  run grep -q 'WARN|Hủy cập nhật hệ thống: xung đột OpenLiteSpeed Repo (dpkg: 1.9.5) != Binary (1.9.6)' "$WPTT_LOG"
-  wptt_assert_status 0
+  grep -q '^WARN|' "$WPTT_LOG"
+  grep -qF '(dpkg: 1.9.5) != Binary (1.9.6)' "$WPTT_LOG"
+  grep -qF '[WARN]' "$UPDATE_LOG"
+  grep -qF '(dpkg: 1.9.5) != Binary (1.9.6)' "$UPDATE_LOG"
 }
 
 @test "Update-OS 9. [OLS Edge - Ubuntu rc] Không chặn giả khi gói dpkg ở trạng thái deinstall config-files (rc)" {
@@ -410,9 +422,10 @@ exit 0
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  run grep -q '^apt-get upgrade -y' "$CALLS_LOG"
-  wptt_assert_status 0
+  assert_lock_released
+  assert_runtime_invariants
+  grep -q '^apt-get upgrade -y' "$CALLS_LOG"
+  if grep -q '^WARN|' "$WPTT_LOG"; then return 1; fi
 }
 
 @test "Update-OS 10. [OLS Edge - RHEL no RPM] Không chặn giả khi openlitespeed không nằm trong RPM DB" {
@@ -425,9 +438,10 @@ exit 1
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  run grep -q '^dnf update -y' "$CALLS_LOG"
-  wptt_assert_status 0
+  assert_lock_released
+  assert_runtime_invariants
+  grep -q '^dnf update -y' "$CALLS_LOG"
+  if grep -q '^WARN|' "$WPTT_LOG"; then return 1; fi
 }
 
 # ==============================================================================
@@ -441,23 +455,16 @@ exit 1
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Kiểm tra an toàn tài nguyên hệ thống trước khi cập nhật"
-  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  wptt_assert_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
   assert_lock_released
+  assert_runtime_invariants
 
-  run grep -q '^dnf update -y .*--exclude=kernel\*' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^dnf update -y .*--exclude=MariaDB\*' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^wptt-wp-cli$' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^update-mariadb$' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^migrate_ols_extapp_sock$' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^lswsctrl reload$' "$CALLS_LOG"
-  wptt_assert_status 0
+  grep -q '^dnf update -y .*--exclude=kernel\*' "$CALLS_LOG"
+  grep -q '^dnf update -y .*--exclude=MariaDB\*' "$CALLS_LOG"
+  grep -qxF 'wptt-wp-cli' "$CALLS_LOG"
+  grep -qxF 'update-mariadb' "$CALLS_LOG"
+  grep -qxF 'migrate_ols_extapp_sock' "$CALLS_LOG"
+  grep -qxF 'lswsctrl reload' "$CALLS_LOG"
+  grep -q '^INFO|' "$WPTT_LOG"
 }
 
 @test "Update-OS 12. [RHEL Happy Path - Chung /boot] Chạy dnf update -y đầy đủ không exclude kernel" {
@@ -467,10 +474,10 @@ exit 1
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
-  run grep -q '^dnf update -y' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q -- '--exclude=kernel\*' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
+  assert_lock_released
+  assert_runtime_invariants
+  grep -q '^dnf update -y' "$CALLS_LOG"
+  if grep -qF -- '--exclude=kernel*' "$CALLS_LOG"; then return 1; fi
 }
 
 @test "Update-OS 13. [Ubuntu Happy Path] Chạy apt-get update & apt-get upgrade khi phiên bản OLS khớp" {
@@ -479,21 +486,38 @@ exit 1
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 0
-  wptt_assert_rundone "Kiểm tra đồng bộ phiên bản OpenLiteSpeed (Repo vs Binary)"
-  wptt_assert_rundone "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
   assert_lock_released
+  assert_runtime_invariants
 
-  run grep -q '^apt-get update$' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^apt-get upgrade -y' "$CALLS_LOG"
-  wptt_assert_status 0
-  run grep -q '^lswsctrl reload$' "$CALLS_LOG"
-  wptt_assert_status 0
+  grep -qxF 'apt-get update' "$CALLS_LOG"
+  grep -q '^apt-get upgrade -y' "$CALLS_LOG"
+  grep -qxF 'wptt-wp-cli' "$CALLS_LOG"
+  grep -qxF 'update-mariadb' "$CALLS_LOG"
+  grep -qxF 'lswsctrl reload' "$CALLS_LOG"
 }
 
-@test "Update-OS 14. [Error Handling] Dừng an toàn, báo mã lỗi và không reboot khi dnf update thất bại" {
+@test "Update-OS 14. [Error Handling & Chaos Invariant] Dừng an toàn, ghi mã lỗi 100, khôi phục Monit và không reload/reboot khi dnf update thất bại" {
   mock_os_almalinux
   mock_ols_binary "1.9.5"
+  local monit_state="$TEST_TMP/monit.active"
+  : >"$monit_state"
+  wptt_mock_bin "systemctl" "
+printf 'systemctl %s\n' \"\$*\" >>'${CALLS_LOG}'
+case \"\$*\" in
+  'is-active --quiet monit')
+    [[ -f '${monit_state}' ]] && exit 0 || exit 3
+    ;;
+  'stop monit')
+    rm -f -- '${monit_state}'
+    exit 0
+    ;;
+  'start monit')
+    : >'${monit_state}'
+    exit 0
+    ;;
+esac
+exit 0
+"
   wptt_mock_bin "dnf" "
 printf 'dnf %s\n' \"\$*\" >>'${CALLS_LOG}'
 if [[ \"\${1:-}\" == \"update\" ]]; then
@@ -505,13 +529,22 @@ exit 0
 
   run bash "$SANDBOX_SCRIPT"
   wptt_assert_status 1
-  wptt_assert_runloi "Nâng cấp toàn bộ gói phần mềm hệ thống (OS Update)"
-  wptt_assert_output_contains "Exit Code: 100"
   assert_lock_released
+  assert_runtime_invariants
 
-  # Không được reload/restart OLS hay gọi reboot khi OS update lỗi
-  run grep -q '^lswsctrl reload$\|^lswsctrl restart$\|^reboot-server$' "$CALLS_LOG"
-  [ "$status" -ne 0 ]
+  # Ghi nhận đúng mã lỗi 100 vào log cấu trúc
+  grep -q '^ERROR|.*100' "$WPTT_LOG"
+  grep -qF 'Failed to download metadata for repo' "$UPDATE_LOG"
+
+  # Bất biến phục hồi: Monit bị tạm dừng trước dnf phải được bật lại trong cleanup khi lỗi
+  grep -qxF 'systemctl stop monit' "$CALLS_LOG"
+  grep -qxF 'systemctl start monit' "$CALLS_LOG"
+  [[ -f "$monit_state" ]]
+
+  # Tuyệt đối không được chạy hậu kỳ / reload OLS / reboot khi OS update thất bại
+  if grep -qE '^(lswsctrl reload|lswsctrl restart|reboot-server|wptt-wp-cli|update-mariadb)$' "$CALLS_LOG"; then
+    return 1
+  fi
 }
 
 # ==============================================================================
@@ -527,7 +560,7 @@ _extract_render_box_fn() {
   ' "$src_file"
 }
 
-@test "Update-Box 15. [Mẫu A & Dữ liệu động] wptt-update2 và wptt-update in đúng khung hoàn tất Mẫu A, bỏ v dư, hỗ trợ old ➜ new" {
+@test "Update-Box 15. [Mẫu A & Dữ liệu động] wptt-update2 chuẩn hóa phiên bản (bỏ tiền tố v dư), hỗ trợ old ➜ new và bảo toàn URL chính chủ" {
   local upd1="$REPO_ROOT/tool-wptangtoc-ols/wptt-update"
   local upd2="$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
   bash -n "$upd1"
@@ -540,9 +573,9 @@ _extract_render_box_fn() {
 
   local fn_file="$TEST_TMP/render_box_fn.sh"
   _extract_render_box_fn "$upd2" >"$fn_file"
-  [[ -s "$fn_file" ]]
+  wptt_assert_file_nonempty "$fn_file"
 
-  # Kịch bản 1: Có old_ver khác new_ver (có tiền tố v dư) -> hiển thị old ➜ new
+  # Kịch bản 1: Có old_ver khác new_ver (có tiền tố v dư) -> bỏ v dư, hiển thị old ➜ new + nhánh + URL
   run bash -c '
     export LC_ALL="C.UTF-8"
     . "$1"
@@ -550,13 +583,18 @@ _extract_render_box_fn() {
     _wptt_render_update_complete_box "v8.5.2.2" "" "main"
   ' _ "$fn_file"
   wptt_assert_status 0
-  wptt_assert_output_contains "CẬP NHẬT WPTANGTOC OLS HOÀN TẤT (v8.5.2.2)"
-  wptt_assert_output_contains "8.5.2.1  ➜  8.5.2.2  (Nhánh: main)"
+  wptt_assert_output_contains "(v8.5.2.2)"
+  wptt_assert_output_not_contains "vv8.5.2.2"
+  wptt_assert_output_not_contains "v8.5.2.1"
+  wptt_assert_output_contains "8.5.2.1"
+  wptt_assert_output_contains "➜"
+  wptt_assert_output_contains "8.5.2.2"
+  wptt_assert_output_contains "main"
   wptt_assert_output_contains "https://wptangtoc.com/wptangtoc-ols-huong-dan/"
   wptt_assert_output_contains "https://github.com/wptangtoc/wptangtoc-ols"
-  wptt_assert_output_contains "Phát triển & bảo trì bởi Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"
+  wptt_assert_output_contains "GPLv3"
 
-  # Kịch bản 2: old_ver == new_ver -> chỉ hiện new_ver (không có ➜)
+  # Kịch bản 2: old_ver == new_ver -> chỉ hiện new_ver + nhánh (không có ➜)
   run bash -c '
     export LC_ALL="C.UTF-8"
     . "$1"
@@ -564,11 +602,12 @@ _extract_render_box_fn() {
     _wptt_render_update_complete_box "8.5.2.2" "" "beta"
   ' _ "$fn_file"
   wptt_assert_status 0
-  wptt_assert_output_contains "Phiên bản : 8.5.2.2  (Nhánh: beta)"
-  [[ "$output" != *"➜"* ]]
+  wptt_assert_output_contains "8.5.2.2"
+  wptt_assert_output_contains "beta"
+  wptt_assert_output_not_contains "➜"
 }
 
-@test "Update-Box 16. [Miễn nhiễm Hook] Khung hoàn tất wptt-update2 giữ nguyên WPTANGTOC OLS & Gia Tuấn khi bật hook White-Label" {
+@test "Update-Box 16. [Miễn nhiễm Hook] Khung hoàn tất wptt-update2 miễn nhiễm hook White-Label, giữ nguyên URL & bản quyền gốc" {
   local upd1="$REPO_ROOT/tool-wptangtoc-ols/wptt-update"
   local upd2="$REPO_ROOT/tool-wptangtoc-ols/wptt-update2"
   local core_lib="$REPO_ROOT/tool-wptangtoc-ols/core-functions"
@@ -606,10 +645,13 @@ EOF
     _wptt_render_update_complete_box "8.5.2.2" "8.5.2.1" "main"
   ' _ "$hook_dir" "$cache_dir" "$core_lib" "$fn_file"
   wptt_assert_status 0
-  wptt_assert_output_contains "CẬP NHẬT WPTANGTOC OLS HOÀN TẤT (v8.5.2.2)"
-  wptt_assert_output_contains "Gia Tuấn • Open-Source GPLv3 • wptangtoc.com"
-  [[ "$output" != *"FAKE_PANEL_BRAND"* ]]
-  [[ "$output" != *"FAKE_AUTHOR_NAME"* ]]
+  wptt_assert_output_contains "(v8.5.2.2)"
+  wptt_assert_output_contains "https://wptangtoc.com/wptangtoc-ols-huong-dan/"
+  wptt_assert_output_contains "https://github.com/wptangtoc/wptangtoc-ols"
+  wptt_assert_output_contains "GPLv3"
+  wptt_assert_output_contains "wptangtoc.com"
+  wptt_assert_output_not_contains "FAKE_PANEL_BRAND"
+  wptt_assert_output_not_contains "FAKE_AUTHOR_NAME"
 }
 
 @test "Update-Box 17. [Căn lề Unicode 80 cột & Ẩn khi Quiet/Cron] Mọi dòng khung thẳng hàng cạnh phải và tắt khi chạy ngầm" {
@@ -643,12 +685,10 @@ PY
   # 2. Kiểm chứng chế độ im lặng / cron / auto-update KHÔNG in khung
   local env_case=""
   for env_case in "WPTT_AUTO_UPDATE=1" "WPTT_UPDATE_QUIET=1" "WPTT_QUIET=1" "WPTT_CALLER=wptt-auto-update" "WPTT_CALLER=cron"; do
-    run bash -c "
-      export LC_ALL='C.UTF-8'
-      export ${env_case}
-      . \"\$1\"
-      _wptt_render_update_complete_box '8.5.2.2' '8.5.2.1' 'main'
-    " _ "$fn_file"
+    run env LC_ALL="C.UTF-8" "$env_case" bash -c '
+      . "$1"
+      _wptt_render_update_complete_box "8.5.2.2" "8.5.2.1" "main"
+    ' _ "$fn_file"
     wptt_assert_status 0
     [[ -z "$output" ]]
   done

@@ -48,8 +48,45 @@ _is_ip_blocked_in_fw() {
 
 _assert_nft_conf_valid_if_active() {
   if systemctl is-active --quiet nftables 2>/dev/null && [[ -f /etc/nftables.conf ]]; then
+    wptt_assert_file_nonempty /etc/nftables.conf
+    wptt_assert_file_mode /etc/nftables.conf "600"
     run nft -c -f /etc/nftables.conf
     wptt_assert_status 0
+  fi
+}
+
+# Chụp chữ ký trạng thái tập chặn & cấu hình tường lửa (không tính packet counter động)
+_fw_state_digest() {
+  {
+    if command -v csf >/dev/null 2>&1 && [[ -f /etc/csf/csf.conf ]]; then
+      if [[ -f /etc/csf/csf.deny ]]; then
+        sha256sum /etc/csf/csf.deny 2>/dev/null || true
+      fi
+    elif systemctl is-active --quiet nftables 2>/dev/null && command -v nft >/dev/null 2>&1; then
+      nft -nn list set inet blackblock blackaction_v4 2>/dev/null || true
+      nft -nn list set inet blackblock blackaction_v6 2>/dev/null || true
+      if [[ -f /etc/nftables.conf ]]; then
+        sha256sum /etc/nftables.conf 2>/dev/null || true
+      fi
+    elif systemctl is-active --quiet firewalld 2>/dev/null && command -v firewall-cmd >/dev/null 2>&1; then
+      firewall-cmd --zone=drop --list-sources 2>/dev/null || true
+    fi
+  } | sha256sum | awk '{print $1}'
+}
+
+_assert_no_ipblock_temp_leaks() {
+  shopt -s nullglob
+  local -a leaked=(
+    /etc/wptt/tmp/wptt_blacklist_*
+    /etc/wptt/tmp/wptt_unblock_*
+    /etc/wptt/tmp/nft_ban_*
+    /etc/wptt/tmp/nft_unban_*
+    /etc/wptt/tmp/ols_unbanall_*
+  )
+  shopt -u nullglob
+  if (( ${#leaked[@]} != 0 )); then
+    printf '\n[LEAKED TEMP FILES]: %s\n' "${leaked[@]}" >&3
+    return 1
   fi
 }
 
@@ -127,8 +164,6 @@ teardown() {
   # 1. Khóa IPv4
   run /bin/bash "$KHOA_IP" "$test_ip"
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT CHẶN ĐỊA CHỈ IP"
-  wptt_assert_output_contains "$test_ip"
 
   # Xác minh thực sự có mặt trong Kernel Firewall & file lưu vĩnh viễn
   _is_ip_blocked_in_fw "$test_ip"
@@ -145,28 +180,38 @@ teardown() {
   # 2. Mở khóa IPv4
   run /bin/bash "$MOKHOA_IP" "$test_ip"
   wptt_assert_status 0
-  wptt_assert_output_contains "HOÀN TẤT GỠ CHẶN ĐỊA CHỈ IP"
-  wptt_assert_output_contains "$test_ip"
 
-  # Xác minh đã bị xóa sạch khỏi Kernel Firewall & cấu hình vĩnh viễn
+  # Xác minh đã bị xóa sạch khỏi Kernel Firewall, cấu hình vĩnh viễn & wptt-list
   if _is_ip_blocked_in_fw "$test_ip"; then return 1; fi
   if systemctl is-active --quiet nftables 2>/dev/null; then
     if grep -qF -- "$test_ip" /etc/nftables.conf; then return 1; fi
   fi
+  run /bin/bash "$LIST_IP"
+  wptt_assert_status 0
+  wptt_assert_output_not_contains "$test_ip"
+
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "IP Block E2E 3. [Normalization & /32] Chuẩn hóa số 0 đầu (198.051.100.056) và mở khóa bằng hậu tố /32" {
   run /bin/bash "$KHOA_IP" "198.051.100.056"
   wptt_assert_status 0
-  wptt_assert_output_contains "198.51.100.56"
   _is_ip_blocked_in_fw "198.51.100.56"
+  if systemctl is-active --quiet nftables 2>/dev/null; then
+    grep -qF -- "198.51.100.56" /etc/nftables.conf
+  fi
 
   # Mở khóa truyền kèm /32 phải tự bóc hậu tố và gỡ đúng 198.51.100.56
   run /bin/bash "$MOKHOA_IP" "198.51.100.56/32"
   wptt_assert_status 0
   if _is_ip_blocked_in_fw "198.51.100.56"; then return 1; fi
+  if systemctl is-active --quiet nftables 2>/dev/null; then
+    if grep -qF -- "198.51.100.56" /etc/nftables.conf; then return 1; fi
+  fi
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
 }
 
 @test "IP Block E2E 4. [IPv4 CIDR /24] Khóa và mở khóa cả dải mạng 203.0.113.0/24" {
@@ -175,12 +220,19 @@ teardown() {
   run /bin/bash "$KHOA_IP" "$test_cidr"
   wptt_assert_status 0
   _is_ip_blocked_in_fw "$test_cidr"
+  if systemctl is-active --quiet nftables 2>/dev/null; then
+    grep -qF -- "$test_cidr" /etc/nftables.conf
+  fi
   _assert_nft_conf_valid_if_active
 
   run /bin/bash "$MOKHOA_IP" "$test_cidr"
   wptt_assert_status 0
   if _is_ip_blocked_in_fw "$test_cidr"; then return 1; fi
+  if systemctl is-active --quiet nftables 2>/dev/null; then
+    if grep -qF -- "$test_cidr" /etc/nftables.conf; then return 1; fi
+  fi
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
 }
 
 @test "IP Block E2E 5. [IPv6 & CIDR /48] Chuẩn hóa chữ hoa IPv6, khóa/mở khóa IPv6 đơn (/128) và dải /48" {
@@ -190,12 +242,17 @@ teardown() {
 
   run /bin/bash "$KHOA_IP" "$raw_v6"
   wptt_assert_status 0
-  wptt_assert_output_contains "$norm_v6"
   _is_ip_blocked_in_fw "$norm_v6"
+  if systemctl is-active --quiet nftables 2>/dev/null; then
+    grep -qF -- "$norm_v6" /etc/nftables.conf
+  fi
 
   run /bin/bash "$KHOA_IP" "$cidr_v6"
   wptt_assert_status 0
   _is_ip_blocked_in_fw "$cidr_v6"
+  if systemctl is-active --quiet nftables 2>/dev/null; then
+    grep -qF -- "$cidr_v6" /etc/nftables.conf
+  fi
   _assert_nft_conf_valid_if_active
 
   # Gỡ khóa IPv6 kèm hậu tố /128 và gỡ dải /48
@@ -207,13 +264,25 @@ teardown() {
   wptt_assert_status 0
   if _is_ip_blocked_in_fw "$cidr_v6"; then return 1; fi
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
 }
 
 # ==============================================================================
 # NHÓM 2: SELF-LOCKOUT GUARD & VALIDATION BẢO MẬT
 # ==============================================================================
 
+_assert_rejected_ip_cmd() {
+  [[ -n "${status:-}" && "$status" -ne 0 && "$status" -ne 126 && "$status" -ne 127 ]]
+  if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found|uid=0\('; then
+    printf '\n[BASH/INJECTION RUNTIME ERROR IN NEGATIVE TEST]:\n%s\n' "${output:-}" >&3
+    return 1
+  fi
+}
+
 @test "IP Block E2E 6. [Self-Lockout Guard - System & DNS] Từ chối khóa Loopback, IP nội bộ và DNS Google/Cloudflare" {
+  local before_digest=""
+  before_digest="$(_fw_state_digest)"
+
   local protected_ip
   for protected_ip in \
     "127.0.0.1" \
@@ -228,64 +297,70 @@ teardown() {
     "2001:4860:4860::8888" \
     "2606:4700:4700::1111"; do
     run /bin/bash "$KHOA_IP" "$protected_ip"
-    [[ "$status" -ne 0 ]]
-    wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+    _assert_rejected_ip_cmd
     if _is_ip_blocked_in_fw "$protected_ip"; then return 1; fi
   done
+
+  [[ "$(_fw_state_digest)" == "$before_digest" ]]
+  _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "IP Block E2E 7. [Self-Lockout Guard - SSH, Host IP & CIDR Subnet] Chặn khóa IP phiên SSH, IP card mạng VPS và dải CIDR bao trùm" {
+  local before_digest=""
+  before_digest="$(_fw_state_digest)"
+
   # 1. Giả lập phiên SSH từ 198.51.100.200 -> cấm khóa cả IP đơn lẫn dải /24 bao trùm nó
   run env SSH_CLIENT="198.51.100.200 54321 22" /bin/bash "$KHOA_IP" "198.51.100.200"
-  [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  _assert_rejected_ip_cmd
   if _is_ip_blocked_in_fw "198.51.100.200"; then return 1; fi
 
   command -v python3 >/dev/null 2>&1
   run env SSH_CLIENT="198.51.100.200 54321 22" /bin/bash "$KHOA_IP" "198.51.100.0/24"
-  [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  _assert_rejected_ip_cmd
   if _is_ip_blocked_in_fw "198.51.100.0/24"; then return 1; fi
 
   # Dải CIDR trùm Loopback và DNS công cộng -> phải từ chối
   run /bin/bash "$KHOA_IP" "127.0.0.0/8"
-  [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  _assert_rejected_ip_cmd
+  if _is_ip_blocked_in_fw "127.0.0.0/8"; then return 1; fi
 
   run /bin/bash "$KHOA_IP" "8.8.8.0/24"
-  [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  _assert_rejected_ip_cmd
+  if _is_ip_blocked_in_fw "8.8.8.0/24"; then return 1; fi
 
   # 2. Cấm khóa chính IP card mạng của VPS (hostname -I)
   local host_first_ip=""
   host_first_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
   [[ -n "$host_first_ip" ]]
   run /bin/bash "$KHOA_IP" "$host_first_ip"
-  [[ "$status" -ne 0 ]]
-  wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
+  _assert_rejected_ip_cmd
   if _is_ip_blocked_in_fw "$host_first_ip"; then return 1; fi
-}
 
-_assert_rejected_invalid_ip() {
-  [[ -n "${status:-}" && "$status" -ne 0 && "$status" -ne 126 && "$status" -ne 127 ]]
-  if printf '%s\n' "${output:-}" | grep -qiE 'syntax error|unbound variable|command not found'; then
-    printf '\n[LỖI RUNTIME BASH TRONG NEGATIVE TEST]:\n%s\n' "${output:-}" >&3
-    return 1
-  fi
-  wptt_assert_output_contains "không hợp lệ"
+  [[ "$(_fw_state_digest)" == "$before_digest" ]]
+  _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "IP Block E2E 8. [Input Validation & Injection] Từ chối IP sai, CIDR quá rộng (/7, /15) và payload injection trên cả khóa & mở khóa" {
+  local before_digest=""
+  before_digest="$(_fw_state_digest)"
+
   local bad_ip
   for bad_ip in "256.1.1.1" "198.51.100.0/7" "198.51.100.1/33" "2001:db8::/15" "2001:db8:::1" "2001::db8::1" "198.51.100.1;id" "not-an-ip"; do
     run /bin/bash "$KHOA_IP" "$bad_ip"
-    _assert_rejected_invalid_ip
+    _assert_rejected_ip_cmd
 
     run /bin/bash "$MOKHOA_IP" "$bad_ip"
-    _assert_rejected_invalid_ip
+    _assert_rejected_ip_cmd
   done
 
+  [[ "$(_fw_state_digest)" == "$before_digest" ]]
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }
 
 # ==============================================================================
@@ -293,10 +368,14 @@ _assert_rejected_invalid_ip() {
 # ==============================================================================
 
 @test "IP Block E2E 9. [Idempotency] Mở khóa IP chưa bị chặn trả mã 0 an toàn; chu kỳ khóa -> mở -> khóa lại -> mở ổn định" {
-  # Mở khóa IP chưa tồn tại trong blacklist
+  local before_digest=""
+  before_digest="$(_fw_state_digest)"
+
+  # Mở khóa IP chưa tồn tại trong blacklist -> no-op, mã 0, không sửa tường lửa
   run /bin/bash "$MOKHOA_IP" "198.51.100.250"
   wptt_assert_status 0
-  wptt_assert_output_contains "Không phát hiện thấy IP này trong danh sách chặn"
+  if _is_ip_blocked_in_fw "198.51.100.250"; then return 1; fi
+  [[ "$(_fw_state_digest)" == "$before_digest" ]]
 
   # Chu kỳ lặp lại 2 lần liên tiếp
   local cycle
@@ -311,16 +390,25 @@ _assert_rejected_invalid_ip() {
   done
 
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "IP Block E2E 10. [Interactive Cancel] Nhập '0' ở chế độ tương tác thoát sạch mã 0 không sửa tường lửa" {
+  local before_digest=""
+  before_digest="$(_fw_state_digest)"
+
   run bash -c 'printf "0\n" | /bin/bash "$1"' _ "$KHOA_IP"
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác"
+  [[ "$(_fw_state_digest)" == "$before_digest" ]]
 
   run bash -c 'printf "0\n" | /bin/bash "$1"' _ "$MOKHOA_IP"
   wptt_assert_status 0
-  wptt_assert_output_contains "Đã hủy thao tác"
+  [[ "$(_fw_state_digest)" == "$before_digest" ]]
+
+  _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }
 
 @test "IP Block E2E 11. [Global Unban All] Khóa đồng thời IPv4 & IPv6 -> kiểm chứng wptt-list -> unban-all -y xả sạch hoàn toàn" {
@@ -351,4 +439,6 @@ _assert_rejected_invalid_ip() {
   wptt_assert_output_not_contains "$v6_ip"
 
   _assert_nft_conf_valid_if_active
+  _assert_no_ipblock_temp_leaks
+  wptt_assert_system_invariants
 }

@@ -10,6 +10,7 @@
 #   4. Redis chưa cô lập được ACL/DB ID -> giữ .wptt_bak, KHÔNG chạy wp cache flush
 #   5. Drop-in không dùng Redis (APCu/Memcached) -> khôi phục file, KHÔNG flush toàn cục
 #   6. Symlink object-cache.php -> tạm cất & khôi phục symlink không đụng file đích
+#   7-10. Preflight disk space check (order, thiếu dung lượng, đủ dung lượng, ghi đè)
 # ==============================================================================
 
 load 'helpers/wptt_test_helper'
@@ -73,20 +74,20 @@ teardown() {
 
     wptt_clone_stash_object_cache "$2"
     [[ ! -e "$2/wp-content/object-cache.php" ]]
-    [[ -f "$2/wp-content/object-cache.php.wptt_bak" ]]
+    [[ -s "$2/wp-content/object-cache.php.wptt_bak" ]]
     [[ "$OBJ_CACHE_STASHED" == "1" ]]
 
     # Giả lập Mục 7 đã tạo ACL & cập nhật WP_REDIS_DATABASE thành công
     OBJ_CACHE_ISOLATED=1
     wptt_clone_finalize_object_cache "$2" "nobody"
-    printf "REASON=%s\n" "$OBJ_CACHE_SKIP_REASON"
+    [[ -z "$OBJ_CACHE_SKIP_REASON" ]]
   ' _ "$CLONE_FUNCS" "$SITE_DIR"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "REASON="
-  [[ -f "$SITE_DIR/wp-content/object-cache.php" ]]
-  [[ ! -e "$SITE_DIR/wp-content/object-cache.php.wptt_bak" ]]
-  grep -q 'wp cache flush' "$CMD_LOG"
+  wptt_assert_file_nonempty "$SITE_DIR/wp-content/object-cache.php"
+  wptt_assert_file_absent "$SITE_DIR/wp-content/object-cache.php.wptt_bak"
+  grep -qF 'runuser -u nobody' "$CMD_LOG"
+  grep -qF 'wp cache flush' "$CMD_LOG"
 }
 
 @test "CloneRedis 3. [Object Cache Pro] Có WP_REDIS_CONFIG -> giữ .wptt_bak và TUYỆT ĐỐI KHÔNG chạy wp cache flush" {
@@ -99,23 +100,28 @@ define('WP_REDIS_CONFIG', [
 ]);
 EOF
 
+  local warn_log="$TEST_TMP/ocp_warn.log"
+  : >"$warn_log"
+
   run bash -Eeuo pipefail -c '
     . "$1"
     PHP_EXEC=(/usr/bin/php)
     WP_CLI_USER_FLAGS=(--quiet --skip-plugins --skip-themes)
     NAME2="clone.example.com"
+    WARN_LOG="$3"
+    wptt_logs() { printf "%s\n" "$1" >>"$WARN_LOG"; }
 
     wptt_clone_stash_object_cache "$2"
     # Kể cả khi LiteSpeed plugin có mặt và đặt OBJ_CACHE_ISOLATED=1, WP_REDIS_CONFIG vẫn phải được ưu tiên bảo vệ
     OBJ_CACHE_ISOLATED=1
     wptt_clone_finalize_object_cache "$2" "nobody"
-    printf "REASON=%s\n" "$OBJ_CACHE_SKIP_REASON"
-  ' _ "$CLONE_FUNCS" "$SITE_DIR"
+    [[ -n "$OBJ_CACHE_SKIP_REASON" ]]
+  ' _ "$CLONE_FUNCS" "$SITE_DIR" "$warn_log"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "WP_REDIS_CONFIG"
-  [[ ! -e "$SITE_DIR/wp-content/object-cache.php" ]]
-  [[ -f "$SITE_DIR/wp-content/object-cache.php.wptt_bak" ]]
+  wptt_assert_file_absent "$SITE_DIR/wp-content/object-cache.php"
+  wptt_assert_file_nonempty "$SITE_DIR/wp-content/object-cache.php.wptt_bak"
+  grep -qxF 'WARN' "$warn_log"
   [[ ! -s "$CMD_LOG" ]]
 }
 
@@ -123,22 +129,27 @@ EOF
   printf '<?php // Predis/PhpRedis drop-in\n' >"$SITE_DIR/wp-content/object-cache.php"
   printf "<?php\ndefine('WP_REDIS_DATABASE', 3);\n" >"$SITE_DIR/wp-config.php"
 
+  local warn_log="$TEST_TMP/unisolated_warn.log"
+  : >"$warn_log"
+
   run bash -Eeuo pipefail -c '
     . "$1"
     PHP_EXEC=(/usr/bin/php)
     WP_CLI_USER_FLAGS=(--quiet --skip-plugins --skip-themes)
     NAME2="clone.example.com"
+    WARN_LOG="$3"
+    wptt_logs() { printf "%s\n" "$1" >>"$WARN_LOG"; }
 
     wptt_clone_stash_object_cache "$2"
     OBJ_CACHE_ISOLATED=0
     wptt_clone_finalize_object_cache "$2" "nobody"
-    printf "REASON=%s\n" "$OBJ_CACHE_SKIP_REASON"
-  ' _ "$CLONE_FUNCS" "$SITE_DIR"
+    [[ -n "$OBJ_CACHE_SKIP_REASON" ]]
+  ' _ "$CLONE_FUNCS" "$SITE_DIR" "$warn_log"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "object-cache.php.wptt_bak"
-  [[ ! -e "$SITE_DIR/wp-content/object-cache.php" ]]
-  [[ -f "$SITE_DIR/wp-content/object-cache.php.wptt_bak" ]]
+  wptt_assert_file_absent "$SITE_DIR/wp-content/object-cache.php"
+  wptt_assert_file_nonempty "$SITE_DIR/wp-content/object-cache.php.wptt_bak"
+  grep -qxF 'WARN' "$warn_log"
   [[ ! -s "$CMD_LOG" ]]
 }
 
@@ -158,12 +169,14 @@ EOF
     [[ -L "$2/wp-content/object-cache.php.wptt_bak" ]]
     OBJ_CACHE_ISOLATED=0
     wptt_clone_finalize_object_cache "$2" "nobody"
+    [[ -z "$OBJ_CACHE_SKIP_REASON" ]]
   ' _ "$CLONE_FUNCS" "$SITE_DIR"
 
   wptt_assert_status 0
   [[ -L "$SITE_DIR/wp-content/object-cache.php" ]]
-  [[ -f "$real_target" ]]
-  [[ ! -e "$SITE_DIR/wp-content/object-cache.php.wptt_bak" ]]
+  [[ "$(readlink "$SITE_DIR/wp-content/object-cache.php")" == "$real_target" ]]
+  wptt_assert_file_nonempty "$real_target"
+  wptt_assert_file_absent "$SITE_DIR/wp-content/object-cache.php.wptt_bak"
   [[ ! -s "$CMD_LOG" ]]
 }
 
@@ -198,7 +211,10 @@ EOF
 
 @test "CloneDisk 8. [15GB trên 8GB trống] Từ chối nhân bản ngay lập tức, không làm đầy 100% ổ đĩa" {
   local mock_lsws="$TEST_TMP/lsws" mock_vhost="$TEST_TMP/vhost"
+  local state_log="$TEST_TMP/disk8.state" wptt_log="$TEST_TMP/disk8.wptt.log"
   mkdir -p "$mock_lsws/src.com/html" "$mock_vhost"
+  : >"$state_log"
+  : >"$wptt_log"
 
   # Giả lập web nguồn 15GB (15728640 KB), ổ đĩa đích chỉ còn 8GB (8388608 KB)
   wptt_mock_bin "ionice" 'shift 2; exec "$@"'
@@ -208,23 +224,31 @@ EOF
 
   run bash -Eeuo pipefail -c '
     . "$1"
+    [[ "$(_wptt_clone_fmt_kb 15728640)" == "15.00 GB" ]]
+    [[ "$(_wptt_clone_fmt_kb 8388608)" == "8.00 GB" ]]
     export WPTT_LSWS_DIR="$2" WPTT_VHOST_DIR="$3" WPTT_MYSQL_DATADIR="$2"
-    _runing() { printf "RUNING:%s\n" "$1"; }
-    _rundone() { printf "RUNDONE:%s\n" "$1"; }
-    _runloi() { printf "RUNLOI:%s\n" "$1"; }
+    STATE_LOG="$4"
+    WPTT_LOG="$5"
+    _runing()  { printf "STATE=RUNING\n" >>"$STATE_LOG"; }
+    _rundone() { printf "STATE=DONE\n" >>"$STATE_LOG"; }
+    _runloi()  { printf "STATE=LOI\n" >>"$STATE_LOG"; }
+    wptt_logs() { printf "LEVEL=%s\n" "$1" >>"$WPTT_LOG"; }
     wptt_clone_preflight_disk_check "src.com" "dst.com" 0
-  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost"
+  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost" "$state_log" "$wptt_log"
 
   wptt_assert_status 1
-  wptt_assert_output_contains "RUNLOI:"
-  wptt_assert_output_contains "TỪ CHỐI NHÂN BẢN: KHÔNG ĐỦ DUNG LƯỢNG"
-  wptt_assert_output_contains "15.00 GB"
-  wptt_assert_output_contains "8.00 GB"
+  grep -qxF 'STATE=LOI' "$state_log"
+  if grep -qxF 'STATE=DONE' "$state_log"; then return 1; fi
+  grep -qxF 'LEVEL=ERROR' "$wptt_log"
+  [[ -d "$mock_lsws/src.com/html" ]]
 }
 
 @test "CloneDisk 9. [Đủ dung lượng] Web 2GB trên ổ đĩa còn 8GB trống -> PASS Preflight" {
   local mock_lsws="$TEST_TMP/lsws" mock_vhost="$TEST_TMP/vhost"
+  local state_log="$TEST_TMP/disk9.state" wptt_log="$TEST_TMP/disk9.wptt.log"
   mkdir -p "$mock_lsws/src.com/html" "$mock_vhost"
+  : >"$state_log"
+  : >"$wptt_log"
 
   wptt_mock_bin "ionice" 'shift 2; exec "$@"'
   wptt_mock_bin "nice" 'shift 2; exec "$@"'
@@ -234,21 +258,32 @@ EOF
   run bash -Eeuo pipefail -c '
     . "$1"
     export WPTT_LSWS_DIR="$2" WPTT_VHOST_DIR="$3" WPTT_MYSQL_DATADIR="$2"
-    _runing() { printf "RUNING:%s\n" "$1"; }
-    _rundone() { printf "RUNDONE:%s\n" "$1"; }
-    _runloi() { printf "RUNLOI:%s\n" "$1"; }
+    STATE_LOG="$4"
+    WPTT_LOG="$5"
+    _runing()  { printf "STATE=RUNING\n" >>"$STATE_LOG"; }
+    _rundone() { printf "STATE=DONE\n" >>"$STATE_LOG"; }
+    _runloi()  { printf "STATE=LOI\n" >>"$STATE_LOG"; }
+    wptt_logs() { printf "LEVEL=%s\n" "$1" >>"$WPTT_LOG"; }
     wptt_clone_preflight_disk_check "src.com" "dst.com" 0
-  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost"
+  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost" "$state_log" "$wptt_log"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "RUNDONE:"
+  grep -qxF 'STATE=DONE' "$state_log"
+  if grep -qxF 'STATE=LOI' "$state_log"; then return 1; fi
+  [[ ! -s "$wptt_log" ]]
 }
 
 @test "CloneDisk 10. [Overwrite Reclaimable] Tính đúng dung lượng thu hồi từ web đích khi ghi đè (đủ -> PASS, vẫn thiếu -> CHẶN)" {
   local mock_lsws="$TEST_TMP/lsws" mock_vhost="$TEST_TMP/vhost"
+  local state_a="$TEST_TMP/disk10a.state" state_no_ow="$TEST_TMP/disk10_no_ow.state"
+  local state_b="$TEST_TMP/disk10b.state" log_b="$TEST_TMP/disk10b.wptt.log"
   mkdir -p "$mock_lsws/src.com/html" "$mock_lsws/dst.com/html" "$mock_vhost"
+  : >"$state_a"
+  : >"$state_no_ow"
+  : >"$state_b"
+  : >"$log_b"
 
-  # Kịch bản A: src=12GB, dst=10GB (cùng phân vùng), trống=5GB -> khả dụng 15GB >= cần ~14.3GB -> PASS
+  # Kịch bản A: src=12GB, dst=10GB (cùng phân vùng), trống=5GB -> khả dụng 15GB >= cần ~14.3GB -> PASS khi is_overwrite=1
   wptt_mock_bin "ionice" 'shift 2; exec "$@"'
   wptt_mock_bin "nice" 'shift 2; exec "$@"'
   wptt_mock_bin "du" '
@@ -261,12 +296,25 @@ EOF
   run bash -Eeuo pipefail -c '
     . "$1"
     export WPTT_LSWS_DIR="$2" WPTT_VHOST_DIR="$3" WPTT_MYSQL_DATADIR="$2"
-    _runing() { :; }; _rundone() { printf "PASS_OVERWRITE\n"; }; _runloi() { printf "FAIL_OVERWRITE\n"; }
+    STATE_LOG="$4"
+    _runing() { :; }; _rundone() { printf "STATE=DONE\n" >>"$STATE_LOG"; }; _runloi() { printf "STATE=LOI\n" >>"$STATE_LOG"; }
     wptt_clone_preflight_disk_check "src.com" "dst.com" 1
-  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost"
+  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost" "$state_a"
 
   wptt_assert_status 0
-  wptt_assert_output_contains "PASS_OVERWRITE"
+  grep -qxF 'STATE=DONE' "$state_a"
+
+  # Đối chứng trên cùng dung lượng: nếu KHÔNG ghi đè (is_overwrite=0) -> chỉ có 5GB trống -> PHẢI CHẶN (chứng minh có cộng phần thu hồi)
+  run bash -Eeuo pipefail -c '
+    . "$1"
+    export WPTT_LSWS_DIR="$2" WPTT_VHOST_DIR="$3" WPTT_MYSQL_DATADIR="$2"
+    STATE_LOG="$4"
+    _runing() { :; }; _rundone() { printf "STATE=DONE\n" >>"$STATE_LOG"; }; _runloi() { printf "STATE=LOI\n" >>"$STATE_LOG"; }
+    wptt_clone_preflight_disk_check "src.com" "dst.com" 0
+  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost" "$state_no_ow"
+
+  wptt_assert_status 1
+  grep -qxF 'STATE=LOI' "$state_no_ow"
 
   # Kịch bản B: src=20GB, dst=2GB, trống=5GB -> khả dụng 7GB < cần ~23.5GB -> CHẶN TRƯỚC KHI XÓA dst.com
   wptt_mock_bin "du" '
@@ -278,11 +326,15 @@ EOF
   run bash -Eeuo pipefail -c '
     . "$1"
     export WPTT_LSWS_DIR="$2" WPTT_VHOST_DIR="$3" WPTT_MYSQL_DATADIR="$2"
-    _runing() { :; }; _rundone() { printf "PASS_OVERWRITE\n"; }; _runloi() { printf "FAIL_OVERWRITE\n"; }
+    STATE_LOG="$4"
+    WPTT_LOG="$5"
+    _runing() { :; }; _rundone() { printf "STATE=DONE\n" >>"$STATE_LOG"; }; _runloi() { printf "STATE=LOI\n" >>"$STATE_LOG"; }
+    wptt_logs() { printf "LEVEL=%s\n" "$1" >>"$WPTT_LOG"; }
     wptt_clone_preflight_disk_check "src.com" "dst.com" 1
-  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost"
+  ' _ "$CLONE_FUNCS" "$mock_lsws" "$mock_vhost" "$state_b" "$log_b"
 
   wptt_assert_status 1
-  wptt_assert_output_contains "FAIL_OVERWRITE"
-  wptt_assert_output_contains "thu hồi từ dst.com"
+  grep -qxF 'STATE=LOI' "$state_b"
+  grep -qxF 'LEVEL=ERROR' "$log_b"
+  [[ -d "$mock_lsws/dst.com/html" ]]
 }
