@@ -129,7 +129,7 @@ while true; do
     ;;
   *)
     if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#selects[@]} ]; then
-      action_index=$((REPLY - 1))
+      action_index=$((10#$REPLY - 1))
       file1="${selects[$action_index]}"
       break
     else
@@ -281,7 +281,7 @@ if [[ ${#selects[@]} -gt 0 && "$dongy_taifile1" == "y" ]]; then
         if [[ "$REPLY" == "0" ]]; then
           break
         elif [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le ${#selects[@]} ]; then
-          action_index=$((REPLY - 1))
+          action_index=$((10#$REPLY - 1))
           file2="${selects[$action_index]}"
           break
         else
