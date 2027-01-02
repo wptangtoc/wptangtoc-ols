@@ -58,7 +58,7 @@ teardown() {
   local raw_flush_cnt
   raw_flush_cnt="$(grep -n 'wp cache flush' "$CLONE_SCRIPT" | grep -vcE '^[0-9]+:[[:space:]]*#')"
   ((raw_flush_cnt >= 1))
-  ! grep -n 'wp cache flush' "$CLONE_SCRIPT" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -qv 'runuser'
+  if grep -n 'wp cache flush' "$CLONE_SCRIPT" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -qv 'runuser'; then return 1; fi
 }
 
 @test "CloneRedis 2. [Isolated Redis Free] Stash -> cô lập xong -> khôi phục object-cache.php và chạy wp cache flush" {
@@ -171,7 +171,7 @@ EOF
   grep -q 'wptt_atomic_begin /etc/ssh/sshd_config' "$CLONE_SCRIPT"
   grep -q 'sshd -t -f "\$tmp_sshd"' "$CLONE_SCRIPT"
   grep -q 'wptt_atomic_commit_with_rollback "\$tmp_sshd" /etc/ssh/sshd_config sshd -t' "$CLONE_SCRIPT"
-  ! grep -qE 'sed -i[^#\n]*/etc/ssh/sshd_config|cat >>/etc/ssh/sshd_config' "$CLONE_SCRIPT"
+  if grep -qE 'sed -i[^#\n]*/etc/ssh/sshd_config|cat >>/etc/ssh/sshd_config' "$CLONE_SCRIPT"; then return 1; fi
 
   grep -q 'wptt_atomic_begin /usr/local/lsws/conf/httpd_config.conf' "$CLONE_SCRIPT"
   grep -q 'wptt_atomic_commit "\$tmp_conf_httpd" "/usr/local/lsws/conf/httpd_config.conf"' "$CLONE_SCRIPT"

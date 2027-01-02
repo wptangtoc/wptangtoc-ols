@@ -1257,3 +1257,97 @@ EOF
   shopt -u nullglob
   [[ "${#leaked_tmp[@]}" -eq 0 ]]
 }
+
+# ==============================================================================
+# E2E 12: Edge Bugs — Nested Context phpIniOverride, Symlink .htaccess & Uploads Whitelist Round-Trip
+# ==============================================================================
+@test "E2E 12 [Edge Bugs: Nested Context phpIniOverride, Symlink .htaccess Escape & Uploads Whitelist Round-Trip]: Bảo toàn context lồng, chặn symlink ngoài docroot & giữ Whitelist Uploads" {
+  [[ -f "$(_vhost_conf_path "$DOM_A")" && -f "$(_vhost_conf_path "$DOM_B")" ]] || skip "Cần chạy E2E 1 trước"
+
+  # Tạm dừng watcher để kiểm thử cô lập không bị race inotify
+  systemctl stop wptt-htaccess.service 2>/dev/null || true
+
+  local vconf_a vconf_b html_a html_b fake_pma="${STATE_DIR}/fake_pma_86" outside_ht="${STATE_DIR}/outside_ht_86.conf"
+  vconf_a="$(_vhost_conf_path "$DOM_A")"
+  vconf_b="$(_vhost_conf_path "$DOM_B")"
+  html_a="$(_html_dir_path "$DOM_A")"
+  html_b="$(_html_dir_path "$DOM_B")"
+
+  /bin/cp -a -- "$vconf_a" "${STATE_DIR}/vconf_a_e2e12.bak"
+  /bin/mkdir -p -- "$fake_pma"
+
+  # 1. Nested context /phpmyadmin/ có phpIniOverride open_basedir riêng:
+  #    wptt-htaccess-sync KHÔNG được xóa block lồng này và KHÔNG được đẩy open_basedir của pma lên top-level làm chết PHP site chính!
+  cat >>"$vconf_a" <<EOF
+
+context /phpmyadmin/ {
+  location                ${fake_pma}
+  allowBrowse             1
+  phpIniOverride  {
+    php_admin_value open_basedir "${fake_pma}:/tmp"
+  }
+}
+EOF
+  _write_site_file "$DOM_A" ".htaccess" $'Header set X-Nested-Safe-86 "ok"\nphp_value memory_limit 192M\n'
+
+  run _sync_now "$DOM_A"
+  wptt_assert_status 0
+  run wptt_run_close_fds "$OLS_BIN" -t
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+
+  local pma_block="" hoisted=""
+  pma_block="$(awk '/^context \/phpmyadmin\/ \{/,/^\}/' "$vconf_a")"
+  [[ "$pma_block" == *"phpIniOverride"* ]]
+  [[ "$pma_block" == *"open_basedir \"${fake_pma}:/tmp\""* ]]
+
+  hoisted="$(awk '
+    /^context \/phpmyadmin\/ \{/ { in_pma = 1; next }
+    in_pma && /^\}/ { in_pma = 0; next }
+    !in_pma && /open_basedir/ && /fake_pma_86/ { print }
+  ' "$vconf_a")"
+  [[ -z "$hoisted" ]]
+
+  # PHP trên DOM_A vẫn chạy HTTP 200 bình thường (không bị khóa HTTP 500 bởi open_basedir của phpMyAdmin!)
+  _wait_http_status "$DOM_A" "/probe.php" "200"
+  _wait_body_contains "$DOM_A" "/probe.php" "INI:memory_limit=192M"
+
+  # Khôi phục vconf_a sạch trước khi test Uploads Whitelist round-trip
+  /bin/cp -a -- "${STATE_DIR}/vconf_a_e2e12.bak" "$vconf_a"
+  /bin/rm -rf -- "$fake_pma" "${STATE_DIR}/vconf_a_e2e12.bak"
+
+  # 2. Symlink .htaccess trỏ ra ngoài docroot -> wptt-htaccess-sync BẮT BUỘC từ chối, không tiêm header lạ
+  printf 'Header set X-Symlink-Escaped-86 "LEAKED"\n' >"$outside_ht"
+  /bin/rm -f -- "${html_b}/.htaccess"
+  /bin/ln -s "$outside_ht" "${html_b}/.htaccess"
+
+  run _sync_now "$DOM_B"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  run ! grep -Fq "X-Symlink-Escaped-86" "$vconf_b"
+  _wait_header_absent "$DOM_B" "/" "^X-Symlink-Escaped-86:"
+  /bin/rm -f -- "${html_b}/.htaccess" "$outside_ht"
+  _write_site_file "$DOM_B" ".htaccess" ""
+
+  # 3. Bảo toàn # BEGIN WPTT_UPLOADS_WHITELIST qua chu trình chuyển .htaccess <-> Vhost
+  printf '<?php // wp marker\n' >"${html_a}/wp-load.php"
+  _write_site_file "$DOM_A" ".htaccess" $'<IfModule mod_rewrite.c>\nRewriteEngine On\n</IfModule>\n'
+  run wptt_run_close_fds env CI=true WPTT_RELOAD_SYNC=1 bash /etc/wptt/bao-mat/wptt-bao-mat-uploads "$DOM_A"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  _wait_http_status "$DOM_A" "/wp-content/uploads/shell.php" "403"
+
+  run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_VHOST_SCRIPT" "$DOM_A"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  grep -q '^# BEGIN WPTT_UPLOADS_WHITELIST$' "$vconf_a"
+  _wait_http_status "$DOM_A" "/wp-content/uploads/shell.php" "403"
+  [[ ! -e "${vconf_a}.bak-wptt" ]]
+
+  run wptt_run_close_fds env CI=true TERM=xterm WPTT_RELOAD_SYNC=1 bash "$TO_HTACCESS_SCRIPT" "$DOM_A"
+  wptt_assert_status 0
+  _wait_ols_reload_idle
+  grep -q '^# BEGIN WPTT_UPLOADS_WHITELIST$' "$vconf_a"
+  _wait_http_status "$DOM_A" "/wp-content/uploads/shell.php" "403"
+  [[ ! -e "${vconf_a}.bak-wptt" ]]
+}

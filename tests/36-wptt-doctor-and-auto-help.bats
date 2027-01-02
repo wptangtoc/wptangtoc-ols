@@ -190,7 +190,7 @@ EOF
   exported="$(find "$TEST_TMP" -maxdepth 1 -name 'wptt-doctor-report-*.txt' | head -n 1)"
   [[ -f "$exported" ]]
   wptt_assert_file_mode "$exported" "600"
-  ! grep -q "my-private-client.vn" "$exported"
+  if grep -q "my-private-client.vn" "$exported"; then return 1; fi
 }
 
 @test "Auto-Help 7. [Overview & Discovery] wptt help tự động liệt kê toàn bộ lệnh, không sót lệnh chưa @doc" {
@@ -306,7 +306,7 @@ EOF
 @test "Doctor 11. [Branding & Hook Immunity] wptt doctor giữ nguyên WPTANGTOC OLS & Gia Tuấn dù bật hook White-Label" {
   local core_lib="$REPO_ROOT/tool-wptangtoc-ols/core-functions"
   # lib/wptt-docter tuyệt đối không gọi wptt_get_app_title hay wptt_get_author_name
-  ! grep -qE 'wptt_get_app_title|wptt_get_author_name' "$WPTT_DOCTOR_LIB"
+  if grep -qE 'wptt_get_app_title|wptt_get_author_name' "$WPTT_DOCTOR_LIB"; then return 1; fi
 
   local hook_dir="$TEST_TMP/doc-wl-hooks"
   local cache_dir="$TEST_TMP/doc-wl-cache"

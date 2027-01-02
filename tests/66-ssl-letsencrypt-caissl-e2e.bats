@@ -1107,7 +1107,7 @@ EOF
   # QUAN TRỌNG: Phải chỉ còn ĐÚNG 1 block vhssl (không bị nhân bản do `  vhssl  {` thụt lề!)
   [[ "$(grep -cE '^[[:space:]]*vhssl[[:space:]]*\{' "$redir_conf")" -eq 1 ]]
   grep -q "/etc/letsencrypt/live/${DOM_REDIR}/cert.pem" "$redir_conf"
-  ! grep -q "/etc/wptt-ssl-tu-ky/${DOM_REDIR}" "$redir_conf"
+  if grep -q "/etc/wptt-ssl-tu-ky/${DOM_REDIR}" "$redir_conf"; then return 1; fi
   /usr/local/lsws/bin/openlitespeed -t
 
   # Kiểm chứng fingerprint TLS sống trên OLS khớp đúng cert.pem của domain chuyển hướng

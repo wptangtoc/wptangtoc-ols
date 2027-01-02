@@ -472,6 +472,16 @@ setup() {
   _assert_db_user_exists "$old_db_user_b"
   id -u "$old_user_b" >/dev/null 2>&1
 
+  # Bơm thêm bảng phụ + VIEW + TRIGGER (gắn DEFINER=old_db_user_b + tiền tố schema gốc) vào DB của siteB
+  # để khóa chặt 3 lỗi thực chiến: mất TRIGGER/VIEW khi RENAME TABLE, ERROR 1359 Trigger already exists, và ERROR 1449 orphan DEFINER sau khi xóa user cũ
+  _mariadb_admin_query "
+    CREATE TABLE \`${old_db_b}\`.wptt_tr_audit_70 (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(128));
+    INSERT INTO \`${old_db_b}\`.wptt_tr_audit_70 (note) VALUES ('initial-audit-row-70');
+    CREATE DEFINER=\`${old_db_user_b}\`@\`localhost\` VIEW \`${old_db_b}\`.v_wptt_audit_70 AS SELECT id, note FROM \`${old_db_b}\`.wptt_tr_audit_70;
+    CREATE DEFINER=\`${old_db_user_b}\`@\`localhost\` TRIGGER \`${old_db_b}\`.trg_wptt_options_70 AFTER INSERT ON \`${old_db_b}\`.wp_options
+      FOR EACH ROW INSERT INTO \`${old_db_b}\`.wptt_tr_audit_70 (note) VALUES ('trigger-fired-70');
+  "
+
   run wptt_run_close_fds bash -c 'printf "y\ny\n" | CI=true WPTT_RELOAD_SYNC=1 bash "$1" "$2"' _ "$XOA_SCRIPT" "$DOM_B"
   wptt_assert_status 0
   wptt_assert_rundone "Xoá website ${DOM_B} trên hệ thống"
@@ -543,8 +553,10 @@ setup() {
   wptt_assert_status 0
   [[ -d "$trash_entry" ]]
 
-  # Chọn đúng số thứ tự để hồi sinh siteB (dùng WPTT_RELOAD_SYNC=1 để nạp Vhost ngay, không kẹt cửa sổ gộp 15s sau E2E 2)
-  run wptt_run_close_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$idx"
+  # Chọn đúng số thứ tự với số 0 đứng đầu (VD: 01) để đồng thời kiểm chứng chuẩn hóa 10#$choice trên associative array
+  local padded_idx=""
+  padded_idx="$(printf '0%s' "$idx")"
+  run wptt_run_close_fds bash -c 'printf "%s\n\n" "$2" | CI=true WPTT_RELOAD_SYNC=1 bash "$1"' _ "$TRASH_RESTORE" "$padded_idx"
   wptt_assert_status 0
   wptt_assert_output_contains "WEBSITE ĐÃ HỒI SINH HOÀN TOÀN"
 
@@ -564,10 +576,21 @@ setup() {
   wptt_assert_status 0
   [[ "$(stat -c '%U' "/usr/local/lsws/${DOM_B}/html/wp-config.php")" == "$new_user_b" ]]
 
-  # 3. Bài viết gốc trong MariaDB & HTTP 200 trên OpenLiteSpeed phục hồi 100%
+  # 3. Bài viết gốc, VIEW, TRIGGER trong MariaDB & HTTP 200 trên OpenLiteSpeed phục hồi 100%
   run _wp_site "$DOM_B" post list --post_type=post --field=post_title
   wptt_assert_status 0
   grep -qF "Beta Precious Post" <<<"$output"
+
+  local restored_db_b="" view_val="" trg_fired=""
+  restored_db_b="$(_read_vhost_field "$DOM_B" "DB_Name_web")"
+  [[ -n "$restored_db_b" ]]
+  view_val="$(_mariadb_admin_query "SELECT note FROM \`${restored_db_b}\`.v_wptt_audit_70 WHERE id=1;")"
+  [[ "$view_val" == "initial-audit-row-70" ]]
+
+  # Kích hoạt INSERT thật vào wp_options sau restore để chứng minh TRIGGER trg_wptt_options_70 vẫn sống và thực thi!
+  _mariadb_admin_query "INSERT INTO \`${restored_db_b}\`.wp_options (option_name, option_value, autoload) VALUES ('wptt_trg_probe_70', 'ok', 'no');"
+  trg_fired="$(_mariadb_admin_query "SELECT COUNT(*) FROM \`${restored_db_b}\`.wptt_tr_audit_70 WHERE note='trigger-fired-70';")"
+  (( trg_fired >= 1 ))
 
   run _curl_site_http "$DOM_B" "WPTT Trash Beta"
   wptt_assert_status 0

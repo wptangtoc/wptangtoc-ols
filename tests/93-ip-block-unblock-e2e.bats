@@ -149,9 +149,9 @@ teardown() {
   wptt_assert_output_contains "$test_ip"
 
   # Xác minh đã bị xóa sạch khỏi Kernel Firewall & cấu hình vĩnh viễn
-  ! _is_ip_blocked_in_fw "$test_ip"
+  if _is_ip_blocked_in_fw "$test_ip"; then return 1; fi
   if systemctl is-active --quiet nftables 2>/dev/null; then
-    ! grep -qF -- "$test_ip" /etc/nftables.conf
+    if grep -qF -- "$test_ip" /etc/nftables.conf; then return 1; fi
   fi
   _assert_nft_conf_valid_if_active
 }
@@ -165,7 +165,7 @@ teardown() {
   # Mở khóa truyền kèm /32 phải tự bóc hậu tố và gỡ đúng 198.51.100.56
   run /bin/bash "$MOKHOA_IP" "198.51.100.56/32"
   wptt_assert_status 0
-  ! _is_ip_blocked_in_fw "198.51.100.56"
+  if _is_ip_blocked_in_fw "198.51.100.56"; then return 1; fi
   _assert_nft_conf_valid_if_active
 }
 
@@ -179,7 +179,7 @@ teardown() {
 
   run /bin/bash "$MOKHOA_IP" "$test_cidr"
   wptt_assert_status 0
-  ! _is_ip_blocked_in_fw "$test_cidr"
+  if _is_ip_blocked_in_fw "$test_cidr"; then return 1; fi
   _assert_nft_conf_valid_if_active
 }
 
@@ -201,11 +201,11 @@ teardown() {
   # Gỡ khóa IPv6 kèm hậu tố /128 và gỡ dải /48
   run /bin/bash "$MOKHOA_IP" "${norm_v6}/128"
   wptt_assert_status 0
-  ! _is_ip_blocked_in_fw "$norm_v6"
+  if _is_ip_blocked_in_fw "$norm_v6"; then return 1; fi
 
   run /bin/bash "$MOKHOA_IP" "$cidr_v6"
   wptt_assert_status 0
-  ! _is_ip_blocked_in_fw "$cidr_v6"
+  if _is_ip_blocked_in_fw "$cidr_v6"; then return 1; fi
   _assert_nft_conf_valid_if_active
 }
 
@@ -230,7 +230,7 @@ teardown() {
     run /bin/bash "$KHOA_IP" "$protected_ip"
     [[ "$status" -ne 0 ]]
     wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-    ! _is_ip_blocked_in_fw "$protected_ip"
+    if _is_ip_blocked_in_fw "$protected_ip"; then return 1; fi
   done
 }
 
@@ -239,13 +239,13 @@ teardown() {
   run env SSH_CLIENT="198.51.100.200 54321 22" /bin/bash "$KHOA_IP" "198.51.100.200"
   [[ "$status" -ne 0 ]]
   wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-  ! _is_ip_blocked_in_fw "198.51.100.200"
+  if _is_ip_blocked_in_fw "198.51.100.200"; then return 1; fi
 
   command -v python3 >/dev/null 2>&1
   run env SSH_CLIENT="198.51.100.200 54321 22" /bin/bash "$KHOA_IP" "198.51.100.0/24"
   [[ "$status" -ne 0 ]]
   wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-  ! _is_ip_blocked_in_fw "198.51.100.0/24"
+  if _is_ip_blocked_in_fw "198.51.100.0/24"; then return 1; fi
 
   # Dải CIDR trùm Loopback và DNS công cộng -> phải từ chối
   run /bin/bash "$KHOA_IP" "127.0.0.0/8"
@@ -263,7 +263,7 @@ teardown() {
   run /bin/bash "$KHOA_IP" "$host_first_ip"
   [[ "$status" -ne 0 ]]
   wptt_assert_output_contains "CẢNH BÁO BẢO VỆ"
-  ! _is_ip_blocked_in_fw "$host_first_ip"
+  if _is_ip_blocked_in_fw "$host_first_ip"; then return 1; fi
 }
 
 _assert_rejected_invalid_ip() {
@@ -307,7 +307,7 @@ _assert_rejected_invalid_ip() {
 
     run /bin/bash "$MOKHOA_IP" "198.51.100.57"
     wptt_assert_status 0
-    ! _is_ip_blocked_in_fw "198.51.100.57"
+    if _is_ip_blocked_in_fw "198.51.100.57"; then return 1; fi
   done
 
   _assert_nft_conf_valid_if_active
@@ -342,8 +342,8 @@ _assert_rejected_invalid_ip() {
   run /bin/bash "$UNBAN_ALL" -y
   wptt_assert_status 0
 
-  ! _is_ip_blocked_in_fw "$v4_ip"
-  ! _is_ip_blocked_in_fw "$v6_ip"
+  if _is_ip_blocked_in_fw "$v4_ip"; then return 1; fi
+  if _is_ip_blocked_in_fw "$v6_ip"; then return 1; fi
 
   run /bin/bash "$LIST_IP"
   wptt_assert_status 0

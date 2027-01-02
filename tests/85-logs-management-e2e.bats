@@ -862,6 +862,46 @@ setup() {
   [[ "${#leftover_db_logs[@]}" -eq 0 ]]
 }
 
+@test "E2E 5b [Symlink Escape Defense on Vhost Logs]: wptt-bat-tat-log-domain & wptt-xoa-logs từ chối thao tác qua symlink trỏ ra ngoài vhost" {
+  [[ -f "/etc/wptt/vhost/.${DOM_A}.conf" && -f "/etc/wptt/vhost/.${DOM_B}.conf" ]] || skip "Cần chạy E2E 1 trước"
+
+  # 1. Thư mục /usr/local/lsws/<dom>/logs là symlink trỏ tới thư mục ngoài (755) -> wptt-bat-tat-log-domain KHÔNG được chmod 700 thư mục đích
+  local outside_dir="${STATE_DIR}/outside_logs_dir_85"
+  /bin/rm -rf -- "$outside_dir"
+  /bin/mkdir -p -- "$outside_dir"
+  /bin/chmod 755 -- "$outside_dir"
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "$DOM_B" "off"
+  /bin/rm -rf -- "/usr/local/lsws/${DOM_B}/logs"
+  /bin/ln -s "$outside_dir" "/usr/local/lsws/${DOM_B}/logs"
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$LOG_DOMAIN_SCRIPT" "$DOM_B" "on"
+  wptt_assert_file_mode "$outside_dir" "755"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_B}/logs"
+  /bin/rm -rf -- "$outside_dir"
+
+  # 2. File logs/error.log là symlink trỏ tới file nhạy cảm của root (600) -> wptt-xoa-logs cron KHÔNG được truncate hay chown file đích
+  local protected_file="${STATE_DIR}/protected_root_note_85.conf"
+  printf 'DO_NOT_TRUNCATE_OR_CHOWN_85\n' > "$protected_file"
+  /bin/chown root:root -- "$protected_file"
+  /bin/chmod 600 -- "$protected_file"
+
+  /bin/mkdir -p -- "/usr/local/lsws/${DOM_A}/logs"
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A}/logs/error.log"
+  /bin/ln -s "$protected_file" "/usr/local/lsws/${DOM_A}/logs/error.log"
+
+  run wptt_run_close_fds env CI=true TERM=xterm bash "$XOA_LOGS_SCRIPT" "cron"
+  wptt_assert_status 0
+  [[ "$(stat -c '%s' -- "$protected_file")" -gt 0 ]]
+  [[ "$(stat -c '%U:%G' -- "$protected_file")" == "root:root" ]]
+  wptt_assert_file_mode "$protected_file" "600"
+
+  # Phục hồi file error.log thường cho DOM_A
+  /bin/rm -f -- "/usr/local/lsws/${DOM_A}/logs/error.log" "$protected_file"
+  : > "/usr/local/lsws/${DOM_A}/logs/error.log"
+  /bin/chown "$(_ols_worker_user):$(_ols_group)" -- "/usr/local/lsws/${DOM_A}/logs/error.log"
+}
+
 @test "E2E 6 [Scheduled Auto-Clean Logs (Daily/Weekly/Monthly) & Real Cron Command]: Thiết lập hẹn giờ, kiểm tra đầu vào sai, thực thi cron thật và gỡ bỏ" {
   /bin/rm -f -- "$AUTOLOG_CRON"
 

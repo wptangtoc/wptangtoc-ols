@@ -574,8 +574,8 @@ _extract_render_box_fn() {
   local core_lib="$REPO_ROOT/tool-wptangtoc-ols/core-functions"
 
   # Tuyệt đối không gọi wptt_get_app_title hay wptt_get_author_name trong luồng update
-  ! grep -qE 'wptt_get_app_title|wptt_get_author_name' "$upd1"
-  ! grep -qE 'wptt_get_app_title|wptt_get_author_name' "$upd2"
+  if grep -qE 'wptt_get_app_title|wptt_get_author_name' "$upd1"; then return 1; fi
+  if grep -qE 'wptt_get_app_title|wptt_get_author_name' "$upd2"; then return 1; fi
 
   local hook_dir="$TEST_TMP/wl-hooks"
   local cache_dir="$TEST_TMP/wl-cache"

@@ -559,7 +559,7 @@ ID=\"ubuntu\"
 VERSION_ID=\"24.04\"
 UBBAD
     OS_CODENAME=''
-    ! _relay_detect_os
+    if _relay_detect_os; then exit 1; fi
 
     # 3. _relay_atomic_install ghi nguyên tử đúng quyền 644
     printf 'relay.maxmemory = 64M\n' >'${TEST_TMP}/src.ini'
@@ -572,7 +572,7 @@ UBBAD
 
     # 5. _relay_validate_lsphp pass khi sạch stderr, fail ngay khi có PHP Warning
     _relay_validate_lsphp '${mock_php}'
-    ! MOCK_RELAY_WARN=1 _relay_validate_lsphp '${mock_php}'
+    if MOCK_RELAY_WARN=1 _relay_validate_lsphp '${mock_php}'; then exit 1; fi
   "
   wptt_assert_status 0
 }
@@ -667,14 +667,14 @@ EOF
   wptt_assert_status 0
 
   # --no-reload tuyệt đối không gọi pkill
-  ! grep -q 'pkill' "${CALLS_LOG}"
+  if grep -q 'pkill' "${CALLS_LOG}"; then return 1; fi
 
   # Xác minh block OPcache chuẩn trên cả RHEL & Debian, và bảo toàn user override 768M/8000
   grep -qxF 'opcache.enable = 1' "$rhel_ini"
   grep -qxF 'opcache.enable_cli = 0' "$rhel_ini"
   grep -qxF 'opcache.jit = off' "$rhel_ini"
   grep -qxF 'opcache.jit_buffer_size = 0' "$rhel_ini"
-  ! grep -q 'opcache\.fast_shutdown' "$rhel_ini"
+  if grep -q 'opcache\.fast_shutdown' "$rhel_ini"; then return 1; fi
   grep -qxF 'memory_limit = 768M' "$deb_ini"
   grep -qxF 'max_input_vars = 8000' "$deb_ini"
 

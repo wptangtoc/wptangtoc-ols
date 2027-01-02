@@ -1036,7 +1036,7 @@ setup() {
 
   # Xác minh đúng 1 nhịp gọi bulk delete (--files-from) kèm cờ --drive-use-trash=false và KHÔNG có WIPE_ALL
   grep -q 'DELETE target=wptangtoc_ols_backup/bk-e2e-a.test .*--drive-use-trash=false.*--files-from' "$RCLONE_TRACE"
-  ! grep -q '^WIPE_ALL ' "$RCLONE_TRACE"
+  if grep -q '^WIPE_ALL ' "$RCLONE_TRACE"; then return 1; fi
 
   # 2 bản tháng 02_2026 + uploads 02_2026 + 2 DB mới PHẢI còn trên Cloud
   [[ -f "$cdir/20_02_2026-wptt-luy-tien-tung-phan-core.zip" ]]
@@ -1059,7 +1059,7 @@ setup() {
   : >"$RCLONE_TRACE"
   run _run_as_crond "$del_script"
   wptt_assert_status 0
-  ! grep -q '^DELETE ' "$RCLONE_TRACE"
+  if grep -q '^DELETE ' "$RCLONE_TRACE"; then return 1; fi
   local cloud_remain
   cloud_remain="$(find "$cdir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
   [[ "$cloud_remain" -eq 5 ]]
@@ -1101,7 +1101,7 @@ setup() {
 
   run bash "$RUN_DEL_CLOUD_SCRIPT" "$DOM_A" 1
   wptt_assert_status 0
-  ! grep -q -- '--onedrive-hard-delete' "$RCLONE_TRACE"
+  if grep -q -- '--onedrive-hard-delete' "$RCLONE_TRACE"; then return 1; fi
   [[ ! -f "$od_dir/old_p.tar.zst" && -f "$od_dir/new_p.tar.zst" ]]
 
   # C. S3 Storage + Priority Override ("Tất cả website" bỏ qua DOM_A có cron riêng, chỉ cắt DOM_B trong bucket wptangtoc-ols-backup)
@@ -1119,7 +1119,7 @@ setup() {
   wptt_assert_status 0
 
   # S3 không dùng --drive-use-trash hay --onedrive-hard-delete
-  ! grep -qE '(--drive-use-trash|--onedrive-hard-delete)' "$RCLONE_TRACE"
+  if grep -qE '(--drive-use-trash|--onedrive-hard-delete)' "$RCLONE_TRACE"; then return 1; fi
   # DOM_A có cron riêng -> giữ nguyên 2 bản; DOM_B không có cron riêng -> cắt còn 1 bản
   [[ -f "$s3_a/old_a.tar.zst" && -f "$s3_a/new_a.tar.zst" ]]
   [[ ! -f "$s3_b/old_b.tar.zst" && -f "$s3_b/new_b.tar.zst" ]]

@@ -231,12 +231,24 @@ function process_logs_domain() {
   if [[ "$action" == "bat" ]]; then
     if grep -q 'errorlog ' "$vhost_conf" 2>/dev/null; then return; fi
 
-    # Xóa cấu hình rác (nếu có) trước khi tiêm
-    sed -i -e '/^errorlog /,/^}$/d' "$vhost_conf"
-    sed -i -e '/^accesslog /,/^}$/d' "$vhost_conf"
+    local domain_logs_dir="/usr/local/lsws/$target_domain/logs"
+    if [[ -L "$domain_logs_dir" ]]; then
+      wptt_logs "WARN" "wptt-bat-tat-log-domain: Từ chối thao tác vì $domain_logs_dir là symlink không an toàn" 2>/dev/null || true
+      return 1
+    fi
 
-    # Tiêm cấu hình log
-    cat <<EOF >>"$vhost_conf"
+    # Tạo thư mục và cấp quyền đúng workerUser để tiến trình OLS ghi được access.log/error.log
+    /bin/mkdir -p -- "$domain_logs_dir"
+    chown -hR -- "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$domain_logs_dir"
+    chmod 700 -- "$domain_logs_dir"
+
+    # Chỉnh sửa vhost nguyên tử kèm validate openlitespeed -t
+    local tmp_vc=""
+    tmp_vc="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+    if [[ -n "$tmp_vc" && -f "$tmp_vc" ]]; then
+      sed -i -e '/^errorlog /,/^}$/d' "$tmp_vc"
+      sed -i -e '/^accesslog /,/^}$/d' "$tmp_vc"
+      cat <<EOF >>"$tmp_vc"
 
 errorlog \$VH_ROOT/logs/error.log {
   useServer               0
@@ -251,18 +263,18 @@ accesslog \$VH_ROOT/logs/access.log {
   compressArchive         1
 }
 EOF
-
-    # Tạo thư mục và cấp quyền đúng workerUser để tiến trình OLS ghi được access.log/error.log
-    mkdir -p "/usr/local/lsws/$target_domain/logs"
-    chown -hR "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "/usr/local/lsws/$target_domain/logs"
-    chmod 700 "/usr/local/lsws/$target_domain/logs"
+      if ! wptt_atomic_commit_with_rollback "$tmp_vc" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+        /bin/rm -f -- "$tmp_vc" 2>/dev/null || true
+        return 1
+      fi
+    fi
 
     unset User_name_vhost
     wptt_load_vhost_conf "/etc/wptt/vhost/.${target_domain}.conf"
 
-    if [[ -d /usr/local/lsws/"$target_domain"/etc && $(stat -c '%U' "/usr/local/lsws/$target_domain/etc" 2>/dev/null) == "root" ]]; then #xác nhận đã chroot phân quyền username có thể đọc log, tài khoản username có thể xem log
-      chmod 750 "/usr/local/lsws/$target_domain/logs"
-      chown "${ols_worker_user}:${User_name_vhost}" "/usr/local/lsws/$target_domain/logs"
+    if [[ -d "/usr/local/lsws/$target_domain/etc" && $(stat -c '%U' "/usr/local/lsws/$target_domain/etc" 2>/dev/null) == "root" ]]; then #xác nhận đã chroot phân quyền username có thể đọc log, tài khoản username có thể xem log
+      chmod 750 -- "$domain_logs_dir"
+      chown -h -- "${ols_worker_user}:${User_name_vhost}" "$domain_logs_dir"
     fi
     # Update cache biến WPTangToc
     [[ -f "/etc/wptt/vhost/.$target_domain.conf" ]] && wptt_atomic_edit_config "/etc/wptt/vhost/.$target_domain.conf" "bat_log_domain" "delete" && echo 'bat_log_domain=1' >>"/etc/wptt/vhost/.$target_domain.conf"
@@ -271,13 +283,20 @@ EOF
   elif [[ "$action" == "tat" ]]; then
     if ! grep -q 'errorlog ' "$vhost_conf" 2>/dev/null; then return; fi
 
-    # Dọn dẹp block cấu hình bằng SED
-    sed -i -e '/^errorlog /,/^}$/d' "$vhost_conf"
-    sed -i -e '/^accesslog /,/^}$/d' "$vhost_conf"
+    local tmp_vc=""
+    tmp_vc="$(wptt_atomic_begin "$vhost_conf" 2>/dev/null || true)"
+    if [[ -n "$tmp_vc" && -f "$tmp_vc" ]]; then
+      sed -i -e '/^errorlog /,/^}$/d' "$tmp_vc"
+      sed -i -e '/^accesslog /,/^}$/d' "$tmp_vc"
+      if ! wptt_atomic_commit_with_rollback "$tmp_vc" "$vhost_conf" /usr/local/lsws/bin/openlitespeed -t >/dev/null 2>&1; then
+        /bin/rm -f -- "$tmp_vc" 2>/dev/null || true
+        return 1
+      fi
+    fi
 
-    # Xóa thư mục logs của domain (Chặn xóa nhầm /)
-    if [[ -n "$target_domain" && "$target_domain" != "/" ]]; then
-      rm -rf "/usr/local/lsws/${target_domain:?}/logs"
+    # Xóa thư mục logs của domain (chống symlink và chặn xóa nhầm /)
+    if [[ -n "$target_domain" && "$target_domain" != "/" && ! -L "/usr/local/lsws/${target_domain}/logs" ]]; then
+      /bin/rm -rf -- "/usr/local/lsws/${target_domain:?}/logs"
     fi
 
     # Failsafe: Đề phòng mất thư mục logs tổng của server

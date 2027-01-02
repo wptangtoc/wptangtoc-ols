@@ -307,7 +307,7 @@ teardown() {
   . /etc/wptt/core-functions 2>/dev/null
   wptt_load_main_conf 2>/dev/null || true
   if [[ -n "${Website_chinh:-}" ]]; then
-    ! grep -qF "$Website_chinh" <<<"$cert_text"
+    if grep -qF "$Website_chinh" <<<"$cert_text"; then return 1; fi
   fi
 }
 

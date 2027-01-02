@@ -129,7 +129,7 @@ _collect_repo_scripts() {
 
   # Thư viện helper dùng chung phải sạch cú pháp và không đặt trap toàn cục
   bash -n "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
-  ! grep -qE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"
+  if grep -qE '^[[:space:]]*trap[[:space:]]+' "$REPO_ROOT/tests/helpers/wptt_test_helper.bash"; then return 1; fi
 }
 
 @test "Enterprise 7. [Helper Self-Test] Kiểm chứng wptt_mock_bin, wptt_read_repo_file, wptt_assert_file_mode và assert _rundone/_runloi hoạt động chuẩn" {
@@ -160,8 +160,8 @@ _collect_repo_scripts() {
   wptt_assert_no_runloi "Xác thực Chữ ký điện tử (GPG Signature)"
   wptt_assert_runloi "Kiểm tra kết nối"
   wptt_assert_not_rundone "Kiểm tra kết nối"
-  ! wptt_assert_rundone "Kiểm tra kết nối" 3>/dev/null
-  ! wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)" 3>/dev/null
+  if wptt_assert_rundone "Kiểm tra kết nối" 3>/dev/null; then return 1; fi
+  if wptt_assert_runloi "Xác thực Chữ ký điện tử (GPG Signature)" 3>/dev/null; then return 1; fi
 
   # Chống xanh ảo: $status rỗng/chưa set hoặc chuỗi tìm kiếm rỗng bắt buộc trả về 1
   run bash -c '
@@ -466,6 +466,18 @@ PY
 
   if [[ -n "$hits" ]]; then
     printf '\n[VI PHẠM SYMLINK-ATOMIC] Phát hiện sed -i trực tiếp lên .htaccess / wp-config.php (phải chặn -L và dùng wptt_atomic_begin/commit):\n%s\n' "$hits" >&3
+    return 1
+  fi
+}
+
+@test "Enterprise 18. [BATS Anti-False-Green Guard] Cấm dùng '! cmd' đơn lẻ trong tests/*.bats làm tắt bẫy ERR/set -e (xanh ảo SC2314)" {
+  local bad_negations=""
+  bad_negations="$(grep -rnE '^[[:space:]]*![[:space:]]+' "$REPO_ROOT"/tests/*.bats 2>/dev/null \
+    | grep -vE ':[0-9]+:[[:space:]]*![[:space:]]+-' \
+    | grep -vE '(\|\||&&|;[[:space:]]*then([[:space:]]|$)|\\[[:space:]]*$)' || true)"
+
+  if [[ -n "$bad_negations" ]]; then
+    printf '\n[PHÁT HIỆN XANH ẢO BATS (! cmd không kích hoạt ERR/set -e — hãy dùng "if cmd; then return 1; fi" hoặc "run ! cmd")]:\n%s\n' "$bad_negations" >&3
     return 1
   fi
 }

@@ -773,7 +773,7 @@ setup() {
 
   wptt_assert_runloi "TỪ CHỐI TẢI - Ổ CỨNG SẮP ĐẦY!"
   # Tuyệt đối chưa từng gọi rclone copyto và chưa tạo thư mục tạm dwn_*
-  ! grep -q '^COPYTO ' "$RCLONE_TRACE"
+  if grep -q '^COPYTO ' "$RCLONE_TRACE"; then return 1; fi
   [[ ! -e "${BACKUP_ROOT}/${DOM_TEST}/giant_backup.sql.gz" ]]
   _assert_no_dwn_tmp_leaked
 }

@@ -409,7 +409,7 @@ setup() {
   core_list="$(unzip -Z1 "$core_zip")"
   grep -qF "wp-content/uploads/${yyyy}/${mm}/m2-new-photo.txt" <<<"$core_list"
   grep -qF "wp-content/v2-marker.txt" <<<"$core_list"
-  ! grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$core_list"
+  if grep -qF "wp-content/uploads/2024/01/legacy-photo.txt" <<<"$core_list"; then return 1; fi
 }
 
 # ==============================================================================

@@ -3854,6 +3854,11 @@ wptt_move_database_safe() {
     dump_cli="mysqldump"
   fi
 
+  local dst_existed=""
+  dst_existed="$("$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false -N -s \
+    -e "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${dst_db}');" 2>/dev/null || printf '0')"
+  [[ "$dst_existed" == "1" ]] || dst_existed=0
+
   "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
     -e "CREATE DATABASE IF NOT EXISTS \`${dst_db}\`;" >/dev/null 2>&1 || return 1
 
@@ -3880,19 +3885,49 @@ wptt_move_database_safe() {
     fi
   fi
 
-  # Fallback an toàn cho DB có TRIGGER / VIEW / ROUTINE / EVENT hoặc khi RENAME TABLE thất bại
-  [[ -n "$dump_cli" ]] || return 1
+  # Fallback an toàn cho DB có TRIGGER / VIEW / ROUTINE / EVENT hoặc khi RENAME TABLE thất bại:
+  # Lọc bỏ DEFINER cũ (tránh ERROR 1449 sau khi xóa DB user cũ) và ánh xạ tiền tố schema DDL src_db -> dst_db
+  # (tránh ERROR 1359 Trigger already exists), nhưng tuyệt đối không chạm dữ liệu bên trong LOCK TABLES / INSERT INTO.
+  if [[ -z "$dump_cli" ]]; then
+    if ((dst_existed == 0)); then
+      "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+        -e "DROP DATABASE IF EXISTS \`${dst_db}\`;" >/dev/null 2>&1 || true
+    fi
+    return 1
+  fi
   local pipe_rc=()
   "$dump_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
     --single-transaction --quick --routines --triggers --events --add-drop-table "$src_db" 2>/dev/null \
+    | awk -v src="$src_db" -v dst="$dst_db" '
+        /^LOCK TABLES / { in_lock = 1 }
+        /^INSERT INTO / { in_ins = 1 }
+        !(in_lock || in_ins) {
+          gsub(/\/\*![0-9]+[ \t]+DEFINER=`[^`]*`@`[^`]*`([ \t]+SQL[ \t]+SECURITY[ \t]+DEFINER)?[ \t]*\*\//, "")
+          gsub(/DEFINER=`[^`]*`@`[^`]*`[ \t]*/, "")
+          gsub("`" src "`\\.", "`" dst "`.")
+          while (match($0, "(^|[^a-zA-Z0-9_`])" src "\\.")) {
+            pre = substr($0, 1, RSTART - 1)
+            lead = substr($0, RSTART, RLENGTH - length(src) - 1)
+            post = substr($0, RSTART + RLENGTH)
+            $0 = pre lead "`" dst "`." post
+          }
+        }
+        { print }
+        in_ins && /;[ \t]*$/ { in_ins = 0 }
+        /^UNLOCK TABLES;/ { in_lock = 0 }
+      ' \
     | "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false "$dst_db" >/dev/null 2>&1
   pipe_rc=("${PIPESTATUS[@]}")
 
-  if ((pipe_rc[0] == 0 && pipe_rc[1] == 0)); then
+  if ((pipe_rc[0] == 0 && pipe_rc[1] == 0 && pipe_rc[2] == 0)); then
     return 0
   fi
 
-  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "wptt_move_database_safe thất bại (${src_db} -> ${dst_db}): dump=${pipe_rc[0]}, import=${pipe_rc[1]}" 2>/dev/null || true
+  if ((dst_existed == 0)); then
+    "$db_cli" --defaults-extra-file="$cnf_file" --ssl-verify-server-cert=false \
+      -e "DROP DATABASE IF EXISTS \`${dst_db}\`;" >/dev/null 2>&1 || true
+  fi
+  declare -F wptt_logs >/dev/null 2>&1 && wptt_logs "ERROR" "wptt_move_database_safe thất bại (${src_db} -> ${dst_db}): dump=${pipe_rc[0]}, filter=${pipe_rc[1]}, import=${pipe_rc[2]}" 2>/dev/null || true
   return 1
 }
 

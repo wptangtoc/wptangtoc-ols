@@ -425,7 +425,7 @@ setup() {
   wptt_assert_file_mode "/etc/wptt/vhost/.${DOM_B}.conf" "600"
 
   # Mật khẩu cũ BỊ TỪ CHỐI thật trên MariaDB; mật khẩu mới đăng nhập OK!
-  ! _mariadb_user_can_login "$user_b" "$old_plain" "$db_b"
+  if _mariadb_user_can_login "$user_b" "$old_plain" "$db_b"; then return 1; fi
   _mariadb_user_can_login "$user_b" "$new_plain" "$db_b"
 
   # wp-config.php tự đồng bộ, hợp lệ PHP, giữ owner vhost và web trả HTTP 200 ngay
@@ -606,7 +606,7 @@ setup() {
 
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_DEL_SCRIPT" "$db_idx"
   wptt_assert_status 0
-  ! _db_exists "$orphan_db"
+  if _db_exists "$orphan_db"; then return 1; fi
   /bin/rm -f -- "$ORPHAN_DB_FILE"
 
   # DB chính của siteB & siteA vẫn nguyên vẹn HTTP 200
@@ -628,7 +628,7 @@ setup() {
   # 1. Xóa DB chính -> gỡ DB_Name_web khỏi vhost .conf
   run _run_close_extra_fds bash -c 'printf "%s\n" "$2" | CI=true bash "$1"' _ "$DB_DEL_SCRIPT" "$db_idx"
   wptt_assert_status 0
-  ! _db_exists "$old_db_b"
+  if _db_exists "$old_db_b"; then return 1; fi
   [[ -z "$(_read_vhost_field "$DOM_B" "DB_Name_web")" ]]
 
   # 2. Chạy wptt-them-database -> tự phát hiện thiếu DB chính và cấp BIÊN CHẾ MỚI

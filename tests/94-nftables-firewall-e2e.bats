@@ -257,11 +257,11 @@ teardown() {
   # Đóng cả 2 port vừa mở
   run /bin/bash "${NFT_DIR}/wptt-dong-port" 18443 tcp
   wptt_assert_status 0
-  ! _nft_set_contains_port "tcp_ports" 18443
+  if _nft_set_contains_port "tcp_ports" 18443; then return 1; fi
 
   run /bin/bash "${NFT_DIR}/wptt-dong-port" 18444 udp
   wptt_assert_status 0
-  ! _nft_set_contains_port "udp_ports" 18444
+  if _nft_set_contains_port "udp_ports" 18444; then return 1; fi
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
@@ -280,15 +280,15 @@ teardown() {
   # Đóng 1 port ở giữa dải -> các port lân cận vẫn phải giữ mở nguyên vẹn
   run /bin/bash "${NFT_DIR}/wptt-dong-port" 18502 tcp
   wptt_assert_status 0
-  ! _nft_set_contains_port "tcp_ports" 18502
+  if _nft_set_contains_port "tcp_ports" 18502; then return 1; fi
   _nft_set_contains_port "tcp_ports" 18501
   _nft_set_contains_port "tcp_ports" 18503
 
   # Đóng sạch cả dải 18500-18505
   run /bin/bash "${NFT_DIR}/wptt-dong-port" "18500-18505" tcp
   wptt_assert_status 0
-  ! _nft_set_contains_port "tcp_ports" 18500
-  ! _nft_set_contains_port "tcp_ports" 18505
+  if _nft_set_contains_port "tcp_ports" 18500; then return 1; fi
+  if _nft_set_contains_port "tcp_ports" 18505; then return 1; fi
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
@@ -359,15 +359,15 @@ _assert_nft_rejected() {
   # Unban từng mục và xác nhận xóa sạch
   run /bin/bash "${NFT_DIR}/unban.sh" "198.51.100.42"
   wptt_assert_status 0
-  ! nft list set inet blackblock blackaction_v4 | grep -q '198\.51\.100\.42'
+  if nft list set inet blackblock blackaction_v4 | grep -q '198\.51\.100\.42'; then return 1; fi
 
   run /bin/bash "${NFT_DIR}/unban.sh" "203.0.113.0/24"
   wptt_assert_status 0
-  ! nft list set inet blackblock blackaction_v4 | grep -q '203\.0\.113\.0/24'
+  if nft list set inet blackblock blackaction_v4 | grep -q '203\.0\.113\.0/24'; then return 1; fi
 
   run /bin/bash "${NFT_DIR}/unban.sh" "2001:db8:dead::42"
   wptt_assert_status 0
-  ! nft list set inet blackblock blackaction_v6 | grep -q '2001:db8:dead::42'
+  if nft list set inet blackblock blackaction_v6 | grep -q '2001:db8:dead::42'; then return 1; fi
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
@@ -425,8 +425,8 @@ _assert_nft_rejected() {
   run /bin/bash "${NFT_DIR}/unbanall.sh"
   wptt_assert_status 0
 
-  ! nft list set inet blackblock blackaction_v4 | grep -q '198\.51\.100\.77'
-  ! nft list set inet blackblock blackaction_v6 | grep -q '2001:db8:dead::77'
+  if nft list set inet blackblock blackaction_v4 | grep -q '198\.51\.100\.77'; then return 1; fi
+  if nft list set inet blackblock blackaction_v6 | grep -q '2001:db8:dead::77'; then return 1; fi
 
   run nft -c -f /etc/nftables.conf
   wptt_assert_status 0
@@ -462,10 +462,10 @@ _assert_nft_rejected() {
   run /bin/bash "${NFT_DIR}/wptt-tat-chong-synflood"
   wptt_assert_status 0
 
-  ! nft list chain inet blackblock synflood_chain >/dev/null 2>&1
+  if nft list chain inet blackblock synflood_chain >/dev/null 2>&1; then return 1; fi
   local s
   for s in httpdlist_v4 denylist_v4 httpdlist_v6 denylist_v6; do
-    ! nft list set inet blackblock "$s" >/dev/null 2>&1
+    if nft list set inet blackblock "$s" >/dev/null 2>&1; then return 1; fi
   done
 
   run nft -c -f /etc/nftables.conf

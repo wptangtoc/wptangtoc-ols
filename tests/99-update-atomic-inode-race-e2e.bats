@@ -518,7 +518,7 @@ teardown_file() {
 
     # [Chống xanh giả #1] Chứng minh wptt-saoluu VẪN ĐANG CHẠY & ĐANG GIỮ KHÓA ngay sau khi script update này xong
     kill -0 "$bk_pid" 2>/dev/null
-    ! flock -n "$lock_file" true 2>/dev/null
+    if flock -n "$lock_file" true 2>/dev/null; then return 1; fi
 
     # [Chống xanh giả #2] Chứng minh CẢ 3 FILE đều đổi inode mới & tăng chính xác +pad byte ở RIÊNG lượt này
     ino_saoluu_after="$(stat -c '%i' -- "$SAOLUU_SCRIPT")"

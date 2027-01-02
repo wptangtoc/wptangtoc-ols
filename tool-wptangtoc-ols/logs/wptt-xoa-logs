@@ -61,17 +61,21 @@ for conf_file in /etc/wptt/vhost/.*.conf; do
   if [[ "$domain" == *.* && "$domain" != ".*" ]]; then
     path="/usr/local/lsws/$domain/logs"
 
-    if [[ -d "$path" ]]; then
-      # Xóa rỗng file error.log thô
-      if [[ -f "$path/error.log" ]]; then
-        truncate -s 0 "$path/error.log" >/dev/null 2>&1
-        chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$path/error.log"
+    if [[ -d "$path" && ! -L "$path" ]]; then
+      # Xóa rỗng file error.log thô (chống Symlink Escape: tuyệt đối không truncate/chown symlink)
+      if [[ -f "$path/error.log" && ! -L "$path/error.log" ]]; then
+        truncate -s 0 -- "$path/error.log" >/dev/null 2>&1
+        chown -h -- "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$path/error.log"
+      elif [[ -L "$path/error.log" ]]; then
+        wptt_logs "WARN" "wptt-xoa-logs: Bỏ qua symlink không an toàn tại $path/error.log" 2>/dev/null || true
       fi
 
-      # Xóa rỗng file access.log thô
-      if [[ -f "$path/access.log" ]]; then
-        truncate -s 0 "$path/access.log" >/dev/null 2>&1
-        chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$path/access.log"
+      # Xóa rỗng file access.log thô (chống Symlink Escape)
+      if [[ -f "$path/access.log" && ! -L "$path/access.log" ]]; then
+        truncate -s 0 -- "$path/access.log" >/dev/null 2>&1
+        chown -h -- "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$path/access.log"
+      elif [[ -L "$path/access.log" ]]; then
+        wptt_logs "WARN" "wptt-xoa-logs: Bỏ qua symlink không an toàn tại $path/access.log" 2>/dev/null || true
       fi
 
       rm -f -- "${path:?}"/*.gz "${path:?}"/*.zip "${path:?}"/*.bak "${path:?}"/error.log.* "${path:?}"/access.log.* 2>/dev/null
@@ -79,6 +83,8 @@ for conf_file in /etc/wptt/vhost/.*.conf; do
       if [[ $CHAY_NGAM -eq 0 ]]; then
         echo " ➜ Hoàn tất xóa logs và tệp nén website: $domain"
       fi
+    elif [[ -L "$path" ]]; then
+      wptt_logs "WARN" "wptt-xoa-logs: Bỏ qua thư mục logs là symlink không an toàn tại $path" 2>/dev/null || true
     fi
   fi
 done
@@ -101,19 +107,19 @@ if [[ ! -d "$ols_log_dir" ]]; then
   /usr/local/lsws/bin/lswsctrl restart >/dev/null 2>&1
 fi
 
-# Dọn dẹp các file log hệ thống chính của OLS
+# Dọn dẹp các file log hệ thống chính của OLS (chống symlink)
 for log_file in error.log access.log stderr.log; do
-  if [[ -f "$ols_log_dir/$log_file" ]]; then
-    truncate -s 0 "$ols_log_dir/$log_file" >/dev/null 2>&1
+  if [[ -f "$ols_log_dir/$log_file" && ! -L "$ols_log_dir/$log_file" ]]; then
+    truncate -s 0 -- "$ols_log_dir/$log_file" >/dev/null 2>&1
   fi
 done
 
 rm -f -- "${ols_log_dir:?}"/*.gz "${ols_log_dir:?}"/*.zip "${ols_log_dir:?}"/error.log.* "${ols_log_dir:?}"/access.log.* "${ols_log_dir:?}"/stderr.log.* 2>/dev/null
 
 # Bảo toàn phân quyền tối cao cho OLS đọc ghi
-[[ -f "$ols_log_dir/error.log" ]] && chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$ols_log_dir/error.log"
-[[ -f "$ols_log_dir/access.log" ]] && chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$ols_log_dir/access.log"
-[[ -f "$ols_log_dir/stderr.log" ]] && chown "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$ols_log_dir/stderr.log"
+[[ -f "$ols_log_dir/error.log" && ! -L "$ols_log_dir/error.log" ]] && chown -h -- "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$ols_log_dir/error.log"
+[[ -f "$ols_log_dir/access.log" && ! -L "$ols_log_dir/access.log" ]] && chown -h -- "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$ols_log_dir/access.log"
+[[ -f "$ols_log_dir/stderr.log" && ! -L "$ols_log_dir/stderr.log" ]] && chown -h -- "${ols_worker_user}:${tuong_thich_nhom_litespeed}" "$ols_log_dir/stderr.log"
 
 # ==============================================================================
 # 3. DỌN DẸP LOG HỆ THỐNG LINUX & WPTANGTOC
@@ -177,9 +183,10 @@ if [[ -d /var/log/mysql ]]; then
 	  [[ -z "$password_database_root" ]] && password_database_root="$database_admin_password" #không mã hoá trả tuơng thích nguợc
 
       if [[ -n "$database_admin_username" && -n "$password_database_root" ]]; then
-        # TẠO FILE CẤU HÌNH PHỤ BẢO MẬT (SecOps)
-        TEMP_MY_CNF=$(mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)
-        chmod 600 "$TEMP_MY_CNF"
+        # TẠO FILE CẤU HÌNH PHỤ BẢO MẬT (SecOps, umask 077 + trap cleanup)
+        /bin/mkdir -p -m 0700 /etc/wptt/tmp 2>/dev/null || true
+        TEMP_MY_CNF="$(umask 077 && mktemp -p "/etc/wptt/tmp" wptt_db_XXXXXX.cnf)"
+        trap '[[ -n "${TEMP_MY_CNF:-}" && -f "$TEMP_MY_CNF" ]] && /bin/rm -f -- "${TEMP_MY_CNF:?}" 2>/dev/null || true' EXIT INT TERM HUP
         cat <<EOF > "$TEMP_MY_CNF"
 [client]
 user="${database_admin_username}"
@@ -188,7 +195,8 @@ EOF
         
         # Thực thi an toàn qua file phụ
         $DB_CMD --defaults-extra-file="$TEMP_MY_CNF" -e "FLUSH LOGS; RESET MASTER;" >/dev/null 2>&1
-        rm -f "${TEMP_MY_CNF:?}"
+        /bin/rm -f -- "${TEMP_MY_CNF:?}"
+        TEMP_MY_CNF=""
       else
         # Nhánh Cứu Cánh: Nếu không cấu hình user/pass riêng, gọi trực tiếp qua Unix Socket root
         $DB_CMD -e "FLUSH LOGS; RESET MASTER;" >/dev/null 2>&1
